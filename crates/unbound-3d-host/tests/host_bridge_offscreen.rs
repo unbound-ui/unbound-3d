@@ -124,7 +124,9 @@ fn build_checker_rgba8(size: u32) -> TextureRgba8 {
 
 fn count_non_dark_pixels(rgba8: &[u8]) -> usize {
     rgba8
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|px| px[0] > 28 || px[1] > 28 || px[2] > 28)
         .count()
 }
