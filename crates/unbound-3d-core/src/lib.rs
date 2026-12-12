@@ -1,16 +1,275 @@
-//! `unbound-3d-core` 初始占位模块。
+//! `unbound-3d-core`：纯 CPU、零 Vulkan 依赖的 3D 渲染引擎核心数据模型与几何算法层。
 
-/// 返回初始空白工作区的问候标识。
-pub fn greeting() -> &'static str {
-    "hello unbound-3d"
-}
+pub mod config;
+pub mod geometry;
+pub mod material;
+pub mod mesh;
+pub mod vertex;
+
+pub use config::{
+    CameraProjection, CameraState, CullMode, DebugShadingMode, EnvironmentSource, FrontFace,
+    LightingConfig, RenderQualityTier, ShadowSettings,
+};
+pub use geometry::{GeometryError, fallback_tangent_for_normal, generate_tangents};
+pub use material::{AlphaMode, PbrMaterial, TextureColorSpace, TextureSlot, WrapMode};
+pub use mesh::{Aabb, MeshData, SimpleMeshUpload, Submesh};
+pub use vertex::{FrameVertexUpdate, PbrVertex};
 
 #[cfg(test)]
 mod tests {
-    use super::greeting;
+    use core::mem::{align_of, offset_of, size_of};
+
+    use crate::{
+        Aabb, AlphaMode, CameraProjection, CameraState, CullMode, DebugShadingMode,
+        EnvironmentSource, FrameVertexUpdate, FrontFace, GeometryError, LightingConfig, MeshData,
+        PbrMaterial, PbrVertex, RenderQualityTier, SimpleMeshUpload, Submesh, TextureColorSpace,
+        TextureSlot, WrapMode, fallback_tangent_for_normal, generate_tangents,
+    };
+
+    fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+        a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+    }
+
+    fn len3(v: [f32; 3]) -> f32 {
+        dot3(v, v).sqrt()
+    }
 
     #[test]
-    fn greeting_returns_expected_message() {
-        assert_eq!(greeting(), "hello unbound-3d");
+    fn pbr_vertex_layout_is_strictly_64_bytes_and_pod_aligned() {
+        assert_eq!(size_of::<PbrVertex>(), 64);
+        assert_eq!(align_of::<PbrVertex>(), 4);
+        assert_eq!(offset_of!(PbrVertex, position), 0);
+        assert_eq!(offset_of!(PbrVertex, normal), 12);
+        assert_eq!(offset_of!(PbrVertex, tangent), 24);
+        assert_eq!(offset_of!(PbrVertex, uv0), 40);
+        assert_eq!(offset_of!(PbrVertex, color), 48);
+        assert_eq!(offset_of!(PbrVertex, pad), 60);
+
+        let v = PbrVertex::new([1.0, 2.0, 3.0], [0.0, 1.0, 0.0])
+            .with_tangent([1.0, 0.0, 0.0, -1.0])
+            .with_uv0([0.25, 0.75])
+            .with_color([0.8, 0.6, 0.4]);
+        let bytes = bytemuck::bytes_of(&v);
+        assert_eq!(bytes.len(), 64);
+        let roundtrip: &PbrVertex = bytemuck::from_bytes(bytes);
+        assert_eq!(*roundtrip, v);
+    }
+
+    #[test]
+    fn generate_tangents_computes_unit_orthogonal_basis_and_handedness() {
+        // 标准右手 UV 朝向（+U 沿 +X，+V 沿 +Y，法线 +Z）=> 切线 +X，手性 +1.0。
+        let mut right_handed = vec![
+            PbrVertex::new([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]).with_uv0([0.0, 0.0]),
+            PbrVertex::new([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]).with_uv0([1.0, 0.0]),
+            PbrVertex::new([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]).with_uv0([0.0, 1.0]),
+        ];
+        generate_tangents(&mut right_handed, &[0, 1, 2]);
+        for v in &right_handed {
+            let t = [v.tangent[0], v.tangent[1], v.tangent[2]];
+            assert!((len3(t) - 1.0).abs() < 1e-5, "tangent must be unit length");
+            assert!(dot3(t, v.normal).abs() < 1e-5, "tangent must be orthogonal");
+            assert!((t[0] - 1.0).abs() < 1e-5 && t[1].abs() < 1e-5 && t[2].abs() < 1e-5);
+            assert_eq!(v.tangent[3], 1.0);
+        }
+
+        // 镜像翻转 V 轴（+U 沿 +X，+V 沿 -Y，法线 +Z）=> 切线仍为 +X，但手性翻转为 -1.0。
+        let mut mirrored = vec![
+            PbrVertex::new([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]).with_uv0([0.0, 1.0]),
+            PbrVertex::new([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]).with_uv0([1.0, 1.0]),
+            PbrVertex::new([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]).with_uv0([0.0, 0.0]),
+        ];
+        generate_tangents(&mut mirrored, &[0, 1, 2]);
+        for v in &mirrored {
+            let t = [v.tangent[0], v.tangent[1], v.tangent[2]];
+            assert!((len3(t) - 1.0).abs() < 1e-5);
+            assert!(dot3(t, v.normal).abs() < 1e-5);
+            assert!((t[0] - 1.0).abs() < 1e-5);
+            assert_eq!(v.tangent[3], -1.0);
+        }
+    }
+
+    #[test]
+    fn generate_tangents_falls_back_to_orthonormal_basis_on_degenerate_uvs() {
+        let mut verts = vec![
+            PbrVertex::new([0.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            PbrVertex::new([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            PbrVertex::new([0.0, 1.0, 0.0], [0.577_350_3, 0.577_350_3, 0.577_350_3]),
+        ];
+        generate_tangents(&mut verts, &[0, 1, 2]);
+        for v in &verts {
+            let t = [v.tangent[0], v.tangent[1], v.tangent[2]];
+            assert!((len3(t) - 1.0).abs() < 1e-5);
+            assert!(dot3(t, v.normal).abs() < 1e-5);
+            assert_eq!(v.tangent[3], 1.0);
+        }
+
+        let fb = fallback_tangent_for_normal([0.0, 1.0, 0.0]);
+        assert!((len3([fb[0], fb[1], fb[2]]) - 1.0).abs() < 1e-5);
+        assert!(dot3([fb[0], fb[1], fb[2]], [0.0, 1.0, 0.0]).abs() < 1e-5);
+    }
+
+    #[test]
+    fn aabb_computes_exact_bounds_center_extents_and_union() {
+        assert!(Aabb::from_vertices(&[]).is_none());
+        let verts = [
+            PbrVertex::new([-2.0, 1.0, 0.5], [0.0, 1.0, 0.0]),
+            PbrVertex::new([4.0, -3.0, 2.5], [0.0, 1.0, 0.0]),
+        ];
+        let aabb = Aabb::from_vertices(&verts).expect("non-empty vertices must produce aabb");
+        assert!(aabb.is_valid());
+        assert_eq!(aabb.min, [-2.0, -3.0, 0.5]);
+        assert_eq!(aabb.max, [4.0, 1.0, 2.5]);
+        assert_eq!(aabb.center(), [1.0, -1.0, 1.5]);
+        assert_eq!(aabb.extents(), [6.0, 4.0, 2.0]);
+        assert!((aabb.radius() - (56.0_f32).sqrt() * 0.5).abs() < 1e-5);
+
+        let extra = Aabb::new([-5.0, 0.0, 0.0], [0.0, 5.0, 1.0]);
+        let merged = aabb.union(extra);
+        assert_eq!(merged.min, [-5.0, -3.0, 0.0]);
+        assert_eq!(merged.max, [4.0, 5.0, 2.5]);
+    }
+
+    #[test]
+    fn simple_mesh_upload_populates_default_tangents_and_material() {
+        let upload = SimpleMeshUpload::new(
+            vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]],
+            vec![[0.0, 0.0, 1.0]; 3],
+            vec![0, 1, 2],
+        )
+        .with_uvs(vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]);
+
+        let mesh = upload
+            .into_mesh_data()
+            .expect("valid simple mesh upload must succeed");
+        assert_eq!(mesh.vertices.len(), 3);
+        assert_eq!(mesh.submeshes.len(), 1);
+        assert_eq!(mesh.submeshes[0].index_offset, 0);
+        assert_eq!(mesh.submeshes[0].index_count, 3);
+        assert_eq!(mesh.materials.len(), 1);
+        assert_eq!(mesh.materials[0], PbrMaterial::default());
+        assert_eq!(
+            mesh.bounds,
+            Some(Aabb::new([0.0, 0.0, 0.0], [2.0, 2.0, 0.0]))
+        );
+        for v in &mesh.vertices {
+            let t = [v.tangent[0], v.tangent[1], v.tangent[2]];
+            assert!((len3(t) - 1.0).abs() < 1e-5);
+            assert!(dot3(t, v.normal).abs() < 1e-5);
+            assert_eq!(v.tangent[3], 1.0);
+        }
+
+        // 属性长度不匹配必须返回显式错误而非 panic。
+        let invalid = SimpleMeshUpload::new(
+            vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            vec![[0.0, 1.0, 0.0]],
+            vec![0, 1, 0],
+        );
+        assert_eq!(
+            invalid.into_mesh_data(),
+            Err(GeometryError::VertexCountMismatch {
+                expected: 2,
+                actual: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn submesh_sorting_orders_opaque_then_mask_then_back_to_front_blend() {
+        let materials = vec![
+            PbrMaterial::default().with_alpha_mode(AlphaMode::Blend),
+            PbrMaterial::default().with_alpha_mode(AlphaMode::Mask { cutoff: 0.5 }),
+            PbrMaterial::default().with_alpha_mode(AlphaMode::Opaque),
+        ];
+        let submeshes = vec![
+            // 索引 0：近处 Blend（z = 2）
+            Submesh::new(0, 3, 0).with_bounds(Some(Aabb::new([0.0, 0.0, 2.0], [0.0, 0.0, 2.0]))),
+            // 索引 1：Mask
+            Submesh::new(3, 3, 1).with_bounds(Some(Aabb::new([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]))),
+            // 索引 2：远处 Blend（z = -5）
+            Submesh::new(6, 3, 0).with_bounds(Some(Aabb::new([0.0, 0.0, -5.0], [0.0, 0.0, -5.0]))),
+            // 索引 3：Opaque
+            Submesh::new(9, 3, 2).with_bounds(Some(Aabb::new([0.0, 0.0, 1.0], [0.0, 0.0, 1.0]))),
+        ];
+
+        let mesh = MeshData::new(Vec::new(), Vec::new(), submeshes, materials);
+        let order = mesh.sorted_submesh_indices([0.0, 0.0, 10.0]);
+        assert_eq!(order, vec![3, 1, 2, 0]);
+    }
+
+    #[test]
+    fn material_enforces_color_space_and_wrap_modes() {
+        let mat = PbrMaterial::default()
+            .with_base_color_texture(
+                TextureSlot::linear(10)
+                    .with_address_modes(WrapMode::MirroredRepeat, WrapMode::ClampToEdge),
+            )
+            .with_normal_texture(TextureSlot::srgb(11))
+            .with_orm_texture(TextureSlot::srgb(12))
+            .with_emissive_texture(TextureSlot::linear(13))
+            .with_roughness(0.0)
+            .with_metallic(1.5)
+            .with_double_sided(true);
+
+        let bc = mat.base_color_texture.expect("base color texture");
+        assert_eq!(bc.color_space, TextureColorSpace::Srgb);
+        assert_eq!(bc.address_mode_u, WrapMode::MirroredRepeat);
+        assert_eq!(bc.address_mode_v, WrapMode::ClampToEdge);
+        assert_eq!(
+            mat.normal_texture.expect("normal texture").color_space,
+            TextureColorSpace::Linear
+        );
+        assert_eq!(
+            mat.orm_texture.expect("orm texture").color_space,
+            TextureColorSpace::Linear
+        );
+        assert_eq!(
+            mat.emissive_texture.expect("emissive texture").color_space,
+            TextureColorSpace::Srgb
+        );
+        assert_eq!(mat.clamped_roughness(), 0.04);
+        assert_eq!(mat.clamped_metallic(), 1.0);
+        assert!(mat.double_sided);
+    }
+
+    #[test]
+    fn quality_tiers_debug_modes_and_frame_vertex_update_behave_as_specified() {
+        let preview = RenderQualityTier::Preview.shadow_settings();
+        let studio = RenderQualityTier::Studio.shadow_settings();
+        let ultra = RenderQualityTier::Ultra.shadow_settings();
+        assert!(!preview.enabled && preview.resolution == 0);
+        assert!(studio.enabled && studio.resolution == 1024);
+        assert!(ultra.enabled && ultra.resolution == 2048);
+        assert_eq!(RenderQualityTier::Preview.msaa_samples(), 1);
+        assert_eq!(RenderQualityTier::Studio.msaa_samples(), 4);
+        assert_eq!(RenderQualityTier::Ultra.msaa_samples(), 4);
+
+        assert_eq!(DebugShadingMode::ALL.len(), 12);
+        for (idx, mode) in DebugShadingMode::ALL.iter().enumerate() {
+            assert_eq!(mode.shader_mode_id() as usize, idx);
+        }
+        assert_eq!(CullMode::default(), CullMode::Back);
+        assert_eq!(FrontFace::default(), FrontFace::CounterClockwise);
+        assert!(matches!(
+            LightingConfig::default().environment,
+            EnvironmentSource::ProceduralStudio { .. }
+        ));
+        let cam = CameraState::default();
+        assert!(matches!(
+            cam.projection,
+            CameraProjection::Perspective { .. }
+        ));
+        assert!((len3(cam.forward()) - 1.0).abs() < 1e-5);
+
+        let mut verts = vec![PbrVertex::default(), PbrVertex::default()];
+        let update = FrameVertexUpdate::new(vec![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+            .with_normals(vec![[0.0, 0.0, 1.0], [1.0, 0.0, 0.0]])
+            .with_tangents(vec![[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, -1.0]]);
+        assert_eq!(update.vertex_count(), 2);
+        update
+            .apply_to_vertices(&mut verts)
+            .expect("matching vertex count must apply cleanly");
+        assert_eq!(verts[0].position, [1.0, 2.0, 3.0]);
+        assert_eq!(verts[1].normal, [1.0, 0.0, 0.0]);
+        assert_eq!(verts[1].tangent, [0.0, 1.0, 0.0, -1.0]);
     }
 }

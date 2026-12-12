@@ -9,6 +9,7 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace.dependencies]
+bytemuck = { version = "1.25", features = ["derive"] }
 
 # 测试构建瘦身：工作区 crate 采用 opt-level = 0 压低编译耗时与 CI 内存峰值（本机保留行号表维持完整 panic 堆栈）；第三方依赖保持最高优化且关闭调试信息。
 [profile.test]
