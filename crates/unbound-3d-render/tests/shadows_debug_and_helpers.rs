@@ -420,12 +420,21 @@ fn ground_grid_and_aabb_wireframe_render_with_depth_occlusion_and_up_axis() {
     let occ_img = renderer
         .render_rgba8(&occ_input)
         .expect("render occluded helpers");
+    occ_input.show_ground_grid = false;
+    let no_grid_img = renderer
+        .render_rgba8(&occ_input)
+        .expect("render mesh without ground grid");
 
-    // 中心位于 z=1.0 的纯蓝不透明四边形必须遮挡其后方 z=0.0 的红/绿地面主轴线。
+    // 中心位于 z=1.0 的纯蓝不透明四边形必须完全遮挡其后方 z=0.0 的红/绿地面主轴线。
     let center_px = pixel_at(&occ_img, 64, 32, 32);
+    let center_no_grid = pixel_at(&no_grid_img, 64, 32, 32);
+    assert_eq!(
+        center_px, center_no_grid,
+        "opaque mesh at z=1.0 must depth-occlude ground grid at z=0.0"
+    );
     assert!(
-        center_px[2] > 150 && center_px[0] < 15 && center_px[1] < 15,
-        "opaque mesh at z=1.0 must depth-occlude ground grid at z=0.0: {center_px:?}"
+        center_px[2] > 180 && center_px[0] < 60 && center_px[1] < 60,
+        "occluder center must stay blue: {center_px:?}"
     );
 
     // 外围应可见黄色 AABB 框线（R > 120, G > 100, B < 90）。
