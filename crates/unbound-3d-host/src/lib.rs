@@ -3,29 +3,28 @@
 //! 负责将纯 Vulkan 1.3 PBR 渲染内核 [`PbrRenderer`] 无缝接入 `unbound-ui` 宿主帧管线：
 //! - 通过线程安全的 [`Viewport3DHostController`]（别名 [`Scene3DHandle`]）维护权威 CPU 影子状态
 //!   （网格、最新动画顶点、外部 RGBA8 纹理、光照、画质档位、阴影、调试模式、动态光栅态与辅助线框）；
+//! - 仅消费 `unbound-3d-core` 单一事实源类型（不反向依赖任何 3D UI 套件）；
 //! - 实现 [`CustomViewportPass`] v2 全部生命周期钩子（`on_attach`、`on_detach`、`vram_bytes`、
 //!   `pre_render`、`record_pass`），遵循 `ViewportColorSpace::SrgbEncodedUnorm8` 与
 //!   `RenderTargetMode::HostManaged` 契约；
 //! - 通过 [`Viewport3DHostController::make_viewport_pass_factory`] /
 //!   [`Viewport3DHostController::register_with_registrar`] 与 `UnboundApp::register_viewport_pass_factory`
-//!   无缝对接，在 `DeviceLost` 恢复时确定性释放旧资源并在新设备上完整重放 CPU 影子场景。
+//!   及 `AppRuntime::register_viewport_pass_factory` 无缝对接，在 `DeviceLost` 恢复时确定性释放旧资源
+//!   并在新设备上完整重放 CPU 影子场景。
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use ash::vk;
 use unbound_3d_core::{
-    CameraProjection, CameraState, CullMode, DebugShadingMode, FrameVertexUpdate, FrontFace,
-    LightingConfig, MeshData, RenderQualityTier,
+    CameraState, CullMode, DebugShadingMode, FrameVertexUpdate, FrontFace, LightingConfig,
+    MeshData, OrbitCamera, RenderQualityTier, UpAxis,
 };
-use unbound_3d_render::{
-    DeviceContext, PbrRenderer, RenderError, RenderPassInput, TextureRgba8, UpAxis,
-};
-use unbound_app::{Viewport3DState, ViewportPassFactory};
+use unbound_3d_render::{DeviceContext, PbrRenderer, RenderError, RenderPassInput, TextureRgba8};
+use unbound_app::ViewportPassFactory;
 use unbound_gpu::{
-    CustomViewportPass, GpuError, MeshShadingMode, ProjectionMode, RenderTargetMode,
-    ViewportCamera3D, ViewportColorSpace, ViewportDeviceContext, ViewportId, ViewportPassContext,
-    ViewportPrePassContext, ViewportRenderPassDesc, ViewportUpAxis,
+    CustomViewportPass, GpuError, RenderTargetMode, ViewportColorSpace, ViewportDeviceContext,
+    ViewportId, ViewportPassContext, ViewportPrePassContext, ViewportRenderPassDesc,
 };
 use unbound_ui::ViewportPassRegistrar;
 
@@ -259,10 +258,17 @@ impl Viewport3DHostController {
         state.clear_color = clear_color;
     }
 
-    /// 显式覆盖渲染相机（`None` 时自动跟随宿主 `ViewportRenderPassDesc::camera`）。
+    /// 显式设置渲染相机状态快照（`None` 时回退至默认 [`CameraState`]）。
     pub fn set_camera(&self, camera: Option<CameraState>) {
         let mut state = self.state.lock().expect("host scene lock poisoned");
         state.camera_override = camera;
+    }
+
+    /// 从 [`OrbitCamera`] 单一事实源直接同步渲染相机快照与世界坐标系上轴。
+    pub fn set_orbit_camera(&self, camera: &OrbitCamera) {
+        let mut state = self.state.lock().expect("host scene lock poisoned");
+        state.camera_override = Some(camera.to_camera_state());
+        state.up_axis = camera.up_axis;
     }
 
     /// 显式覆盖内部 HDR 渲染缩放系数（`None` 时跟随宿主 `ViewportRenderPassDesc::render_scale`）。
@@ -275,20 +281,6 @@ impl Viewport3DHostController {
     pub fn set_requested_msaa(&self, samples: Option<u32>) {
         let mut state = self.state.lock().expect("host scene lock poisoned");
         state.requested_msaa_override = samples;
-    }
-
-    /// 从 `unbound-app` 权威 3D 视口状态机 [`Viewport3DState`] 同步相机、上轴、光照、网格与动态分辨率缩放。
-    pub fn sync_from_viewport_3d_state(&self, vp: &Viewport3DState) {
-        let mut state = self.state.lock().expect("host scene lock poisoned");
-        state.camera_override = Some(camera_state_from_viewport_camera(&vp.camera));
-        state.debug_mode = debug_mode_from_mesh_shading(vp.params.shading_mode);
-        state.show_ground_grid = vp.params.show_grid;
-        state.show_aabb_bounds = vp.params.show_aabb;
-        state.up_axis = up_axis_from_viewport_up_axis(vp.params.up_axis);
-        state.lighting.key_light_direction = vp.params.key_light_dir;
-        state.lighting.key_light_intensity = vp.params.key_light_intensity;
-        state.lighting.key_light_color = vp.params.key_light_color;
-        state.render_scale_override = Some(vp.active_render_scale);
     }
 
     /// 构造一个绑定当前控制器的 [`Unbound3DViewportPass`] 实例。
@@ -500,9 +492,7 @@ impl CustomViewportPass for Unbound3DViewportPass {
                 None
             };
 
-            let camera = state
-                .camera_override
-                .unwrap_or_else(|| camera_state_from_viewport_camera(&ctx.desc.camera));
+            let camera = state.camera_override.unwrap_or_default();
             let render_scale = state
                 .render_scale_override
                 .unwrap_or_else(|| ctx.desc.clamped_render_scale());
@@ -607,60 +597,6 @@ impl CustomViewportPass for Unbound3DViewportPass {
     }
 }
 
-/// 将 `unbound-gpu` 的轨道相机 [`ViewportCamera3D`] 转换为 `unbound-3d-core` 的 [`CameraState`]。
-#[must_use]
-pub fn camera_state_from_viewport_camera(cam: &ViewportCamera3D) -> CameraState {
-    let (_, up, _) = cam.basis_vectors();
-    let fov_y = if cam.fov_y_rad.is_finite() {
-        cam.fov_y_rad.clamp(0.05, core::f32::consts::PI - 0.05)
-    } else {
-        core::f32::consts::FRAC_PI_4
-    };
-    let projection = match cam.projection {
-        ProjectionMode::Perspective => CameraProjection::Perspective { fov_y_rad: fov_y },
-        ProjectionMode::Orthographic => {
-            let safe_dist = if cam.distance.is_finite() && cam.distance > 1e-4 {
-                cam.distance
-            } else {
-                3.5
-            };
-            CameraProjection::Orthographic {
-                half_height: (safe_dist * (fov_y * 0.5).tan()).max(1e-3),
-            }
-        }
-    };
-    CameraState {
-        position: cam.eye_position(),
-        target: cam.target,
-        up,
-        near: cam.near,
-        far: cam.far,
-        projection,
-    }
-}
-
-/// 将 `unbound-gpu` 轻量着色模式 [`MeshShadingMode`] 映射至 `unbound-3d-core` 的 [`DebugShadingMode`]。
-#[must_use]
-pub const fn debug_mode_from_mesh_shading(mode: MeshShadingMode) -> DebugShadingMode {
-    match mode {
-        MeshShadingMode::SolidLit => DebugShadingMode::SolidLit,
-        MeshShadingMode::Faceted => DebugShadingMode::Faceted,
-        MeshShadingMode::Normals => DebugShadingMode::Normals,
-        MeshShadingMode::Wireframe => DebugShadingMode::Wireframe,
-        MeshShadingMode::SolidWithWireframe => DebugShadingMode::SolidWithWireframe,
-        MeshShadingMode::PointCloud => DebugShadingMode::PointCloud,
-    }
-}
-
-/// 将 `unbound-gpu` 上轴约定 [`ViewportUpAxis`] 映射至 `unbound-3d-render` 的 [`UpAxis`]。
-#[must_use]
-pub const fn up_axis_from_viewport_up_axis(axis: ViewportUpAxis) -> UpAxis {
-    match axis {
-        ViewportUpAxis::YUp => UpAxis::YUp,
-        ViewportUpAxis::ZUp => UpAxis::ZUp,
-    }
-}
-
 /// 将 [`RenderError`] 映射为宿主 [`GpuError`]。
 #[must_use]
 pub fn map_render_error(err: RenderError) -> GpuError {
@@ -696,49 +632,30 @@ fn map_gpu_to_render_error(err: GpuError) -> RenderError {
 
 #[cfg(test)]
 mod tests {
+    use unbound_3d_core::{CameraProjection, ProjectionMode};
+
     use super::*;
 
     #[test]
-    fn viewport_camera_conversion_preserves_perspective_and_orthographic_modes() {
-        let mut cam = ViewportCamera3D {
-            distance: 4.0,
-            projection: ProjectionMode::Perspective,
-            ..ViewportCamera3D::default()
-        };
-        let persp = camera_state_from_viewport_camera(&cam);
-        assert!(matches!(
-            persp.projection,
-            CameraProjection::Perspective { .. }
-        ));
-        assert_eq!(persp.target, cam.target);
-        assert_eq!(persp.position, cam.eye_position());
-
-        cam.projection = ProjectionMode::Orthographic;
-        let ortho = camera_state_from_viewport_camera(&cam);
-        assert!(matches!(
-            ortho.projection,
-            CameraProjection::Orthographic { half_height } if half_height > 0.1
-        ));
-    }
-
-    #[test]
-    fn sync_from_viewport_3d_state_updates_shadow_camera_and_params() {
+    fn set_orbit_camera_updates_camera_state_and_up_axis_without_ui_dependency() {
         let vp_id = ViewportId::new(9);
         let controller = Viewport3DHostController::new(vp_id);
-        let mut vp_state = Viewport3DState::new(vp_id);
-        vp_state.params.shading_mode = MeshShadingMode::Normals;
-        vp_state.params.show_grid = true;
-        vp_state.params.show_aabb = true;
-        vp_state.params.up_axis = ViewportUpAxis::ZUp;
-        vp_state.active_render_scale = 0.75;
+        let cam = OrbitCamera {
+            distance: 4.0,
+            projection: ProjectionMode::Orthographic,
+            up_axis: UpAxis::ZUp,
+            ..OrbitCamera::default()
+        };
 
-        controller.sync_from_viewport_3d_state(&vp_state);
+        controller.set_orbit_camera(&cam);
         let state = controller.state.lock().expect("lock");
-        assert_eq!(state.debug_mode, DebugShadingMode::Normals);
-        assert!(state.show_ground_grid);
-        assert!(state.show_aabb_bounds);
         assert_eq!(state.up_axis, UpAxis::ZUp);
-        assert_eq!(state.render_scale_override, Some(0.75));
-        assert!(state.camera_override.is_some());
+        let snap = state.camera_override.expect("camera override must be set");
+        assert_eq!(snap.position, cam.eye_position());
+        assert_eq!(snap.target, cam.target);
+        assert!(matches!(
+            snap.projection,
+            CameraProjection::Orthographic { half_height } if half_height > 0.1
+        ));
     }
 }

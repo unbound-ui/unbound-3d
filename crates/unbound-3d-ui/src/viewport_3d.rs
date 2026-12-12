@@ -1,0 +1,1291 @@
+//! 3D 视口控件：面向离线或实时 3D 渲染目标的纹理承载、交互手势追踪与状态机发射器。
+//!
+//! 本模块提供：
+//! - [`Viewport3DDesc`]：声明 3D 视口尺寸、圆角、边框、渲染缩放与绑定纹理槽位；
+//! - [`emit_viewport_3d`]：在所有 24 种 [`ControlState`] 组合下发射恒定 3 个图元
+//!   （内容表面/占位表面、边框描边、焦点环），确保悬停与聚焦仅触发局部字段更新；
+//! - [`Viewport3DPointerTracker`]：将左键轨道旋转（Orbit）、右键/Shift+左键平移（Pan）
+//!   与滚轮缩放（Zoom）统一归一化为逻辑像素增量事件 [`Viewport3DGestureEvent`]。
+
+use accesskit::Role;
+pub use unbound_3d_core::{
+    CameraConstraints, CameraPresetTransition, DebugShadingMode, OrbitCamera, ProjectionMode,
+    UpAxis, ViewPreset,
+};
+use unbound_a11y::A11yNode;
+use unbound_gpu::data::{GpuPayload, GpuPrimitiveInstance, PrimType, SubElement};
+use unbound_input::{CursorKind, HitRegion, PointerButton, Shape};
+use unbound_math::{Rect, Vec2, f16};
+use unbound_text::GlyphQuad;
+use unbound_theme::Token;
+pub use unbound_widgets::{
+    CustomViewportDesc, ViewportId, clamp_render_scale, compute_viewport_physical_extent,
+};
+
+use crate::orientation_gizmo_3d::{OrientationGizmo3DDesc, emit_orientation_gizmo_3d};
+use crate::viewport_3d_scale_bar::{
+    Viewport3DScaleBarDesc, emit_viewport_3d_scale_bar_with_shaper,
+};
+use crate::viewport_3d_stats_overlay::{
+    Viewport3DStatsOverlayDesc, emit_viewport_3d_stats_overlay_with_shaper,
+};
+use crate::viewport_3d_toolbar::{Viewport3DToolbarDesc, emit_viewport_3d_toolbar_with_shaper};
+use unbound_widgets::CONTROL_LAYER;
+use unbound_widgets::primitive::{focus_ring, instance};
+use unbound_widgets::{ControlState, PointerPhase, WidgetOutput};
+
+/// 3D 视口默认圆角半径（对齐 WinUI `OverlayCornerRadius = 8px`）。
+pub const VIEWPORT_3D_RADIUS: f32 = 8.0;
+
+/// 3D 视口默认绘制顺序键（与 [`crate::image::ImageDesc`] 对齐）。
+pub const VIEWPORT_3D_DEFAULT_Z: u16 = 690;
+
+/// 3D 视口交互手势增量（已按 DPI 缩放归一化到逻辑像素）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Viewport3DGesture {
+    /// 轨道相机旋转增量（逻辑像素）。
+    OrbitDelta { dx: f32, dy: f32 },
+    /// 视口平面平移增量（逻辑像素）。
+    PanDelta { dx: f32, dy: f32 },
+    /// 滚轮缩放增量（逻辑像素）。
+    ZoomDelta { delta: f32 },
+}
+
+/// 绑定了目标 [`ViewportId`] 的 3D 视口手势事件。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Viewport3DGestureEvent {
+    /// 目标视口标识。
+    pub viewport_id: ViewportId,
+    /// 本次交互产生的手势增量。
+    pub gesture: Viewport3DGesture,
+}
+
+/// Industry-standard 3D viewport pointer navigation presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Viewport3DNavigationPreset {
+    /// Default desktop preset: Left = Orbit, Right/Middle/Shift+Left = Pan, Wheel = Zoom.
+    #[default]
+    Standard,
+    /// Blender preset: Middle = Orbit, Shift+Middle = Pan, Ctrl+Middle = Zoom/Dolly, Wheel = Zoom.
+    Blender,
+    /// Maya preset: Alt+Left = Orbit, Alt+Middle = Pan, Alt+Right = Zoom/Dolly, Wheel = Zoom.
+    Maya,
+}
+
+/// Navigation, sensitivity, dynamic render scale, and inertia configuration for a 3D viewport.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Viewport3DNavigationConfig {
+    /// Pointer button and modifier mapping preset.
+    pub preset: Viewport3DNavigationPreset,
+    /// Orbit drag sensitivity multiplier (default `1.0`).
+    pub orbit_sensitivity: f32,
+    /// Pan drag sensitivity multiplier (default `1.0`).
+    pub pan_sensitivity: f32,
+    /// Zoom and dolly sensitivity multiplier (default `1.0`).
+    pub zoom_sensitivity: f32,
+    /// Invert vertical orbit axis when `true` (default `false`).
+    pub invert_y: bool,
+    /// Render resolution scale applied during active pointer drags (default `0.5`).
+    pub dynamic_render_scale: f32,
+    /// Enable post-drag orbit inertia damping when reduced motion is disabled (default `true`).
+    pub inertia_enabled: bool,
+    /// Exponential damping rate (1/s) for orbit inertia decay (default `8.0`).
+    pub inertia_damping: f32,
+}
+
+impl Default for Viewport3DNavigationConfig {
+    fn default() -> Self {
+        Self {
+            preset: Viewport3DNavigationPreset::Standard,
+            orbit_sensitivity: 1.0,
+            pan_sensitivity: 1.0,
+            zoom_sensitivity: 1.0,
+            invert_y: false,
+            dynamic_render_scale: 0.5,
+            inertia_enabled: true,
+            inertia_damping: 8.0,
+        }
+    }
+}
+
+#[inline]
+fn sanitize_positive(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        fallback
+    }
+}
+
+impl Viewport3DNavigationConfig {
+    /// Sets the pointer navigation preset.
+    #[must_use]
+    pub const fn with_preset(mut self, preset: Viewport3DNavigationPreset) -> Self {
+        self.preset = preset;
+        self
+    }
+
+    /// Sets the orbit sensitivity multiplier (non-positive or non-finite values fall back to `1.0`).
+    #[must_use]
+    pub fn with_orbit_sensitivity(mut self, sensitivity: f32) -> Self {
+        self.orbit_sensitivity = sanitize_positive(sensitivity, 1.0);
+        self
+    }
+
+    /// Sets the pan sensitivity multiplier (non-positive or non-finite values fall back to `1.0`).
+    #[must_use]
+    pub fn with_pan_sensitivity(mut self, sensitivity: f32) -> Self {
+        self.pan_sensitivity = sanitize_positive(sensitivity, 1.0);
+        self
+    }
+
+    /// Sets the zoom sensitivity multiplier (non-positive or non-finite values fall back to `1.0`).
+    #[must_use]
+    pub fn with_zoom_sensitivity(mut self, sensitivity: f32) -> Self {
+        self.zoom_sensitivity = sanitize_positive(sensitivity, 1.0);
+        self
+    }
+
+    /// Enables or disables vertical orbit axis inversion.
+    #[must_use]
+    pub const fn with_invert_y(mut self, invert_y: bool) -> Self {
+        self.invert_y = invert_y;
+        self
+    }
+
+    /// Sets the dynamic render scale used while dragging (clamped to `[0.25, 1.0]`).
+    #[must_use]
+    pub fn with_dynamic_render_scale(mut self, scale: f32) -> Self {
+        self.dynamic_render_scale = clamp_render_scale(scale);
+        self
+    }
+
+    /// Enables or disables post-drag orbit inertia damping.
+    #[must_use]
+    pub const fn with_inertia_enabled(mut self, enabled: bool) -> Self {
+        self.inertia_enabled = enabled;
+        self
+    }
+
+    /// Sets the exponential inertia damping rate in 1/s (non-positive or non-finite falls back to `8.0`).
+    #[must_use]
+    pub fn with_inertia_damping(mut self, damping: f32) -> Self {
+        self.inertia_damping = sanitize_positive(damping, 8.0);
+        self
+    }
+
+    /// Resolves the active drag mode for the given pointer button and modifier state.
+    #[must_use]
+    pub const fn resolve_drag_mode(
+        self,
+        button: PointerButton,
+        shift: bool,
+        ctrl: bool,
+        alt: bool,
+    ) -> Option<Viewport3DDragMode> {
+        match self.preset {
+            Viewport3DNavigationPreset::Standard => match button {
+                PointerButton::Left if shift => Some(Viewport3DDragMode::Pan),
+                PointerButton::Left => Some(Viewport3DDragMode::Orbit),
+                PointerButton::Right | PointerButton::Middle => Some(Viewport3DDragMode::Pan),
+                PointerButton::Back | PointerButton::Forward => None,
+            },
+            Viewport3DNavigationPreset::Blender => match button {
+                PointerButton::Middle if ctrl => Some(Viewport3DDragMode::Zoom),
+                PointerButton::Middle if shift => Some(Viewport3DDragMode::Pan),
+                PointerButton::Middle => Some(Viewport3DDragMode::Orbit),
+                PointerButton::Left
+                | PointerButton::Right
+                | PointerButton::Back
+                | PointerButton::Forward => None,
+            },
+            Viewport3DNavigationPreset::Maya => match button {
+                PointerButton::Left if alt => Some(Viewport3DDragMode::Orbit),
+                PointerButton::Middle if alt => Some(Viewport3DDragMode::Pan),
+                PointerButton::Right if alt => Some(Viewport3DDragMode::Zoom),
+                PointerButton::Left
+                | PointerButton::Middle
+                | PointerButton::Right
+                | PointerButton::Back
+                | PointerButton::Forward => None,
+            },
+        }
+    }
+}
+
+/// Active pointer drag mode for a 3D viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Viewport3DDragMode {
+    /// Orbit camera rotation drag.
+    Orbit,
+    /// Camera target pan drag.
+    Pan,
+    /// Camera dolly / zoom drag.
+    Zoom,
+}
+
+/// Unified 3D viewport interaction and control event dispatched via `AppEvent::Viewport3D`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Viewport3DEvent {
+    /// Pointer or wheel navigation gesture delta.
+    Gesture(Viewport3DGesture),
+    /// Pointer drag started on the viewport surface.
+    DragStart { mode: Viewport3DDragMode },
+    /// Pointer drag ended or capture was lost.
+    DragEnd,
+    /// Focus the camera on the active scene bounding box.
+    FocusBounds,
+    /// Reset the camera to its default pose.
+    ResetCamera,
+    /// Toggle between perspective and orthographic projection.
+    ToggleProjection,
+    /// Explicitly set the camera projection mode.
+    SetProjection(ProjectionMode),
+    /// Snap or smoothly transition to one of the 6 axis-aligned view presets.
+    SnapPreset(ViewPreset),
+    /// Set the mesh shading mode.
+    SetShadingMode(DebugShadingMode),
+    /// Toggle ground reference grid visibility.
+    ToggleGrid,
+    /// Explicitly set ground reference grid visibility.
+    SetShowGrid(bool),
+    /// Toggle AABB wireframe visibility.
+    ToggleAabb,
+    /// Explicitly set AABB wireframe visibility.
+    SetShowAabb(bool),
+    /// Toggle automatic turntable rotation.
+    ToggleTurntable,
+    /// Explicitly set automatic turntable rotation.
+    SetTurntable(bool),
+    /// Set the world up-axis convention (`YUp` or `ZUp`).
+    SetUpAxis(UpAxis),
+    /// Directly set camera spherical pose, target, and vertical FOV.
+    SetCameraPose {
+        yaw: f32,
+        pitch: f32,
+        distance: f32,
+        target: [f32; 3],
+        fov_y_rad: f32,
+    },
+    /// Set the world-space key light direction.
+    SetKeyLightDir([f32; 3]),
+    /// Set GGX surface roughness in `[0.04, 1.0]`.
+    SetRoughness(f32),
+    /// Set GGX surface metallic factor in `[0.0, 1.0]`.
+    SetMetallic(f32),
+    /// Set wireframe RGBA color.
+    SetWireframeColor([f32; 4]),
+    /// Set wireframe opacity multiplier in `[0.0, 1.0]`.
+    SetWireframeOpacity(f32),
+    /// 设置主方向光强度倍率。
+    SetKeyLightIntensity(f32),
+    /// 设置主方向光线性 RGB 颜色。
+    SetKeyLightColor([f32; 3]),
+    /// 设置 HDR 曝光系数。
+    SetExposure(f32),
+    /// 设置 IBL 环境光强度倍率。
+    SetEnvironmentIntensity(f32),
+    /// 设置 IBL 环境光绕世界上轴旋转角度（弧度）。
+    SetEnvironmentRotation(f32),
+    /// 绑定或清空单槽 `MatCap` 纹理逻辑 ID。
+    SetMatCapTextureId(Option<u32>),
+    /// Replace the viewport navigation configuration.
+    SetNavigationConfig(Viewport3DNavigationConfig),
+}
+
+/// Active pointer drag capture state.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ActiveDrag {
+    viewport_id: ViewportId,
+    button: PointerButton,
+    mode: Viewport3DDragMode,
+    last_pos: Vec2,
+}
+
+/// Normalizes `dpi_scale` to a safe positive finite value, falling back to `1.0`.
+#[inline]
+fn normalize_dpi_scale(dpi_scale: f32) -> f32 {
+    if dpi_scale.is_finite() && dpi_scale > 0.0 {
+        dpi_scale
+    } else {
+        1.0
+    }
+}
+
+/// 3D viewport pointer capture and gesture delta tracker.
+#[derive(Debug, Clone, Default)]
+pub struct Viewport3DPointerTracker {
+    active: Option<ActiveDrag>,
+    config: Viewport3DNavigationConfig,
+}
+
+impl Viewport3DPointerTracker {
+    /// Creates an idle pointer tracker using the default [`Viewport3DNavigationConfig`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates an idle pointer tracker configured with the given navigation config.
+    #[must_use]
+    pub fn with_config(config: Viewport3DNavigationConfig) -> Self {
+        Self {
+            active: None,
+            config,
+        }
+    }
+
+    /// Returns the active navigation configuration.
+    #[must_use]
+    pub const fn config(&self) -> Viewport3DNavigationConfig {
+        self.config
+    }
+
+    /// Updates the active navigation configuration.
+    pub fn set_config(&mut self, config: Viewport3DNavigationConfig) {
+        self.config = config;
+    }
+
+    /// Handles a pointer-down event using full modifier state and the configured navigation preset.
+    ///
+    /// Returns the started [`Viewport3DDragMode`] if the button/modifier combination maps to an action.
+    pub fn on_pointer_down_with_modifiers(
+        &mut self,
+        viewport_id: ViewportId,
+        button: PointerButton,
+        shift: bool,
+        ctrl: bool,
+        alt: bool,
+        pos: Vec2,
+    ) -> Option<Viewport3DDragMode> {
+        let mode = self.config.resolve_drag_mode(button, shift, ctrl, alt)?;
+        self.active = Some(ActiveDrag {
+            viewport_id,
+            button,
+            mode,
+            last_pos: pos,
+        });
+        Some(mode)
+    }
+
+    /// Handles a pointer-down event (backwards-compatible shorthand forwarding `shift_held`).
+    pub fn on_pointer_down(
+        &mut self,
+        viewport_id: ViewportId,
+        button: PointerButton,
+        shift_held: bool,
+        pos: Vec2,
+    ) -> bool {
+        self.on_pointer_down_with_modifiers(viewport_id, button, shift_held, false, false, pos)
+            .is_some()
+    }
+
+    /// Handles a pointer-move event, normalizing deltas by `dpi_scale` and applying sensitivity / `invert_y`.
+    ///
+    /// Returns `None` when not capturing, when the delta is zero, or when coordinates are non-finite.
+    pub fn on_pointer_move(&mut self, pos: Vec2, dpi_scale: f32) -> Option<Viewport3DGestureEvent> {
+        let active = self.active.as_mut()?;
+        let scale = normalize_dpi_scale(dpi_scale);
+        let dx = (pos.x - active.last_pos.x) / scale;
+        let dy = (pos.y - active.last_pos.y) / scale;
+        active.last_pos = pos;
+        if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
+            return None;
+        }
+        let gesture = match active.mode {
+            Viewport3DDragMode::Orbit => {
+                let sens = sanitize_positive(self.config.orbit_sensitivity, 1.0);
+                let vertical = if self.config.invert_y { -dy } else { dy };
+                Viewport3DGesture::OrbitDelta {
+                    dx: dx * sens,
+                    dy: vertical * sens,
+                }
+            }
+            Viewport3DDragMode::Pan => {
+                let sens = sanitize_positive(self.config.pan_sensitivity, 1.0);
+                Viewport3DGesture::PanDelta {
+                    dx: dx * sens,
+                    dy: dy * sens,
+                }
+            }
+            Viewport3DDragMode::Zoom => {
+                let sens = sanitize_positive(self.config.zoom_sensitivity, 1.0);
+                let delta = dy * sens;
+                if !delta.is_finite() || delta == 0.0 {
+                    return None;
+                }
+                Viewport3DGesture::ZoomDelta { delta }
+            }
+        };
+        Some(Viewport3DGestureEvent {
+            viewport_id: active.viewport_id,
+            gesture,
+        })
+    }
+
+    /// Handles a pointer-up event, releasing capture only if `button` matches the captured button.
+    pub fn on_pointer_up(&mut self, button: PointerButton) -> bool {
+        if self.active.is_some_and(|drag| drag.button == button) {
+            self.active = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clears active drag state when pointer capture is interrupted.
+    pub fn on_capture_lost(&mut self) {
+        self.active = None;
+    }
+
+    /// Normalizes a vertical wheel delta into [`Viewport3DGesture::ZoomDelta`] using default sensitivity.
+    #[must_use]
+    pub fn on_wheel(
+        viewport_id: ViewportId,
+        delta_y: f32,
+        dpi_scale: f32,
+    ) -> Option<Viewport3DGestureEvent> {
+        Self::on_wheel_with_config(
+            viewport_id,
+            delta_y,
+            dpi_scale,
+            Viewport3DNavigationConfig::default(),
+        )
+    }
+
+    /// Normalizes a vertical wheel delta into [`Viewport3DGesture::ZoomDelta`] applying `config.zoom_sensitivity`.
+    #[must_use]
+    pub fn on_wheel_with_config(
+        viewport_id: ViewportId,
+        delta_y: f32,
+        dpi_scale: f32,
+        config: Viewport3DNavigationConfig,
+    ) -> Option<Viewport3DGestureEvent> {
+        let scale = normalize_dpi_scale(dpi_scale);
+        let sens = sanitize_positive(config.zoom_sensitivity, 1.0);
+        let delta = (delta_y / scale) * sens;
+        if !delta.is_finite() || delta == 0.0 {
+            return None;
+        }
+        Some(Viewport3DGestureEvent {
+            viewport_id,
+            gesture: Viewport3DGesture::ZoomDelta { delta },
+        })
+    }
+
+    /// Returns the currently captured viewport identifier, if any.
+    #[must_use]
+    pub fn active_viewport(&self) -> Option<ViewportId> {
+        self.active.map(|drag| drag.viewport_id)
+    }
+
+    /// Returns the currently active drag mode, if any.
+    #[must_use]
+    pub fn active_mode(&self) -> Option<Viewport3DDragMode> {
+        self.active.map(|drag| drag.mode)
+    }
+
+    /// Returns the currently active drag mode, if any (alias of [`Self::active_mode`]).
+    #[must_use]
+    pub fn active_drag_mode(&self) -> Option<Viewport3DDragMode> {
+        self.active_mode()
+    }
+}
+
+/// Anchor edge or corner for built-in HUD decorations hosted inside a [`Viewport3DDesc`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Viewport3DHudAnchor {
+    /// Top-left corner of the viewport.
+    #[default]
+    TopLeft,
+    /// Top-center edge of the viewport.
+    TopCenter,
+    /// Top-right corner of the viewport.
+    TopRight,
+    /// Bottom-left corner of the viewport.
+    BottomLeft,
+    /// Bottom-center edge of the viewport.
+    BottomCenter,
+    /// Bottom-right corner of the viewport.
+    BottomRight,
+}
+
+/// Computes an anchored HUD rectangle inside `host_rect` with uniform inset `margin`.
+#[must_use]
+pub(crate) fn anchor_hud_rect(
+    host_rect: Rect,
+    size: Vec2,
+    anchor: Viewport3DHudAnchor,
+    margin: f32,
+) -> Rect {
+    let w = size
+        .x
+        .max(0.0)
+        .min((host_rect.width() - margin * 2.0).max(0.0));
+    let h = size
+        .y
+        .max(0.0)
+        .min((host_rect.height() - margin * 2.0).max(0.0));
+    let x = match anchor {
+        Viewport3DHudAnchor::TopLeft | Viewport3DHudAnchor::BottomLeft => {
+            host_rect.origin.x + margin
+        }
+        Viewport3DHudAnchor::TopCenter | Viewport3DHudAnchor::BottomCenter => {
+            host_rect.origin.x + (host_rect.width() - w) * 0.5
+        }
+        Viewport3DHudAnchor::TopRight | Viewport3DHudAnchor::BottomRight => {
+            host_rect.max().x - margin - w
+        }
+    };
+    let y = match anchor {
+        Viewport3DHudAnchor::TopLeft
+        | Viewport3DHudAnchor::TopCenter
+        | Viewport3DHudAnchor::TopRight => host_rect.origin.y + margin,
+        Viewport3DHudAnchor::BottomLeft
+        | Viewport3DHudAnchor::BottomCenter
+        | Viewport3DHudAnchor::BottomRight => host_rect.max().y - margin - h,
+    };
+    Rect::new(x, y, w, h)
+}
+
+/// Declarative slot configuration for built-in HUD decorations hosted on a single `Viewport3D`.
+///
+/// Reserves corner and edge anchors for companion HUD widgets (`Viewport3DToolbar`,
+/// `Viewport3DStatsOverlay`, `Viewport3DScaleBar`) alongside the built-in orientation gizmo.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Viewport3DHudConfig {
+    /// Whether the built-in toolbar slot is enabled.
+    pub show_toolbar: bool,
+    /// Anchor position for the toolbar slot (default `TopLeft`).
+    pub toolbar_anchor: Viewport3DHudAnchor,
+    /// Whether the built-in statistics overlay slot is enabled.
+    pub show_stats: bool,
+    /// Anchor position for the statistics overlay slot (default `BottomLeft`).
+    pub stats_anchor: Viewport3DHudAnchor,
+    /// Whether the built-in world-space scale bar slot is enabled.
+    pub show_scale_bar: bool,
+    /// Anchor position for the scale bar slot (default `BottomRight`).
+    pub scale_bar_anchor: Viewport3DHudAnchor,
+    /// Uniform inset margin in logical pixels from the viewport edges (default `12.0`).
+    pub margin: f32,
+}
+
+impl Default for Viewport3DHudConfig {
+    fn default() -> Self {
+        Self {
+            show_toolbar: false,
+            toolbar_anchor: Viewport3DHudAnchor::TopLeft,
+            show_stats: false,
+            stats_anchor: Viewport3DHudAnchor::BottomLeft,
+            show_scale_bar: false,
+            scale_bar_anchor: Viewport3DHudAnchor::BottomRight,
+            margin: 12.0,
+        }
+    }
+}
+
+impl Viewport3DHudConfig {
+    /// Enables or disables the built-in toolbar slot at the specified anchor.
+    #[must_use]
+    pub const fn with_toolbar(mut self, enabled: bool, anchor: Viewport3DHudAnchor) -> Self {
+        self.show_toolbar = enabled;
+        self.toolbar_anchor = anchor;
+        self
+    }
+
+    /// Enables or disables the built-in statistics overlay slot at the specified anchor.
+    #[must_use]
+    pub const fn with_stats(mut self, enabled: bool, anchor: Viewport3DHudAnchor) -> Self {
+        self.show_stats = enabled;
+        self.stats_anchor = anchor;
+        self
+    }
+
+    /// Enables or disables the built-in scale bar slot at the specified anchor.
+    #[must_use]
+    pub const fn with_scale_bar(mut self, enabled: bool, anchor: Viewport3DHudAnchor) -> Self {
+        self.show_scale_bar = enabled;
+        self.scale_bar_anchor = anchor;
+        self
+    }
+
+    /// Sets the uniform HUD inset margin in logical pixels (non-negative finite values).
+    #[must_use]
+    pub fn with_margin(mut self, margin: f32) -> Self {
+        self.margin = if margin.is_finite() && margin >= 0.0 {
+            margin
+        } else {
+            12.0
+        };
+        self
+    }
+}
+
+/// 3D viewport widget descriptor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Viewport3DDesc<'a> {
+    /// Unique viewport identifier linking offscreen render targets and camera gestures.
+    pub viewport_id: ViewportId,
+    /// Preferred layout size in logical pixels.
+    pub size: Vec2,
+    /// Per-corner border radii: top-left, top-right, bottom-right, bottom-left.
+    pub radius: [f32; 4],
+    /// Outer border stroke width in logical pixels.
+    pub border_width: f32,
+    /// Idle border color token.
+    pub border_color: Token,
+    /// Texture tint token; [`Token::NONE`] preserves original texel colors.
+    pub tint: Token,
+    /// Overall opacity in `0.0..=1.0`.
+    pub opacity: f32,
+    /// Offscreen render resolution scale factor.
+    pub render_scale: f32,
+    /// Placeholder surface fill token when no texture slot is bound.
+    pub placeholder_color: Token,
+    /// Optional external texture handle used as a no-GPU fallback frame.
+    pub fallback_external_texture: Option<u64>,
+    /// Bound Bindless texture slot index; renders placeholder when `None`.
+    pub texture_slot: Option<u32>,
+    /// Whether pointer gestures and hover feedback are enabled.
+    pub interactive: bool,
+    /// Accessible alternative description text.
+    pub alt: &'a str,
+    /// Base draw order key.
+    pub z: u16,
+    /// Optional built-in 6-axis orientation gizmo rendered on the same container above the 3D surface.
+    pub gizmo: Option<OrientationGizmo3DDesc<'a>>,
+    /// Optional built-in floating toolbar HUD slot rendered above the 3D surface.
+    pub toolbar: Option<Viewport3DToolbarDesc<'a>>,
+    /// Optional built-in corner statistics overlay HUD slot rendered above the 3D surface.
+    pub stats_overlay: Option<Viewport3DStatsOverlayDesc<'a>>,
+    /// Optional built-in world-space scale bar HUD slot rendered above the 3D surface.
+    pub scale_bar: Option<Viewport3DScaleBarDesc<'a>>,
+    /// Declarative built-in HUD slot anchors and visibility flags.
+    pub hud: Viewport3DHudConfig,
+}
+
+impl Default for Viewport3DDesc<'_> {
+    fn default() -> Self {
+        Self::new(ViewportId::new(1))
+    }
+}
+
+impl<'a> Viewport3DDesc<'a> {
+    /// 使用默认视觉参数创建指定 [`ViewportId`] 的 3D 视口描述符。
+    #[must_use]
+    pub fn new(viewport_id: ViewportId) -> Self {
+        Self {
+            viewport_id,
+            size: Vec2::new(320.0, 200.0),
+            radius: [VIEWPORT_3D_RADIUS; 4],
+            border_width: 1.0,
+            border_color: Token::OUTLINE,
+            tint: Token::NONE,
+            opacity: 1.0,
+            render_scale: 1.0,
+            placeholder_color: Token::SURFACE_SUNKEN,
+            fallback_external_texture: None,
+            texture_slot: None,
+            interactive: true,
+            alt: "",
+            z: VIEWPORT_3D_DEFAULT_Z,
+            gizmo: None,
+            toolbar: None,
+            stats_overlay: None,
+            scale_bar: None,
+            hud: Viewport3DHudConfig::default(),
+        }
+    }
+
+    /// 设置期望视口尺寸。
+    #[must_use]
+    pub fn with_size(mut self, size: Vec2) -> Self {
+        self.size = size;
+        self
+    }
+
+    /// 设置四角圆角半径。
+    #[must_use]
+    pub fn with_radius(mut self, radius: [f32; 4]) -> Self {
+        self.radius = radius;
+        self
+    }
+
+    /// 设置边框宽度与颜色令牌。
+    #[must_use]
+    pub fn with_border(mut self, width: f32, color: Token) -> Self {
+        self.border_width = width;
+        self.border_color = color;
+        self
+    }
+
+    /// 设置纹理着色令牌。
+    #[must_use]
+    pub fn with_tint(mut self, tint: Token) -> Self {
+        self.tint = tint;
+        self
+    }
+
+    /// 设置不透明度（钳制到 `0.0..=1.0`）。
+    #[must_use]
+    pub fn with_opacity(mut self, opacity: f32) -> Self {
+        self.opacity = if opacity.is_finite() {
+            opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self
+    }
+
+    /// 设置离屏渲染缩放倍率（经 [`clamp_render_scale`] 钳制）。
+    #[must_use]
+    pub fn with_render_scale(mut self, render_scale: f32) -> Self {
+        self.render_scale = clamp_render_scale(render_scale);
+        self
+    }
+
+    /// 设置未绑定纹理时的占位背景颜色令牌。
+    #[must_use]
+    pub fn with_placeholder_color(mut self, color: Token) -> Self {
+        self.placeholder_color = color;
+        self
+    }
+
+    /// 设置可选外部纹理句柄回退值。
+    #[must_use]
+    pub fn with_fallback_external_texture(mut self, texture: Option<u64>) -> Self {
+        self.fallback_external_texture = texture;
+        self
+    }
+
+    /// 绑定无绑定纹理表槽位索引。
+    #[must_use]
+    pub fn with_texture_slot(mut self, slot: Option<u32>) -> Self {
+        self.texture_slot = slot;
+        self
+    }
+
+    /// 设置是否开启指针交互与悬停反馈。
+    #[must_use]
+    pub fn with_interactive(mut self, interactive: bool) -> Self {
+        self.interactive = interactive;
+        self
+    }
+
+    /// 设置无障碍替代描述文本。
+    #[must_use]
+    pub fn with_alt(mut self, alt: &'a str) -> Self {
+        self.alt = alt;
+        self
+    }
+
+    /// Sets the base draw order key.
+    #[must_use]
+    pub fn with_z(mut self, z: u16) -> Self {
+        self.z = z;
+        self
+    }
+
+    /// Attaches a built-in [`OrientationGizmo3DDesc`] synchronized with `camera`.
+    #[must_use]
+    pub fn with_gizmo(mut self, camera: OrbitCamera) -> Self {
+        self.gizmo = Some(OrientationGizmo3DDesc::new(camera));
+        self
+    }
+
+    /// Attaches a custom-configured built-in [`OrientationGizmo3DDesc`].
+    #[must_use]
+    pub fn with_gizmo_desc(mut self, gizmo: OrientationGizmo3DDesc<'a>) -> Self {
+        self.gizmo = Some(gizmo);
+        self
+    }
+
+    /// Detaches any built-in orientation gizmo from this viewport descriptor.
+    #[must_use]
+    pub fn without_gizmo(mut self) -> Self {
+        self.gizmo = None;
+        self
+    }
+
+    /// Attaches a built-in [`Viewport3DToolbarDesc`] to this viewport.
+    #[must_use]
+    pub fn with_toolbar(mut self, toolbar: Viewport3DToolbarDesc<'a>) -> Self {
+        self.hud.show_toolbar = true;
+        self.hud.toolbar_anchor = toolbar.anchor;
+        self.toolbar = Some(toolbar);
+        self
+    }
+
+    /// Detaches any built-in floating toolbar from this viewport.
+    #[must_use]
+    pub fn without_toolbar(mut self) -> Self {
+        self.hud.show_toolbar = false;
+        self.toolbar = None;
+        self
+    }
+
+    /// Attaches a built-in [`Viewport3DStatsOverlayDesc`] to this viewport.
+    #[must_use]
+    pub fn with_stats_overlay(mut self, stats: Viewport3DStatsOverlayDesc<'a>) -> Self {
+        self.hud.show_stats = true;
+        self.hud.stats_anchor = stats.anchor;
+        self.stats_overlay = Some(stats);
+        self
+    }
+
+    /// Detaches any built-in statistics overlay from this viewport.
+    #[must_use]
+    pub fn without_stats_overlay(mut self) -> Self {
+        self.hud.show_stats = false;
+        self.stats_overlay = None;
+        self
+    }
+
+    /// Attaches a built-in [`Viewport3DScaleBarDesc`] to this viewport.
+    #[must_use]
+    pub fn with_scale_bar(mut self, scale_bar: Viewport3DScaleBarDesc<'a>) -> Self {
+        self.hud.show_scale_bar = true;
+        self.hud.scale_bar_anchor = scale_bar.anchor;
+        self.scale_bar = Some(scale_bar);
+        self
+    }
+
+    /// Detaches any built-in scale bar from this viewport.
+    #[must_use]
+    pub fn without_scale_bar(mut self) -> Self {
+        self.hud.show_scale_bar = false;
+        self.scale_bar = None;
+        self
+    }
+
+    /// 转换为领域无关的 [`CustomViewportDesc`]（可交互时自动抑制中键自动滚动并消费滚轮）。
+    #[must_use]
+    pub fn to_custom_viewport_desc(&self) -> CustomViewportDesc<'a> {
+        CustomViewportDesc::new(self.viewport_id)
+            .with_size(self.size)
+            .with_radius(self.radius)
+            .with_border(self.border_width, self.border_color)
+            .with_tint(self.tint)
+            .with_opacity(self.opacity)
+            .with_render_scale(self.render_scale)
+            .with_placeholder_color(self.placeholder_color)
+            .with_interactive(self.interactive)
+            .with_suppress_middle_auto_scroll(self.interactive)
+            .with_consume_wheel(self.interactive)
+            .with_alt(self.alt)
+            .with_z(self.z)
+            .with_texture_slot(self.texture_slot)
+            .with_fallback_external_texture(self.fallback_external_texture)
+    }
+
+    pub const fn with_hud(mut self, hud: Viewport3DHudConfig) -> Self {
+        self.hud = hud;
+        self
+    }
+}
+
+/// 发射 3D 视口控件的图元、命中区域与无障碍节点。
+///
+/// 退化矩形（宽高 `<= 0.0` 或包含非有限值）直接返回空输出；
+/// 其余情形在全部 24 种 [`ControlState`] 组合下恒定输出 3 个图元：
+/// 1. 绑定纹理图像或占位圆角背景；
+/// 2. 响应悬停/按下/禁用状态的边框描边；
+/// 3. 键盘焦点环（通过不透明度显隐）。
+#[must_use]
+pub fn emit_viewport_3d(
+    node: u64,
+    rect: Rect,
+    desc: &Viewport3DDesc<'_>,
+    state: ControlState,
+) -> WidgetOutput {
+    emit_viewport_3d_with_shaper(node, rect, desc, state, |_, _, _| Vec::new())
+}
+
+fn merge_hud_output(
+    primitives: &mut Vec<GpuPrimitiveInstance>,
+    payloads: &mut Vec<GpuPayload>,
+    sub_hits: &mut Vec<HitRegion>,
+    hud_out: WidgetOutput,
+) {
+    let payload_offset = payloads.len() as u32;
+    for mut prim in hud_out.primitives {
+        if matches!(
+            prim.prim_type(),
+            PrimType::Curve | PrimType::Image | PrimType::Glyph | PrimType::GlyphColor
+        ) {
+            prim.extra_payload_idx = prim.extra_payload_idx.saturating_add(payload_offset);
+        }
+        primitives.push(prim);
+    }
+    payloads.extend(hud_out.payloads);
+    sub_hits.extend(hud_out.sub_hits);
+}
+
+/// Emits the 3D viewport container and any attached built-in HUD slots using `shape` for HUD text.
+#[must_use]
+pub fn emit_viewport_3d_with_shaper<F>(
+    node: u64,
+    rect: Rect,
+    desc: &Viewport3DDesc<'_>,
+    state: ControlState,
+    mut shape: F,
+) -> WidgetOutput
+where
+    F: FnMut(&str, Vec2, f32) -> Vec<GlyphQuad>,
+{
+    let valid_rect = rect.origin.x.is_finite()
+        && rect.origin.y.is_finite()
+        && rect.size.x.is_finite()
+        && rect.size.y.is_finite()
+        && rect.size.x > 0.0
+        && rect.size.y > 0.0;
+    if !valid_rect {
+        return WidgetOutput::default();
+    }
+
+    let opacity = if desc.opacity.is_finite() {
+        desc.opacity.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let z_content = desc.z;
+    let z_border = desc.z.saturating_add(1);
+    let z_focus = desc.z.saturating_add(2);
+
+    let mut primitives = Vec::with_capacity(3);
+    let mut payloads = Vec::with_capacity(1);
+
+    // 1. 内容层：已绑定纹理槽位时发射 `PrimType::Image`，否则发射占位圆角表面。
+    if let Some(slot) = desc.texture_slot {
+        let mut content = instance(
+            rect,
+            desc.radius,
+            desc.tint,
+            Token::NONE,
+            0.0,
+            0.0,
+            PrimType::Image,
+            SubElement::Content,
+            z_content,
+        );
+        content.border_token_or_tex = slot;
+        content.extra_payload_idx = 0;
+        content.z_and_opacity = GpuPrimitiveInstance::pack_z_opacity(z_content, opacity);
+        primitives.push(content);
+        payloads.push(GpuPayload {
+            p0: [0.0, 0.0],
+            p1: [1.0, 1.0],
+            p2: [0.0, 0.0],
+            line_width: 0.0,
+            extra: 0,
+            flags: 0,
+            _reserved: [0; 3],
+        });
+    } else {
+        let mut placeholder = instance(
+            rect,
+            desc.radius,
+            desc.placeholder_color,
+            Token::NONE,
+            0.0,
+            0.0,
+            PrimType::RoundedRect,
+            SubElement::Background,
+            z_content,
+        );
+        placeholder.z_and_opacity = GpuPrimitiveInstance::pack_z_opacity(z_content, opacity);
+        primitives.push(placeholder);
+        payloads.push(GpuPayload {
+            p0: [0.0; 2],
+            p1: [0.0; 2],
+            p2: [0.0, 0.0],
+            line_width: 0.0,
+            extra: 0,
+            flags: 0,
+            _reserved: [0; 3],
+        });
+    }
+
+    // 2. 边框层：交互启用时根据指针阶段切换令牌，保证悬停态可观测且图元数恒定。
+    let border_token = if state.disabled {
+        Token::CONTROL_DISABLED_BORDER
+    } else if desc.interactive {
+        match state.phase {
+            PointerPhase::Hovered => Token::OUTLINE_STRONG,
+            PointerPhase::Pressed => Token::ACCENT,
+            PointerPhase::Idle => desc.border_color,
+        }
+    } else {
+        desc.border_color
+    };
+    let mut border = instance(
+        rect,
+        desc.radius,
+        Token::NONE,
+        border_token,
+        desc.border_width.max(0.0),
+        0.0,
+        PrimType::RoundedRect,
+        SubElement::Border,
+        z_border,
+    );
+    border.z_and_opacity = GpuPrimitiveInstance::pack_z_opacity(z_border, opacity);
+    primitives.push(border);
+
+    // 3. 焦点环：始终发射，仅按聚焦状态切换不透明度。
+    let mut ring = focus_ring(
+        rect,
+        desc.radius[0],
+        Token::FOCUS_RING,
+        2.0,
+        z_focus,
+        state.focused && !state.disabled,
+    );
+    ring.corner_radii = f16::pack_radii(desc.radius);
+    primitives.push(ring);
+
+    let hit = (desc.interactive && !state.disabled).then(|| {
+        HitRegion::new(node, CONTROL_LAYER, u32::from(desc.z), rect)
+            .with_shape(Shape::Rounded {
+                radii: desc.radius,
+                corner_n: 2.0,
+            })
+            .with_cursor(CursorKind::Grab)
+    });
+
+    let mut sub_hits = Vec::new();
+    let min_hud_z = desc.z.saturating_add(10);
+    if let Some(gizmo) = &desc.gizmo {
+        let mut gizmo_desc = gizmo.clone();
+        if gizmo_desc.z < min_hud_z {
+            gizmo_desc.z = min_hud_z;
+        }
+        let gizmo_out = emit_orientation_gizmo_3d(node, rect, &gizmo_desc, state);
+        merge_hud_output(&mut primitives, &mut payloads, &mut sub_hits, gizmo_out);
+    }
+    if let Some(toolbar) = &desc.toolbar {
+        let mut toolbar_desc = *toolbar;
+        if toolbar_desc.z < min_hud_z {
+            toolbar_desc.z = min_hud_z;
+        }
+        let toolbar_out =
+            emit_viewport_3d_toolbar_with_shaper(node, rect, &toolbar_desc, state, &mut shape);
+        merge_hud_output(&mut primitives, &mut payloads, &mut sub_hits, toolbar_out);
+    }
+    if let Some(stats) = &desc.stats_overlay {
+        let mut stats_desc = *stats;
+        if stats_desc.z < min_hud_z {
+            stats_desc.z = min_hud_z;
+        }
+        let stats_out =
+            emit_viewport_3d_stats_overlay_with_shaper(node, rect, &stats_desc, state, &mut shape);
+        merge_hud_output(&mut primitives, &mut payloads, &mut sub_hits, stats_out);
+    }
+    if let Some(scale_bar) = &desc.scale_bar {
+        let mut scale_desc = *scale_bar;
+        if scale_desc.z < min_hud_z {
+            scale_desc.z = min_hud_z;
+        }
+        let scale_out =
+            emit_viewport_3d_scale_bar_with_shaper(node, rect, &scale_desc, state, &mut shape);
+        merge_hud_output(&mut primitives, &mut payloads, &mut sub_hits, scale_out);
+    }
+
+    let mut a11y = A11yNode::new(Role::Image, desc.alt.to_owned(), rect).disabled(state.disabled);
+    if desc.interactive {
+        a11y = a11y.clickable();
+    }
+
+    WidgetOutput {
+        primitives,
+        payloads,
+        hit,
+        sub_hits: sub_hits.into(),
+        a11y: Some(a11y),
+        focusable: desc.interactive && !state.disabled,
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn left_drag_emits_orbit_delta_with_dpi_normalization() {
+        let vp = ViewportId::new(7);
+        let mut tracker = Viewport3DPointerTracker::new();
+        assert!(tracker.on_pointer_down(vp, PointerButton::Left, false, Vec2::new(10.0, 20.0)));
+        assert_eq!(tracker.active_viewport(), Some(vp));
+        assert_eq!(tracker.active_mode(), Some(Viewport3DDragMode::Orbit));
+
+        let ev = tracker
+            .on_pointer_move(Vec2::new(30.0, 50.0), 2.0)
+            .expect("left drag must emit orbit delta");
+        assert_eq!(
+            ev,
+            Viewport3DGestureEvent {
+                viewport_id: vp,
+                gesture: Viewport3DGesture::OrbitDelta { dx: 10.0, dy: 15.0 },
+            }
+        );
+
+        // 位移为零时不发射冗余事件。
+        assert!(
+            tracker
+                .on_pointer_move(Vec2::new(30.0, 50.0), 2.0)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn right_drag_and_shift_left_drag_emit_pan_delta() {
+        let vp = ViewportId::new(9);
+        let mut tracker = Viewport3DPointerTracker::new();
+
+        assert!(tracker.on_pointer_down(vp, PointerButton::Right, false, Vec2::new(100.0, 100.0)));
+        assert_eq!(tracker.active_mode(), Some(Viewport3DDragMode::Pan));
+        let ev = tracker
+            .on_pointer_move(Vec2::new(112.0, 88.0), 1.5)
+            .expect("right drag must emit pan delta");
+        assert_eq!(
+            ev,
+            Viewport3DGestureEvent {
+                viewport_id: vp,
+                gesture: Viewport3DGesture::PanDelta { dx: 8.0, dy: -8.0 },
+            }
+        );
+        assert!(tracker.on_pointer_up(PointerButton::Right));
+        assert_eq!(tracker.active_viewport(), None);
+
+        assert!(tracker.on_pointer_down(vp, PointerButton::Left, true, Vec2::new(0.0, 0.0)));
+        assert_eq!(tracker.active_mode(), Some(Viewport3DDragMode::Pan));
+        let ev = tracker
+            .on_pointer_move(Vec2::new(-4.0, 6.0), 1.0)
+            .expect("shift+left drag must emit pan delta");
+        assert_eq!(
+            ev,
+            Viewport3DGestureEvent {
+                viewport_id: vp,
+                gesture: Viewport3DGesture::PanDelta { dx: -4.0, dy: 6.0 },
+            }
+        );
+    }
+
+    #[test]
+    fn wheel_and_capture_lifecycle_handle_edge_cases() {
+        let vp = ViewportId::new(3);
+        let mut tracker = Viewport3DPointerTracker::new();
+
+        // Unmapped side button does not start capture; Middle button starts Pan in Standard preset.
+        assert!(!tracker.on_pointer_down(vp, PointerButton::Back, false, Vec2::ZERO));
+        assert_eq!(tracker.active_viewport(), None);
+        assert!(tracker.on_pointer_down(vp, PointerButton::Middle, false, Vec2::ZERO));
+        assert_eq!(tracker.active_drag_mode(), Some(Viewport3DDragMode::Pan));
+        assert!(tracker.on_pointer_up(PointerButton::Middle));
+        assert_eq!(tracker.active_viewport(), None);
+
+        assert!(tracker.on_pointer_down(vp, PointerButton::Left, false, Vec2::new(5.0, 5.0)));
+        // 非匹配按键抬起不得释放捕获。
+        assert!(!tracker.on_pointer_up(PointerButton::Right));
+        assert_eq!(tracker.active_viewport(), Some(vp));
+
+        // 捕获丢失必须清空状态。
+        tracker.on_capture_lost();
+        assert_eq!(tracker.active_viewport(), None);
+        assert_eq!(tracker.active_mode(), None);
+        assert!(
+            tracker
+                .on_pointer_move(Vec2::new(20.0, 20.0), 1.0)
+                .is_none()
+        );
+
+        // 滚轮按 DPI 缩放归一化，零值与非有限值返回 None。
+        let zoom = Viewport3DPointerTracker::on_wheel(vp, -120.0, 2.0)
+            .expect("non-zero wheel delta must emit zoom event");
+        assert_eq!(
+            zoom,
+            Viewport3DGestureEvent {
+                viewport_id: vp,
+                gesture: Viewport3DGesture::ZoomDelta { delta: -60.0 },
+            }
+        );
+        assert!(Viewport3DPointerTracker::on_wheel(vp, 0.0, 1.0).is_none());
+        assert!(Viewport3DPointerTracker::on_wheel(vp, f32::NAN, 1.0).is_none());
+        let fallback_scale = Viewport3DPointerTracker::on_wheel(vp, 24.0, 0.0)
+            .expect("non-positive dpi scale must fall back to 1.0");
+        assert_eq!(
+            fallback_scale.gesture,
+            Viewport3DGesture::ZoomDelta { delta: 24.0 }
+        );
+    }
+
+    #[test]
+    fn degenerate_rect_emits_no_primitives_or_hit_region() {
+        let desc = Viewport3DDesc::new(ViewportId::new(1));
+        for rect in [
+            Rect::new(0.0, 0.0, 0.0, 100.0),
+            Rect::new(0.0, 0.0, 100.0, 0.0),
+            Rect::new(0.0, 0.0, -10.0, 100.0),
+            Rect::new(0.0, 0.0, f32::NAN, 100.0),
+        ] {
+            let out = emit_viewport_3d(1, rect, &desc, ControlState::default());
+            assert!(out.primitives.is_empty());
+            assert!(out.hit.is_none());
+            assert!(out.sub_hits.is_empty());
+        }
+    }
+
+    #[test]
+    fn placeholder_and_bound_texture_keep_constant_shape_and_hover_border_transition() {
+        let rect = Rect::new(16.0, 24.0, 320.0, 200.0);
+        let placeholder_desc = Viewport3DDesc::new(ViewportId::new(2)).with_alt("Scene preview");
+        let textured_desc = placeholder_desc.clone().with_texture_slot(Some(42));
+
+        let idle_state = ControlState::default();
+        let hover_state = ControlState {
+            phase: PointerPhase::Hovered,
+            ..ControlState::default()
+        };
+        let pressed_state = ControlState {
+            phase: PointerPhase::Pressed,
+            ..ControlState::default()
+        };
+
+        let p_idle = emit_viewport_3d(10, rect, &placeholder_desc, idle_state);
+        let p_hover = emit_viewport_3d(10, rect, &placeholder_desc, hover_state);
+        let p_pressed = emit_viewport_3d(10, rect, &placeholder_desc, pressed_state);
+        let t_idle = emit_viewport_3d(10, rect, &textured_desc, idle_state);
+
+        assert_eq!(p_idle.primitives.len(), 3);
+        assert_eq!(p_hover.primitives.len(), 3);
+        assert_eq!(p_pressed.primitives.len(), 3);
+        assert_eq!(t_idle.primitives.len(), 3);
+
+        // 占位与纹理图元类型区分清晰，且绑定槽位写入 border_token_or_tex。
+        assert_eq!(p_idle.primitives[0].prim_type(), PrimType::RoundedRect);
+        assert_eq!(t_idle.primitives[0].prim_type(), PrimType::Image);
+        assert_eq!(t_idle.primitives[0].border_token_or_tex, 42);
+        assert_eq!(t_idle.payloads[0].p0, [0.0, 0.0]);
+        assert_eq!(t_idle.payloads[0].p1, [1.0, 1.0]);
+
+        // 悬停与按下态必须切换边框令牌。
+        assert_ne!(
+            p_idle.primitives[1].border_token_or_tex,
+            p_hover.primitives[1].border_token_or_tex
+        );
+        assert_ne!(
+            p_hover.primitives[1].border_token_or_tex,
+            p_pressed.primitives[1].border_token_or_tex
+        );
+
+        // 交互启用时注册 Grab 光标命中区；关闭交互时移除命中区。
+        let hit = p_idle.hit.expect("interactive viewport must register hit");
+        assert_eq!(hit.cursor, Some(CursorKind::Grab));
+
+        let non_interactive = placeholder_desc.with_interactive(false);
+        let ni_out = emit_viewport_3d(10, rect, &non_interactive, idle_state);
+        assert_eq!(ni_out.primitives.len(), 3);
+        assert!(ni_out.hit.is_none());
+    }
+}

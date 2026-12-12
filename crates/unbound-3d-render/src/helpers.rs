@@ -2,19 +2,10 @@
 
 use bytemuck::{Pod, Zeroable};
 use unbound_3d_core::Aabb;
+pub use unbound_3d_core::UpAxis;
 
 use crate::error::RenderResult;
 use crate::texture::TextureRgba8;
-
-/// 世界坐标系上轴约定（用于地面网格平面与辅助坐标轴对齐）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum UpAxis {
-    /// Y 轴朝上（默认，地面网格位于 XZ 平面）。
-    #[default]
-    YUp,
-    /// Z 轴朝上（地面网格位于 XY 平面）。
-    ZUp,
-}
 
 /// 辅助线框渲染顶点（位置 + 线性 RGBA 颜色）。
 #[repr(C)]

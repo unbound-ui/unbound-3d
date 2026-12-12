@@ -1,11 +1,15 @@
 //! `unbound-3d-core`：纯 CPU、零 Vulkan 依赖的 3D 渲染引擎核心数据模型与几何算法层。
 
+pub mod camera;
 pub mod config;
 pub mod geometry;
 pub mod material;
 pub mod mesh;
 pub mod vertex;
 
+pub use camera::{
+    CameraConstraints, CameraPresetTransition, OrbitCamera, ProjectionMode, UpAxis, ViewPreset,
+};
 pub use config::{
     CameraProjection, CameraState, CullMode, DebugShadingMode, EnvironmentSource, FrontFace,
     LightingConfig, RenderQualityTier, ShadowSettings,

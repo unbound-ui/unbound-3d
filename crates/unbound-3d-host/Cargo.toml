@@ -14,5 +14,5 @@ unbound-gpu.workspace = true
 unbound-ui.workspace = true
 
 [dev-dependencies]
-unbound-app = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "a36c4aba0ea974d2015d7b1f6e2395b6207dfd8e", features = ["offscreen"] }
-unbound-ui = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "a36c4aba0ea974d2015d7b1f6e2395b6207dfd8e", features = ["offscreen"] }
+unbound-app = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "90c6c0678a37b03eb7ddf2c2ac61655cf3281247", features = ["offscreen"] }
+unbound-ui = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "90c6c0678a37b03eb7ddf2c2ac61655cf3281247", features = ["offscreen"] }

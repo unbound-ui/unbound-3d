@@ -1,7 +1,7 @@
 # PENGJ_TEMPLATE_START
 # .pengj-templates/test-partitions.toml —— 声明式测试分区（本机与 CI 唯一事实源）
 #
-# 【本块由模板托管】update 只替换 START/END 之间的说明，块以下的配置归项目所有，永不被覆盖。
+# 【本块由模板托管】update 只替换 START/END 之间的说明，块以下的配置值归项目所有，永不被覆盖。
 #
 # 工作方式：
 #   - 本机：`just test-part <分区名>` / `just test-affected` / `just list-partitions`
@@ -41,6 +41,17 @@ fallback_partition = "core"
 name = "core"
 description = "纯 CPU 数据模型与几何算法"
 packages = ["unbound-3d-core"]
+
+[[partition]]
+name = "ui"
+description = "纯 CPU 3D UI 控件套件与事件控制器（零直接 Vulkan 依赖）"
+packages = ["unbound-3d-ui"]
+
+[[partition]]
+name = "ui-host-bridge"
+description = "unbound-3d-ui 可选 host-bridge 特性同步适配器校验"
+packages = ["unbound-3d-ui"]
+features = ["host-bridge"]
 
 [[partition]]
 name = "render"

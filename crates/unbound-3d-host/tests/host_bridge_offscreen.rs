@@ -3,7 +3,7 @@
 //! 覆盖验收项：
 //! 1. `on_attach` / `on_detach` 生命周期、`vram_bytes() > 0` 上传后增长、销毁后归零；
 //! 2. `pre_render` + `record_pass`（`HostManaged` + `SrgbEncodedUnorm8`）真实像素回读；
-//! 3. `Viewport3DState` 权威相机/着色状态同步；
+//! 3. `OrbitCamera` 单一事实源相机/上轴同步；
 //! 4. `OffscreenTestHarness::simulate_device_lost_recovery()` 触发设备丢失恢复后，
 //!    由工厂重建 Pass 并从 CPU 影子状态完整重放网格、纹理与最新动画顶点，像素输出一致；
 //! 5. 3 档阴影与调试着色模式切换产生可区分像素与阴影分辨率。
@@ -12,16 +12,13 @@ use std::f32::consts::PI;
 
 use unbound_3d_core::{
     CameraProjection, CameraState, CullMode, DebugShadingMode, FrameVertexUpdate, FrontFace,
-    LightingConfig, MeshData, PbrMaterial, PbrVertex, RenderQualityTier, Submesh, TextureSlot,
-    generate_tangents,
+    LightingConfig, MeshData, OrbitCamera, PbrMaterial, PbrVertex, RenderQualityTier, Submesh,
+    TextureSlot, UpAxis, generate_tangents,
 };
 use unbound_3d_host::Viewport3DHostController;
-use unbound_3d_render::{TextureRgba8, UpAxis};
-use unbound_app::Viewport3DState;
+use unbound_3d_render::TextureRgba8;
 use unbound_app::testing::{OffscreenInitError, OffscreenTestHarness};
-use unbound_gpu::{
-    Camera, MeshShadingMode, PassLayer, SceneUpload, ViewportId, ViewportRenderPassDesc,
-};
+use unbound_gpu::{Camera, PassLayer, SceneUpload, ViewportId, ViewportRenderPassDesc};
 use unbound_ui::{
     AppConfig, AppContext, FacadeAppAdapter, UiCanvas, UnboundApp, ViewportPassRegistrar,
 };
@@ -148,16 +145,12 @@ fn host_bridge_attaches_renders_pbr_pixels_and_reports_vram() {
     controller.set_clear_color([0.01, 0.01, 0.02, 1.0]);
     controller.set_quality_tier(RenderQualityTier::Studio);
     controller.set_shadows_enabled(true);
-    controller.set_camera(Some(CameraState {
-        position: [0.0, 0.6, 3.0],
-        target: [0.0, 0.0, 0.0],
-        up: [0.0, 1.0, 0.0],
-        near: 0.1,
-        far: 100.0,
-        projection: CameraProjection::Perspective {
-            fov_y_rad: 45.0_f32.to_radians(),
-        },
-    }));
+    controller.set_orbit_camera(&OrbitCamera {
+        orbit_yaw: 0.0,
+        orbit_pitch: 0.2,
+        distance: 3.0,
+        ..OrbitCamera::default()
+    });
 
     let app = HostBridgeTestApp {
         controller: controller.clone(),
@@ -186,12 +179,9 @@ fn host_bridge_attaches_renders_pbr_pixels_and_reports_vram() {
     let tex = build_checker_rgba8(32);
     controller.upload_texture(1, tex);
     controller.set_mesh(build_uv_sphere(1.0, 16, 24, Some(1)));
-
-    let mut vp_state = Viewport3DState::new(id);
-    vp_state.params.shading_mode = MeshShadingMode::SolidLit;
-    vp_state.params.show_grid = true;
-    vp_state.params.show_aabb = true;
-    controller.sync_from_viewport_3d_state(&vp_state);
+    controller.set_debug_mode(DebugShadingMode::SolidLit);
+    controller.set_ground_grid(true, UpAxis::YUp, -1.0);
+    controller.set_aabb_bounds(true);
     controller.set_camera(Some(CameraState {
         position: [0.0, 0.6, 3.0],
         target: [0.0, 0.0, 0.0],

@@ -1,0 +1,24 @@
+[package]
+name = "unbound-3d-ui"
+version.workspace = true
+edition.workspace = true
+license = "MIT OR Apache-2.0"
+description = "Zero-direct-Vulkan 3D UI widget suite, Viewport3DState, and event controller for unbound-3d"
+
+[features]
+default = []
+# 可选宿主桥接特性：启用后提供 Viewport3DState 到 Viewport3DHostController 的无损同步适配器。
+host-bridge = ["dep:unbound-3d-host"]
+
+[dependencies]
+accesskit.workspace = true
+unbound-3d-core = { path = "../unbound-3d-core" }
+unbound-3d-host = { path = "../unbound-3d-host", optional = true }
+unbound-a11y.workspace = true
+unbound-app.workspace = true
+unbound-gpu.workspace = true
+unbound-input.workspace = true
+unbound-math.workspace = true
+unbound-text.workspace = true
+unbound-theme.workspace = true
+unbound-widgets.workspace = true

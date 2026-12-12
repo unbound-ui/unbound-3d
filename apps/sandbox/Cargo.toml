@@ -3,12 +3,20 @@ name = "unbound-3d-sandbox"
 version.workspace = true
 edition.workspace = true
 license = "MIT OR Apache-2.0"
-description = "Interactive PBR / IBL / shadow / debug-mode showcase sandbox powered by unbound-3d-host and unbound-ui"
+description = "Official interactive 3D PBR / IBL / shadow / debug-mode showcase powered by unbound-3d-ui, unbound-3d-host, and unbound-ui"
 
 [dependencies]
 unbound-3d-core = { path = "../../crates/unbound-3d-core" }
 unbound-3d-host = { path = "../../crates/unbound-3d-host" }
 unbound-3d-render = { path = "../../crates/unbound-3d-render" }
+unbound-3d-ui = { path = "../../crates/unbound-3d-ui", features = ["host-bridge"] }
 unbound-app.workspace = true
 unbound-gpu.workspace = true
-unbound-ui.workspace = true
+unbound-input.workspace = true
+unbound-math.workspace = true
+unbound-text.workspace = true
+unbound-theme.workspace = true
+unbound-widgets.workspace = true
+
+[dev-dependencies]
+unbound-app = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "90c6c0678a37b03eb7ddf2c2ac61655cf3281247", features = ["offscreen"] }

@@ -1,0 +1,335 @@
+//! 通用 `AppEvent` 驱动的 3D 视口交互控制器（[`Viewport3DController`]）与布局挂载助手。
+//!
+//! 本模块不依赖任何已废弃的 `AppEvent::Viewport3D` 硬编码分支，而是直接消费 `unbound-app`
+//! 通用 [`AppEvent`] 并读取 `ctx.modifiers()` 完成：
+//! - 轨道旋转 / 视图平面平移 / 滚轮缩放（支持 Standard / Blender / Maya 三套 DCC 导航预设）；
+//! - 跨边界指针捕获（`ctx.request_capture` / `ctx.release_capture`）与中键/滚轮冒泡抑制；
+//! - `OrientationGizmo3D` 六向轴端点击、`Viewport3DToolbar` 按钮点击与统计叠层折叠切换；
+//! - 聚焦视口时的键盘快捷键（`F` 聚焦、`R` 重置、`5` 投影切换、`1`/`3`/`7` 及 `Ctrl+1/3/7` 六向视图）；
+//! - 通过 [`ViewBuilder::custom_viewport_with_overlay`] 与 [`ViewBuilder::custom_layout_widget`] 完成声明式挂载。
+
+use unbound_3d_core::ViewPreset;
+use unbound_app::prelude::{CustomLayoutEmitContext, NodeId, RawNodeDesc};
+use unbound_app::{AppContext, AppEvent, AppKey, KeyDiscriminator, Modifiers, ViewBuilder};
+use unbound_widgets::{TextCtx, ViewportId, WidgetOutput};
+
+use crate::orientation_gizmo_3d::GizmoAxis;
+use crate::state::Viewport3DState;
+use crate::viewport_3d::{Viewport3DDesc, Viewport3DEvent, Viewport3DPointerTracker};
+use crate::viewport_3d_stats_overlay::VIEWPORT_3D_STATS_TOGGLE_SUB_OFFSET;
+use crate::viewport_3d_toolbar::{Viewport3DToolbarAction, toolbar_action_to_event};
+
+/// 单个 3D 视口及其内置 HUD 子控件在场景树中的节点键绑定表。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Viewport3DNodeBindings {
+    /// 主视口表面节点键。
+    pub viewport_node: u64,
+    /// 可选 `OrientationGizmo3D` 基节点键（默认与 `viewport_node` 共用或独立节点）。
+    pub gizmo_node: Option<u64>,
+    /// 可选 `Viewport3DToolbar` 基节点键（默认与 `viewport_node` 共用或独立节点）。
+    pub toolbar_node: Option<u64>,
+    /// 可选 `Viewport3DStatsOverlay` 基节点键（默认与 `viewport_node` 共用或独立节点）。
+    pub stats_node: Option<u64>,
+}
+
+impl Viewport3DNodeBindings {
+    /// 创建单节点统一绑定（主视口与内嵌 HUD 共用同一个基节点键）。
+    #[must_use]
+    pub const fn single_node(viewport_node: u64) -> Self {
+        Self {
+            viewport_node,
+            gizmo_node: Some(viewport_node),
+            toolbar_node: Some(viewport_node),
+            stats_node: Some(viewport_node),
+        }
+    }
+
+    /// 分别指定独立覆盖层子控件的节点键。
+    #[must_use]
+    pub const fn with_overlay_nodes(
+        viewport_node: u64,
+        gizmo_node: Option<u64>,
+        toolbar_node: Option<u64>,
+        stats_node: Option<u64>,
+    ) -> Self {
+        Self {
+            viewport_node,
+            gizmo_node,
+            toolbar_node,
+            stats_node,
+        }
+    }
+}
+
+/// 消费通用 [`AppEvent`] 与 `ctx.modifiers()` 的 3D 视口事件控制器。
+#[derive(Debug, Clone)]
+pub struct Viewport3DController {
+    viewport_id: ViewportId,
+    bindings: Viewport3DNodeBindings,
+    tracker: Viewport3DPointerTracker,
+    dpi_scale: f32,
+}
+
+impl Viewport3DController {
+    /// 为指定 [`ViewportId`] 与主视口节点键创建事件控制器。
+    #[must_use]
+    pub fn new(viewport_id: ViewportId, viewport_node: u64) -> Self {
+        Self {
+            viewport_id,
+            bindings: Viewport3DNodeBindings::single_node(viewport_node),
+            tracker: Viewport3DPointerTracker::default(),
+            dpi_scale: 1.0,
+        }
+    }
+
+    /// 使用显式子控件节点绑定创建控制器（适用于 `custom_viewport_with_overlay` 多子控件布局）。
+    #[must_use]
+    pub fn with_bindings(viewport_id: ViewportId, bindings: Viewport3DNodeBindings) -> Self {
+        Self {
+            viewport_id,
+            bindings,
+            tracker: Viewport3DPointerTracker::default(),
+            dpi_scale: 1.0,
+        }
+    }
+
+    /// 返回关联视口标识。
+    #[must_use]
+    pub const fn viewport_id(&self) -> ViewportId {
+        self.viewport_id
+    }
+
+    /// 返回当前节点键绑定表。
+    #[must_use]
+    pub const fn bindings(&self) -> Viewport3DNodeBindings {
+        self.bindings
+    }
+
+    /// 更新当前节点键绑定表。
+    pub fn set_bindings(&mut self, bindings: Viewport3DNodeBindings) {
+        self.bindings = bindings;
+    }
+
+    /// 更新当前有效 DPI 缩放系数。
+    pub fn set_dpi_scale(&mut self, dpi_scale: f32) {
+        if dpi_scale.is_finite() && dpi_scale > 0.0 {
+            self.dpi_scale = dpi_scale;
+        }
+    }
+
+    /// 返回底层独立指针追踪器的只读引用。
+    #[must_use]
+    pub const fn tracker(&self) -> &Viewport3DPointerTracker {
+        &self.tracker
+    }
+
+    /// 返回底层独立指针追踪器的可变引用。
+    pub fn tracker_mut(&mut self) -> &mut Viewport3DPointerTracker {
+        &mut self.tracker
+    }
+
+    /// 将通用 [`AppEvent`] 结合当前 [`Viewport3DState`] 与 [`AppContext`]（含 `ctx.modifiers()`）
+    /// 转换为零或多条 [`Viewport3DEvent`]，同时处理跨边界指针捕获与冒泡抑制。
+    pub fn translate_app_event(
+        &mut self,
+        event: &AppEvent,
+        state: &Viewport3DState,
+        ctx: &mut AppContext,
+    ) -> Vec<Viewport3DEvent> {
+        let mut out = Vec::new();
+        let modifiers = ctx.modifiers();
+
+        match event {
+            AppEvent::PointerDown {
+                pos,
+                target,
+                button,
+                ..
+            } => {
+                if *target == Some(self.bindings.viewport_node) {
+                    self.tracker.set_config(state.navigation);
+                    if let Some(mode) = self.tracker.on_pointer_down_with_modifiers(
+                        self.viewport_id,
+                        *button,
+                        modifiers.shift,
+                        modifiers.ctrl,
+                        modifiers.alt,
+                        *pos,
+                    ) {
+                        ctx.request_capture(self.bindings.viewport_node);
+                        ctx.stop_pointer_propagation();
+                        out.push(Viewport3DEvent::DragStart { mode });
+                    }
+                }
+            }
+            AppEvent::PointerMove { pos, .. } => {
+                if self.tracker.active_viewport() == Some(self.viewport_id) {
+                    self.tracker.set_config(state.navigation);
+                    if let Some(gesture_ev) = self.tracker.on_pointer_move(*pos, self.dpi_scale) {
+                        out.push(Viewport3DEvent::Gesture(gesture_ev.gesture));
+                    }
+                }
+            }
+            AppEvent::PointerUp { button, .. } => {
+                if self.tracker.active_viewport() == Some(self.viewport_id)
+                    && self.tracker.on_pointer_up(*button)
+                {
+                    ctx.release_capture();
+                    out.push(Viewport3DEvent::DragEnd);
+                }
+            }
+            AppEvent::PointerCancel { .. } => {
+                if self.tracker.active_viewport() == Some(self.viewport_id) {
+                    self.tracker.on_capture_lost();
+                    ctx.release_capture();
+                    out.push(Viewport3DEvent::DragEnd);
+                }
+            }
+            AppEvent::Wheel { delta, target, .. } => {
+                if *target == Some(self.bindings.viewport_node) {
+                    ctx.stop_pointer_propagation();
+                    if let Some(gesture_ev) = Viewport3DPointerTracker::on_wheel_with_config(
+                        self.viewport_id,
+                        delta.y,
+                        self.dpi_scale,
+                        state.navigation,
+                    ) {
+                        out.push(Viewport3DEvent::Gesture(gesture_ev.gesture));
+                    }
+                }
+            }
+            AppEvent::DoubleClick { node, .. } => {
+                if *node == self.bindings.viewport_node {
+                    out.push(Viewport3DEvent::FocusBounds);
+                }
+            }
+            AppEvent::Click { node, .. } => {
+                if let Some(gizmo_base) = self.bindings.gizmo_node
+                    && let Some(axis) = GizmoAxis::from_hit_node(gizmo_base, *node)
+                {
+                    out.push(Viewport3DEvent::SnapPreset(
+                        axis.view_preset_for_axis(state.up_axis()),
+                    ));
+                }
+                if let Some(tb_base) = self.bindings.toolbar_node
+                    && let Some(action) = Viewport3DToolbarAction::from_hit_node(tb_base, *node)
+                {
+                    out.push(toolbar_action_to_event(action, state.shading_mode));
+                }
+            }
+            AppEvent::Key {
+                key,
+                pressed: true,
+                modifiers: key_mods,
+            } => {
+                if ctx.focused_raw() == Some(self.bindings.viewport_node)
+                    && let Some(ev) = translate_viewport_shortcut(*key, *key_mods)
+                {
+                    out.push(ev);
+                }
+            }
+            _ => {}
+        }
+
+        out
+    }
+
+    /// 托管式事件处理入口：路由通用 [`AppEvent`]、驱动 [`Viewport3DState`]（含 `AppEvent::Tick`
+    /// 与统计叠层折叠按钮），并在状态变化时自动同步动态渲染缩放至 [`AppContext`]。
+    ///
+    /// 返回 `true` 表示视口状态发生变更，需要触发重绘。
+    pub fn handle_app_event(
+        &mut self,
+        event: &AppEvent,
+        state: &mut Viewport3DState,
+        ctx: &mut AppContext,
+    ) -> bool {
+        let mut changed = false;
+
+        // 处理统计叠层折叠切换点击。
+        if let AppEvent::Click { node, .. } = event
+            && let Some(stats_base) = self.bindings.stats_node
+            && *node == stats_base.wrapping_add(VIEWPORT_3D_STATS_TOGGLE_SUB_OFFSET)
+        {
+            state.stats_collapsed = !state.stats_collapsed;
+            changed = true;
+        }
+
+        let reduced_motion = ctx.reduced_motion();
+        state.reduced_motion = reduced_motion;
+
+        if let AppEvent::Tick { dt } = event {
+            if state.tick(*dt, reduced_motion) {
+                changed = true;
+            }
+        } else {
+            let events = self.translate_app_event(event, state, ctx);
+            for ev in &events {
+                if state.apply_event(ev) {
+                    changed = true;
+                }
+            }
+        }
+
+        if changed {
+            state.sync_render_scale_to_context(ctx);
+        }
+        changed
+    }
+}
+
+/// 将聚焦视口时的标准 3D 快捷键（`F`/`R`/`5`/`1`/`3`/`7` 与 `Ctrl+1/3/7`）映射为 [`Viewport3DEvent`]。
+#[must_use]
+pub fn translate_viewport_shortcut(key: AppKey, modifiers: Modifiers) -> Option<Viewport3DEvent> {
+    if modifiers.alt || modifiers.meta {
+        return None;
+    }
+    match key {
+        AppKey::Character(ch) => match ch.to_ascii_lowercase() {
+            'f' if !modifiers.ctrl => Some(Viewport3DEvent::FocusBounds),
+            'r' if !modifiers.ctrl => Some(Viewport3DEvent::ResetCamera),
+            '5' if !modifiers.ctrl => Some(Viewport3DEvent::ToggleProjection),
+            '1' => Some(Viewport3DEvent::SnapPreset(if modifiers.ctrl {
+                ViewPreset::Back
+            } else {
+                ViewPreset::Front
+            })),
+            '3' => Some(Viewport3DEvent::SnapPreset(if modifiers.ctrl {
+                ViewPreset::Left
+            } else {
+                ViewPreset::Right
+            })),
+            '7' => Some(Viewport3DEvent::SnapPreset(if modifiers.ctrl {
+                ViewPreset::Bottom
+            } else {
+                ViewPreset::Top
+            })),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// 通过 `unbound-app` 的 [`ViewBuilder::custom_viewport_with_overlay`] 挂载 3D 视口及其自定义覆盖层。
+#[track_caller]
+pub fn mount_viewport_3d_with_overlay(
+    ui: &mut ViewBuilder<'_>,
+    key: impl KeyDiscriminator,
+    node_desc: RawNodeDesc,
+    desc: &Viewport3DDesc<'_>,
+    overlay: impl FnOnce(&mut ViewBuilder<'_>),
+) -> NodeId {
+    ui.custom_viewport_with_overlay(key, node_desc, desc.to_custom_viewport_desc(), overlay)
+}
+
+/// 通过 `unbound-app` 的 [`ViewBuilder::custom_layout_widget`] 挂载任意自绘 3D 控件
+/// （如 `OrientationGizmo3D`、`Viewport3DToolbar`、`Viewport3DCameraInspector`、`LightDirectionPad3D`）。
+#[track_caller]
+pub fn mount_custom_3d_widget(
+    ui: &mut ViewBuilder<'_>,
+    key: impl KeyDiscriminator,
+    node_desc: RawNodeDesc,
+    emit: impl FnMut(&CustomLayoutEmitContext, &mut TextCtx<'_>) -> WidgetOutput + 'static,
+) -> NodeId {
+    ui.custom_layout_widget(key, node_desc, emit)
+}

@@ -1,0 +1,550 @@
+//! 官方 3D Showcase 程序化几何体预设、多子网格 Alpha 与程序化 PBR/MatCap 贴图生成器。
+//!
+//! 纯 CPU 确定性生成，无需外部资产文件即可完整演练：
+//! - 3 种几何体预设（`TorusKnot`、`UvSphere`、`BeveledCube`）；
+//! - 3 种透明模式子网格（`Opaque` 主体 + `Mask` 镂空赤道环 + `Blend` 半透明外环）；
+//! - 完整 PBR 贴图槽（`BaseColor` sRGB、`Normal` 线性切线空间、`ORM` 线性、`Emissive` sRGB、`Mask` 镂空、`MatCap` 球面着色）。
+
+use std::f32::consts::PI;
+
+use unbound_3d_core::{
+    AlphaMode, MeshData, PbrMaterial, PbrVertex, Submesh, TextureSlot, WrapMode, generate_tangents,
+};
+use unbound_3d_host::Viewport3DHostController;
+use unbound_3d_render::TextureRgba8;
+
+/// 程序化 `BaseColor` 纹理逻辑 ID（sRGB）。
+pub const TEX_BASE_COLOR: u32 = 1;
+/// 程序化切线空间 `Normal` 纹理逻辑 ID（线性）。
+pub const TEX_NORMAL: u32 = 2;
+/// 程序化 `ORM`（`R=AO, G=Roughness, B=Metallic`）纹理逻辑 ID（线性）。
+pub const TEX_ORM: u32 = 3;
+/// 程序化 `Emissive` 纹理逻辑 ID（sRGB）。
+pub const TEX_EMISSIVE: u32 = 4;
+/// 程序化 `AlphaMode::Mask` 镂空贴图逻辑 ID（sRGB + Alpha）。
+pub const TEX_MASK_ALBEDO: u32 = 5;
+/// 程序化单槽 `MatCap` 球面材质贴图逻辑 ID。
+pub const TEX_MATCAP: u32 = 6;
+
+/// 官方 3D Showcase 内置的 3 种程序化几何体预设。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GeometryPreset {
+    /// 缠绕环面结（高曲率法线/切线与高光检验）。
+    TorusKnot,
+    /// UV 球体（标准 PBR 粗糙度/金属度与贴图映射检验）。
+    UvSphere,
+    /// 倒角立方体（硬边高光过渡与阴影投射检验）。
+    BeveledCube,
+}
+
+impl GeometryPreset {
+    /// 全部预设按展示顺序排列。
+    pub const ALL: [Self; 3] = [Self::TorusKnot, Self::UvSphere, Self::BeveledCube];
+
+    /// 返回预设英文显示标签。
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::TorusKnot => "TorusKnot",
+            Self::UvSphere => "UV Sphere",
+            Self::BeveledCube => "BeveledCube",
+        }
+    }
+
+    /// 循环切换至下一个几何体预设。
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::TorusKnot => Self::UvSphere,
+            Self::UvSphere => Self::BeveledCube,
+            Self::BeveledCube => Self::TorusKnot,
+        }
+    }
+}
+
+/// 向宿主控制器上传官方 Showcase 所需的全部程序化 PBR 与 MatCap 贴图。
+pub fn upload_showcase_textures(host: &Viewport3DHostController) {
+    host.upload_texture(TEX_BASE_COLOR, build_albedo_texture(64));
+    host.upload_texture(TEX_NORMAL, build_normal_texture(64));
+    host.upload_texture(TEX_ORM, build_orm_texture(64));
+    host.upload_texture(TEX_EMISSIVE, build_emissive_texture(64));
+    host.upload_texture(TEX_MASK_ALBEDO, build_mask_texture(64));
+    host.upload_texture(TEX_MATCAP, build_matcap_texture(64));
+}
+
+/// 根据指定预设构造包含 `Opaque` + `Mask` + `Blend` 三子网格的完整 PBR 展示场景。
+#[must_use]
+pub fn build_preset_scene(preset: GeometryPreset) -> MeshData {
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    let mut submeshes = Vec::new();
+
+    // 子网格 0（Opaque）：主展品几何体。
+    let hero_offset = indices.len() as u32;
+    match preset {
+        GeometryPreset::TorusKnot => append_torus_knot(&mut vertices, &mut indices, 96, 18),
+        GeometryPreset::UvSphere => append_uv_sphere(&mut vertices, &mut indices, 0.92, 24, 36),
+        GeometryPreset::BeveledCube => append_beveled_cube(&mut vertices, &mut indices, 0.78, 0.14),
+    }
+    let hero_count = (indices.len() as u32) - hero_offset;
+    submeshes.push(Submesh::new(hero_offset, hero_count, 0));
+
+    // 子网格 1（Mask）：赤道镂空装饰环（演示 AlphaMode::Mask 裁剪与双面光栅化）。
+    let mask_offset = indices.len() as u32;
+    append_cylindrical_band(&mut vertices, &mut indices, 1.32, 0.26, 36, 0.0);
+    let mask_count = (indices.len() as u32) - mask_offset;
+    submeshes.push(Submesh::new(mask_offset, mask_count, 1));
+
+    // 子网格 2（Blend）：外层半透明光环（演示 AlphaMode::Blend 透明排序）。
+    let blend_offset = indices.len() as u32;
+    append_torus_ring(&mut vertices, &mut indices, 1.54, 0.08, 36, 12);
+    let blend_count = (indices.len() as u32) - blend_offset;
+    submeshes.push(Submesh::new(blend_offset, blend_count, 2));
+
+    generate_tangents(&mut vertices, &indices);
+
+    let opaque_mat = PbrMaterial::default()
+        .with_base_color([0.96, 0.84, 0.62, 1.0])
+        .with_metallic(0.85)
+        .with_roughness(0.35)
+        .with_normal_scale(0.85)
+        .with_occlusion_strength(0.85)
+        .with_emissive([0.18, 0.55, 0.95], 0.9)
+        .with_base_color_texture(
+            TextureSlot::srgb(TEX_BASE_COLOR)
+                .with_address_modes(WrapMode::Repeat, WrapMode::Repeat),
+        )
+        .with_normal_texture(
+            TextureSlot::linear(TEX_NORMAL).with_address_modes(WrapMode::Repeat, WrapMode::Repeat),
+        )
+        .with_orm_texture(
+            TextureSlot::linear(TEX_ORM).with_address_modes(WrapMode::Repeat, WrapMode::Repeat),
+        )
+        .with_emissive_texture(
+            TextureSlot::srgb(TEX_EMISSIVE)
+                .with_address_modes(WrapMode::MirroredRepeat, WrapMode::Repeat),
+        );
+
+    let mask_mat = PbrMaterial::default()
+        .with_base_color([0.94, 0.52, 0.24, 1.0])
+        .with_metallic(0.35)
+        .with_roughness(0.42)
+        .with_alpha_mode(AlphaMode::Mask { cutoff: 0.45 })
+        .with_double_sided(true)
+        .with_base_color_texture(
+            TextureSlot::srgb(TEX_MASK_ALBEDO)
+                .with_address_modes(WrapMode::Repeat, WrapMode::ClampToEdge),
+        );
+
+    let blend_mat = PbrMaterial::default()
+        .with_base_color([0.38, 0.78, 0.98, 0.38])
+        .with_metallic(0.05)
+        .with_roughness(0.14)
+        .with_alpha_mode(AlphaMode::Blend)
+        .with_double_sided(true);
+
+    MeshData::new(
+        vertices,
+        indices,
+        submeshes,
+        vec![opaque_mat, mask_mat, blend_mat],
+    )
+}
+
+fn normalize3(v: [f32; 3]) -> [f32; 3] {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if len > 1e-6 {
+        [v[0] / len, v[1] / len, v[2] / len]
+    } else {
+        [0.0, 1.0, 0.0]
+    }
+}
+
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn torus_knot_point(t: f32) -> [f32; 3] {
+    let p = 2.0_f32;
+    let q = 3.0_f32;
+    let cos_qt = (q * t).cos();
+    let sin_qt = (q * t).sin();
+    let cos_pt = (p * t).cos();
+    let sin_pt = (p * t).sin();
+    let r = 0.52 * (1.2 + 0.45 * cos_qt);
+    [r * cos_pt, 0.42 * sin_qt, r * sin_pt]
+}
+
+fn append_torus_knot(
+    vertices: &mut Vec<PbrVertex>,
+    indices: &mut Vec<u32>,
+    tubular_segments: u32,
+    radial_segments: u32,
+) {
+    let base_vertex = vertices.len() as u32;
+    let tube_radius = 0.21_f32;
+    let eps = 1e-3_f32;
+
+    for i in 0..=tubular_segments {
+        let u = (i as f32) / (tubular_segments as f32);
+        let t = u * 2.0 * PI;
+        let center = torus_knot_point(t);
+        let next = torus_knot_point(t + eps);
+        let prev = torus_knot_point(t - eps);
+        let tangent = normalize3([next[0] - prev[0], next[1] - prev[1], next[2] - prev[2]]);
+        let up_ref = if tangent[1].abs() > 0.92 {
+            [1.0, 0.0, 0.0]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        let binormal = normalize3(cross3(tangent, up_ref));
+        let normal_frame = normalize3(cross3(binormal, tangent));
+
+        for j in 0..=radial_segments {
+            let v = (j as f32) / (radial_segments as f32);
+            let phi = v * 2.0 * PI;
+            let cos_p = phi.cos();
+            let sin_p = phi.sin();
+            let n = normalize3([
+                normal_frame[0] * cos_p + binormal[0] * sin_p,
+                normal_frame[1] * cos_p + binormal[1] * sin_p,
+                normal_frame[2] * cos_p + binormal[2] * sin_p,
+            ]);
+            let pos = [
+                center[0] + n[0] * tube_radius,
+                center[1] + n[1] * tube_radius,
+                center[2] + n[2] * tube_radius,
+            ];
+            let color = [0.65 + 0.35 * u, 0.72 + 0.25 * cos_p, 0.85 - 0.30 * u];
+            vertices.push(
+                PbrVertex::new(pos, n)
+                    .with_uv0([u * 6.0, v * 2.0])
+                    .with_color(color),
+            );
+        }
+    }
+
+    let stride = radial_segments + 1;
+    for i in 0..tubular_segments {
+        for j in 0..radial_segments {
+            let a = base_vertex + i * stride + j;
+            let b = base_vertex + (i + 1) * stride + j;
+            let c = base_vertex + (i + 1) * stride + (j + 1);
+            let d = base_vertex + i * stride + (j + 1);
+            indices.extend_from_slice(&[a, b, d, b, c, d]);
+        }
+    }
+}
+
+fn append_uv_sphere(
+    vertices: &mut Vec<PbrVertex>,
+    indices: &mut Vec<u32>,
+    radius: f32,
+    stacks: u32,
+    slices: u32,
+) {
+    let base_vertex = vertices.len() as u32;
+    for i in 0..=stacks {
+        let v = (i as f32) / (stacks as f32);
+        let phi = v * PI;
+        let sin_phi = phi.sin();
+        let cos_phi = phi.cos();
+        for j in 0..=slices {
+            let u = (j as f32) / (slices as f32);
+            let theta = u * 2.0 * PI;
+            let nx = sin_phi * theta.cos();
+            let ny = cos_phi;
+            let nz = sin_phi * theta.sin();
+            vertices.push(
+                PbrVertex::new([nx * radius, ny * radius, nz * radius], [nx, ny, nz])
+                    .with_uv0([u * 2.0, v * 2.0])
+                    .with_color([0.85 + 0.15 * nx, 0.75 + 0.2 * ny, 0.8 + 0.15 * nz]),
+            );
+        }
+    }
+
+    let stride = slices + 1;
+    for i in 0..stacks {
+        for j in 0..slices {
+            let a = base_vertex + i * stride + j;
+            let b = base_vertex + (i + 1) * stride + j;
+            let c = base_vertex + (i + 1) * stride + (j + 1);
+            let d = base_vertex + i * stride + (j + 1);
+            indices.extend_from_slice(&[a, b, d, b, c, d]);
+        }
+    }
+}
+
+fn append_beveled_cube(
+    vertices: &mut Vec<PbrVertex>,
+    indices: &mut Vec<u32>,
+    half_extent: f32,
+    bevel: f32,
+) {
+    // 通过细分球投影至倒角超立方体表面构造平滑倒角立方体，兼顾硬边与倒角高光。
+    let inner = (half_extent - bevel).max(0.1);
+    let steps = 8_u32;
+    let faces: [([f32; 3], [f32; 3], [f32; 3]); 6] = [
+        ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        ([-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]),
+        ([0.0, 1.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]),
+        ([0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+        ([0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]),
+        ([0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+    ];
+
+    for (axis_n, axis_v, axis_u) in faces {
+        let base_vertex = vertices.len() as u32;
+        for iy in 0..=steps {
+            let v = (iy as f32) / (steps as f32);
+            let sv = v * 2.0 - 1.0;
+            for ix in 0..=steps {
+                let u = (ix as f32) / (steps as f32);
+                let su = u * 2.0 - 1.0;
+                let u_off = su * half_extent;
+                let v_off = sv * half_extent;
+                let cube_p = [
+                    axis_n[0] * half_extent + axis_u[0] * u_off + axis_v[0] * v_off,
+                    axis_n[1] * half_extent + axis_u[1] * u_off + axis_v[1] * v_off,
+                    axis_n[2] * half_extent + axis_u[2] * u_off + axis_v[2] * v_off,
+                ];
+                let clamped = [
+                    cube_p[0].clamp(-inner, inner),
+                    cube_p[1].clamp(-inner, inner),
+                    cube_p[2].clamp(-inner, inner),
+                ];
+                let delta = [
+                    cube_p[0] - clamped[0],
+                    cube_p[1] - clamped[1],
+                    cube_p[2] - clamped[2],
+                ];
+                let n = if delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2] > 1e-8 {
+                    normalize3(delta)
+                } else {
+                    axis_n
+                };
+                let pos = [
+                    clamped[0] + n[0] * bevel,
+                    clamped[1] + n[1] * bevel,
+                    clamped[2] + n[2] * bevel,
+                ];
+                let color = [0.75 + 0.2 * u, 0.78 + 0.18 * v, 0.90 - 0.15 * u];
+                vertices.push(PbrVertex::new(pos, n).with_uv0([u, v]).with_color(color));
+            }
+        }
+
+        let stride = steps + 1;
+        for iy in 0..steps {
+            for ix in 0..steps {
+                let a = base_vertex + iy * stride + ix;
+                let b = base_vertex + (iy + 1) * stride + ix;
+                let c = base_vertex + (iy + 1) * stride + (ix + 1);
+                let d = base_vertex + iy * stride + (ix + 1);
+                indices.extend_from_slice(&[a, d, b, b, d, c]);
+            }
+        }
+    }
+}
+
+fn append_cylindrical_band(
+    vertices: &mut Vec<PbrVertex>,
+    indices: &mut Vec<u32>,
+    radius: f32,
+    height: f32,
+    segments: u32,
+    y_center: f32,
+) {
+    let base_vertex = vertices.len() as u32;
+    let half_h = height * 0.5;
+    for i in 0..=segments {
+        let u = (i as f32) / (segments as f32);
+        let theta = u * 2.0 * PI;
+        let nx = theta.cos();
+        let nz = theta.sin();
+        vertices.push(
+            PbrVertex::new([nx * radius, y_center - half_h, nz * radius], [nx, 0.0, nz])
+                .with_uv0([u * 6.0, 0.0])
+                .with_color([1.0, 0.85, 0.65]),
+        );
+        vertices.push(
+            PbrVertex::new([nx * radius, y_center + half_h, nz * radius], [nx, 0.0, nz])
+                .with_uv0([u * 6.0, 1.0])
+                .with_color([1.0, 0.85, 0.65]),
+        );
+    }
+
+    for i in 0..segments {
+        let a = base_vertex + i * 2;
+        let b = a + 1;
+        let c = a + 2;
+        let d = a + 3;
+        indices.extend_from_slice(&[a, b, c, b, d, c]);
+    }
+}
+
+fn append_torus_ring(
+    vertices: &mut Vec<PbrVertex>,
+    indices: &mut Vec<u32>,
+    major_r: f32,
+    minor_r: f32,
+    major_seg: u32,
+    minor_seg: u32,
+) {
+    let base_vertex = vertices.len() as u32;
+    for i in 0..=major_seg {
+        let u = (i as f32) / (major_seg as f32);
+        let theta = u * 2.0 * PI;
+        let cos_t = theta.cos();
+        let sin_t = theta.sin();
+        for j in 0..=minor_seg {
+            let v = (j as f32) / (minor_seg as f32);
+            let phi = v * 2.0 * PI;
+            let cos_p = phi.cos();
+            let sin_p = phi.sin();
+            let nx = cos_t * cos_p;
+            let ny = sin_p;
+            let nz = sin_t * cos_p;
+            let px = (major_r + minor_r * cos_p) * cos_t;
+            let py = minor_r * sin_p;
+            let pz = (major_r + minor_r * cos_p) * sin_t;
+            vertices.push(
+                PbrVertex::new([px, py, pz], [nx, ny, nz])
+                    .with_uv0([u * 4.0, v])
+                    .with_color([0.6, 0.85, 1.0]),
+            );
+        }
+    }
+
+    let stride = minor_seg + 1;
+    for i in 0..major_seg {
+        for j in 0..minor_seg {
+            let a = base_vertex + i * stride + j;
+            let b = base_vertex + (i + 1) * stride + j;
+            let c = base_vertex + (i + 1) * stride + (j + 1);
+            let d = base_vertex + i * stride + (j + 1);
+            indices.extend_from_slice(&[a, b, d, b, c, d]);
+        }
+    }
+}
+
+fn build_albedo_texture(size: u32) -> TextureRgba8 {
+    let mut pixels = vec![0_u8; (size * size * 4) as usize];
+    for y in 0..size {
+        for x in 0..size {
+            let idx = ((y * size + x) * 4) as usize;
+            let tile = ((x / 8) + (y / 8)) % 2 == 0;
+            if tile {
+                pixels[idx..idx + 4].copy_from_slice(&[232, 224, 210, 255]);
+            } else {
+                pixels[idx..idx + 4].copy_from_slice(&[68, 128, 198, 255]);
+            }
+        }
+    }
+    TextureRgba8::new(size, size, pixels).expect("valid albedo texture")
+}
+
+fn build_normal_texture(size: u32) -> TextureRgba8 {
+    let mut pixels = vec![0_u8; (size * size * 4) as usize];
+    for y in 0..size {
+        let v = (y as f32) / (size as f32);
+        for x in 0..size {
+            let u = (x as f32) / (size as f32);
+            let dx = (u * 8.0 * PI).cos() * 0.25;
+            let dy = (v * 8.0 * PI).cos() * 0.25;
+            let n = normalize3([-dx, -dy, 1.0]);
+            let idx = ((y * size + x) * 4) as usize;
+            pixels[idx] = ((n[0] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8;
+            pixels[idx + 1] = ((n[1] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8;
+            pixels[idx + 2] = ((n[2] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8;
+            pixels[idx + 3] = 255;
+        }
+    }
+    TextureRgba8::new(size, size, pixels).expect("valid normal texture")
+}
+
+fn build_orm_texture(size: u32) -> TextureRgba8 {
+    // R = AO, G = Roughness, B = Metallic（严格线性空间）。
+    let mut pixels = vec![0_u8; (size * size * 4) as usize];
+    for y in 0..size {
+        let v = (y as f32) / (size as f32);
+        for x in 0..size {
+            let u = (x as f32) / (size as f32);
+            let tile = ((x / 8) + (y / 8)) % 2 == 0;
+            let ao = (0.82 + 0.18 * (u * 4.0 * PI).sin().abs()).clamp(0.0, 1.0);
+            let roughness = if tile { 0.24 } else { 0.58 };
+            let metallic = if tile { 0.85 } else { 0.15 + 0.2 * v };
+            let idx = ((y * size + x) * 4) as usize;
+            pixels[idx] = (ao * 255.0) as u8;
+            pixels[idx + 1] = (roughness * 255.0) as u8;
+            pixels[idx + 2] = (metallic.clamp(0.0, 1.0) * 255.0) as u8;
+            pixels[idx + 3] = 255;
+        }
+    }
+    TextureRgba8::new(size, size, pixels).expect("valid ORM texture")
+}
+
+fn build_emissive_texture(size: u32) -> TextureRgba8 {
+    let mut pixels = vec![0_u8; (size * size * 4) as usize];
+    for y in 0..size {
+        for x in 0..size {
+            let idx = ((y * size + x) * 4) as usize;
+            let band = (x % 16) < 2 || (y % 16) < 2;
+            if band {
+                pixels[idx..idx + 4].copy_from_slice(&[72, 188, 255, 255]);
+            } else {
+                pixels[idx..idx + 4].copy_from_slice(&[0, 0, 0, 255]);
+            }
+        }
+    }
+    TextureRgba8::new(size, size, pixels).expect("valid emissive texture")
+}
+
+fn build_mask_texture(size: u32) -> TextureRgba8 {
+    let mut pixels = vec![0_u8; (size * size * 4) as usize];
+    for y in 0..size {
+        let v = (y as f32) / (size as f32);
+        for x in 0..size {
+            let u = (x as f32) / (size as f32);
+            let cx = ((u * 4.0) % 1.0) - 0.5;
+            let cy = (v - 0.5) * 1.4;
+            let dist = (cx * cx + cy * cy).sqrt();
+            let alpha = if dist < 0.28 { 0_u8 } else { 255_u8 };
+            let idx = ((y * size + x) * 4) as usize;
+            pixels[idx..idx + 4].copy_from_slice(&[235, 138, 62, alpha]);
+        }
+    }
+    TextureRgba8::new(size, size, pixels).expect("valid mask texture")
+}
+
+fn build_matcap_texture(size: u32) -> TextureRgba8 {
+    let mut pixels = vec![0_u8; (size * size * 4) as usize];
+    let key_dir = normalize3([0.45, 0.62, 0.64]);
+    let rim_dir = normalize3([-0.65, 0.25, 0.71]);
+    for y in 0..size {
+        let ny = 1.0 - 2.0 * ((y as f32 + 0.5) / (size as f32));
+        for x in 0..size {
+            let nx = 2.0 * ((x as f32 + 0.5) / (size as f32)) - 1.0;
+            let r2 = nx * nx + ny * ny;
+            let nz = (1.0 - r2.min(1.0)).sqrt();
+            let n = normalize3([nx, ny, nz]);
+            let ndl = (n[0] * key_dir[0] + n[1] * key_dir[1] + n[2] * key_dir[2]).max(0.0);
+            let rim = (n[0] * rim_dir[0] + n[1] * rim_dir[1] + n[2] * rim_dir[2])
+                .max(0.0)
+                .powf(3.0);
+            let spec = ndl.powf(20.0);
+            let r = (0.14 + 0.62 * ndl + 0.28 * spec + 0.12 * rim).clamp(0.0, 1.0);
+            let g = (0.18 + 0.52 * ndl + 0.26 * spec + 0.26 * rim).clamp(0.0, 1.0);
+            let b = (0.28 + 0.48 * ndl + 0.24 * spec + 0.42 * rim).clamp(0.0, 1.0);
+            let idx = ((y * size + x) * 4) as usize;
+            pixels[idx] = (r * 255.0) as u8;
+            pixels[idx + 1] = (g * 255.0) as u8;
+            pixels[idx + 2] = (b * 255.0) as u8;
+            pixels[idx + 3] = 255;
+        }
+    }
+    TextureRgba8::new(size, size, pixels).expect("valid matcap texture")
+}
