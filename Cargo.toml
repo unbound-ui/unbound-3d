@@ -1,14 +1,12 @@
 [workspace]
 resolver = "3"
 members = [
-    # 在此处添加工作区成员 crate，例如 "crates/*" 或具体子目录
+    "crates/unbound-3d-core",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-
-
 
 [workspace.dependencies]
 
