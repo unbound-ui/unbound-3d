@@ -68,8 +68,8 @@ impl HeadlessRenderer {
     ///
     /// 当环境变量 `UNBOUND_TEST_GPU=cpu` 时优先选择 CPU 光栅化设备（如 Mesa Lavapipe）。
     pub fn new() -> RenderResult<Self> {
-        let entry =
-            unsafe { ash::Entry::load() }.map_err(|err| RenderError::VulkanLoad(err.to_string()))?;
+        let entry = unsafe { ash::Entry::load() }
+            .map_err(|err| RenderError::VulkanLoad(err.to_string()))?;
 
         let app_info = vk::ApplicationInfo::default()
             .application_name(c"unbound-3d-headless")
@@ -126,7 +126,10 @@ impl HeadlessRenderer {
 
         let pool_info = vk::CommandPoolCreateInfo::default()
             .queue_family_index(queue_family)
-            .flags(vk::CommandPoolCreateFlags::TRANSIENT | vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
+            .flags(
+                vk::CommandPoolCreateFlags::TRANSIENT
+                    | vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER,
+            );
         let command_pool = unsafe { ctx.device.create_command_pool(&pool_info, None)? };
 
         let renderer = PbrRenderer::new(ctx.clone(), vk::Format::R8G8B8A8_UNORM)?;
@@ -286,7 +289,9 @@ impl Drop for HeadlessRenderer {
         }
         self.renderer.destroy();
         unsafe {
-            self.ctx.device.destroy_command_pool(self.command_pool, None);
+            self.ctx
+                .device
+                .destroy_command_pool(self.command_pool, None);
             self.ctx.device.destroy_device(None);
             self.instance.destroy_instance(None);
         }

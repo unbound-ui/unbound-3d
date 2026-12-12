@@ -194,8 +194,7 @@ impl PbrPipelineSet {
             build_pbr_pipeline(device, layout, vert, frag, samples, false, false)?;
         let opaque_double_sided =
             build_pbr_pipeline(device, layout, vert, frag, samples, false, true)?;
-        let blend_cull_back =
-            build_pbr_pipeline(device, layout, vert, frag, samples, true, false)?;
+        let blend_cull_back = build_pbr_pipeline(device, layout, vert, frag, samples, true, false)?;
         let blend_double_sided =
             build_pbr_pipeline(device, layout, vert, frag, samples, true, true)?;
 
@@ -287,7 +286,10 @@ impl PbrRenderer {
     pub fn new(ctx: DeviceContext, output_format: vk::Format) -> RenderResult<Self> {
         let pool_info = vk::CommandPoolCreateInfo::default()
             .queue_family_index(ctx.graphics_queue_family)
-            .flags(vk::CommandPoolCreateFlags::TRANSIENT | vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
+            .flags(
+                vk::CommandPoolCreateFlags::TRANSIENT
+                    | vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER,
+            );
         let upload_pool = unsafe { ctx.device.create_command_pool(&pool_info, None)? };
 
         let ibl = ProceduralIblResources::create(&ctx, upload_pool)?;
@@ -733,7 +735,9 @@ impl PbrRenderer {
 
             if let (Some(mesh), Some(mat_table)) = (&self.mesh, &self.material_table) {
                 let vbo = mesh.active_vbo();
-                self.ctx.device.cmd_bind_vertex_buffers(cmd, 0, &[vbo], &[0]);
+                self.ctx
+                    .device
+                    .cmd_bind_vertex_buffers(cmd, 0, &[vbo], &[0]);
                 self.ctx
                     .device
                     .cmd_bind_index_buffer(cmd, mesh.ibo(), 0, vk::IndexType::UINT32);
@@ -753,12 +757,8 @@ impl PbrRenderer {
                     if sub.index_count == 0 {
                         continue;
                     }
-                    let mat_idx = (sub.material_index as usize).min(mat_table.sets.len() - 1);
-                    let mat = mesh
-                        .materials()
-                        .get(mat_idx)
-                        .copied()
-                        .unwrap_or_default();
+                    let mat_idx = sub.material_index.min(mat_table.sets.len() - 1);
+                    let mat = mesh.materials().get(mat_idx).copied().unwrap_or_default();
                     let is_blend = matches!(mat.alpha_mode, AlphaMode::Blend);
                     let pipeline = pipelines.select(is_blend, mat.double_sided);
                     if pipeline != bound_pipeline {
@@ -777,9 +777,14 @@ impl PbrRenderer {
                         &[mat_table.sets[mat_idx]],
                         &[],
                     );
-                    self.ctx
-                        .device
-                        .cmd_draw_indexed(cmd, sub.index_count, 1, sub.index_offset, 0, 0);
+                    self.ctx.device.cmd_draw_indexed(
+                        cmd,
+                        sub.index_count,
+                        1,
+                        sub.index_offset,
+                        0,
+                        0,
+                    );
                 }
             }
 
@@ -1195,8 +1200,8 @@ fn build_pbr_pipeline(
         .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
         .line_width(1.0);
 
-    let multisampling = vk::PipelineMultisampleStateCreateInfo::default()
-        .rasterization_samples(samples);
+    let multisampling =
+        vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(samples);
 
     let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
         .depth_test_enable(true)

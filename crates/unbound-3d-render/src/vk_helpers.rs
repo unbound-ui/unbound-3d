@@ -55,7 +55,8 @@ impl DeviceContext {
             return vk::SampleCountFlags::TYPE_1;
         }
         let limits = &self.device_properties.limits;
-        let combined = limits.framebuffer_color_sample_counts & limits.framebuffer_depth_sample_counts;
+        let combined =
+            limits.framebuffer_color_sample_counts & limits.framebuffer_depth_sample_counts;
         if combined.contains(vk::SampleCountFlags::TYPE_4) {
             vk::SampleCountFlags::TYPE_4
         } else {
@@ -270,14 +271,15 @@ impl GpuImage {
 
         let image = unsafe { ctx.device.create_image(&image_info, None)? };
         let req = unsafe { ctx.device.get_image_memory_requirements(image) };
-        let mem_type =
-            match ctx.find_memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) {
-                Ok(idx) => idx,
-                Err(err) => {
-                    unsafe { ctx.device.destroy_image(image, None) };
-                    return Err(err);
-                }
-            };
+        let mem_type = match ctx
+            .find_memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        {
+            Ok(idx) => idx,
+            Err(err) => {
+                unsafe { ctx.device.destroy_image(image, None) };
+                return Err(err);
+            }
+        };
 
         let alloc_info = vk::MemoryAllocateInfo::default()
             .allocation_size(req.size)
@@ -380,11 +382,7 @@ pub struct ImageBarrierDesc {
 }
 
 /// 录制单条 Vulkan 1.3 `cmd_pipeline_barrier2` 图像布局转换屏障。
-pub fn cmd_transition_image(
-    device: &ash::Device,
-    cmd: vk::CommandBuffer,
-    desc: ImageBarrierDesc,
-) {
+pub fn cmd_transition_image(device: &ash::Device, cmd: vk::CommandBuffer, desc: ImageBarrierDesc) {
     let barrier = vk::ImageMemoryBarrier2::default()
         .src_stage_mask(desc.src_stage)
         .src_access_mask(desc.src_access)
@@ -402,7 +400,8 @@ pub fn cmd_transition_image(
             base_array_layer: 0,
             layer_count: desc.array_layers.max(1),
         });
-    let dep_info = vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&barrier));
+    let dep_info =
+        vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&barrier));
     unsafe {
         device.cmd_pipeline_barrier2(cmd, &dep_info);
     }
@@ -460,13 +459,19 @@ where
         return Err(err.into());
     }
 
-    let fence = unsafe { ctx.device.create_fence(&vk::FenceCreateInfo::default(), None)? };
+    let fence = unsafe {
+        ctx.device
+            .create_fence(&vk::FenceCreateInfo::default(), None)?
+    };
     let cmd_info = vk::CommandBufferSubmitInfo::default().command_buffer(cmd);
     let submit_info =
         vk::SubmitInfo2::default().command_buffer_infos(std::slice::from_ref(&cmd_info));
     let submit_res = unsafe {
-        ctx.device
-            .queue_submit2(ctx.graphics_queue, std::slice::from_ref(&submit_info), fence)
+        ctx.device.queue_submit2(
+            ctx.graphics_queue,
+            std::slice::from_ref(&submit_info),
+            fence,
+        )
     };
     if let Err(err) = submit_res {
         unsafe {

@@ -125,7 +125,8 @@ impl TextureStore {
         } else {
             &self.fallback_white
         };
-        let default_sampler = self.samplers[wrap_index(WrapMode::Repeat)][wrap_index(WrapMode::Repeat)];
+        let default_sampler =
+            self.samplers[wrap_index(WrapMode::Repeat)][wrap_index(WrapMode::Repeat)];
         (fallback.view, default_sampler, false)
     }
 

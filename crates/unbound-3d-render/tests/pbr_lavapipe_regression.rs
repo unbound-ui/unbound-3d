@@ -111,17 +111,19 @@ fn pbr_ggx_metallic_and_roughness_response() {
         "smooth GGX peak ({smooth_px:?}) must exceed rough ({rough_px:?})"
     );
 
+    // 使用中等光照强度与粗糙度，避免正入射 GGX 峰值在 ACES 高光压缩区饱和至纯白。
+    input.lighting.key_light_intensity = 0.6;
     let gold_metal = PbrMaterial::default()
         .with_base_color([1.0, 0.78, 0.35, 1.0])
         .with_metallic(1.0)
-        .with_roughness(0.25);
+        .with_roughness(0.5);
     renderer
         .upload_mesh(single_quad_mesh(gold_metal))
         .expect("upload gold metal");
     let gold_img = renderer.render_rgba8(&input).expect("render gold");
     let gold_px = pixel_at(&gold_img, 64, 32, 32);
     assert!(
-        gold_px[0] > gold_px[1] && gold_px[1] > gold_px[2] + 20,
+        gold_px[0] > gold_px[1] + 10 && gold_px[1] > gold_px[2] + 40,
         "metallic gold specular must tint F0 by albedo: {gold_px:?}"
     );
 }
@@ -133,7 +135,9 @@ fn pbr_tangent_space_normal_perturbation() {
     let toward_nm = TextureRgba8::new(1, 1, vec![240, 128, 180, 255]).expect("toward normal");
     let away_nm = TextureRgba8::new(1, 1, vec![16, 128, 180, 255]).expect("away normal");
     renderer.upload_texture(1, &flat_nm).expect("upload flat");
-    renderer.upload_texture(2, &toward_nm).expect("upload toward");
+    renderer
+        .upload_texture(2, &toward_nm)
+        .expect("upload toward");
     renderer.upload_texture(3, &away_nm).expect("upload away");
 
     let mut input = RenderPassInput::new(64, 64);
@@ -201,7 +205,12 @@ fn pbr_linear_orm_channels_ao_roughness_and_metallic() {
     renderer
         .upload_mesh(single_quad_mesh(mat_hi_ao))
         .expect("upload hi ao");
-    let hi_ao_px = pixel_at(&renderer.render_rgba8(&ibl_input).expect("hi ao"), 64, 32, 32);
+    let hi_ao_px = pixel_at(
+        &renderer.render_rgba8(&ibl_input).expect("hi ao"),
+        64,
+        32,
+        32,
+    );
 
     let mat_lo_ao = PbrMaterial::default()
         .with_base_color([0.9, 0.9, 0.9, 1.0])
@@ -211,7 +220,12 @@ fn pbr_linear_orm_channels_ao_roughness_and_metallic() {
     renderer
         .upload_mesh(single_quad_mesh(mat_lo_ao))
         .expect("upload lo ao");
-    let lo_ao_px = pixel_at(&renderer.render_rgba8(&ibl_input).expect("lo ao"), 64, 32, 32);
+    let lo_ao_px = pixel_at(
+        &renderer.render_rgba8(&ibl_input).expect("lo ao"),
+        64,
+        32,
+        32,
+    );
 
     assert!(
         luma(hi_ao_px) > luma(lo_ao_px) + 30.0,
@@ -223,7 +237,7 @@ fn pbr_linear_orm_channels_ao_roughness_and_metallic() {
     direct_input.lighting = LightingConfig {
         key_light_direction: [0.0, 0.0, 1.0],
         key_light_color: [1.0, 1.0, 1.0],
-        key_light_intensity: 2.5,
+        key_light_intensity: 1.0,
         environment: EnvironmentSource::ProceduralStudio {
             intensity: 0.0,
             rotation_rad: 0.0,
@@ -474,7 +488,7 @@ fn pbr_mirrored_repeat_uv_addressing() {
     };
 
     let img = renderer.render_rgba8(&input).expect("render mirrored");
-    let q1 = pixel_at(&img, 64, 8, 32);  // u ~ 0.25 -> 红
+    let q1 = pixel_at(&img, 64, 8, 32); // u ~ 0.25 -> 红
     let q2 = pixel_at(&img, 64, 24, 32); // u ~ 0.75 -> 蓝
     let q3 = pixel_at(&img, 64, 40, 32); // u ~ 1.25 -> 镜像为蓝！
     let q4 = pixel_at(&img, 64, 56, 32); // u ~ 1.75 -> 镜像为红！
@@ -533,13 +547,13 @@ fn pbr_procedural_studio_ibl_contributes_energy() {
 #[test]
 fn pbr_msaa_4x_edge_antialiasing_and_dynamic_render_scale() {
     let mut renderer = HeadlessRenderer::new().expect("headless renderer");
-    // 穿过视口对角线的亮白三角形，用于检验 4x MSAA 边缘平滑解析。
+    // 非 45° 斜边白三角形（纯自发光 0.8 避免 HDR 过曝掩盖子采样覆盖），检验 4x MSAA 边缘抗锯齿。
     let vertices = vec![
-        PbrVertex::new([-0.9, -0.9, 0.0], [0.0, 0.0, 1.0]),
-        PbrVertex::new([0.9, -0.9, 0.0], [0.0, 0.0, 1.0]),
-        PbrVertex::new([-0.9, 0.9, 0.0], [0.0, 0.0, 1.0]),
+        PbrVertex::new([-0.85, -0.9, 0.0], [0.0, 0.0, 1.0]),
+        PbrVertex::new([0.9, -0.7, 0.0], [0.0, 0.0, 1.0]),
+        PbrVertex::new([-0.6, 0.9, 0.0], [0.0, 0.0, 1.0]),
     ];
-    let mat = PbrMaterial::default().with_emissive([1.0, 1.0, 1.0], 2.0);
+    let mat = PbrMaterial::default().with_emissive([1.0, 1.0, 1.0], 0.8);
     renderer
         .upload_mesh(MeshData::new(
             vertices,
@@ -552,6 +566,16 @@ fn pbr_msaa_4x_edge_antialiasing_and_dynamic_render_scale() {
     let mut input = RenderPassInput::new(64, 64);
     input.camera = ortho_camera();
     input.clear_color = [0.0, 0.0, 0.0, 1.0];
+    input.lighting = LightingConfig {
+        key_light_direction: [0.0, 0.0, 1.0],
+        key_light_color: [0.0, 0.0, 0.0],
+        key_light_intensity: 0.0,
+        environment: EnvironmentSource::ProceduralStudio {
+            intensity: 0.0,
+            rotation_rad: 0.0,
+        },
+        exposure: 1.0,
+    };
     input.requested_msaa = 4;
     input.render_scale = 1.0;
 
@@ -563,7 +587,7 @@ fn pbr_msaa_4x_edge_antialiasing_and_dynamic_render_scale() {
         .as_chunks::<4>()
         .0
         .iter()
-        .filter(|px| px[0] > 10 && px[0] < 210)
+        .filter(|px| px[0] > 10 && px[0] < 180)
         .count();
     assert!(
         intermediate_edge_pixels >= 8,

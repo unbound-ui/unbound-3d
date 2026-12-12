@@ -134,7 +134,6 @@ impl GpuMesh {
     }
 
     /// 返回顶点结构体的 Vulkan 顶点绑定与属性描述（严格对齐 64B [`PbrVertex`]）。
-    #[must_use]
     pub fn vertex_input_descriptions() -> (
         vk::VertexInputBindingDescription,
         [vk::VertexInputAttributeDescription; 5],
