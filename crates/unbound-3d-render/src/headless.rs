@@ -98,12 +98,18 @@ impl HeadlessRenderer {
             .queue_family_index(queue_family)
             .queue_priorities(&priorities);
 
+        let supported_features = unsafe { instance.get_physical_device_features(physical_device) };
+        let enabled_features = vk::PhysicalDeviceFeatures::default()
+            .fill_mode_non_solid(supported_features.fill_mode_non_solid == vk::TRUE)
+            .large_points(supported_features.large_points == vk::TRUE);
+
         let mut vk13_features = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
             .synchronization2(true);
         let device_info = vk::DeviceCreateInfo::default()
             .push_next(&mut vk13_features)
-            .queue_create_infos(std::slice::from_ref(&queue_info));
+            .queue_create_infos(std::slice::from_ref(&queue_info))
+            .enabled_features(&enabled_features);
 
         let device = match unsafe { instance.create_device(physical_device, &device_info, None) } {
             Ok(dev) => dev,
@@ -172,7 +178,7 @@ impl HeadlessRenderer {
         self.renderer.update_frame_vertices(update)
     }
 
-    /// 执行完整 PBR + ACES Tonemap + `linear_to_srgb()` 离屏渲染并回读 `R8G8B8A8_UNORM` 像素数组。
+    /// 执行完整 PBR + 阴影 + 调试/辅助几何 + ACES Tonemap 离屏渲染并回读 `R8G8B8A8_UNORM` 像素数组。
     pub fn render_rgba8(&mut self, input: &RenderPassInput) -> RenderResult<Vec<u8>> {
         let w = input.target_width;
         let h = input.target_height;

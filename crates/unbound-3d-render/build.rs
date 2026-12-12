@@ -6,7 +6,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const SHADERS: &[&str] = &["pbr.vert", "pbr.frag", "tonemap.vert", "tonemap.frag"];
+const SHADERS: &[&str] = &[
+    "pbr.vert",
+    "pbr.frag",
+    "shadow.vert",
+    "line.vert",
+    "line.frag",
+    "tonemap.vert",
+    "tonemap.frag",
+];
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));

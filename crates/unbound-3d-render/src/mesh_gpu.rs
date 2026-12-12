@@ -1,7 +1,7 @@
 //! GPU 网格缓冲管理：持久化索引缓冲（IBO）+ 多帧环形顶点缓冲（`vbo_ring`）热更新。
 
 use ash::vk;
-use unbound_3d_core::{FrameVertexUpdate, MeshData, PbrMaterial, PbrVertex, Submesh};
+use unbound_3d_core::{Aabb, FrameVertexUpdate, MeshData, PbrMaterial, PbrVertex, Submesh};
 
 use crate::error::{RenderError, RenderResult};
 use crate::vk_helpers::{DeviceContext, GpuBuffer};
@@ -71,11 +71,20 @@ impl GpuMesh {
         update: &FrameVertexUpdate,
     ) -> RenderResult<usize> {
         update.apply_to_vertices(&mut self.mesh_data.vertices)?;
+        self.mesh_data.bounds = Aabb::from_vertices(&self.mesh_data.vertices);
         self.active_vbo_slot = (self.active_vbo_slot + 1) % self.vbo_ring.len();
         let bytes: &[u8] = bytemuck::cast_slice(&self.mesh_data.vertices);
         self.vbo_ring[self.active_vbo_slot].write_bytes(device, bytes)?;
         self.vbo_hot_update_count += 1;
         Ok(self.active_vbo_slot)
+    }
+
+    /// 返回网格的整体世界空间轴对齐包围盒（优先使用 `MeshData::bounds`，否则从顶点实时计算）。
+    #[must_use]
+    pub fn bounds(&self) -> Option<Aabb> {
+        self.mesh_data
+            .bounds
+            .or_else(|| Aabb::from_vertices(&self.mesh_data.vertices))
     }
 
     /// 返回当前生效的 VBO 句柄。

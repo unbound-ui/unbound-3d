@@ -6,6 +6,7 @@
 
 pub mod error;
 pub mod headless;
+pub mod helpers;
 pub mod ibl;
 pub mod math;
 pub mod mesh_gpu;
@@ -15,6 +16,7 @@ pub mod vk_helpers;
 
 pub use error::{RenderError, RenderResult};
 pub use headless::HeadlessRenderer;
+pub use helpers::{GroundGridConfig, LineVertex, UpAxis};
 pub use ibl::{ProceduralIblResources, f32_to_f16};
 pub use mesh_gpu::{DEFAULT_VBO_RING_LEN, GpuMesh};
 pub use renderer::{PbrRenderer, RenderPassInput};
