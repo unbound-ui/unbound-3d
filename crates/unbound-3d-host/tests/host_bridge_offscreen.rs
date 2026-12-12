@@ -19,7 +19,9 @@ use unbound_3d_host::Viewport3DHostController;
 use unbound_3d_render::{TextureRgba8, UpAxis};
 use unbound_app::Viewport3DState;
 use unbound_app::testing::{OffscreenInitError, OffscreenTestHarness};
-use unbound_gpu::{Camera, MeshShadingMode, PassLayer, SceneUpload, ViewportId, ViewportRenderPassDesc};
+use unbound_gpu::{
+    Camera, MeshShadingMode, PassLayer, SceneUpload, ViewportId, ViewportRenderPassDesc,
+};
 use unbound_ui::{
     AppConfig, AppContext, FacadeAppAdapter, UiCanvas, UnboundApp, ViewportPassRegistrar,
 };
@@ -256,7 +258,13 @@ fn host_bridge_device_lost_recovery_replays_shadow_scene_and_animated_vertices()
     let deformed_positions: Vec<[f32; 3]> = mesh
         .vertices
         .iter()
-        .map(|v| [v.position[0] * 1.15, v.position[1] * 0.85, v.position[2] * 1.1])
+        .map(|v| {
+            [
+                v.position[0] * 1.15,
+                v.position[1] * 0.85,
+                v.position[2] * 1.1,
+            ]
+        })
         .collect();
     controller.upload_texture(7, build_checker_rgba8(16));
     controller.set_mesh(mesh);
@@ -366,7 +374,10 @@ fn host_bridge_debug_modes_and_shadow_tiers_render_distinct_outputs() {
             .sync_viewport_target(id, ViewportRenderPassDesc::new(id), Some((96, 72)))
             .expect("sync");
         renderer.render(&empty_scene(1)).expect("render solid");
-        renderer.readback_viewport_rgba8(id).expect("readback").rgba8
+        renderer
+            .readback_viewport_rgba8(id)
+            .expect("readback")
+            .rgba8
     };
     assert_eq!(controller.diagnostics().last_shadow_resolution, 0);
 
@@ -377,7 +388,10 @@ fn host_bridge_debug_modes_and_shadow_tiers_render_distinct_outputs() {
         let (_, renderer) = harness.runtime_and_renderer_mut();
         let renderer = renderer.expect("renderer");
         renderer.render(&empty_scene(2)).expect("render normals");
-        renderer.readback_viewport_rgba8(id).expect("readback").rgba8
+        renderer
+            .readback_viewport_rgba8(id)
+            .expect("readback")
+            .rgba8
     };
     assert_eq!(controller.diagnostics().last_shadow_resolution, 1024);
 

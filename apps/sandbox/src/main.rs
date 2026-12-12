@@ -206,7 +206,11 @@ impl UnboundApp for SandboxApp {
             format!("AABB [B]: {}", if self.show_aabb { "ON" } else { "OFF" }),
             format!(
                 "Anim [Space]: {}",
-                if self.animate_vertices { "RUN" } else { "PAUSE" }
+                if self.animate_vertices {
+                    "RUN"
+                } else {
+                    "PAUSE"
+                }
             ),
             format!("VRAM: {} KB", diag.last_vram_bytes / 1024),
             format!("Frames: {}", diag.rendered_frames),

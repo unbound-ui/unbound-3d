@@ -521,9 +521,12 @@ impl PbrRenderer {
     where
         F: FnMut(&mut dyn FnMut(vk::CommandBuffer)) -> RenderResult<()>,
     {
-        Self::new_internal(ctx, vk::CommandPool::null(), output_format, &mut |_c, record| {
-            submit(record)
-        })
+        Self::new_internal(
+            ctx,
+            vk::CommandPool::null(),
+            output_format,
+            &mut |_c, record| submit(record),
+        )
     }
 
     fn new_internal<F>(
@@ -535,12 +538,9 @@ impl PbrRenderer {
     where
         F: FnMut(&DeviceContext, &mut dyn FnMut(vk::CommandBuffer)) -> RenderResult<()>,
     {
-        let ibl = ProceduralIblResources::create_with_submit(&ctx, &mut |record| {
-            submit(&ctx, record)
-        })?;
-        let textures = TextureStore::create_with_submit(&ctx, &mut |record| {
-            submit(&ctx, record)
-        })?;
+        let ibl =
+            ProceduralIblResources::create_with_submit(&ctx, &mut |record| submit(&ctx, record))?;
+        let textures = TextureStore::create_with_submit(&ctx, &mut |record| submit(&ctx, record))?;
 
         let frame_ubo = GpuBuffer::new(
             &ctx,
@@ -844,9 +844,9 @@ impl PbrRenderer {
         texture_id: u32,
         tex: &TextureRgba8,
     ) -> RenderResult<()> {
-        let (staging, old_img) =
-            self.textures
-                .upload_rgba8_on_cmd(&self.ctx, cmd, texture_id, tex)?;
+        let (staging, old_img) = self
+            .textures
+            .upload_rgba8_on_cmd(&self.ctx, cmd, texture_id, tex)?;
         self.retired
             .push((self.current_generation, RetiredGpuResource::Buffer(staging)));
         if let Some(old) = old_img {
@@ -1372,11 +1372,9 @@ impl PbrRenderer {
         unsafe {
             self.ctx.device.cmd_set_viewport(cmd, 0, &[viewport]);
             self.ctx.device.cmd_set_scissor(cmd, 0, &[render_area]);
-            self.ctx.device.cmd_bind_pipeline(
-                cmd,
-                vk::PipelineBindPoint::GRAPHICS,
-                pipeline,
-            );
+            self.ctx
+                .device
+                .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
             self.ctx.device.cmd_bind_descriptor_sets(
                 cmd,
                 vk::PipelineBindPoint::GRAPHICS,

@@ -482,14 +482,7 @@ impl CustomViewportPass for Unbound3DViewportPass {
 
         renderer.set_frame_generation(ctx.frame.frame_index, ctx.frame.completed_generation);
 
-        let (
-            pending_textures,
-            pending_mesh,
-            mesh_rev,
-            pending_vertices,
-            vert_rev,
-            render_input,
-        ) = {
+        let (pending_textures, pending_mesh, mesh_rev, pending_vertices, vert_rev, render_input) = {
             let state = self.state.lock().expect("host scene lock poisoned");
             let mut textures = Vec::new();
             for (&tex_id, entry) in &state.textures {
@@ -610,8 +603,7 @@ impl CustomViewportPass for Unbound3DViewportPass {
         );
         if draw_res.is_ok() {
             let mut state = self.state.lock().expect("host scene lock poisoned");
-            state.diagnostics.rendered_frames =
-                state.diagnostics.rendered_frames.saturating_add(1);
+            state.diagnostics.rendered_frames = state.diagnostics.rendered_frames.saturating_add(1);
         }
     }
 }
@@ -677,10 +669,15 @@ pub fn map_render_error(err: RenderError) -> GpuError {
         RenderError::Vulkan(vk::Result::ERROR_DEVICE_LOST) => GpuError::DeviceLost,
         RenderError::Vulkan(res) => GpuError::Vulkan(res),
         RenderError::NoSuitableDevice(msg) => GpuError::NoSuitableDevice(msg),
-        RenderError::MemoryAllocation(msg) => GpuError::Allocation(msg),
+        RenderError::NoSuitableMemoryType {
+            type_bits,
+            properties,
+        } => GpuError::Allocation(format!(
+            "no suitable Vulkan memory type (bits=0x{type_bits:x}, props={properties:?})"
+        )),
         RenderError::InvalidInput(msg) => GpuError::InvalidArgument(msg),
-        RenderError::Loader(msg) => GpuError::Loader(msg),
-        RenderError::Core(err) => GpuError::InvalidArgument(err.to_string()),
+        RenderError::VulkanLoad(msg) => GpuError::Loader(msg),
+        RenderError::Geometry(err) => GpuError::InvalidArgument(err.to_string()),
     }
 }
 
@@ -689,9 +686,9 @@ fn map_gpu_to_render_error(err: GpuError) -> RenderError {
         GpuError::DeviceLost => RenderError::Vulkan(vk::Result::ERROR_DEVICE_LOST),
         GpuError::Vulkan(res) => RenderError::Vulkan(res),
         GpuError::NoSuitableDevice(msg) => RenderError::NoSuitableDevice(msg),
-        GpuError::Allocation(msg) => RenderError::MemoryAllocation(msg),
+        GpuError::Allocation(msg) => RenderError::InvalidInput(msg),
         GpuError::InvalidArgument(msg) => RenderError::InvalidInput(msg),
-        GpuError::Loader(msg) => RenderError::Loader(msg),
+        GpuError::Loader(msg) => RenderError::VulkanLoad(msg),
         GpuError::UnsupportedFeatures(feats) => {
             RenderError::NoSuitableDevice(format!("unsupported Vulkan features: {feats:?}"))
         }
