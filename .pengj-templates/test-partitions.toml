@@ -35,17 +35,23 @@ full_run_paths = [
     ".github/workflows/ci.yml",
 ]
 
-# 工作区扩大后，按需取消注释并拆分为多个 [[partition]]：
-# fallback_partition = "core"
-#
-# [[partition]]
-# name = "core"
-# packages = ["my-core"]
-#
-# [[partition]]
-# name = "app"
-# packages = ["my-app"]
-# features = []
-# apt_packages = []
-# [partition.env]
-# RUST_LOG = "info"
+fallback_partition = "core"
+
+[[partition]]
+name = "core"
+description = "纯 CPU 数据模型与几何算法"
+packages = ["unbound-3d-core"]
+
+[[partition]]
+name = "render"
+description = "Vulkan 1.3 PBR 渲染内核（Lavapipe 无头像素回归）"
+packages = ["unbound-3d-render"]
+apt_packages = [
+    "mesa-vulkan-drivers",
+    "libvulkan1",
+    "vulkan-tools",
+    "glslc",
+    "spirv-tools",
+]
+[partition.env]
+UNBOUND_TEST_GPU = "cpu"

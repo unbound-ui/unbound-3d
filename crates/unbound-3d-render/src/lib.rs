@@ -1,0 +1,22 @@
+//! `unbound-3d-render`：基于 Vulkan 1.3（Dynamic Rendering + Synchronization2）的 PBR 渲染内核。
+//!
+//! 同时支持两种运行形态：
+//! - 通过 [`DeviceContext`] + [`PbrRenderer`] 嵌入外部宿主渲染管线（零冗余桥梁）；
+//! - 通过 [`HeadlessRenderer`] 独立创建无头 Vulkan 1.3 设备执行离屏像素回归测试。
+
+pub mod error;
+pub mod headless;
+pub mod ibl;
+pub mod math;
+pub mod mesh_gpu;
+pub mod renderer;
+pub mod texture;
+pub mod vk_helpers;
+
+pub use error::{RenderError, RenderResult};
+pub use headless::HeadlessRenderer;
+pub use ibl::{ProceduralIblResources, f32_to_f16};
+pub use mesh_gpu::{DEFAULT_VBO_RING_LEN, GpuMesh};
+pub use renderer::{PbrRenderer, RenderPassInput};
+pub use texture::{TextureRgba8, TextureStore};
+pub use vk_helpers::DeviceContext;
