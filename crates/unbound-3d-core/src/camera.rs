@@ -1,0 +1,694 @@
+//! 轨道相机交互模型、世界坐标系上轴约定、预设视角与平滑过渡（纯 CPU 单一事实源）。
+//!
+//! 本模块统一提供 3D 渲染与 3D UI 控件共享的交互相机契约：
+//! - [`UpAxis`]：世界坐标系上轴约定（`YUp` / `ZUp`）；
+//! - [`ProjectionMode`]：透视与正交投影切换枚举；
+//! - [`ViewPreset`]：六向标准预设视角；
+//! - [`CameraConstraints`]：带非有限值与倒置区间消毒的俯仰角/距离约束；
+//! - [`OrbitCamera`]：轨道旋转、视图平面平移、缩放、包围盒聚焦与 [`OrbitCamera::to_camera_state`] 快照转换；
+//! - [`CameraPresetTransition`]：基于指数衰减的帧率无关预设视角平滑过渡控制器。
+
+use crate::config::{CameraProjection, CameraState};
+
+/// 世界坐标系上轴约定（用于轨道相机、预设视角、方向球与地面网格平面）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum UpAxis {
+    /// 标准右手 Y-Up 坐标系（`+Y` 朝上，地面网格位于 `XZ` 平面）。
+    #[default]
+    YUp,
+    /// 工程 / CAD 右手 Z-Up 坐标系（`+Z` 朝上，地面网格位于 `XY` 平面）。
+    ZUp,
+}
+
+impl UpAxis {
+    /// 返回世界上轴单位向量。
+    #[must_use]
+    pub const fn world_up_vec(self) -> [f32; 3] {
+        match self {
+            Self::YUp => [0.0, 1.0, 0.0],
+            Self::ZUp => [0.0, 0.0, 1.0],
+        }
+    }
+
+    /// 返回适合 UI 展示的简短英文标签。
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::YUp => "Y-Up",
+            Self::ZUp => "Z-Up",
+        }
+    }
+}
+
+/// 3D 视口轨道相机投影模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ProjectionMode {
+    /// 透视投影（默认）。
+    #[default]
+    Perspective,
+    /// 正交投影。
+    Orthographic,
+}
+
+/// 3D 视口六向标准预设视角。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ViewPreset {
+    /// 正视图（`YUp` 下沿 `+Z` 看向原点；`ZUp` 下沿 `-Y` 看向原点）。
+    Front,
+    /// 背视图。
+    Back,
+    /// 左视图（沿 `-X` 看向原点）。
+    Left,
+    /// 右视图（沿 `+X` 看向原点）。
+    Right,
+    /// 俯视图（沿世界上轴正向看向原点）。
+    Top,
+    /// 仰视图（沿世界上轴负向看向原点）。
+    Bottom,
+}
+
+impl ViewPreset {
+    /// 返回默认 `YUp` 坐标系下的 `(orbit_yaw, orbit_pitch)`（弧度）。
+    #[must_use]
+    pub const fn yaw_pitch(self) -> (f32, f32) {
+        self.yaw_pitch_for_axis(UpAxis::YUp)
+    }
+
+    /// 返回指定 [`UpAxis`] 下的标准 `(orbit_yaw, orbit_pitch)`（弧度）。
+    ///
+    /// `YUp` 与 `ZUp` 共享同一套规范偏航/俯仰参数化，因为 [`OrbitCamera::basis_vectors`]
+    /// 会根据 `up_axis` 自动映射至对应的右手正交基。
+    #[must_use]
+    pub const fn yaw_pitch_for_axis(self, axis: UpAxis) -> (f32, f32) {
+        let _ = axis;
+        let top_pitch = 89.0_f32 * core::f32::consts::PI / 180.0;
+        match self {
+            Self::Front => (0.0, 0.0),
+            Self::Back => (core::f32::consts::PI, 0.0),
+            Self::Left => (-core::f32::consts::FRAC_PI_2, 0.0),
+            Self::Right => (core::f32::consts::FRAC_PI_2, 0.0),
+            Self::Top => (0.0, top_pitch),
+            Self::Bottom => (0.0, -top_pitch),
+        }
+    }
+}
+
+/// 3D 轨道相机的俯仰角与观察距离约束。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CameraConstraints {
+    /// 允许的最小俯仰角（弧度）。
+    pub min_pitch_rad: f32,
+    /// 允许的最大俯仰角（弧度）。
+    pub max_pitch_rad: f32,
+    /// 允许的最小相机距离。
+    pub min_distance: f32,
+    /// 允许的最大相机距离。
+    pub max_distance: f32,
+}
+
+impl Default for CameraConstraints {
+    fn default() -> Self {
+        let limit = 89.0_f32.to_radians();
+        Self {
+            min_pitch_rad: -limit,
+            max_pitch_rad: limit,
+            min_distance: 0.01,
+            max_distance: 100_000.0,
+        }
+    }
+}
+
+impl CameraConstraints {
+    /// 按场景包围球半径与最小/最大距离倍率推导轨道相机约束。
+    ///
+    /// 当 `radius`、`min_factor` 或 `max_factor` 非正或非有限值时自动回退至安全正值。
+    #[must_use]
+    pub fn for_bounding_radius(radius: f32, min_factor: f32, max_factor: f32) -> Self {
+        let safe_radius = if radius.is_finite() && radius > 0.0 {
+            radius
+        } else {
+            1.0
+        };
+        let safe_min_factor = if min_factor.is_finite() && min_factor > 0.0 {
+            min_factor
+        } else {
+            0.01
+        };
+        let safe_max_factor = if max_factor.is_finite() && max_factor > 0.0 {
+            max_factor
+        } else {
+            100.0
+        };
+        let min_distance = (safe_radius * safe_min_factor).max(1e-4);
+        let max_distance = (safe_radius * safe_max_factor).max(min_distance);
+        Self {
+            min_distance,
+            max_distance,
+            ..Self::default()
+        }
+    }
+
+    /// 消毒俯仰角与距离上下界：过滤 `NaN`/非有限值/非正距离并修正倒置区间，防止 `f32::clamp` 触发 panic。
+    #[must_use]
+    pub fn sanitized(&self) -> Self {
+        let defaults = Self::default();
+        let raw_min_pitch = if self.min_pitch_rad.is_finite() {
+            self.min_pitch_rad
+        } else {
+            defaults.min_pitch_rad
+        };
+        let raw_max_pitch = if self.max_pitch_rad.is_finite() {
+            self.max_pitch_rad
+        } else {
+            defaults.max_pitch_rad
+        };
+        let min_pitch_rad = raw_min_pitch.min(raw_max_pitch);
+        let max_pitch_rad = raw_min_pitch.max(raw_max_pitch);
+
+        let raw_min_dist = if self.min_distance.is_finite() && self.min_distance > 0.0 {
+            self.min_distance
+        } else {
+            defaults.min_distance
+        };
+        let raw_max_dist = if self.max_distance.is_finite() && self.max_distance > 0.0 {
+            self.max_distance
+        } else {
+            defaults.max_distance
+        };
+        let min_distance = raw_min_dist.min(raw_max_dist).max(1e-6);
+        let max_distance = raw_min_dist.max(raw_max_dist).max(min_distance);
+
+        Self {
+            min_pitch_rad,
+            max_pitch_rad,
+            min_distance,
+            max_distance,
+        }
+    }
+
+    /// 按消毒后的俯仰约束安全钳制角度（自动处理 `NaN` 与上下界倒置）。
+    #[must_use]
+    pub fn clamp_pitch(self, pitch: f32) -> f32 {
+        let safe = self.sanitized();
+        if !pitch.is_finite() {
+            return 0.0_f32.clamp(safe.min_pitch_rad, safe.max_pitch_rad);
+        }
+        pitch.clamp(safe.min_pitch_rad, safe.max_pitch_rad)
+    }
+
+    /// 按消毒后的距离约束安全钳制观察距离（自动处理 `NaN` 与上下界倒置）。
+    #[must_use]
+    pub fn clamp_distance(self, distance: f32) -> f32 {
+        let safe = self.sanitized();
+        if !distance.is_finite() {
+            return safe.min_distance;
+        }
+        distance.clamp(safe.min_distance, safe.max_distance)
+    }
+}
+
+/// 3D 视口轨道相机交互模型（单一事实源，纯 CPU、零 Vulkan 依赖）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OrbitCamera {
+    /// 水平旋转角（弧度）。
+    pub orbit_yaw: f32,
+    /// 俯仰角（弧度，受 [`Self::constraints`] 钳制）。
+    pub orbit_pitch: f32,
+    /// 相机到目标点的距离（受 [`Self::constraints`] 钳制）。
+    pub distance: f32,
+    /// 观察目标中心点。
+    pub target: [f32; 3],
+    /// 垂直视场角（弧度）。
+    pub fov_y_rad: f32,
+    /// 近裁剪面。
+    pub near: f32,
+    /// 远裁剪面。
+    pub far: f32,
+    /// 投影模式（透视或正交）。
+    pub projection: ProjectionMode,
+    /// 世界坐标系上轴约定（默认 `YUp`）。
+    pub up_axis: UpAxis,
+    /// 俯仰角与距离约束。
+    pub constraints: CameraConstraints,
+}
+
+impl Default for OrbitCamera {
+    fn default() -> Self {
+        Self {
+            orbit_yaw: 0.6,
+            orbit_pitch: 0.35,
+            distance: 3.5,
+            target: [0.0, 0.0, 0.0],
+            fov_y_rad: core::f32::consts::FRAC_PI_4,
+            near: 0.05,
+            far: 1000.0,
+            projection: ProjectionMode::default(),
+            up_axis: UpAxis::default(),
+            constraints: CameraConstraints::default(),
+        }
+    }
+}
+
+impl OrbitCamera {
+    /// 以链式风格绑定自定义约束并立即重钳制俯仰角与距离。
+    #[must_use]
+    pub fn with_constraints(mut self, constraints: CameraConstraints) -> Self {
+        self.set_constraints(constraints);
+        self
+    }
+
+    /// 更新轨道相机约束（先执行非有限值与倒置区间消毒），并立即重新钳制 `orbit_pitch` 与 `distance`。
+    pub fn set_constraints(&mut self, constraints: CameraConstraints) {
+        self.constraints = constraints.sanitized();
+        self.orbit_pitch = self.constraints.clamp_pitch(self.orbit_pitch);
+        self.distance = self.constraints.clamp_distance(self.distance);
+    }
+
+    /// 以链式风格设置世界坐标系上轴约定。
+    #[must_use]
+    pub const fn with_up_axis(mut self, up_axis: UpAxis) -> Self {
+        self.up_axis = up_axis;
+        self
+    }
+
+    /// 原地更新世界坐标系上轴约定。
+    pub fn set_up_axis(&mut self, up_axis: UpAxis) {
+        self.up_axis = up_axis;
+    }
+
+    /// 根据二维指针位移增量 `[dx, dy]` 与灵敏度旋转轨道相机（俯仰角按约束钳制）。
+    pub fn orbit(&mut self, delta: [f32; 2], sensitivity: f32) {
+        if !delta[0].is_finite() || !delta[1].is_finite() || !sensitivity.is_finite() {
+            return;
+        }
+        self.orbit_yaw += delta[0] * sensitivity;
+        self.orbit_pitch = self
+            .constraints
+            .clamp_pitch(self.orbit_pitch + delta[1] * sensitivity);
+    }
+
+    /// 沿当前相机视图平面的右向量与上向量平移观察目标点。
+    pub fn pan(&mut self, dx: f32, dy: f32) {
+        if !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
+        let (right, up, _) = self.basis_vectors();
+        let scale = self.distance.max(1e-3);
+        let rx = dx * scale;
+        let ry = dy * scale;
+        self.target[0] += right[0] * rx + up[0] * ry;
+        self.target[1] += right[1] * rx + up[1] * ry;
+        self.target[2] += right[2] * rx + up[2] * ry;
+    }
+
+    /// 按倍率 `zoom_factor` 缩放相机距离（自动按约束钳制）。
+    pub fn dolly(&mut self, zoom_factor: f32) {
+        if !zoom_factor.is_finite() || zoom_factor <= 0.0 {
+            return;
+        }
+        self.distance = self.constraints.clamp_distance(self.distance * zoom_factor);
+    }
+
+    /// 计算相机在世界空间中的眼点位置（自动遵循 `self.up_axis`）。
+    #[must_use]
+    pub fn eye_position(&self) -> [f32; 3] {
+        let (_, _, forward) = self.basis_vectors();
+        [
+            self.target[0] - forward[0] * self.distance,
+            self.target[1] - forward[1] * self.distance,
+            self.target[2] - forward[2] * self.distance,
+        ]
+    }
+
+    /// 切换透视/正交投影模式并返回切换后的模式。
+    pub fn toggle_projection(&mut self) -> ProjectionMode {
+        self.projection = match self.projection {
+            ProjectionMode::Perspective => ProjectionMode::Orthographic,
+            ProjectionMode::Orthographic => ProjectionMode::Perspective,
+        };
+        self.projection
+    }
+
+    /// 显式设置投影模式。
+    pub fn set_projection(&mut self, mode: ProjectionMode) {
+        self.projection = mode;
+    }
+
+    /// 按包围盒最小/最大角点计算包围球，自动居中目标点并调整观察距离。
+    pub fn focus_bounds(&mut self, min: [f32; 3], max: [f32; 3]) {
+        let valid = min.iter().all(|v| v.is_finite()) && max.iter().all(|v| v.is_finite());
+        if !valid {
+            return;
+        }
+        let lo = [min[0].min(max[0]), min[1].min(max[1]), min[2].min(max[2])];
+        let hi = [min[0].max(max[0]), min[1].max(max[1]), min[2].max(max[2])];
+        let center = [
+            (lo[0] + hi[0]) * 0.5,
+            (lo[1] + hi[1]) * 0.5,
+            (lo[2] + hi[2]) * 0.5,
+        ];
+        let dx = hi[0] - lo[0];
+        let dy = hi[1] - lo[1];
+        let dz = hi[2] - lo[2];
+        let radius = 0.5 * (dx * dx + dy * dy + dz * dz).sqrt();
+        let safe_radius = if radius.is_finite() && radius > 1e-5 {
+            radius
+        } else {
+            1.0
+        };
+        let half_fov = (self.fov_y_rad * 0.5).clamp(0.05, 1.5);
+        let fit_distance = (safe_radius / half_fov.sin()) * 1.15;
+        self.target = center;
+        self.distance = self.constraints.clamp_distance(fit_distance);
+    }
+
+    /// 立即对齐至指定的六向预设视角。
+    pub fn snap_to_preset(&mut self, preset: ViewPreset) {
+        let (yaw, pitch) = preset.yaw_pitch_for_axis(self.up_axis);
+        self.orbit_yaw = yaw;
+        self.orbit_pitch = self.constraints.clamp_pitch(pitch);
+    }
+
+    /// 按插值系数 `t`（`[0.0, 1.0]`）沿最短角路径平滑逼近目标预设视角；
+    /// 若尚未收敛返回 `true`，收敛并精准对齐后返回 `false`。
+    pub fn interpolate_preset(&mut self, preset: ViewPreset, t: f32) -> bool {
+        let (target_yaw, raw_target_pitch) = preset.yaw_pitch_for_axis(self.up_axis);
+        let target_pitch = self.constraints.clamp_pitch(raw_target_pitch);
+        let alpha = if t.is_finite() {
+            t.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+
+        let two_pi = core::f32::consts::TAU;
+        let mut dyaw = (target_yaw - self.orbit_yaw) % two_pi;
+        if dyaw > core::f32::consts::PI {
+            dyaw -= two_pi;
+        } else if dyaw < -core::f32::consts::PI {
+            dyaw += two_pi;
+        }
+        let dpitch = target_pitch - self.orbit_pitch;
+
+        if dyaw.abs() < 1e-4 && dpitch.abs() < 1e-4 {
+            self.orbit_yaw = target_yaw;
+            self.orbit_pitch = target_pitch;
+            return false;
+        }
+
+        self.orbit_yaw += dyaw * alpha;
+        self.orbit_pitch = self
+            .constraints
+            .clamp_pitch(self.orbit_pitch + dpitch * alpha);
+        true
+    }
+
+    /// 返回相机在世界空间中的右手正交基 `(right, up, forward)`。
+    #[must_use]
+    pub fn basis_vectors(&self) -> ([f32; 3], [f32; 3], [f32; 3]) {
+        let cp = self.orbit_pitch.cos();
+        let sp = self.orbit_pitch.sin();
+        let cy = self.orbit_yaw.cos();
+        let sy = self.orbit_yaw.sin();
+        match self.up_axis {
+            UpAxis::YUp => {
+                let right = [cy, 0.0, -sy];
+                let up = [-sp * sy, cp, -sp * cy];
+                let forward = [-cp * sy, -sp, -cp * cy];
+                (right, up, forward)
+            }
+            UpAxis::ZUp => {
+                let right = [cy, sy, 0.0];
+                let up = [-sp * sy, sp * cy, cp];
+                let forward = [-cp * sy, cp * cy, -sp];
+                (right, up, forward)
+            }
+        }
+    }
+
+    /// 计算列主序右手系视图矩阵（`mat4`）。
+    #[must_use]
+    pub fn view_matrix(&self) -> [[f32; 4]; 4] {
+        let eye = self.eye_position();
+        let (s, u, f) = self.basis_vectors();
+        [
+            [s[0], u[0], -f[0], 0.0],
+            [s[1], u[1], -f[1], 0.0],
+            [s[2], u[2], -f[2], 0.0],
+            [
+                -(s[0] * eye[0] + s[1] * eye[1] + s[2] * eye[2]),
+                -(u[0] * eye[0] + u[1] * eye[1] + u[2] * eye[2]),
+                f[0] * eye[0] + f[1] * eye[1] + f[2] * eye[2],
+                1.0,
+            ],
+        ]
+    }
+
+    /// 转换为供 `unbound-3d-render` 消费的渲染相机快照 [`CameraState`]（唯一权威转换入口）。
+    #[must_use]
+    pub fn to_camera_state(&self) -> CameraState {
+        let (_, up, _) = self.basis_vectors();
+        let fov_y = if self.fov_y_rad.is_finite() {
+            self.fov_y_rad.clamp(0.05, core::f32::consts::PI - 0.05)
+        } else {
+            core::f32::consts::FRAC_PI_4
+        };
+        let near = if self.near.is_finite() && self.near > 1e-4 {
+            self.near
+        } else {
+            0.05
+        };
+        let far = if self.far.is_finite() && self.far > near + 1e-2 {
+            self.far
+        } else {
+            near + 1000.0
+        };
+        let projection = match self.projection {
+            ProjectionMode::Perspective => CameraProjection::Perspective { fov_y_rad: fov_y },
+            ProjectionMode::Orthographic => {
+                let safe_dist = if self.distance.is_finite() && self.distance > 1e-4 {
+                    self.distance
+                } else {
+                    3.5
+                };
+                CameraProjection::Orthographic {
+                    half_height: (safe_dist * (fov_y * 0.5).tan()).max(1e-3),
+                }
+            }
+        };
+        CameraState {
+            position: self.eye_position(),
+            target: self.target,
+            up,
+            near,
+            far,
+            projection,
+        }
+    }
+}
+
+/// 预设视角平滑插值控制器（按帧步进 `dt_seconds` 驱动 [`OrbitCamera`]）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CameraPresetTransition {
+    /// 目标预设视角。
+    pub target: ViewPreset,
+    /// 指数衰减速率（1/秒，默认 `12.0`）。
+    pub speed: f32,
+    /// 是否正在过渡中。
+    pub active: bool,
+}
+
+impl Default for CameraPresetTransition {
+    fn default() -> Self {
+        Self {
+            target: ViewPreset::Front,
+            speed: 12.0,
+            active: false,
+        }
+    }
+}
+
+impl CameraPresetTransition {
+    /// 返回当前是否处于预设视角过渡动画中。
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// 启动向指定预设视角的平滑过渡。
+    pub fn start(&mut self, preset: ViewPreset) {
+        self.target = preset;
+        self.active = true;
+    }
+
+    /// 推进一帧过渡动画；若仍在过渡中返回 `true`，收敛后自动停止并返回 `false`。
+    pub fn step(&mut self, camera: &mut OrbitCamera, dt_seconds: f32) -> bool {
+        if !self.active {
+            return false;
+        }
+        let dt = if dt_seconds.is_finite() && dt_seconds > 0.0 {
+            dt_seconds
+        } else {
+            0.0
+        };
+        let rate = if self.speed.is_finite() && self.speed > 0.0 {
+            self.speed
+        } else {
+            12.0
+        };
+        let t = 1.0 - (-rate * dt).exp();
+        let still_active = camera.interpolate_preset(self.target, t);
+        self.active = still_active;
+        still_active
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+        a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+    }
+
+    fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    }
+
+    fn len3(v: [f32; 3]) -> f32 {
+        dot3(v, v).sqrt()
+    }
+
+    #[test]
+    fn up_axis_world_vectors_and_labels_are_canonical() {
+        assert_eq!(UpAxis::default(), UpAxis::YUp);
+        assert_eq!(UpAxis::YUp.world_up_vec(), [0.0, 1.0, 0.0]);
+        assert_eq!(UpAxis::ZUp.world_up_vec(), [0.0, 0.0, 1.0]);
+        assert_eq!(UpAxis::YUp.label(), "Y-Up");
+        assert_eq!(UpAxis::ZUp.label(), "Z-Up");
+    }
+
+    #[test]
+    fn constraints_sanitize_nan_negative_and_inverted_ranges() {
+        let dirty = CameraConstraints {
+            min_pitch_rad: 1.0,
+            max_pitch_rad: -0.5,
+            min_distance: -2.0,
+            max_distance: f32::NAN,
+        };
+        let clean = dirty.sanitized();
+        assert!(clean.min_pitch_rad <= clean.max_pitch_rad);
+        assert!((clean.min_pitch_rad - (-0.5)).abs() < 1e-6);
+        assert!((clean.max_pitch_rad - 1.0).abs() < 1e-6);
+        assert!(clean.min_distance > 0.0);
+        assert!(clean.max_distance >= clean.min_distance);
+
+        let clamped_pitch = dirty.clamp_pitch(f32::NAN);
+        assert!(clamped_pitch.is_finite());
+        let clamped_dist = dirty.clamp_distance(f32::INFINITY);
+        assert!(clamped_dist.is_finite() && clamped_dist >= clean.min_distance);
+
+        let by_radius = CameraConstraints::for_bounding_radius(2.0, 0.25, 25.0);
+        assert!((by_radius.min_distance - 0.5).abs() < 1e-5);
+        assert!((by_radius.max_distance - 50.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn orbit_camera_basis_vectors_are_right_handed_orthonormal_for_yup_and_zup() {
+        for axis in [UpAxis::YUp, UpAxis::ZUp] {
+            let cam = OrbitCamera {
+                orbit_yaw: 0.75,
+                orbit_pitch: -0.4,
+                distance: 5.0,
+                up_axis: axis,
+                ..OrbitCamera::default()
+            };
+            let (right, up, forward) = cam.basis_vectors();
+            assert!((len3(right) - 1.0).abs() < 1e-5);
+            assert!((len3(up) - 1.0).abs() < 1e-5);
+            assert!((len3(forward) - 1.0).abs() < 1e-5);
+            assert!(dot3(right, up).abs() < 1e-5);
+            assert!(dot3(right, forward).abs() < 1e-5);
+            assert!(dot3(up, forward).abs() < 1e-5);
+            // 右手系检验：right × up = -forward（因 forward 指向屏幕内）。
+            let r_cross_u = cross3(right, up);
+            assert!((r_cross_u[0] + forward[0]).abs() < 1e-5);
+            assert!((r_cross_u[1] + forward[1]).abs() < 1e-5);
+            assert!((r_cross_u[2] + forward[2]).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn orbit_pan_dolly_and_focus_bounds_respect_constraints() {
+        let mut cam = OrbitCamera::default().with_constraints(CameraConstraints {
+            min_pitch_rad: -0.5,
+            max_pitch_rad: 0.5,
+            min_distance: 1.0,
+            max_distance: 20.0,
+        });
+        cam.orbit([10.0, 100.0], 0.1);
+        assert!((cam.orbit_pitch - 0.5).abs() < 1e-6);
+
+        cam.dolly(0.01);
+        assert!((cam.distance - 1.0).abs() < 1e-6);
+        cam.dolly(1000.0);
+        assert!((cam.distance - 20.0).abs() < 1e-6);
+
+        let before_target = cam.target;
+        cam.pan(0.25, -0.1);
+        assert_ne!(cam.target, before_target);
+
+        cam.focus_bounds([-1.0, 2.0, -3.0], [3.0, 6.0, 1.0]);
+        assert_eq!(cam.target, [1.0, 4.0, -1.0]);
+        assert!(cam.distance >= 1.0 && cam.distance <= 20.0);
+    }
+
+    #[test]
+    fn preset_transition_converges_and_takes_shortest_angular_path() {
+        let mut cam = OrbitCamera {
+            orbit_yaw: 3.05,
+            orbit_pitch: 0.2,
+            ..OrbitCamera::default()
+        };
+        let mut tr = CameraPresetTransition::default();
+        tr.start(ViewPreset::Back);
+        assert!(tr.is_active());
+
+        let mut steps = 0;
+        while tr.step(&mut cam, 1.0 / 60.0) && steps < 300 {
+            steps += 1;
+        }
+        assert!(!tr.is_active());
+        assert!(steps < 300);
+        let (target_yaw, target_pitch) = ViewPreset::Back.yaw_pitch_for_axis(cam.up_axis);
+        assert!((cam.orbit_yaw - target_yaw).abs() < 1e-3);
+        assert!((cam.orbit_pitch - target_pitch).abs() < 1e-3);
+    }
+
+    #[test]
+    fn to_camera_state_converts_perspective_and_orthographic_losslessly() {
+        let mut cam = OrbitCamera {
+            distance: 4.0,
+            projection: ProjectionMode::Perspective,
+            ..OrbitCamera::default()
+        };
+        let persp = cam.to_camera_state();
+        assert_eq!(persp.position, cam.eye_position());
+        assert_eq!(persp.target, cam.target);
+        assert!(matches!(
+            persp.projection,
+            CameraProjection::Perspective { fov_y_rad } if (fov_y_rad - cam.fov_y_rad).abs() < 1e-5
+        ));
+
+        assert_eq!(cam.toggle_projection(), ProjectionMode::Orthographic);
+        let ortho = cam.to_camera_state();
+        let expected_half_h = cam.distance * (cam.fov_y_rad * 0.5).tan();
+        assert!(matches!(
+            ortho.projection,
+            CameraProjection::Orthographic { half_height } if (half_height - expected_half_h).abs() < 1e-4
+        ));
+    }
+}

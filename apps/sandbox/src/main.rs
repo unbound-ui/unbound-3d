@@ -13,11 +13,10 @@ use std::f32::consts::PI;
 use unbound_3d_core::{
     CameraProjection, CameraState, CullMode, DebugShadingMode, FrameVertexUpdate, FrontFace,
     LightingConfig, MeshData, PbrMaterial, PbrVertex, RenderQualityTier, Submesh, TextureSlot,
-    generate_tangents,
+    UpAxis, generate_tangents,
 };
 use unbound_3d_host::Viewport3DHostController;
-use unbound_3d_render::{TextureRgba8, UpAxis};
-use unbound_app::Viewport3DState;
+use unbound_3d_render::TextureRgba8;
 use unbound_gpu::ViewportId;
 use unbound_ui::{
     AppConfig, AppContext, Modifiers, PlatformKey, Rect, Token, UiCanvas, UnboundApp, Vec2,
@@ -29,7 +28,6 @@ const SIDEBAR_WIDTH: f32 = 260.0;
 
 struct SandboxApp {
     controller: Viewport3DHostController,
-    viewport_state: Viewport3DState,
     base_positions: Vec<[f32; 3]>,
     base_normals: Vec<[f32; 3]>,
     debug_mode_index: usize,
@@ -47,9 +45,6 @@ impl SandboxApp {
     fn new() -> Self {
         let controller = Viewport3DHostController::new(SANDBOX_VIEWPORT_ID)
             .with_debug_label("unbound-3d-sandbox-viewport");
-        let mut viewport_state = Viewport3DState::new(SANDBOX_VIEWPORT_ID);
-        viewport_state.params.show_grid = true;
-        viewport_state.params.show_aabb = true;
 
         let mesh = build_showcase_scene();
         let base_positions: Vec<[f32; 3]> = mesh.vertices.iter().map(|v| v.position).collect();
@@ -75,7 +70,6 @@ impl SandboxApp {
 
         Self {
             controller,
-            viewport_state,
             base_positions,
             base_normals,
             debug_mode_index: 0,
@@ -132,14 +126,12 @@ impl SandboxApp {
 
     fn toggle_grid(&mut self) {
         self.show_grid = !self.show_grid;
-        self.viewport_state.params.show_grid = self.show_grid;
         self.controller
             .set_ground_grid(self.show_grid, UpAxis::YUp, -1.0);
     }
 
     fn toggle_aabb(&mut self) {
         self.show_aabb = !self.show_aabb;
-        self.viewport_state.params.show_aabb = self.show_aabb;
         self.controller.set_aabb_bounds(self.show_aabb);
     }
 
