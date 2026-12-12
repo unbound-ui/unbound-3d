@@ -1,0 +1,18 @@
+[package]
+name = "unbound-3d-host"
+version.workspace = true
+edition.workspace = true
+license = "MIT OR Apache-2.0"
+description = "unbound-ui CustomViewportPass v2 host bridge, CPU shadow state, and DeviceLost recovery for unbound-3d"
+
+[dependencies]
+ash.workspace = true
+unbound-3d-core = { path = "../unbound-3d-core" }
+unbound-3d-render = { path = "../unbound-3d-render" }
+unbound-app.workspace = true
+unbound-gpu.workspace = true
+unbound-ui.workspace = true
+
+[dev-dependencies]
+unbound-app = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "a36c4aba0ea974d2015d7b1f6e2395b6207dfd8e", features = ["offscreen"] }
+unbound-ui = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "a36c4aba0ea974d2015d7b1f6e2395b6207dfd8e", features = ["offscreen"] }

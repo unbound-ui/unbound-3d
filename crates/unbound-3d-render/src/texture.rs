@@ -60,13 +60,26 @@ pub struct TextureStore {
 impl TextureStore {
     /// 初始化回退纹理（1x1 白图、1x1 平坦切线法线、64x64 默认 MatCap）与全部 9 种 `(WrapMode, WrapMode)` 采样器。
     pub fn create(ctx: &DeviceContext, command_pool: vk::CommandPool) -> RenderResult<Self> {
+        Self::create_with_submit(ctx, &mut |record| {
+            submit_one_time(ctx, command_pool, |cmd| {
+                record(cmd);
+                Ok(())
+            })
+        })
+    }
+
+    /// 通过外部加锁一次性命令提交器初始化回退纹理与全部采样器（供宿主集成零队列冲突调用）。
+    pub fn create_with_submit<F>(ctx: &DeviceContext, submit: &mut F) -> RenderResult<Self>
+    where
+        F: FnMut(&mut dyn FnMut(vk::CommandBuffer)) -> RenderResult<()>,
+    {
         let white_tex = TextureRgba8::new(1, 1, vec![255, 255, 255, 255])?;
         let normal_tex = TextureRgba8::new(1, 1, vec![128, 128, 255, 255])?;
         let matcap_tex = generate_default_matcap_rgba8(64)?;
 
-        let fallback_white = upload_rgba8_image(ctx, command_pool, &white_tex)?;
-        let fallback_normal = upload_rgba8_image(ctx, command_pool, &normal_tex)?;
-        let fallback_matcap = upload_rgba8_image(ctx, command_pool, &matcap_tex)?;
+        let fallback_white = upload_rgba8_image_with_submit(ctx, submit, &white_tex)?;
+        let fallback_normal = upload_rgba8_image_with_submit(ctx, submit, &normal_tex)?;
+        let fallback_matcap = upload_rgba8_image_with_submit(ctx, submit, &matcap_tex)?;
 
         let modes = [
             vk::SamplerAddressMode::CLAMP_TO_EDGE,
@@ -104,11 +117,48 @@ impl TextureStore {
         texture_id: u32,
         tex: &TextureRgba8,
     ) -> RenderResult<()> {
-        let gpu_img = upload_rgba8_image(ctx, command_pool, tex)?;
+        self.upload_rgba8_with_submit(
+            ctx,
+            &mut |record| {
+                submit_one_time(ctx, command_pool, |cmd| {
+                    record(cmd);
+                    Ok(())
+                })
+            },
+            texture_id,
+            tex,
+        )
+    }
+
+    /// 通过外部一次性命令提交器上传或替换指定逻辑 ID 的 RGBA8 纹理。
+    pub fn upload_rgba8_with_submit<F>(
+        &mut self,
+        ctx: &DeviceContext,
+        submit: &mut F,
+        texture_id: u32,
+        tex: &TextureRgba8,
+    ) -> RenderResult<()>
+    where
+        F: FnMut(&mut dyn FnMut(vk::CommandBuffer)) -> RenderResult<()>,
+    {
+        let gpu_img = upload_rgba8_image_with_submit(ctx, submit, tex)?;
         if let Some(mut old) = self.textures.insert(texture_id, gpu_img) {
             old.destroy(&ctx.device);
         }
         Ok(())
+    }
+
+    /// 在已有帧命令缓冲上录制 RGBA8 纹理上传，返回待延迟回收的暂存缓冲与被替换旧图像。
+    pub fn upload_rgba8_on_cmd(
+        &mut self,
+        ctx: &DeviceContext,
+        cmd: vk::CommandBuffer,
+        texture_id: u32,
+        tex: &TextureRgba8,
+    ) -> RenderResult<(GpuBuffer, Option<GpuImage>)> {
+        let (gpu_img, staging) = create_and_record_rgba8_upload(ctx, cmd, tex)?;
+        let old = self.textures.insert(texture_id, gpu_img);
+        Ok((staging, old))
     }
 
     /// 解析材质纹理槽位对应的图像视图、独立 U/V 寻址采样器及是否命中有效用户纹理。
@@ -186,11 +236,117 @@ const fn wrap_index(mode: WrapMode) -> usize {
     }
 }
 
-fn upload_rgba8_image(
+fn record_rgba8_upload(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    staging: vk::Buffer,
+    image: vk::Image,
+    width: u32,
+    height: u32,
+) {
+    cmd_transition_image(
+        device,
+        cmd,
+        ImageBarrierDesc {
+            image,
+            aspect: vk::ImageAspectFlags::COLOR,
+            src_stage: vk::PipelineStageFlags2::TOP_OF_PIPE,
+            src_access: vk::AccessFlags2::NONE,
+            dst_stage: vk::PipelineStageFlags2::COPY,
+            dst_access: vk::AccessFlags2::TRANSFER_WRITE,
+            old_layout: vk::ImageLayout::UNDEFINED,
+            new_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            mip_levels: 1,
+            array_layers: 1,
+        },
+    );
+    let region = vk::BufferImageCopy::default()
+        .buffer_offset(0)
+        .image_subresource(vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        })
+        .image_extent(vk::Extent3D {
+            width,
+            height,
+            depth: 1,
+        });
+    unsafe {
+        device.cmd_copy_buffer_to_image(
+            cmd,
+            staging,
+            image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            std::slice::from_ref(&region),
+        );
+    }
+    cmd_transition_image(
+        device,
+        cmd,
+        ImageBarrierDesc {
+            image,
+            aspect: vk::ImageAspectFlags::COLOR,
+            src_stage: vk::PipelineStageFlags2::COPY,
+            src_access: vk::AccessFlags2::TRANSFER_WRITE,
+            dst_stage: vk::PipelineStageFlags2::FRAGMENT_SHADER,
+            dst_access: vk::AccessFlags2::SHADER_SAMPLED_READ,
+            old_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            mip_levels: 1,
+            array_layers: 1,
+        },
+    );
+}
+
+fn create_and_record_rgba8_upload(
     ctx: &DeviceContext,
-    command_pool: vk::CommandPool,
+    cmd: vk::CommandBuffer,
     tex: &TextureRgba8,
-) -> RenderResult<GpuImage> {
+) -> RenderResult<(GpuImage, GpuBuffer)> {
+    let image = GpuImage::new(
+        ctx,
+        ImageDesc {
+            width: tex.width,
+            height: tex.height,
+            mip_levels: 1,
+            array_layers: 1,
+            samples: vk::SampleCountFlags::TYPE_1,
+            format: vk::Format::R8G8B8A8_UNORM,
+            usage: vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
+            view_type: vk::ImageViewType::TYPE_2D,
+            flags: vk::ImageCreateFlags::empty(),
+            aspect: vk::ImageAspectFlags::COLOR,
+        },
+    )?;
+
+    let staging = GpuBuffer::new(
+        ctx,
+        tex.pixels.len() as vk::DeviceSize,
+        vk::BufferUsageFlags::TRANSFER_SRC,
+        vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+    )?;
+    staging.write_bytes(&ctx.device, &tex.pixels)?;
+    record_rgba8_upload(
+        &ctx.device,
+        cmd,
+        staging.buffer,
+        image.image,
+        tex.width,
+        tex.height,
+    );
+    Ok((image, staging))
+}
+
+fn upload_rgba8_image_with_submit<F>(
+    ctx: &DeviceContext,
+    submit: &mut F,
+    tex: &TextureRgba8,
+) -> RenderResult<GpuImage>
+where
+    F: FnMut(&mut dyn FnMut(vk::CommandBuffer)) -> RenderResult<()>,
+{
     let image = GpuImage::new(
         ctx,
         ImageDesc {
@@ -215,62 +371,15 @@ fn upload_rgba8_image(
     )?;
     staging.write_bytes(&ctx.device, &tex.pixels)?;
 
-    let upload_res = submit_one_time(ctx, command_pool, |cmd| {
-        cmd_transition_image(
+    let upload_res = submit(&mut |cmd| {
+        record_rgba8_upload(
             &ctx.device,
             cmd,
-            ImageBarrierDesc {
-                image: image.image,
-                aspect: vk::ImageAspectFlags::COLOR,
-                src_stage: vk::PipelineStageFlags2::TOP_OF_PIPE,
-                src_access: vk::AccessFlags2::NONE,
-                dst_stage: vk::PipelineStageFlags2::COPY,
-                dst_access: vk::AccessFlags2::TRANSFER_WRITE,
-                old_layout: vk::ImageLayout::UNDEFINED,
-                new_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                mip_levels: 1,
-                array_layers: 1,
-            },
+            staging.buffer,
+            image.image,
+            tex.width,
+            tex.height,
         );
-        let region = vk::BufferImageCopy::default()
-            .buffer_offset(0)
-            .image_subresource(vk::ImageSubresourceLayers {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                mip_level: 0,
-                base_array_layer: 0,
-                layer_count: 1,
-            })
-            .image_extent(vk::Extent3D {
-                width: tex.width,
-                height: tex.height,
-                depth: 1,
-            });
-        unsafe {
-            ctx.device.cmd_copy_buffer_to_image(
-                cmd,
-                staging.buffer,
-                image.image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                std::slice::from_ref(&region),
-            );
-        }
-        cmd_transition_image(
-            &ctx.device,
-            cmd,
-            ImageBarrierDesc {
-                image: image.image,
-                aspect: vk::ImageAspectFlags::COLOR,
-                src_stage: vk::PipelineStageFlags2::COPY,
-                src_access: vk::AccessFlags2::TRANSFER_WRITE,
-                dst_stage: vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                dst_access: vk::AccessFlags2::SHADER_SAMPLED_READ,
-                old_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                mip_levels: 1,
-                array_layers: 1,
-            },
-        );
-        Ok(())
     });
 
     staging.destroy(&ctx.device);

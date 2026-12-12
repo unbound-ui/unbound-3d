@@ -35,6 +35,19 @@ pub struct ProceduralIblResources {
 impl ProceduralIblResources {
     /// 生成程序化棚拍 BRDF LUT 与预滤波环境 Cubemap 并上传至 GPU。
     pub fn create(ctx: &DeviceContext, command_pool: vk::CommandPool) -> RenderResult<Self> {
+        Self::create_with_submit(ctx, &mut |record| {
+            submit_one_time(ctx, command_pool, |cmd| {
+                record(cmd);
+                Ok(())
+            })
+        })
+    }
+
+    /// 通过外部加锁一次性命令提交器生成并上传程序化棚拍 IBL 资源（供宿主集成零队列冲突调用）。
+    pub fn create_with_submit<F>(ctx: &DeviceContext, submit: &mut F) -> RenderResult<Self>
+    where
+        F: FnMut(&mut dyn FnMut(vk::CommandBuffer)) -> RenderResult<()>,
+    {
         let brdf_data = generate_brdf_lut_f16(BRDF_LUT_SIZE);
         let brdf_bytes: &[u8] = bytemuck::cast_slice(&brdf_data);
 
@@ -90,7 +103,7 @@ impl ProceduralIblResources {
         )?;
         cube_staging.write_bytes(&ctx.device, cube_bytes)?;
 
-        let upload_res = submit_one_time(ctx, command_pool, |cmd| {
+        let upload_res = submit(&mut |cmd| {
             cmd_transition_image(
                 &ctx.device,
                 cmd,
@@ -187,7 +200,6 @@ impl ProceduralIblResources {
                     array_layers: 6,
                 },
             );
-            Ok(())
         });
 
         brdf_staging.destroy(&ctx.device);

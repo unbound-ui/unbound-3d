@@ -3,6 +3,8 @@ resolver = "3"
 members = [
     "crates/unbound-3d-core",
     "crates/unbound-3d-render",
+    "crates/unbound-3d-host",
+    "apps/sandbox",
 ]
 
 [workspace.package]
@@ -12,6 +14,9 @@ edition = "2024"
 [workspace.dependencies]
 ash = "0.38"
 bytemuck = { version = "1.25", features = ["derive"] }
+unbound-gpu = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "a36c4aba0ea974d2015d7b1f6e2395b6207dfd8e" }
+unbound-app = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "a36c4aba0ea974d2015d7b1f6e2395b6207dfd8e" }
+unbound-ui = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "a36c4aba0ea974d2015d7b1f6e2395b6207dfd8e" }
 
 # 测试构建瘦身：工作区 crate 采用 opt-level = 0 压低编译耗时与 CI 内存峰值（本机保留行号表维持完整 panic 堆栈）；第三方依赖保持最高优化且关闭调试信息。
 [profile.test]

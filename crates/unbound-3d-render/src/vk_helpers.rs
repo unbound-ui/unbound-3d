@@ -52,6 +52,28 @@ impl DeviceContext {
         }
     }
 
+    /// 从宿主受控上下文构建外部设备句柄（不持有裸图形队列句柄，所有一次性提交由宿主加锁代理）。
+    ///
+    /// # Safety
+    /// 调用方必须保证 `instance`、`physical_device` 与 `device` 彼此匹配且在上下文存活期间有效。
+    #[must_use]
+    pub unsafe fn from_external(
+        instance: &ash::Instance,
+        physical_device: vk::PhysicalDevice,
+        device: ash::Device,
+        graphics_queue_family: u32,
+    ) -> Self {
+        unsafe {
+            Self::from_vulkan(
+                instance,
+                physical_device,
+                device,
+                vk::Queue::null(),
+                graphics_queue_family,
+            )
+        }
+    }
+
     /// 探测设备同时支持颜色与深度附件的最大受控 MSAA 采样数（最高 4x，不支持时平滑回退至 1x）。
     #[must_use]
     pub fn resolve_msaa_samples(&self, requested: u32) -> vk::SampleCountFlags {
