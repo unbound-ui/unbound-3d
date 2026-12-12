@@ -231,7 +231,7 @@ impl UnboundApp for SandboxApp {
         }
     }
 
-    fn on_key(&mut self, ctx: &mut AppContext, key: PlatformKey, _mods: Modifiers) {
+    fn on_key(&mut self, ctx: &mut AppContext, key: &PlatformKey, _mods: Modifiers, _repeat: bool) {
         match key {
             PlatformKey::Character(ref ch) if ch.eq_ignore_ascii_case("m") => {
                 self.cycle_debug_mode();

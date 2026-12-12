@@ -307,7 +307,6 @@ impl Viewport3DHostController {
     }
 
     /// 生成可重复调用的 Pass 工厂（供 `AppRuntime::register_viewport_pass_factory` 与 `DeviceLost` 恢复重放）。
-    #[must_use]
     pub fn make_viewport_pass_factory(&self) -> ViewportPassFactory {
         let controller = self.clone();
         Box::new(move || Box::new(controller.build_pass()))
@@ -701,9 +700,11 @@ mod tests {
 
     #[test]
     fn viewport_camera_conversion_preserves_perspective_and_orthographic_modes() {
-        let mut cam = ViewportCamera3D::default();
-        cam.distance = 4.0;
-        cam.projection = ProjectionMode::Perspective;
+        let mut cam = ViewportCamera3D {
+            distance: 4.0,
+            projection: ProjectionMode::Perspective,
+            ..ViewportCamera3D::default()
+        };
         let persp = camera_state_from_viewport_camera(&cam);
         assert!(matches!(
             persp.projection,
