@@ -602,43 +602,39 @@ impl Application for ShowcaseApp {
                 key,
                 pressed: true,
                 modifiers,
-            } => {
-                if !modifiers.ctrl && !modifiers.alt && !modifiers.meta {
-                    match key {
-                        AppKey::Character(ch) if ch.eq_ignore_ascii_case(&'m') => {
-                            self.cycle_debug_mode(state, 1);
-                            changed = true;
-                        }
-                        AppKey::Character(ch) if ch.eq_ignore_ascii_case(&'q') => {
-                            let next = match state.quality_tier {
-                                RenderQualityTier::Preview => RenderQualityTier::Studio,
-                                RenderQualityTier::Studio => RenderQualityTier::Ultra,
-                                RenderQualityTier::Ultra => RenderQualityTier::Preview,
-                            };
-                            self.set_quality_tier(state, next);
-                            changed = true;
-                        }
-                        AppKey::Character(ch) if ch.eq_ignore_ascii_case(&'p') => {
-                            let next = state.preset.next();
-                            state.load_preset(next, &self.host);
-                            changed = true;
-                        }
-                        AppKey::Character(ch) if ch.eq_ignore_ascii_case(&'u') => {
-                            let next = match state.viewport.up_axis() {
-                                UpAxis::YUp => UpAxis::ZUp,
-                                UpAxis::ZUp => UpAxis::YUp,
-                            };
-                            state.set_up_axis(next, &self.host);
-                            changed = true;
-                        }
-                        AppKey::Character(' ') => {
-                            state.animate_vertices = !state.animate_vertices;
-                            changed = true;
-                        }
-                        _ => {}
-                    }
+            } if !modifiers.ctrl && !modifiers.alt && !modifiers.meta => match key {
+                AppKey::Character(ch) if ch.eq_ignore_ascii_case(&'m') => {
+                    self.cycle_debug_mode(state, 1);
+                    changed = true;
                 }
-            }
+                AppKey::Character(ch) if ch.eq_ignore_ascii_case(&'q') => {
+                    let next = match state.quality_tier {
+                        RenderQualityTier::Preview => RenderQualityTier::Studio,
+                        RenderQualityTier::Studio => RenderQualityTier::Ultra,
+                        RenderQualityTier::Ultra => RenderQualityTier::Preview,
+                    };
+                    self.set_quality_tier(state, next);
+                    changed = true;
+                }
+                AppKey::Character(ch) if ch.eq_ignore_ascii_case(&'p') => {
+                    let next = state.preset.next();
+                    state.load_preset(next, &self.host);
+                    changed = true;
+                }
+                AppKey::Character(ch) if ch.eq_ignore_ascii_case(&'u') => {
+                    let next = match state.viewport.up_axis() {
+                        UpAxis::YUp => UpAxis::ZUp,
+                        UpAxis::ZUp => UpAxis::YUp,
+                    };
+                    state.set_up_axis(next, &self.host);
+                    changed = true;
+                }
+                AppKey::Character(' ') => {
+                    state.animate_vertices = !state.animate_vertices;
+                    changed = true;
+                }
+                _ => {}
+            },
             _ => {}
         }
 
