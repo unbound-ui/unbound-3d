@@ -63,6 +63,9 @@ const PANEL_PADDING: f32 = 12.0;
 const PANEL_RADIUS: f32 = 8.0;
 const CONTROL_RADIUS: f32 = 4.0;
 const HEADER_HEIGHT: f32 = 18.0;
+const TRACK_HEIGHT: f32 = 4.0;
+const THUMB_DIAMETER: f32 = 10.0;
+const LIGHT_HANDLE_RADIUS: f32 = 6.0;
 const SECTION_GAP: f32 = 10.0;
 const SLIDER_ROW_HEIGHT: f32 = 28.0;
 const SWATCH_ROW_HEIGHT: f32 = 22.0;
@@ -526,8 +529,6 @@ pub fn light_dir_to_hemisphere_point(dir: [f32; 3], pad_rect: Rect) -> Vec2 {
     let radius = pad_rect.size.x.min(pad_rect.size.y) * 0.5;
     Vec2::new(center.x + ux * radius, center.y - uy * radius)
 }
-
-/// Computes deterministic sub-control rectangles for [`LightDirectionPad3DDesc`] within `rect`.
 
 /// 计算 [`LightDirectionPad3DDesc`] 在给定矩形内的全部确定性子控件布局矩形。
 #[must_use]

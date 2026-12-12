@@ -854,8 +854,6 @@ impl<'a> Viewport3DDesc<'a> {
         self
     }
 
-    /// Configures built-in HUD slot placement and visibility flags.
-    #[must_use]
     /// 转换为领域无关的 [`CustomViewportDesc`]（可交互时自动抑制中键自动滚动并消费滚轮）。
     #[must_use]
     pub fn to_custom_viewport_desc(&self) -> CustomViewportDesc<'a> {

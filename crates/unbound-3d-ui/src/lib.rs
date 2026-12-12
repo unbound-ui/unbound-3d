@@ -88,8 +88,8 @@ pub use viewport_3d_toolbar::{
 
 #[cfg(test)]
 mod tests {
-    use unbound_app::{AppContext, AppEvent, AppKey};
-    use unbound_input::{Modifiers, PointerButton};
+    use unbound_app::{AppContext, AppEvent, AppKey, Modifiers};
+    use unbound_input::PointerButton;
     use unbound_math::{Rect, Vec2};
     use unbound_widgets::ControlState;
 
@@ -127,10 +127,11 @@ mod tests {
 
         let vp_desc = Viewport3DDesc::new(vp_id)
             .with_gizmo(cam)
-            .with_toolbar(Viewport3DToolbarDesc::new(
-                DebugShadingMode::MatCap,
-                cam.projection,
-            ))
+            .with_toolbar(
+                Viewport3DToolbarDesc::new()
+                    .with_shading_mode(DebugShadingMode::MatCap)
+                    .with_projection(cam.projection),
+            )
             .with_stats_overlay(Viewport3DStatsOverlayDesc::new(
                 Viewport3DStatsData::default(),
             ))
@@ -152,7 +153,9 @@ mod tests {
         let tb_out = emit_viewport_3d_toolbar(
             300,
             rect,
-            &Viewport3DToolbarDesc::new(DebugShadingMode::UvChecker, cam.projection),
+            &Viewport3DToolbarDesc::new()
+                .with_shading_mode(DebugShadingMode::UvChecker)
+                .with_projection(cam.projection),
             state,
         );
         assert!(!tb_out.primitives.is_empty());
@@ -264,25 +267,22 @@ mod tests {
     fn standalone_gizmo_pointer_tracker_and_orbit_camera_compose_without_viewport_container() {
         // 脱离 Viewport3D 容器独立组合 OrbitCamera + OrientationGizmo3D + Viewport3DPointerTracker + NavigationPreset。
         let mut camera = OrbitCamera::default().with_up_axis(UpAxis::ZUp);
-        let mut tracker = Viewport3DPointerTracker::default();
-        let nav = Viewport3DNavigationConfig::for_preset(Viewport3DNavigationPreset::Blender);
+        let nav = Viewport3DNavigationConfig::default()
+            .with_preset(Viewport3DNavigationPreset::Blender);
+        let mut tracker = Viewport3DPointerTracker::with_config(nav);
         let standalone_id = ViewportId::new(77);
 
-        let start = tracker.on_pointer_down(
+        let start = tracker.on_pointer_down_with_modifiers(
             standalone_id,
             PointerButton::Middle,
-            Modifiers::default(),
+            false,
+            false,
+            false,
             Vec2::new(100.0, 100.0),
-            &nav,
         );
-        assert!(matches!(
-            start,
-            Some(Viewport3DEvent::DragStart {
-                mode: Viewport3DDragMode::Orbit
-            })
-        ));
+        assert_eq!(start, Some(Viewport3DDragMode::Orbit));
         let moved = tracker
-            .on_pointer_move(Vec2::new(125.0, 110.0), 1.0, &nav)
+            .on_pointer_move(Vec2::new(125.0, 110.0), 1.0)
             .expect("orbit delta");
         if let Viewport3DGesture::OrbitDelta { dx, dy } = moved.gesture {
             let before_yaw = camera.orbit_yaw;
@@ -294,12 +294,12 @@ mod tests {
         let _ = tracker.on_pointer_up(PointerButton::Middle);
 
         let gizmo_rect = Rect::new(0.0, 0.0, 84.0, 84.0);
-        let projected = project_gizmo_axes(&camera, gizmo_rect);
+        let projected = project_gizmo_axes(gizmo_rect, &camera);
         let top_z = projected
             .iter()
             .find(|p| p.axis == GizmoAxis::PosZ)
             .expect("PosZ axis");
-        let hit = hit_test_gizmo_axis(&camera, gizmo_rect, top_z.tip);
+        let hit = hit_test_gizmo_axis(gizmo_rect, &camera, top_z.screen_pos);
         assert_eq!(hit, Some(GizmoAxis::PosZ));
         assert_eq!(
             GizmoAxis::PosZ.view_preset_for_axis(UpAxis::ZUp),

@@ -6,12 +6,11 @@
 //! - 跨边界指针捕获（`ctx.request_capture` / `ctx.release_capture`）与中键/滚轮冒泡抑制；
 //! - `OrientationGizmo3D` 六向轴端点击、`Viewport3DToolbar` 按钮点击与统计叠层折叠切换；
 //! - 聚焦视口时的键盘快捷键（`F` 聚焦、`R` 重置、`5` 投影切换、`1`/`3`/`7` 及 `Ctrl+1/3/7` 六向视图）；
-//! - 通过 [`UiBuilder::custom_viewport_with_overlay`] 与 [`UiBuilder::custom_layout_widget`] 完成声明式挂载。
+//! - 通过 [`ViewBuilder::custom_viewport_with_overlay`] 与 [`ViewBuilder::custom_layout_widget`] 完成声明式挂载。
 
 use unbound_3d_core::ViewPreset;
 use unbound_app::prelude::{CustomLayoutEmitContext, NodeId, RawNodeDesc};
-use unbound_app::{AppContext, AppEvent, AppKey, KeyDiscriminator, UiBuilder};
-use unbound_input::Modifiers;
+use unbound_app::{AppContext, AppEvent, AppKey, KeyDiscriminator, Modifiers, ViewBuilder};
 use unbound_widgets::{TextCtx, ViewportId, WidgetOutput};
 
 use crate::orientation_gizmo_3d::GizmoAxis;
@@ -148,51 +147,53 @@ impl Viewport3DController {
                 ..
             } => {
                 if *target == Some(self.bindings.viewport_node) {
-                    if let Some(ev) = self.tracker.on_pointer_down(
+                    self.tracker.set_config(state.navigation);
+                    if let Some(mode) = self.tracker.on_pointer_down_with_modifiers(
                         self.viewport_id,
                         *button,
-                        modifiers,
+                        modifiers.shift,
+                        modifiers.ctrl,
+                        modifiers.alt,
                         *pos,
-                        &state.navigation,
                     ) {
                         ctx.request_capture(self.bindings.viewport_node);
                         ctx.stop_pointer_propagation();
-                        out.push(ev);
+                        out.push(Viewport3DEvent::DragStart { mode });
                     }
                 }
             }
             AppEvent::PointerMove { pos, .. } => {
-                if self.tracker.active_viewport() == Some(self.viewport_id)
-                    && let Some(gesture_ev) =
-                        self.tracker
-                            .on_pointer_move(*pos, self.dpi_scale, &state.navigation)
-                {
-                    out.push(Viewport3DEvent::Gesture(gesture_ev.gesture));
+                if self.tracker.active_viewport() == Some(self.viewport_id) {
+                    self.tracker.set_config(state.navigation);
+                    if let Some(gesture_ev) = self.tracker.on_pointer_move(*pos, self.dpi_scale) {
+                        out.push(Viewport3DEvent::Gesture(gesture_ev.gesture));
+                    }
                 }
             }
             AppEvent::PointerUp { button, .. } => {
                 if self.tracker.active_viewport() == Some(self.viewport_id)
-                    && let Some((_, ev)) = self.tracker.on_pointer_up(*button)
+                    && self.tracker.on_pointer_up(*button)
                 {
                     ctx.release_capture();
-                    out.push(ev);
+                    out.push(Viewport3DEvent::DragEnd);
                 }
             }
             AppEvent::PointerCancel { .. } => {
-                if self.tracker.active_viewport() == Some(self.viewport_id)
-                    && let Some((_, ev)) = self.tracker.cancel()
-                {
+                if self.tracker.active_viewport() == Some(self.viewport_id) {
+                    self.tracker.on_capture_lost();
                     ctx.release_capture();
-                    out.push(ev);
+                    out.push(Viewport3DEvent::DragEnd);
                 }
             }
             AppEvent::Wheel { delta, target, .. } => {
                 if *target == Some(self.bindings.viewport_node) {
                     ctx.stop_pointer_propagation();
-                    if let Some(gesture_ev) =
-                        self.tracker
-                            .on_wheel(self.viewport_id, delta.y, &state.navigation)
-                    {
+                    if let Some(gesture_ev) = Viewport3DPointerTracker::on_wheel_with_config(
+                        self.viewport_id,
+                        delta.y,
+                        self.dpi_scale,
+                        state.navigation,
+                    ) {
                         out.push(Viewport3DEvent::Gesture(gesture_ev.gesture));
                     }
                 }
@@ -309,23 +310,23 @@ pub fn translate_viewport_shortcut(key: AppKey, modifiers: Modifiers) -> Option<
     }
 }
 
-/// 通过 `unbound-app` 的 [`UiBuilder::custom_viewport_with_overlay`] 挂载 3D 视口及其自定义覆盖层。
+/// 通过 `unbound-app` 的 [`ViewBuilder::custom_viewport_with_overlay`] 挂载 3D 视口及其自定义覆盖层。
 #[track_caller]
 pub fn mount_viewport_3d_with_overlay(
-    ui: &mut UiBuilder<'_>,
+    ui: &mut ViewBuilder<'_>,
     key: impl KeyDiscriminator,
     node_desc: RawNodeDesc,
     desc: &Viewport3DDesc<'_>,
-    overlay: impl FnOnce(&mut UiBuilder<'_>),
+    overlay: impl FnOnce(&mut ViewBuilder<'_>),
 ) -> NodeId {
     ui.custom_viewport_with_overlay(key, node_desc, desc.to_custom_viewport_desc(), overlay)
 }
 
-/// 通过 `unbound-app` 的 [`UiBuilder::custom_layout_widget`] 挂载任意自绘 3D 控件
+/// 通过 `unbound-app` 的 [`ViewBuilder::custom_layout_widget`] 挂载任意自绘 3D 控件
 /// （如 `OrientationGizmo3D`、`Viewport3DToolbar`、`Viewport3DCameraInspector`、`LightDirectionPad3D`）。
 #[track_caller]
 pub fn mount_custom_3d_widget(
-    ui: &mut UiBuilder<'_>,
+    ui: &mut ViewBuilder<'_>,
     key: impl KeyDiscriminator,
     node_desc: RawNodeDesc,
     emit: impl FnMut(&CustomLayoutEmitContext, &mut TextCtx<'_>) -> WidgetOutput + 'static,
