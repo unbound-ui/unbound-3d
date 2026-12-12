@@ -1,0 +1,605 @@
+//! 权威 3D 视口状态机（[`Viewport3DState`]）与显示/辅助线框设置（[`Viewport3DDisplaySettings`]）。
+//!
+//! 直接绑定 `unbound-3d-core` 单一事实源类型（[`OrbitCamera`]、[`UpAxis`]、[`DebugShadingMode`]、
+//! [`LightingConfig`]），不持有任何旧版内置网格渲染器参数，也不直接依赖 Vulkan 或宿主渲染层。
+
+use unbound_3d_core::{
+    CameraPresetTransition, DebugShadingMode, EnvironmentSource, LightingConfig, OrbitCamera,
+    UpAxis,
+};
+use unbound_app::AppContext;
+use unbound_widgets::{ViewportId, clamp_render_scale};
+
+use crate::light_direction_pad_3d::{
+    LIGHT_PAD_MAX_ENV_INTENSITY, LIGHT_PAD_MAX_EXPOSURE, LIGHT_PAD_MAX_ROUGHNESS,
+    LIGHT_PAD_MIN_EXPOSURE, LIGHT_PAD_MIN_ROUGHNESS,
+};
+use crate::viewport_3d::{Viewport3DEvent, Viewport3DGesture, Viewport3DNavigationConfig};
+
+/// 指针拖拽每逻辑像素对应的轨道旋转弧度。
+const ORBIT_RAD_PER_PX: f32 = 0.008;
+
+/// 指针拖拽每逻辑像素对应的视图平面平移系数（按相机距离缩放）。
+const PAN_UNITS_PER_PX: f32 = 0.0018;
+
+/// 默认自动旋转（Turntable）角速度（弧度/秒）。
+pub const DEFAULT_TURNTABLE_SPEED_RAD_PER_SEC: f32 = 0.45;
+
+/// 用于从单次指针位移估算惯性角速度的名义帧率。
+const INERTIA_VELOCITY_FPS: f32 = 60.0;
+
+/// 惯性阻尼允许的最大角速度上限（弧度/秒）。
+const MAX_INERTIA_SPEED_RAD_PER_SEC: f32 = 8.0;
+
+/// 惯性角速度平方低于该阈值后自动静止归零。
+const INERTIA_STOP_EPSILON_SQ: f32 = 1e-6;
+
+/// 3D 视口辅助显示、清屏背景与可选材质调试覆盖设置。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Viewport3DDisplaySettings {
+    /// HDR 离屏背景清屏颜色（线性 RGBA）。
+    pub clear_color: [f32; 4],
+    /// 是否显示世界地面参考网格。
+    pub show_grid: bool,
+    /// 地面参考网格沿世界上轴的高程偏移。
+    pub ground_elevation: f32,
+    /// 是否显示模型 AABB 包围盒框线。
+    pub show_aabb: bool,
+    /// 线框高亮颜色（线性 RGBA）。
+    pub wireframe_color: [f32; 4],
+    /// 线框叠加不透明度（`0.0..=1.0`）。
+    pub wireframe_opacity: f32,
+    /// 可选单槽 `MatCap` 纹理逻辑 ID（`None` 时使用渲染器内置程序化陶瓷 MatCap）。
+    pub matcap_texture_id: Option<u32>,
+    /// 可选 PBR 粗糙度调试覆盖（`0.04..=1.0`）。
+    pub roughness_override: Option<f32>,
+    /// 可选 PBR 金属度调试覆盖（`0.0..=1.0`）。
+    pub metallic_override: Option<f32>,
+}
+
+impl Default for Viewport3DDisplaySettings {
+    fn default() -> Self {
+        Self {
+            clear_color: [0.02, 0.02, 0.03, 1.0],
+            show_grid: true,
+            ground_elevation: 0.0,
+            show_aabb: false,
+            wireframe_color: [0.10, 0.85, 0.95, 1.0],
+            wireframe_opacity: 0.75,
+            matcap_texture_id: None,
+            roughness_override: None,
+            metallic_override: None,
+        }
+    }
+}
+
+/// 单个 3D 视口的权威交互与视觉状态机（纯 CPU、零 Vulkan 依赖）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Viewport3DState {
+    /// 目标 3D 视口唯一标识。
+    pub viewport_id: ViewportId,
+    /// 当前活跃轨道相机。
+    pub camera: OrbitCamera,
+    /// `ResetCamera` 恢复使用的基线相机。
+    pub default_camera: OrbitCamera,
+    /// 可选场景包围盒 `(min, max)`，供 `FocusBounds` 自动居中与适配距离。
+    pub bounds: Option<([f32; 3], [f32; 3])>,
+    /// 当前调试与预览着色模式（完整支持全部 12 种 [`DebugShadingMode`]）。
+    pub shading_mode: DebugShadingMode,
+    /// 场景主光、IBL 环境光与 HDR 曝光配置。
+    pub lighting: LightingConfig,
+    /// 辅助显示、清屏背景、线框、MatCap 与可选材质调试覆盖设置。
+    pub display: Viewport3DDisplaySettings,
+    /// 指针导航预设、灵敏度、拖拽期动态分辨率缩放与惯性设置。
+    pub navigation: Viewport3DNavigationConfig,
+    /// 是否开启自动旋转（Turntable）。
+    pub turntable_enabled: bool,
+    /// 自动旋转角速度（弧度/秒）。
+    pub turntable_speed_rad_per_sec: f32,
+    /// 当前正在执行的六向预设视角平滑过渡。
+    pub transition: Option<CameraPresetTransition>,
+    /// 用户是否正在拖拽当前视口。
+    pub is_interacting: bool,
+    /// 当前生效的离屏渲染缩放系数（拖拽期使用 `dynamic_render_scale`，静止态恢复 `1.0`）。
+    pub active_render_scale: f32,
+    /// 拖拽释放后的残留轨道角速度 `[yaw_rad_s, pitch_rad_s]`。
+    pub angular_velocity: [f32; 2],
+    /// 缓存的减弱动效偏好（`true` 时跳过惯性并立即对齐预设视角）。
+    pub reduced_motion: bool,
+    /// 统计叠层是否处于折叠状态。
+    pub stats_collapsed: bool,
+}
+
+impl Viewport3DState {
+    /// 为指定 [`ViewportId`] 创建默认 3D 视口状态机。
+    #[must_use]
+    pub fn new(viewport_id: ViewportId) -> Self {
+        let camera = OrbitCamera::default();
+        Self {
+            viewport_id,
+            camera,
+            default_camera: camera,
+            bounds: None,
+            shading_mode: DebugShadingMode::SolidLit,
+            lighting: LightingConfig::default(),
+            display: Viewport3DDisplaySettings::default(),
+            navigation: Viewport3DNavigationConfig::default(),
+            turntable_enabled: false,
+            turntable_speed_rad_per_sec: DEFAULT_TURNTABLE_SPEED_RAD_PER_SEC,
+            transition: None,
+            is_interacting: false,
+            active_render_scale: 1.0,
+            angular_velocity: [0.0, 0.0],
+            reduced_motion: false,
+            stats_collapsed: false,
+        }
+    }
+
+    /// 设置初始活跃相机与重置基线相机。
+    #[must_use]
+    pub fn with_camera(mut self, camera: OrbitCamera) -> Self {
+        self.camera = camera;
+        self.default_camera = camera;
+        self
+    }
+
+    /// 设置场景包围盒 `(min, max)`。
+    #[must_use]
+    pub fn with_bounds(mut self, min: [f32; 3], max: [f32; 3]) -> Self {
+        self.bounds = Some((min, max));
+        self
+    }
+
+    /// 设置初始着色模式。
+    #[must_use]
+    pub const fn with_shading_mode(mut self, mode: DebugShadingMode) -> Self {
+        self.shading_mode = mode;
+        self
+    }
+
+    /// 设置初始光照配置。
+    #[must_use]
+    pub const fn with_lighting(mut self, lighting: LightingConfig) -> Self {
+        self.lighting = lighting;
+        self
+    }
+
+    /// 设置初始显示与辅助线框配置。
+    #[must_use]
+    pub const fn with_display(mut self, display: Viewport3DDisplaySettings) -> Self {
+        self.display = display;
+        self
+    }
+
+    /// 设置导航配置。
+    #[must_use]
+    pub const fn with_navigation(mut self, navigation: Viewport3DNavigationConfig) -> Self {
+        self.navigation = navigation;
+        self
+    }
+
+    /// 设置自动旋转角速度（弧度/秒）。
+    #[must_use]
+    pub fn with_turntable_speed(mut self, speed_rad_per_sec: f32) -> Self {
+        if speed_rad_per_sec.is_finite() {
+            self.turntable_speed_rad_per_sec = speed_rad_per_sec;
+        }
+        self
+    }
+
+    /// 返回当前世界坐标系上轴约定。
+    #[must_use]
+    pub const fn up_axis(&self) -> UpAxis {
+        self.camera.up_axis
+    }
+
+    /// 更新场景包围盒。
+    pub fn set_bounds(&mut self, bounds: Option<([f32; 3], [f32; 3])>) {
+        self.bounds = bounds;
+    }
+
+    /// 更新减弱动效标志；开启时立即清除惯性并将进行中的预设视角过渡吸附至终点。
+    pub fn set_reduced_motion(&mut self, reduced_motion: bool) {
+        self.reduced_motion = reduced_motion;
+        if reduced_motion {
+            self.angular_velocity = [0.0, 0.0];
+            if let Some(transition) = self.transition.take() {
+                self.camera.snap_to_preset(transition.target);
+            }
+        }
+    }
+
+    /// 返回当前是否仍有连续动画（视角过渡、自动旋转或惯性阻尼）需要 `AppEvent::Tick` 驱动。
+    ///
+    /// 返回 `false` 时宿主可安全进入 0-FPS 休眠态。
+    #[must_use]
+    pub fn is_animating(&self) -> bool {
+        if self.transition.is_some() {
+            return true;
+        }
+        if self.turntable_enabled && !self.is_interacting && !self.reduced_motion {
+            return true;
+        }
+        if !self.is_interacting
+            && !self.reduced_motion
+            && self.navigation.inertia_enabled
+            && (self.angular_velocity[0] * self.angular_velocity[0]
+                + self.angular_velocity[1] * self.angular_velocity[1])
+                > INERTIA_STOP_EPSILON_SQ
+        {
+            return true;
+        }
+        false
+    }
+
+    /// 将单条 [`Viewport3DEvent`] 应用到状态机；若状态发生实际变化返回 `true`。
+    pub fn apply_event(&mut self, event: &Viewport3DEvent) -> bool {
+        match event {
+            Viewport3DEvent::Gesture(gesture) => self.apply_gesture(*gesture),
+            Viewport3DEvent::DragStart { .. } => {
+                self.is_interacting = true;
+                self.active_render_scale = clamp_render_scale(self.navigation.dynamic_render_scale);
+                self.transition = None;
+                self.turntable_enabled = false;
+                self.angular_velocity = [0.0, 0.0];
+                true
+            }
+            Viewport3DEvent::DragEnd => {
+                let was_interacting = self.is_interacting;
+                let prev_scale = self.active_render_scale;
+                self.is_interacting = false;
+                self.active_render_scale = 1.0;
+                if !self.navigation.inertia_enabled || self.reduced_motion {
+                    self.angular_velocity = [0.0, 0.0];
+                }
+                was_interacting || (prev_scale - 1.0).abs() > f32::EPSILON
+            }
+            Viewport3DEvent::FocusBounds => {
+                self.transition = None;
+                self.angular_velocity = [0.0, 0.0];
+                if let Some((min, max)) = self.bounds {
+                    self.camera.focus_bounds(min, max);
+                } else {
+                    self.camera.target = self.default_camera.target;
+                    self.camera.distance = self.default_camera.distance;
+                }
+                true
+            }
+            Viewport3DEvent::ResetCamera => {
+                let up_axis = self.camera.up_axis;
+                self.camera = self.default_camera;
+                self.camera.set_up_axis(up_axis);
+                self.transition = None;
+                self.angular_velocity = [0.0, 0.0];
+                true
+            }
+            Viewport3DEvent::ToggleProjection => {
+                let _ = self.camera.toggle_projection();
+                true
+            }
+            Viewport3DEvent::SetProjection(mode) => {
+                if self.camera.projection == *mode {
+                    return false;
+                }
+                self.camera.set_projection(*mode);
+                true
+            }
+            Viewport3DEvent::SnapPreset(preset) => {
+                self.angular_velocity = [0.0, 0.0];
+                if self.reduced_motion {
+                    self.camera.snap_to_preset(*preset);
+                    self.transition = None;
+                } else {
+                    let mut transition = self.transition.unwrap_or_default();
+                    transition.start(*preset);
+                    self.transition = Some(transition);
+                }
+                true
+            }
+            Viewport3DEvent::SetShadingMode(mode) => {
+                if self.shading_mode == *mode {
+                    return false;
+                }
+                self.shading_mode = *mode;
+                true
+            }
+            Viewport3DEvent::ToggleGrid => {
+                self.display.show_grid = !self.display.show_grid;
+                true
+            }
+            Viewport3DEvent::SetShowGrid(show) => {
+                if self.display.show_grid == *show {
+                    return false;
+                }
+                self.display.show_grid = *show;
+                true
+            }
+            Viewport3DEvent::ToggleAabb => {
+                self.display.show_aabb = !self.display.show_aabb;
+                true
+            }
+            Viewport3DEvent::SetShowAabb(show) => {
+                if self.display.show_aabb == *show {
+                    return false;
+                }
+                self.display.show_aabb = *show;
+                true
+            }
+            Viewport3DEvent::ToggleTurntable => {
+                self.turntable_enabled = !self.turntable_enabled;
+                true
+            }
+            Viewport3DEvent::SetTurntable(enabled) => {
+                if self.turntable_enabled == *enabled {
+                    return false;
+                }
+                self.turntable_enabled = *enabled;
+                true
+            }
+            Viewport3DEvent::SetUpAxis(axis) => {
+                if self.camera.up_axis == *axis {
+                    return false;
+                }
+                self.camera.set_up_axis(*axis);
+                self.default_camera.set_up_axis(*axis);
+                true
+            }
+            Viewport3DEvent::SetCameraPose {
+                yaw,
+                pitch,
+                distance,
+                target,
+                fov_y_rad,
+            } => {
+                if !yaw.is_finite()
+                    || !pitch.is_finite()
+                    || !distance.is_finite()
+                    || !fov_y_rad.is_finite()
+                    || !target.iter().all(|v| v.is_finite())
+                {
+                    return false;
+                }
+                self.transition = None;
+                self.angular_velocity = [0.0, 0.0];
+                self.camera.orbit_yaw = *yaw;
+                self.camera.orbit_pitch = *pitch;
+                self.camera.distance = *distance;
+                self.camera.target = *target;
+                self.camera.fov_y_rad = fov_y_rad.clamp(0.05, core::f32::consts::PI - 0.05);
+                self.camera.set_constraints(self.camera.constraints);
+                true
+            }
+            Viewport3DEvent::SetKeyLightDir(dir) => {
+                if !dir.iter().all(|v| v.is_finite()) {
+                    return false;
+                }
+                let len_sq = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
+                if len_sq <= 1e-8 {
+                    return false;
+                }
+                let inv_len = len_sq.sqrt().recip();
+                self.lighting.key_light_direction =
+                    [dir[0] * inv_len, dir[1] * inv_len, dir[2] * inv_len];
+                true
+            }
+            Viewport3DEvent::SetKeyLightIntensity(intensity) => {
+                if !intensity.is_finite() {
+                    return false;
+                }
+                self.lighting.key_light_intensity = intensity.clamp(0.0, 20.0);
+                true
+            }
+            Viewport3DEvent::SetKeyLightColor(color) => {
+                if !color.iter().all(|v| v.is_finite()) {
+                    return false;
+                }
+                self.lighting.key_light_color = [
+                    color[0].clamp(0.0, 1.0),
+                    color[1].clamp(0.0, 1.0),
+                    color[2].clamp(0.0, 1.0),
+                ];
+                true
+            }
+            Viewport3DEvent::SetExposure(exposure) => {
+                if !exposure.is_finite() {
+                    return false;
+                }
+                self.lighting.exposure =
+                    exposure.clamp(LIGHT_PAD_MIN_EXPOSURE, LIGHT_PAD_MAX_EXPOSURE);
+                true
+            }
+            Viewport3DEvent::SetEnvironmentIntensity(intensity) => {
+                if !intensity.is_finite() {
+                    return false;
+                }
+                let clamped = intensity.clamp(0.0, LIGHT_PAD_MAX_ENV_INTENSITY);
+                match &mut self.lighting.environment {
+                    EnvironmentSource::ProceduralStudio { intensity: dst, .. }
+                    | EnvironmentSource::ExternalCubemap { intensity: dst, .. } => {
+                        *dst = clamped;
+                    }
+                }
+                true
+            }
+            Viewport3DEvent::SetEnvironmentRotation(rotation_rad) => {
+                if !rotation_rad.is_finite() {
+                    return false;
+                }
+                let normalized = rotation_rad.rem_euclid(core::f32::consts::TAU);
+                match &mut self.lighting.environment {
+                    EnvironmentSource::ProceduralStudio {
+                        rotation_rad: dst, ..
+                    }
+                    | EnvironmentSource::ExternalCubemap {
+                        rotation_rad: dst, ..
+                    } => {
+                        *dst = normalized;
+                    }
+                }
+                true
+            }
+            Viewport3DEvent::SetMatCapTextureId(tex_id) => {
+                if self.display.matcap_texture_id == *tex_id {
+                    return false;
+                }
+                self.display.matcap_texture_id = *tex_id;
+                true
+            }
+            Viewport3DEvent::SetRoughness(roughness) => {
+                if !roughness.is_finite() {
+                    return false;
+                }
+                self.display.roughness_override =
+                    Some(roughness.clamp(LIGHT_PAD_MIN_ROUGHNESS, LIGHT_PAD_MAX_ROUGHNESS));
+                true
+            }
+            Viewport3DEvent::SetMetallic(metallic) => {
+                if !metallic.is_finite() {
+                    return false;
+                }
+                self.display.metallic_override = Some(metallic.clamp(0.0, 1.0));
+                true
+            }
+            Viewport3DEvent::SetWireframeColor(color) => {
+                if !color.iter().all(|v| v.is_finite()) {
+                    return false;
+                }
+                self.display.wireframe_color = *color;
+                true
+            }
+            Viewport3DEvent::SetWireframeOpacity(opacity) => {
+                if !opacity.is_finite() {
+                    return false;
+                }
+                self.display.wireframe_opacity = opacity.clamp(0.0, 1.0);
+                true
+            }
+            Viewport3DEvent::SetNavigationConfig(config) => {
+                self.navigation = *config;
+                if self.is_interacting {
+                    self.active_render_scale =
+                        clamp_render_scale(self.navigation.dynamic_render_scale);
+                }
+                if !self.navigation.inertia_enabled {
+                    self.angular_velocity = [0.0, 0.0];
+                }
+                true
+            }
+        }
+    }
+
+    fn apply_gesture(&mut self, gesture: Viewport3DGesture) -> bool {
+        match gesture {
+            Viewport3DGesture::OrbitDelta { dx, dy } => {
+                if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
+                    return false;
+                }
+                self.transition = None;
+                self.camera.orbit([-dx, dy], ORBIT_RAD_PER_PX);
+                if self.navigation.inertia_enabled && !self.reduced_motion {
+                    let vx = (-dx * ORBIT_RAD_PER_PX * INERTIA_VELOCITY_FPS).clamp(
+                        -MAX_INERTIA_SPEED_RAD_PER_SEC,
+                        MAX_INERTIA_SPEED_RAD_PER_SEC,
+                    );
+                    let vy = (dy * ORBIT_RAD_PER_PX * INERTIA_VELOCITY_FPS).clamp(
+                        -MAX_INERTIA_SPEED_RAD_PER_SEC,
+                        MAX_INERTIA_SPEED_RAD_PER_SEC,
+                    );
+                    self.angular_velocity = [vx, vy];
+                } else {
+                    self.angular_velocity = [0.0, 0.0];
+                }
+                true
+            }
+            Viewport3DGesture::PanDelta { dx, dy } => {
+                if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
+                    return false;
+                }
+                self.transition = None;
+                self.angular_velocity = [0.0, 0.0];
+                self.camera
+                    .pan(-dx * PAN_UNITS_PER_PX, dy * PAN_UNITS_PER_PX);
+                true
+            }
+            Viewport3DGesture::ZoomDelta { delta } => {
+                if !delta.is_finite() || delta == 0.0 {
+                    return false;
+                }
+                self.transition = None;
+                let factor = 0.9_f32.powf(delta.clamp(-6.0, 6.0));
+                self.camera.dolly(factor);
+                true
+            }
+        }
+    }
+
+    /// 推进一帧连续动画（预设视角过渡、自动旋转与轨道惯性阻尼），若相机发生变更返回 `true`。
+    pub fn tick(&mut self, dt_secs: f32, reduced_motion: bool) -> bool {
+        self.reduced_motion = reduced_motion;
+        let dt = if dt_secs.is_finite() && dt_secs > 0.0 {
+            dt_secs
+        } else {
+            0.0
+        };
+        let mut changed = false;
+
+        if let Some(mut transition) = self.transition {
+            if reduced_motion {
+                self.camera.snap_to_preset(transition.target);
+                self.transition = None;
+                changed = true;
+            } else if dt > 0.0 {
+                let still_active = transition.step(&mut self.camera, dt);
+                self.transition = if still_active { Some(transition) } else { None };
+                changed = true;
+            }
+        }
+
+        if self.turntable_enabled
+            && !self.is_interacting
+            && !reduced_motion
+            && dt > 0.0
+            && self.turntable_speed_rad_per_sec.is_finite()
+            && self.turntable_speed_rad_per_sec.abs() > 1e-6
+        {
+            self.camera.orbit_yaw += self.turntable_speed_rad_per_sec * dt;
+            changed = true;
+        }
+
+        if reduced_motion || !self.navigation.inertia_enabled {
+            self.angular_velocity = [0.0, 0.0];
+        } else if !self.is_interacting && dt > 0.0 {
+            let speed_sq = self.angular_velocity[0] * self.angular_velocity[0]
+                + self.angular_velocity[1] * self.angular_velocity[1];
+            if speed_sq > INERTIA_STOP_EPSILON_SQ {
+                self.camera
+                    .orbit([self.angular_velocity[0] * dt, self.angular_velocity[1] * dt], 1.0);
+                let damping = if self.navigation.inertia_damping.is_finite()
+                    && self.navigation.inertia_damping > 0.0
+                {
+                    self.navigation.inertia_damping
+                } else {
+                    8.0
+                };
+                let decay = (-damping * dt).exp();
+                self.angular_velocity[0] *= decay;
+                self.angular_velocity[1] *= decay;
+                let next_sq = self.angular_velocity[0] * self.angular_velocity[0]
+                    + self.angular_velocity[1] * self.angular_velocity[1];
+                if next_sq <= INERTIA_STOP_EPSILON_SQ {
+                    self.angular_velocity = [0.0, 0.0];
+                }
+                changed = true;
+            } else if self.angular_velocity != [0.0, 0.0] {
+                self.angular_velocity = [0.0, 0.0];
+            }
+        }
+
+        changed
+    }
+
+    /// 将动态渲染分辨率缩放系数同步至宿主 [`AppContext`]。
+    pub fn sync_render_scale_to_context(&self, ctx: &mut AppContext) {
+        ctx.set_viewport_render_scale(self.viewport_id, self.active_render_scale);
+    }
+}

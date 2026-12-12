@@ -4,6 +4,7 @@ members = [
     "crates/unbound-3d-core",
     "crates/unbound-3d-render",
     "crates/unbound-3d-host",
+    "crates/unbound-3d-ui",
     "apps/sandbox",
 ]
 
