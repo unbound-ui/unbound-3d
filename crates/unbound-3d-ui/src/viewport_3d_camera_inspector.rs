@@ -1,7 +1,7 @@
 //! Standalone 3D camera inspector widget (`Viewport3DCameraInspector`).
 //!
-//! Designed for external sidebars and 280px dock panels (such as `showcase` and
-//! `chahu-render-debugger`), providing:
+//! Designed for external sidebars and 280px dock panels (such as the official 3D
+//! showcase and 3D inspection tools), providing:
 //! - 6 axis-aligned view preset buttons (`Front`, `Back`, `Left`, `Right`, `Top`, `Bottom`);
 //! - Projection mode (`Perspective` / `Orthographic`) and up-axis (`YUp` / `ZUp`) toggles;
 //! - Slider tracks and step controls for `Yaw` (deg), `Pitch` (deg), `Distance`,

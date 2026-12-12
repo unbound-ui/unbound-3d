@@ -1893,9 +1893,14 @@ dependencies = [
  "unbound-3d-core",
  "unbound-3d-host",
  "unbound-3d-render",
+ "unbound-3d-ui",
  "unbound-app",
  "unbound-gpu",
- "unbound-ui",
+ "unbound-input",
+ "unbound-math",
+ "unbound-text",
+ "unbound-theme",
+ "unbound-widgets",
 ]
 
 [[package]]
