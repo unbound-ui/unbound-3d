@@ -233,39 +233,39 @@ impl UnboundApp for SandboxApp {
 
     fn on_key(&mut self, ctx: &mut AppContext, key: &PlatformKey, _mods: Modifiers, _repeat: bool) {
         match key {
-            PlatformKey::Character(ref ch) if ch.eq_ignore_ascii_case("m") => {
+            PlatformKey::Character(ch) if ch.eq_ignore_ascii_case("m") => {
                 self.cycle_debug_mode();
                 ctx.invalidate();
             }
-            PlatformKey::Character(ref ch) if ch.eq_ignore_ascii_case("q") => {
+            PlatformKey::Character(ch) if ch.eq_ignore_ascii_case("q") => {
                 self.cycle_quality_tier();
                 ctx.invalidate();
             }
-            PlatformKey::Character(ref ch) if ch.eq_ignore_ascii_case("s") => {
+            PlatformKey::Character(ch) if ch.eq_ignore_ascii_case("s") => {
                 self.toggle_shadows();
                 ctx.invalidate();
             }
-            PlatformKey::Character(ref ch) if ch.eq_ignore_ascii_case("c") => {
+            PlatformKey::Character(ch) if ch.eq_ignore_ascii_case("c") => {
                 self.cycle_cull_mode();
                 ctx.invalidate();
             }
-            PlatformKey::Character(ref ch) if ch.eq_ignore_ascii_case("f") => {
+            PlatformKey::Character(ch) if ch.eq_ignore_ascii_case("f") => {
                 self.toggle_front_face();
                 ctx.invalidate();
             }
-            PlatformKey::Character(ref ch) if ch.eq_ignore_ascii_case("g") => {
+            PlatformKey::Character(ch) if ch.eq_ignore_ascii_case("g") => {
                 self.toggle_grid();
                 ctx.invalidate();
             }
-            PlatformKey::Character(ref ch) if ch.eq_ignore_ascii_case("b") => {
+            PlatformKey::Character(ch) if ch.eq_ignore_ascii_case("b") => {
                 self.toggle_aabb();
                 ctx.invalidate();
             }
-            PlatformKey::Named(ref name) if name == "Space" => {
+            PlatformKey::Named(name) if name == "Space" => {
                 self.animate_vertices = !self.animate_vertices;
                 ctx.invalidate();
             }
-            PlatformKey::Character(ref ch) if ch == " " => {
+            PlatformKey::Character(ch) if ch == " " => {
                 self.animate_vertices = !self.animate_vertices;
                 ctx.invalidate();
             }
