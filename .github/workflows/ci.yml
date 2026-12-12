@@ -1,0 +1,47 @@
+# 【传统冷启动 CI 裁撤指引】按 push/PR 冷启动跑全量矩阵的重型 CI 仅作历史兼容保留。以 AI Agent 为主力研发的仓库推荐切换至「跨平台云端热机池（`live-desktop.yml`，默认 CARGO_INCREMENTAL=1、原地 merge_main 终检）」+ 轻量 `gate.yml`，完成切换后可归档或删除本文件。
+name: Rust 工作区 CI
+
+# 薄调用壳：将声明式测试分区、双层缓存与定向调试重跑委托给上游可复用工作流统一维护。
+on:
+  pull_request:
+    paths-ignore: &docs_only
+      - '*.md'
+      - 'docs/**'
+      - '.agents/**'
+      - 'prototypes/**'
+      - '.github/pull_request_template.md'
+      - 'LICENSE*'
+  merge_group:
+  push:
+    branches: [main, master]
+    paths-ignore: *docs_only
+  workflow_dispatch:
+    inputs:
+      jobs:
+        description: "定向重跑的作业或测试分区名（逗号分隔，留空按默认变更计划运行）"
+        required: false
+        type: string
+        default: ""
+      test_filter:
+        description: "透传给 cargo nextest run -E 的测试过滤表达式（非空时跳过 clippy 与 doctest）"
+        required: false
+        type: string
+        default: ""
+
+# 定向调试重跑使用独立并发组，避免打断正在进行的常规 PR 全量 CI。
+concurrency:
+  group: ${{ (inputs.jobs != '' || inputs.test_filter != '') && format('{0}-adhoc-{1}', github.workflow, github.run_id) || format('{0}-{1}', github.workflow, github.ref) }}
+  cancel-in-progress: ${{ inputs.jobs == '' && inputs.test_filter == '' }}
+
+permissions:
+  contents: read
+
+jobs:
+  rust-ci:
+    uses: pengjiaxusz/pengj-templates/.github/workflows/rust-ci-reusable.yml@main
+    with:
+      project_slug: unbound-3d
+      rust_toolchain: ""
+      submodules: false
+      jobs: ${{ inputs.jobs || '' }}
+      test_filter: ${{ inputs.test_filter || '' }}

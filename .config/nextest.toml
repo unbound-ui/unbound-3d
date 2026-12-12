@@ -1,0 +1,22 @@
+# PENGJ_TEMPLATE_START
+# .config/nextest.toml —— cargo-nextest 基线配置
+#
+# 【本块由模板托管】update 只替换 START/END 之间的说明，块以下的配置归项目所有，永不被覆盖。
+#
+# 预置配置档（profile）：
+#   default —— 本地开发：开启 fail-fast，单测超过 30s 告警（4 个周期后强制终止）。
+#   ci      —— CI 运行（`--profile ci`）：关闭 fail-fast 跑全量，60s 慢测周期，精简输出（隐藏常规 PASS 刷屏，保留失败、慢测告警与 flaky 汇总）。
+#
+# 项目自定义提示：可在下方按需追加自定义 `test-groups`（例如 GPU/Vulkan 互斥组：`max-threads = 1` 及对应 overrides）。
+# PENGJ_TEMPLATE_END
+
+[profile.default]
+fail-fast = true
+slow-timeout = { period = "30s", terminate-after = 4 }
+
+[profile.ci]
+fail-fast = false
+retries = 0
+slow-timeout = { period = "60s", terminate-after = 3 }
+status-level = "slow"
+final-status-level = "flaky"
