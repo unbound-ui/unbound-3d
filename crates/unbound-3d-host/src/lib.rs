@@ -20,9 +20,7 @@ use unbound_3d_core::{
     CameraState, CullMode, DebugShadingMode, FrameVertexUpdate, FrontFace, LightingConfig,
     MeshData, OrbitCamera, RenderQualityTier, UpAxis,
 };
-use unbound_3d_render::{
-    DeviceContext, PbrRenderer, RenderError, RenderPassInput, TextureRgba8,
-};
+use unbound_3d_render::{DeviceContext, PbrRenderer, RenderError, RenderPassInput, TextureRgba8};
 use unbound_app::ViewportPassFactory;
 use unbound_gpu::{
     CustomViewportPass, GpuError, RenderTargetMode, ViewportColorSpace, ViewportDeviceContext,

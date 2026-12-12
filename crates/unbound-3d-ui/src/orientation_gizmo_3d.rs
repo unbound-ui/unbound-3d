@@ -5,16 +5,16 @@
 //! 支持点击轴端快速切换至对应的六向 [`ViewPreset`] 视角。
 
 use accesskit::Role;
+use unbound_3d_core::{OrbitCamera, UpAxis, ViewPreset};
 use unbound_a11y::A11yNode;
 use unbound_gpu::data::{GpuPrimitiveInstance, PrimType, SubElement};
-use unbound_3d_core::{OrbitCamera, UpAxis, ViewPreset};
 use unbound_input::{CursorKind, HitRegion, Shape};
 use unbound_math::{Rect, Vec2};
 use unbound_theme::Token;
 
-use unbound_widgets::primitive::{instance, quad_bezier_stroke};
-use unbound_widgets::CONTROL_LAYER;
 use crate::viewport_3d::VIEWPORT_3D_DEFAULT_Z;
+use unbound_widgets::CONTROL_LAYER;
+use unbound_widgets::primitive::{instance, quad_bezier_stroke};
 use unbound_widgets::{ControlState, PointerPhase, WidgetOutput};
 
 /// 方向轴指示器默认尺寸（逻辑像素）。
@@ -323,10 +323,7 @@ impl<'a> OrientationGizmo3DDesc<'a> {
 
 /// 将六个世界方向轴投影到 `gizmo_rect` 屏幕空间，并按深度从后到前排序。
 #[must_use]
-pub fn project_gizmo_axes(
-    gizmo_rect: Rect,
-    camera: &OrbitCamera,
-) -> [ProjectedGizmoAxis; 6] {
+pub fn project_gizmo_axes(gizmo_rect: Rect, camera: &OrbitCamera) -> [ProjectedGizmoAxis; 6] {
     let (right, up, forward) = camera.basis_vectors();
     let center = gizmo_rect.center();
     let arm_len = (gizmo_rect.size.x.min(gizmo_rect.size.y) * 0.34).max(8.0);
@@ -353,11 +350,7 @@ pub fn project_gizmo_axes(
 
 /// 测试屏幕坐标 `pos` 命中的最前侧方向轴端（未命中返回 `None`）。
 #[must_use]
-pub fn hit_test_gizmo_axis(
-    gizmo_rect: Rect,
-    camera: &OrbitCamera,
-    pos: Vec2,
-) -> Option<GizmoAxis> {
+pub fn hit_test_gizmo_axis(gizmo_rect: Rect, camera: &OrbitCamera, pos: Vec2) -> Option<GizmoAxis> {
     if !pos.x.is_finite() || !pos.y.is_finite() {
         return None;
     }
@@ -516,7 +509,10 @@ pub fn emit_orientation_gizmo_3d(
                     u32::from(dot_z),
                     hit_rect,
                 )
-                .with_shape(Shape::Rounded { radii: [hit_r; 4], corner_n: 2.0 })
+                .with_shape(Shape::Rounded {
+                    radii: [hit_r; 4],
+                    corner_n: 2.0,
+                })
                 .with_cursor(CursorKind::Pointer),
             );
         }

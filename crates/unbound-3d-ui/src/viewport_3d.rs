@@ -8,19 +8,19 @@
 //!   与滚轮缩放（Zoom）统一归一化为逻辑像素增量事件 [`Viewport3DGestureEvent`]。
 
 use accesskit::Role;
-use unbound_a11y::A11yNode;
-use unbound_gpu::data::{GpuPayload, GpuPrimitiveInstance, PrimType, SubElement};
 pub use unbound_3d_core::{
     CameraConstraints, CameraPresetTransition, DebugShadingMode, OrbitCamera, ProjectionMode,
     UpAxis, ViewPreset,
 };
+use unbound_a11y::A11yNode;
+use unbound_gpu::data::{GpuPayload, GpuPrimitiveInstance, PrimType, SubElement};
+use unbound_input::{CursorKind, HitRegion, PointerButton, Shape};
+use unbound_math::{Rect, Vec2, f16};
+use unbound_text::GlyphQuad;
+use unbound_theme::Token;
 pub use unbound_widgets::{
     CustomViewportDesc, ViewportId, clamp_render_scale, compute_viewport_physical_extent,
 };
-use unbound_input::{CursorKind, HitRegion, PointerButton, Shape};
-use unbound_math::{f16, Rect, Vec2};
-use unbound_text::GlyphQuad;
-use unbound_theme::Token;
 
 use crate::orientation_gizmo_3d::{OrientationGizmo3DDesc, emit_orientation_gizmo_3d};
 use crate::viewport_3d_scale_bar::{
@@ -29,11 +29,9 @@ use crate::viewport_3d_scale_bar::{
 use crate::viewport_3d_stats_overlay::{
     Viewport3DStatsOverlayDesc, emit_viewport_3d_stats_overlay_with_shaper,
 };
-use crate::viewport_3d_toolbar::{
-    Viewport3DToolbarDesc, emit_viewport_3d_toolbar_with_shaper,
-};
-use unbound_widgets::primitive::{focus_ring, instance};
+use crate::viewport_3d_toolbar::{Viewport3DToolbarDesc, emit_viewport_3d_toolbar_with_shaper};
 use unbound_widgets::CONTROL_LAYER;
+use unbound_widgets::primitive::{focus_ring, instance};
 use unbound_widgets::{ControlState, PointerPhase, WidgetOutput};
 
 /// 3D 视口默认圆角半径（对齐 WinUI `OverlayCornerRadius = 8px`）。
@@ -520,8 +518,14 @@ pub(crate) fn anchor_hud_rect(
     anchor: Viewport3DHudAnchor,
     margin: f32,
 ) -> Rect {
-    let w = size.x.max(0.0).min((host_rect.width() - margin * 2.0).max(0.0));
-    let h = size.y.max(0.0).min((host_rect.height() - margin * 2.0).max(0.0));
+    let w = size
+        .x
+        .max(0.0)
+        .min((host_rect.width() - margin * 2.0).max(0.0));
+    let h = size
+        .y
+        .max(0.0)
+        .min((host_rect.height() - margin * 2.0).max(0.0));
     let x = match anchor {
         Viewport3DHudAnchor::TopLeft | Viewport3DHudAnchor::BottomLeft => {
             host_rect.origin.x + margin
@@ -1042,7 +1046,10 @@ where
 
     let hit = (desc.interactive && !state.disabled).then(|| {
         HitRegion::new(node, CONTROL_LAYER, u32::from(desc.z), rect)
-            .with_shape(Shape::Rounded { radii: desc.radius, corner_n: 2.0 })
+            .with_shape(Shape::Rounded {
+                radii: desc.radius,
+                corner_n: 2.0,
+            })
             .with_cursor(CursorKind::Grab)
     });
 
@@ -1061,13 +1068,8 @@ where
         if toolbar_desc.z < min_hud_z {
             toolbar_desc.z = min_hud_z;
         }
-        let toolbar_out = emit_viewport_3d_toolbar_with_shaper(
-            node,
-            rect,
-            &toolbar_desc,
-            state,
-            &mut shape,
-        );
+        let toolbar_out =
+            emit_viewport_3d_toolbar_with_shaper(node, rect, &toolbar_desc, state, &mut shape);
         merge_hud_output(&mut primitives, &mut payloads, &mut sub_hits, toolbar_out);
     }
     if let Some(stats) = &desc.stats_overlay {
@@ -1075,13 +1077,8 @@ where
         if stats_desc.z < min_hud_z {
             stats_desc.z = min_hud_z;
         }
-        let stats_out = emit_viewport_3d_stats_overlay_with_shaper(
-            node,
-            rect,
-            &stats_desc,
-            state,
-            &mut shape,
-        );
+        let stats_out =
+            emit_viewport_3d_stats_overlay_with_shaper(node, rect, &stats_desc, state, &mut shape);
         merge_hud_output(&mut primitives, &mut payloads, &mut sub_hits, stats_out);
     }
     if let Some(scale_bar) = &desc.scale_bar {
@@ -1089,13 +1086,8 @@ where
         if scale_desc.z < min_hud_z {
             scale_desc.z = min_hud_z;
         }
-        let scale_out = emit_viewport_3d_scale_bar_with_shaper(
-            node,
-            rect,
-            &scale_desc,
-            state,
-            &mut shape,
-        );
+        let scale_out =
+            emit_viewport_3d_scale_bar_with_shaper(node, rect, &scale_desc, state, &mut shape);
         merge_hud_output(&mut primitives, &mut payloads, &mut sub_hits, scale_out);
     }
 
@@ -1139,7 +1131,11 @@ mod tests {
         );
 
         // 位移为零时不发射冗余事件。
-        assert!(tracker.on_pointer_move(Vec2::new(30.0, 50.0), 2.0).is_none());
+        assert!(
+            tracker
+                .on_pointer_move(Vec2::new(30.0, 50.0), 2.0)
+                .is_none()
+        );
     }
 
     #[test]
@@ -1198,7 +1194,11 @@ mod tests {
         tracker.on_capture_lost();
         assert_eq!(tracker.active_viewport(), None);
         assert_eq!(tracker.active_mode(), None);
-        assert!(tracker.on_pointer_move(Vec2::new(20.0, 20.0), 1.0).is_none());
+        assert!(
+            tracker
+                .on_pointer_move(Vec2::new(20.0, 20.0), 1.0)
+                .is_none()
+        );
 
         // 滚轮按 DPI 缩放归一化，零值与非有限值返回 None。
         let zoom = Viewport3DPointerTracker::on_wheel(vp, -120.0, 2.0)

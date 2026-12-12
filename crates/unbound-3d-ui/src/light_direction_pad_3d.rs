@@ -295,10 +295,7 @@ impl<'a> LightDirectionPad3DDesc<'a> {
 
     /// 直接从 [`LightingConfig`] 与 [`Viewport3DDisplaySettings`] 构造光照与环境面板描述符。
     #[must_use]
-    pub fn from_lighting(
-        lighting: &LightingConfig,
-        display: &Viewport3DDisplaySettings,
-    ) -> Self {
+    pub fn from_lighting(lighting: &LightingConfig, display: &Viewport3DDisplaySettings) -> Self {
         let (env_intensity, env_rotation_rad) = match lighting.environment {
             EnvironmentSource::ProceduralStudio {
                 intensity,
@@ -312,7 +309,9 @@ impl<'a> LightDirectionPad3DDesc<'a> {
         };
         Self {
             key_light_dir: lighting.key_light_direction,
-            exposure: lighting.exposure.clamp(LIGHT_PAD_MIN_EXPOSURE, LIGHT_PAD_MAX_EXPOSURE),
+            exposure: lighting
+                .exposure
+                .clamp(LIGHT_PAD_MIN_EXPOSURE, LIGHT_PAD_MAX_EXPOSURE),
             env_rotation_rad: env_rotation_rad.rem_euclid(core::f32::consts::TAU),
             env_intensity: env_intensity.clamp(0.0, LIGHT_PAD_MAX_ENV_INTENSITY),
             roughness: display
@@ -960,7 +959,6 @@ where
                 );
             }
         };
-
 
         let exposure_frac = (desc.exposure - LIGHT_PAD_MIN_EXPOSURE)
             / (LIGHT_PAD_MAX_EXPOSURE - LIGHT_PAD_MIN_EXPOSURE);

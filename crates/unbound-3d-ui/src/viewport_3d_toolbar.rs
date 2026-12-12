@@ -13,19 +13,19 @@
 //! [`emit_viewport_3d_toolbar`] / [`emit_viewport_3d_toolbar_with_shaper`].
 
 use accesskit::Role;
+use unbound_3d_core::{DebugShadingMode, ProjectionMode};
 use unbound_a11y::A11yNode;
 use unbound_gpu::data::{GpuPayload, GpuPrimitiveInstance, PrimType, SubElement};
-use unbound_3d_core::{DebugShadingMode, ProjectionMode};
 use unbound_input::{CursorKind, HitRegion, Shape};
 use unbound_math::{Rect, Vec2};
 use unbound_text::GlyphQuad;
 use unbound_theme::Token;
 
-use unbound_widgets::primitive::{glyphs_with_opacity, instance, outlined};
-use unbound_widgets::CONTROL_LAYER;
 use crate::viewport_3d::{
     VIEWPORT_3D_DEFAULT_Z, Viewport3DEvent, Viewport3DHudAnchor, anchor_hud_rect,
 };
+use unbound_widgets::CONTROL_LAYER;
+use unbound_widgets::primitive::{glyphs_with_opacity, instance, outlined};
 use unbound_widgets::{ControlState, WidgetOutput};
 
 /// Default inset margin from the host viewport edges in logical pixels.

@@ -178,12 +178,8 @@ mod tests {
         );
         assert!(!stats_out.primitives.is_empty());
 
-        let scale_out = emit_viewport_3d_scale_bar(
-            600,
-            rect,
-            &Viewport3DScaleBarDesc::new(cam),
-            state,
-        );
+        let scale_out =
+            emit_viewport_3d_scale_bar(600, rect, &Viewport3DScaleBarDesc::new(cam), state);
         assert!(!scale_out.primitives.is_empty());
 
         let pad_desc = LightDirectionPad3DDesc::from_lighting(
@@ -267,8 +263,8 @@ mod tests {
     fn standalone_gizmo_pointer_tracker_and_orbit_camera_compose_without_viewport_container() {
         // 脱离 Viewport3D 容器独立组合 OrbitCamera + OrientationGizmo3D + Viewport3DPointerTracker + NavigationPreset。
         let mut camera = OrbitCamera::default().with_up_axis(UpAxis::ZUp);
-        let nav = Viewport3DNavigationConfig::default()
-            .with_preset(Viewport3DNavigationPreset::Blender);
+        let nav =
+            Viewport3DNavigationConfig::default().with_preset(Viewport3DNavigationPreset::Blender);
         let mut tracker = Viewport3DPointerTracker::with_config(nav);
         let standalone_id = ViewportId::new(77);
 
@@ -311,7 +307,8 @@ mod tests {
     fn controller_routes_generic_app_events_gizmo_toolbar_and_shortcuts() {
         let vp_id = ViewportId::new(5);
         let node = 1000_u64;
-        let mut state = Viewport3DState::new(vp_id).with_bounds([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0]);
+        let mut state =
+            Viewport3DState::new(vp_id).with_bounds([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0]);
         let mut controller = Viewport3DController::new(vp_id, node);
         let mut ctx = AppContext::new(Vec2::new(800.0, 600.0));
 
@@ -353,11 +350,7 @@ mod tests {
             &mut ctx,
         ));
         assert!(state.is_animating());
-        assert!(controller.handle_app_event(
-            &AppEvent::Tick { dt: 0.05 },
-            &mut state,
-            &mut ctx,
-        ));
+        assert!(controller.handle_app_event(&AppEvent::Tick { dt: 0.05 }, &mut state, &mut ctx,));
 
         // 4. 统计叠层折叠按钮点击。
         let stats_toggle = node.wrapping_add(VIEWPORT_3D_STATS_TOGGLE_SUB_OFFSET);

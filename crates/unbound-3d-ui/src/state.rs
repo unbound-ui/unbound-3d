@@ -572,8 +572,10 @@ impl Viewport3DState {
             let speed_sq = self.angular_velocity[0] * self.angular_velocity[0]
                 + self.angular_velocity[1] * self.angular_velocity[1];
             if speed_sq > INERTIA_STOP_EPSILON_SQ {
-                self.camera
-                    .orbit([self.angular_velocity[0] * dt, self.angular_velocity[1] * dt], 1.0);
+                self.camera.orbit(
+                    [self.angular_velocity[0] * dt, self.angular_velocity[1] * dt],
+                    1.0,
+                );
                 let damping = if self.navigation.inertia_damping.is_finite()
                     && self.navigation.inertia_damping > 0.0
                 {
