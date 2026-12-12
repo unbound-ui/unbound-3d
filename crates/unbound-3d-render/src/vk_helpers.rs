@@ -17,6 +17,8 @@ pub struct DeviceContext {
     pub memory_properties: vk::PhysicalDeviceMemoryProperties,
     /// 物理设备属性缓存（用于探测 MSAA 采样上限）。
     pub device_properties: vk::PhysicalDeviceProperties,
+    /// 物理设备基础特性缓存（用于探测 `fill_mode_non_solid` / `large_points`）。
+    pub device_features: vk::PhysicalDeviceFeatures,
     /// 图形与传输队列句柄。
     pub graphics_queue: vk::Queue,
     /// 图形队列族索引。
@@ -39,10 +41,12 @@ impl DeviceContext {
         let memory_properties =
             unsafe { instance.get_physical_device_memory_properties(physical_device) };
         let device_properties = unsafe { instance.get_physical_device_properties(physical_device) };
+        let device_features = unsafe { instance.get_physical_device_features(physical_device) };
         Self {
             device,
             memory_properties,
             device_properties,
+            device_features,
             graphics_queue,
             graphics_queue_family,
         }

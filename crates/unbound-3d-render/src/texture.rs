@@ -1,4 +1,4 @@
-//! PBR 纹理上传、1x1 缺省回退纹理与独立 U/V 寻址采样器缓存（完整支持 `MirroredRepeat`）。
+//! PBR 纹理上传、1x1 缺省回退纹理、默认 MatCap 球面贴图与独立 U/V 寻址采样器缓存（完整支持 `MirroredRepeat`）。
 
 use std::collections::HashMap;
 
@@ -6,6 +6,7 @@ use ash::vk;
 use unbound_3d_core::{TextureSlot, WrapMode};
 
 use crate::error::{RenderError, RenderResult};
+use crate::helpers::generate_default_matcap_rgba8;
 use crate::vk_helpers::{
     DeviceContext, GpuBuffer, GpuImage, ImageBarrierDesc, ImageDesc, cmd_transition_image,
     submit_one_time,
@@ -51,18 +52,21 @@ pub struct TextureStore {
     textures: HashMap<u32, GpuImage>,
     fallback_white: GpuImage,
     fallback_normal: GpuImage,
+    fallback_matcap: GpuImage,
     /// 按 `[u_idx][v_idx]` 索引的 9 个采样器（`ClampToEdge = 0, Repeat = 1, MirroredRepeat = 2`）。
     samplers: [[vk::Sampler; 3]; 3],
 }
 
 impl TextureStore {
-    /// 初始化回退纹理（1x1 白图、1x1 平坦切线法线）与全部 9 种 `(WrapMode, WrapMode)` 采样器。
+    /// 初始化回退纹理（1x1 白图、1x1 平坦切线法线、64x64 默认 MatCap）与全部 9 种 `(WrapMode, WrapMode)` 采样器。
     pub fn create(ctx: &DeviceContext, command_pool: vk::CommandPool) -> RenderResult<Self> {
         let white_tex = TextureRgba8::new(1, 1, vec![255, 255, 255, 255])?;
         let normal_tex = TextureRgba8::new(1, 1, vec![128, 128, 255, 255])?;
+        let matcap_tex = generate_default_matcap_rgba8(64)?;
 
         let fallback_white = upload_rgba8_image(ctx, command_pool, &white_tex)?;
         let fallback_normal = upload_rgba8_image(ctx, command_pool, &normal_tex)?;
+        let fallback_matcap = upload_rgba8_image(ctx, command_pool, &matcap_tex)?;
 
         let modes = [
             vk::SamplerAddressMode::CLAMP_TO_EDGE,
@@ -87,6 +91,7 @@ impl TextureStore {
             textures: HashMap::new(),
             fallback_white,
             fallback_normal,
+            fallback_matcap,
             samplers,
         })
     }
@@ -130,11 +135,27 @@ impl TextureStore {
         (fallback.view, default_sampler, false)
     }
 
+    /// 解析单槽 `MatCap` 纹理视图与钳制采样器（未指定或未命中时回退内置陶瓷球面 MatCap）。
+    #[must_use]
+    pub fn resolve_matcap(&self, texture_id: Option<u32>) -> (vk::ImageView, vk::Sampler) {
+        let clamp =
+            self.samplers[wrap_index(WrapMode::ClampToEdge)][wrap_index(WrapMode::ClampToEdge)];
+        if let Some(id) = texture_id
+            && let Some(img) = self.textures.get(&id)
+        {
+            return (img.view, clamp);
+        }
+        (self.fallback_matcap.view, clamp)
+    }
+
     /// 返回全部用户纹理与回退纹理占用的显存字节数。
     #[must_use]
     pub fn vram_bytes(&self) -> u64 {
         let user_bytes: u64 = self.textures.values().map(|img| img.size).sum();
-        user_bytes + self.fallback_white.size + self.fallback_normal.size
+        user_bytes
+            + self.fallback_white.size
+            + self.fallback_normal.size
+            + self.fallback_matcap.size
     }
 
     /// 显式销毁全部纹理与采样器。
@@ -145,6 +166,7 @@ impl TextureStore {
         self.textures.clear();
         self.fallback_white.destroy(device);
         self.fallback_normal.destroy(device);
+        self.fallback_matcap.destroy(device);
         for row in &mut self.samplers {
             for sampler in row {
                 if *sampler != vk::Sampler::null() {
