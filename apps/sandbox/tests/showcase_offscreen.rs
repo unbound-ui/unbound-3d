@@ -181,10 +181,10 @@ fn showcase_shading_mode_switch_and_gizmo_click_produce_pixel_diffs() {
     harness.runtime_mut().pointer_move(click_pos);
     harness
         .runtime_mut()
-        .pointer_down(click_pos, PointerButton::Primary);
+        .pointer_down(click_pos, PointerButton::Left);
     harness
         .runtime_mut()
-        .pointer_up(click_pos, PointerButton::Primary);
+        .pointer_up(click_pos, PointerButton::Left);
 
     assert!(
         harness.runtime().state().viewport.is_animating(),
@@ -203,7 +203,9 @@ fn showcase_shading_mode_switch_and_gizmo_click_produce_pixel_diffs() {
     );
 
     harness.runtime_mut().invalidate();
-    let after_gizmo = harness.render_frame(1.0 / 60.0).expect("render after gizmo");
+    let after_gizmo = harness
+        .render_frame(1.0 / 60.0)
+        .expect("render after gizmo");
     let gizmo_diff = before_gizmo.diff_region_ratio(&after_gizmo, sample, 8);
     assert!(
         gizmo_diff > 0.02,

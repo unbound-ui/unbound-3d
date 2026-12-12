@@ -501,7 +501,7 @@ impl Application for ShowcaseApp {
             AppEvent::PointerDown {
                 pos,
                 target: Some(hit_node),
-                button: PointerButton::Primary,
+                button: PointerButton::Left,
                 ..
             } => {
                 if let Some(part) =
@@ -558,7 +558,7 @@ impl Application for ShowcaseApp {
                 }
             }
             AppEvent::PointerUp {
-                button: PointerButton::Primary,
+                button: PointerButton::Left,
                 ..
             }
             | AppEvent::PointerCancel { .. } => {
@@ -664,14 +664,14 @@ impl Application for ShowcaseApp {
             .row()
             .width(Dim::percent(100.0))
             .height(Dim::percent(100.0))
-            .fill(Token::SURFACE_BASE);
+            .fill(Token::SURFACE.raw());
 
         view.container(NODE_ROOT, root_desc, |ui| {
             // 左侧主 3D 舞台区：挂载 CustomViewport + 4 个内嵌 HUD 控件。
             let stage_desc = RawNodeDesc::container()
                 .flex_grow(1.0)
                 .height(Dim::percent(100.0))
-                .fill(Token::SURFACE_BASE);
+                .fill(Token::SURFACE.raw());
             ui.container(NODE_STAGE, stage_desc, |stage_ui| {
                 let vp_desc = Viewport3DDesc::new(SHOWCASE_VIEWPORT_ID)
                     .with_render_scale(state.viewport.active_render_scale)
@@ -686,12 +686,9 @@ impl Application for ShowcaseApp {
                 let show_aabb = state.viewport.display.show_aabb;
                 let turntable_enabled = state.viewport.turntable_enabled;
                 let stats_collapsed = state.viewport.stats_collapsed;
-                let bounds_size = state
-                    .viewport
-                    .bounds
-                    .map_or([0.0, 0.0, 0.0], |(min, max)| {
-                        [max[0] - min[0], max[1] - min[1], max[2] - min[2]]
-                    });
+                let bounds_size = state.viewport.bounds.map_or([0.0, 0.0, 0.0], |(min, max)| {
+                    [max[0] - min[0], max[1] - min[1], max[2] - min[2]]
+                });
                 let stats_data = Viewport3DStatsData::new()
                     .with_counts(state.vertex_count, state.triangle_count)
                     .with_bounds_size(bounds_size)
@@ -705,75 +702,90 @@ impl Application for ShowcaseApp {
                     vp_node_desc,
                     &vp_desc,
                     |ov| {
-                    let full_overlay = RawNodeDesc::container()
-                        .absolute()
-                        .width(Dim::percent(100.0))
-                        .height(Dim::percent(100.0));
+                        let full_overlay = RawNodeDesc::container()
+                            .absolute()
+                            .width(Dim::percent(100.0))
+                            .height(Dim::percent(100.0));
 
-                    // HUD 1/4: OrientationGizmo3D（右上角六向方向球）。
-                    mount_custom_3d_widget(ov, NODE_GIZMO, full_overlay, move |emit_ctx, _| {
-                        vp_rect_cell.set(emit_ctx.rect);
-                        let desc = OrientationGizmo3DDesc::new(camera).with_z(emit_ctx.z_base);
-                        emit_orientation_gizmo_3d(
-                            emit_ctx.key,
-                            emit_ctx.rect,
-                            &desc,
-                            emit_ctx.state,
-                        )
-                    });
+                        // HUD 1/4: OrientationGizmo3D（右上角六向方向球）。
+                        mount_custom_3d_widget(ov, NODE_GIZMO, full_overlay, move |emit_ctx, _| {
+                            vp_rect_cell.set(emit_ctx.rect);
+                            let desc = OrientationGizmo3DDesc::new(camera).with_z(emit_ctx.z_base);
+                            emit_orientation_gizmo_3d(
+                                emit_ctx.key,
+                                emit_ctx.rect,
+                                &desc,
+                                emit_ctx.state,
+                            )
+                        });
 
-                    // HUD 2/4: Viewport3DToolbar（左上角浮动工具栏，含 12 种着色模式循环）。
-                    mount_custom_3d_widget(
-                        ov,
-                        NODE_TOOLBAR,
-                        full_overlay,
-                        move |emit_ctx, text_ctx| {
-                        let desc = Viewport3DToolbarDesc::new()
-                            .with_shading_mode(shading_mode)
-                            .with_projection(camera.projection)
-                            .with_show_grid(show_grid)
-                            .with_show_aabb(show_aabb)
-                            .with_turntable_enabled(turntable_enabled)
-                            .with_z(emit_ctx.z_base);
-                        emit_viewport_3d_toolbar_with_shaper(
-                            emit_ctx.key,
-                            emit_ctx.rect,
-                            &desc,
-                            emit_ctx.state,
-                            |text, origin, size| shape_with_text_ctx(text_ctx, text, origin, size),
-                        )
-                    });
+                        // HUD 2/4: Viewport3DToolbar（左上角浮动工具栏，含 12 种着色模式循环）。
+                        mount_custom_3d_widget(
+                            ov,
+                            NODE_TOOLBAR,
+                            full_overlay,
+                            move |emit_ctx, text_ctx| {
+                                let desc = Viewport3DToolbarDesc::new()
+                                    .with_shading_mode(shading_mode)
+                                    .with_projection(camera.projection)
+                                    .with_show_grid(show_grid)
+                                    .with_show_aabb(show_aabb)
+                                    .with_turntable_enabled(turntable_enabled)
+                                    .with_z(emit_ctx.z_base);
+                                emit_viewport_3d_toolbar_with_shaper(
+                                    emit_ctx.key,
+                                    emit_ctx.rect,
+                                    &desc,
+                                    emit_ctx.state,
+                                    |text, origin, size| {
+                                        shape_with_text_ctx(text_ctx, text, origin, size)
+                                    },
+                                )
+                            },
+                        );
 
-                    // HUD 3/4: Viewport3DStatsOverlay（左下角几何/渲染统计叠层）。
-                    mount_custom_3d_widget(ov, NODE_STATS, full_overlay, move |emit_ctx, text_ctx| {
-                        let desc = Viewport3DStatsOverlayDesc::new(stats_data)
-                            .with_expanded_override(Some(!stats_collapsed))
-                            .with_z(emit_ctx.z_base);
-                        emit_viewport_3d_stats_overlay_with_shaper(
-                            emit_ctx.key,
-                            emit_ctx.rect,
-                            &desc,
-                            emit_ctx.state,
-                            |text, origin, size| shape_with_text_ctx(text_ctx, text, origin, size),
-                        )
-                    });
+                        // HUD 3/4: Viewport3DStatsOverlay（左下角几何/渲染统计叠层）。
+                        mount_custom_3d_widget(
+                            ov,
+                            NODE_STATS,
+                            full_overlay,
+                            move |emit_ctx, text_ctx| {
+                                let desc = Viewport3DStatsOverlayDesc::new(stats_data)
+                                    .with_expanded_override(Some(!stats_collapsed))
+                                    .with_z(emit_ctx.z_base);
+                                emit_viewport_3d_stats_overlay_with_shaper(
+                                    emit_ctx.key,
+                                    emit_ctx.rect,
+                                    &desc,
+                                    emit_ctx.state,
+                                    |text, origin, size| {
+                                        shape_with_text_ctx(text_ctx, text, origin, size)
+                                    },
+                                )
+                            },
+                        );
 
-                    // HUD 4/4: Viewport3DScaleBar（右下角世界空间比例尺）。
-                    mount_custom_3d_widget(
-                        ov,
-                        NODE_SCALE_BAR,
-                        full_overlay,
-                        move |emit_ctx, text_ctx| {
-                        let desc = Viewport3DScaleBarDesc::new(camera).with_z(emit_ctx.z_base);
-                        emit_viewport_3d_scale_bar_with_shaper(
-                            emit_ctx.key,
-                            emit_ctx.rect,
-                            &desc,
-                            emit_ctx.state,
-                            |text, origin, size| shape_with_text_ctx(text_ctx, text, origin, size),
-                        )
-                    });
-                });
+                        // HUD 4/4: Viewport3DScaleBar（右下角世界空间比例尺）。
+                        mount_custom_3d_widget(
+                            ov,
+                            NODE_SCALE_BAR,
+                            full_overlay,
+                            move |emit_ctx, text_ctx| {
+                                let desc =
+                                    Viewport3DScaleBarDesc::new(camera).with_z(emit_ctx.z_base);
+                                emit_viewport_3d_scale_bar_with_shaper(
+                                    emit_ctx.key,
+                                    emit_ctx.rect,
+                                    &desc,
+                                    emit_ctx.state,
+                                    |text, origin, size| {
+                                        shape_with_text_ctx(text_ctx, text, origin, size)
+                                    },
+                                )
+                            },
+                        );
+                    },
+                );
             });
 
             // 右侧控制与独立 3D 检视器侧边栏。
@@ -781,7 +793,7 @@ impl Application for ShowcaseApp {
                 .column()
                 .width(Dim::px(SIDEBAR_WIDTH))
                 .height(Dim::percent(100.0))
-                .fill(Token::SURFACE_RAISED);
+                .fill(Token::SURFACE_RAISED.raw());
             ui.container(NODE_SIDEBAR, sidebar_desc, |sb| {
                 sb.scroll_view(NODE_SIDEBAR_SCROLL, true, |scroll| {
                     let body_desc = RawNodeDesc::container()
@@ -789,7 +801,7 @@ impl Application for ShowcaseApp {
                         .width(Dim::percent(100.0))
                         .gap(8.0);
                     scroll.container(NODE_SIDEBAR_BODY, body_desc, |col| {
-                        col.text_primary(NODE_TITLE, "Unbound 3D Official Showcase", 15.0);
+                        col.text_primary(NODE_TITLE, "Unbound 3D Official Showcase", 15.0, 600);
 
                         let diag = self.host.diagnostics();
                         col.text_muted(
