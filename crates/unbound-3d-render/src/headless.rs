@@ -98,8 +98,7 @@ impl HeadlessRenderer {
             .queue_family_index(queue_family)
             .queue_priorities(&priorities);
 
-        let supported_features =
-            unsafe { instance.get_physical_device_features(physical_device) };
+        let supported_features = unsafe { instance.get_physical_device_features(physical_device) };
         let enabled_features = vk::PhysicalDeviceFeatures::default()
             .fill_mode_non_solid(supported_features.fill_mode_non_solid == vk::TRUE)
             .large_points(supported_features.large_points == vk::TRUE);

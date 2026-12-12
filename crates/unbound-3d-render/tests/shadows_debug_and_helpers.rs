@@ -72,15 +72,8 @@ fn shadow_map_casts_dark_region_and_respects_quality_tiers() {
 
     // 接收面位于 z = 0，遮挡面位于上方前方 (y in [0.4, 1.0], z = 0.8)。
     // 45 度主光 [0, 0.707, 0.707] 会把阴影投射在接收面中央 (x = 0, y = -0.1)，而右侧 (x = 0.9, y = -0.1) 保持受光。
-    let (mut verts, mut indices) = quad_verts(
-        -1.4,
-        -1.4,
-        1.4,
-        1.4,
-        0.0,
-        [0.0, 0.0, 1.0],
-        [1.0, 1.0, 1.0],
-    );
+    let (mut verts, mut indices) =
+        quad_verts(-1.4, -1.4, 1.4, 1.4, 0.0, [0.0, 0.0, 1.0], [1.0, 1.0, 1.0]);
     let (occ_v, occ_i) = quad_verts(
         -0.38,
         0.42,
@@ -98,12 +91,7 @@ fn shadow_map_casts_dark_region_and_respects_quality_tiers() {
         .with_base_color([0.85, 0.85, 0.85, 1.0])
         .with_roughness(0.9)
         .with_metallic(0.0);
-    let mesh = MeshData::new(
-        verts,
-        indices,
-        vec![Submesh::new(0, 12, 0)],
-        vec![mat],
-    );
+    let mesh = MeshData::new(verts, indices, vec![Submesh::new(0, 12, 0)], vec![mat]);
     renderer.upload_mesh(mesh).expect("upload shadow scene");
 
     let mut input = RenderPassInput::new(64, 64);
@@ -215,6 +203,8 @@ fn all_eleven_debug_modes_and_matcap_produce_distinct_valid_outputs() {
 
     let mut input = RenderPassInput::new(64, 64);
     input.camera = ortho_camera(1.0);
+    input.camera.near = 0.5;
+    input.camera.far = 6.0;
     input.clear_color = [0.0, 0.0, 0.0, 1.0];
     input.quality_tier = RenderQualityTier::Preview;
 
@@ -257,18 +247,30 @@ fn all_eleven_debug_modes_and_matcap_produce_distinct_valid_outputs() {
 
     // Normals: +Z 主导 -> 蓝通道最高。
     let n_px = pixel_at(by_mode(DebugShadingMode::Normals), 64, 12, 32);
-    assert!(n_px[2] > n_px[0] + 30 && n_px[2] > n_px[1] + 30, "Normals={n_px:?}");
+    assert!(
+        n_px[2] > n_px[0] + 30 && n_px[2] > n_px[1] + 30,
+        "Normals={n_px:?}"
+    );
 
     // VertexColor: 前层中心偏红，外围后层偏绿。
     let vc_center = pixel_at(by_mode(DebugShadingMode::VertexColor), 64, 32, 32);
     let vc_outer = pixel_at(by_mode(DebugShadingMode::VertexColor), 64, 12, 32);
-    assert!(vc_center[0] > vc_center[1] + 50, "VertexColor center={vc_center:?}");
-    assert!(vc_outer[1] > vc_outer[0] + 50, "VertexColor outer={vc_outer:?}");
+    assert!(
+        vc_center[0] > vc_center[1] + 50,
+        "VertexColor center={vc_center:?}"
+    );
+    assert!(
+        vc_outer[1] > vc_outer[0] + 50,
+        "VertexColor outer={vc_outer:?}"
+    );
 
     // Depth: 近处前层中心必须亮于远处后层外围。
     let d_center = pixel_at(by_mode(DebugShadingMode::Depth), 64, 32, 32);
     let d_outer = pixel_at(by_mode(DebugShadingMode::Depth), 64, 12, 32);
-    assert!(d_center[0] > d_outer[0] + 5, "Depth center={d_center:?} outer={d_outer:?}");
+    assert!(
+        d_center[0] > d_outer[0] + 5,
+        "Depth center={d_center:?} outer={d_outer:?}"
+    );
 
     // Overdraw: 两层重叠中心必须显著亮于单层外围。
     let od_center = pixel_at(by_mode(DebugShadingMode::Overdraw), 64, 32, 32);
@@ -296,15 +298,7 @@ fn all_eleven_debug_modes_and_matcap_produce_distinct_valid_outputs() {
 #[test]
 fn dynamic_cull_mode_and_front_face_control_visibility() {
     let mut renderer = HeadlessRenderer::new().expect("headless renderer");
-    let (verts, indices) = quad_verts(
-        -0.8,
-        -0.8,
-        0.8,
-        0.8,
-        0.0,
-        [0.0, 0.0, 1.0],
-        [1.0, 1.0, 1.0],
-    );
+    let (verts, indices) = quad_verts(-0.8, -0.8, 0.8, 0.8, 0.0, [0.0, 0.0, 1.0], [1.0, 1.0, 1.0]);
     let mat = PbrMaterial::default()
         .with_emissive([1.0, 1.0, 1.0], 2.0)
         .with_double_sided(false);
@@ -406,16 +400,10 @@ fn ground_grid_and_aabb_wireframe_render_with_depth_occlusion_and_up_axis() {
     assert!(zup_lit > 40, "Z-Up ground grid must be visible: {zup_lit}");
 
     // 2. 验证 AABB 框线叠加与主场景深度缓冲遮挡交互。
-    let (verts, indices) = quad_verts(
-        -0.5,
-        -0.5,
-        0.5,
-        0.5,
-        1.0,
-        [0.0, 0.0, 1.0],
-        [1.0, 1.0, 1.0],
-    );
-    let mat = PbrMaterial::default().with_emissive([0.0, 0.0, 0.8], 1.5);
+    let (verts, indices) = quad_verts(-0.5, -0.5, 0.5, 0.5, 1.0, [0.0, 0.0, 1.0], [1.0, 1.0, 1.0]);
+    let mat = PbrMaterial::default()
+        .with_base_color([0.0, 0.0, 0.0, 1.0])
+        .with_emissive([0.0, 0.0, 0.8], 1.5);
     let mut mesh = MeshData::new(verts, indices, vec![Submesh::new(0, 6, 0)], vec![mat]);
     mesh.bounds = Some(Aabb::new([-0.75, -0.75, 0.5], [0.75, 0.75, 1.2]));
     renderer.upload_mesh(mesh).expect("upload occluder mesh");

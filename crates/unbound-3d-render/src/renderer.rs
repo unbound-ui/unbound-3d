@@ -18,9 +18,7 @@ use crate::helpers::{
     GroundGridConfig, LineVertex, UpAxis, append_aabb_wireframe, append_ground_grid,
 };
 use crate::ibl::ProceduralIblResources;
-use crate::math::{
-    Mat4, camera_view_proj, look_at_rh, mul_mat4, normalize3, orthographic_rh_zo,
-};
+use crate::math::{Mat4, camera_view_proj, look_at_rh, mul_mat4, normalize3, orthographic_rh_zo};
 use crate::mesh_gpu::GpuMesh;
 use crate::texture::{TextureRgba8, TextureStore};
 use crate::vk_helpers::{
@@ -282,6 +280,7 @@ struct PbrPipelineSet {
 }
 
 impl PbrPipelineSet {
+    #[allow(clippy::too_many_arguments)]
     fn create(
         ctx: &DeviceContext,
         pbr_layout: vk::PipelineLayout,
@@ -374,8 +373,7 @@ impl PbrPipelineSet {
                 blend_mode: BlendMode::Additive,
             },
         )?;
-        let line_overlay =
-            build_line_pipeline(device, line_layout, line_vert, line_frag, samples)?;
+        let line_overlay = build_line_pipeline(device, line_layout, line_vert, line_frag, samples)?;
 
         Ok(Self {
             samples,
@@ -850,7 +848,10 @@ impl PbrRenderer {
                 ..
             } => (intensity, rotation_rad),
         };
-        let is_ortho = matches!(input.camera.projection, CameraProjection::Orthographic { .. });
+        let is_ortho = matches!(
+            input.camera.projection,
+            CameraProjection::Orthographic { .. }
+        );
         let point_size = if self.ctx.device_features.large_points == vk::TRUE {
             4.0
         } else {
@@ -1334,14 +1335,9 @@ impl PbrRenderer {
                     &[mat_table.sets[mat_idx]],
                     &[],
                 );
-                self.ctx.device.cmd_draw_indexed(
-                    cmd,
-                    sub.index_count,
-                    1,
-                    sub.index_offset,
-                    0,
-                    0,
-                );
+                self.ctx
+                    .device
+                    .cmd_draw_indexed(cmd, sub.index_count, 1, sub.index_offset, 0, 0);
             }
         }
     }
