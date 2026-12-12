@@ -1,0 +1,405 @@
+//! `unbound-3d-host` L3 Lavapipe 离屏宿主桥接与 `DeviceLost` 恢复集成测试（#6）。
+//!
+//! 覆盖验收项：
+//! 1. `on_attach` / `on_detach` 生命周期、`vram_bytes() > 0` 上传后增长、销毁后归零；
+//! 2. `pre_render` + `record_pass`（`HostManaged` + `SrgbEncodedUnorm8`）真实像素回读；
+//! 3. `Viewport3DState` 权威相机/着色状态同步；
+//! 4. `OffscreenTestHarness::simulate_device_lost_recovery()` 触发设备丢失恢复后，
+//!    由工厂重建 Pass 并从 CPU 影子状态完整重放网格、纹理与最新动画顶点，像素输出一致；
+//! 5. 3 档阴影与调试着色模式切换产生可区分像素与阴影分辨率。
+
+use std::f32::consts::PI;
+
+use unbound_3d_core::{
+    CameraProjection, CameraState, CullMode, DebugShadingMode, FrameVertexUpdate, FrontFace,
+    LightingConfig, MeshData, PbrMaterial, PbrVertex, RenderQualityTier, Submesh, TextureSlot,
+    generate_tangents,
+};
+use unbound_3d_host::Viewport3DHostController;
+use unbound_3d_render::{TextureRgba8, UpAxis};
+use unbound_app::Viewport3DState;
+use unbound_app::testing::{OffscreenInitError, OffscreenTestHarness};
+use unbound_gpu::{
+    Camera, MeshShadingMode, PassLayer, SceneUpload, ViewportId, ViewportRenderPassDesc,
+};
+use unbound_ui::{
+    AppConfig, AppContext, FacadeAppAdapter, UiCanvas, UnboundApp, ViewportPassRegistrar,
+};
+
+struct HostBridgeTestApp {
+    controller: Viewport3DHostController,
+}
+
+impl UnboundApp for HostBridgeTestApp {
+    fn title(&self) -> &str {
+        "Unbound 3D Host Bridge Test"
+    }
+
+    fn draw(&mut self, _ctx: &AppContext, _canvas: &mut UiCanvas<'_>) {}
+
+    fn register_viewport_pass_factory(&mut self, registrar: &mut ViewportPassRegistrar) {
+        self.controller.register_with_registrar(registrar);
+    }
+}
+
+fn empty_scene(generation: u64) -> SceneUpload<'static> {
+    SceneUpload {
+        primitives: &[],
+        transforms: &[],
+        clips: &[],
+        payloads: &[],
+        generation,
+        camera: Camera::ui((160.0, 120.0), 1.0),
+        key_prefix: (PassLayer::Ui as u64) << 56,
+        dirty_ranges: &[],
+        aux_changed: false,
+        backdrops: &[],
+        canvas_camera: None,
+        canvas_primitive_count: 0,
+    }
+}
+
+fn build_uv_sphere(radius: f32, stacks: u32, slices: u32, tex_id: Option<u32>) -> MeshData {
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+
+    for i in 0..=stacks {
+        let v = (i as f32) / (stacks as f32);
+        let phi = v * PI;
+        let sin_phi = phi.sin();
+        let cos_phi = phi.cos();
+        for j in 0..=slices {
+            let u = (j as f32) / (slices as f32);
+            let theta = u * 2.0 * PI;
+            let nx = sin_phi * theta.cos();
+            let ny = cos_phi;
+            let nz = sin_phi * theta.sin();
+            vertices.push(
+                PbrVertex::new([nx * radius, ny * radius, nz * radius], [nx, ny, nz])
+                    .with_uv0([u, v])
+                    .with_color([0.95, 0.72, 0.38]),
+            );
+        }
+    }
+
+    let stride = slices + 1;
+    for i in 0..stacks {
+        for j in 0..slices {
+            let a = i * stride + j;
+            let b = (i + 1) * stride + j;
+            let c = (i + 1) * stride + (j + 1);
+            let d = i * stride + (j + 1);
+            indices.extend_from_slice(&[a, b, d, b, c, d]);
+        }
+    }
+    generate_tangents(&mut vertices, &indices);
+
+    let mut mat = PbrMaterial::default()
+        .with_base_color([0.92, 0.65, 0.35, 1.0])
+        .with_metallic(0.25)
+        .with_roughness(0.35);
+    if let Some(id) = tex_id {
+        mat = mat.with_base_color_texture(TextureSlot::srgb(id));
+    }
+
+    let submeshes = vec![Submesh::new(0, indices.len() as u32, 0)];
+    MeshData::new(vertices, indices, submeshes, vec![mat])
+}
+
+fn build_checker_rgba8(size: u32) -> TextureRgba8 {
+    let mut pixels = vec![0_u8; (size * size * 4) as usize];
+    for y in 0..size {
+        for x in 0..size {
+            let idx = ((y * size + x) * 4) as usize;
+            let dark = ((x / 4) + (y / 4)) % 2 == 0;
+            if dark {
+                pixels[idx..idx + 4].copy_from_slice(&[48, 120, 220, 255]);
+            } else {
+                pixels[idx..idx + 4].copy_from_slice(&[240, 210, 95, 255]);
+            }
+        }
+    }
+    TextureRgba8::new(size, size, pixels).expect("valid checker texture")
+}
+
+fn count_non_dark_pixels(rgba8: &[u8]) -> usize {
+    rgba8
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] > 28 || px[1] > 28 || px[2] > 28)
+        .count()
+}
+
+fn mean_abs_pixel_diff(a: &[u8], b: &[u8]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    let total: u64 = a
+        .iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| u64::from(x.abs_diff(y)))
+        .sum();
+    (total as f32) / (a.len().max(1) as f32)
+}
+
+#[test]
+fn host_bridge_attaches_renders_pbr_pixels_and_reports_vram() {
+    let id = ViewportId::new(101);
+    let controller = Viewport3DHostController::new(id).with_debug_label("test-pbr-viewport");
+    controller.set_clear_color([0.01, 0.01, 0.02, 1.0]);
+    controller.set_quality_tier(RenderQualityTier::Studio);
+    controller.set_shadows_enabled(true);
+    controller.set_camera(Some(CameraState {
+        position: [0.0, 0.6, 3.0],
+        target: [0.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        near: 0.1,
+        far: 100.0,
+        projection: CameraProjection::Perspective {
+            fov_y_rad: 45.0_f32.to_radians(),
+        },
+    }));
+
+    let app = HostBridgeTestApp {
+        controller: controller.clone(),
+    };
+    let mut adapter = FacadeAppAdapter::new(AppConfig::default(), app);
+    let factories = adapter.collect_viewport_pass_factories();
+    assert_eq!(factories.len(), 1);
+
+    let mut harness = match OffscreenTestHarness::try_new(adapter, 160, 120) {
+        Ok(h) => h,
+        Err(OffscreenInitError::NoVulkanDevice(_)) => return,
+        Err(err) => panic!("unexpected offscreen init error: {err}"),
+    };
+    harness
+        .register_boxed_viewport_pass_factories(factories)
+        .expect("register host pass factory");
+
+    let diag_after_attach = controller.diagnostics();
+    assert_eq!(diag_after_attach.attach_count, 1);
+    assert!(
+        diag_after_attach.last_vram_bytes > 0,
+        "expected positive VRAM usage right after on_attach"
+    );
+
+    // 上传网格与贴图后再次渲染，验证显存增长与真实 PBR 像素回读。
+    let tex = build_checker_rgba8(32);
+    controller.upload_texture(1, tex);
+    controller.set_mesh(build_uv_sphere(1.0, 16, 24, Some(1)));
+
+    let mut vp_state = Viewport3DState::new(id);
+    vp_state.params.shading_mode = MeshShadingMode::SolidLit;
+    vp_state.params.show_grid = true;
+    vp_state.params.show_aabb = true;
+    controller.sync_from_viewport_3d_state(&vp_state);
+    controller.set_camera(Some(CameraState {
+        position: [0.0, 0.6, 3.0],
+        target: [0.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        near: 0.1,
+        far: 100.0,
+        projection: CameraProjection::Perspective {
+            fov_y_rad: 45.0_f32.to_radians(),
+        },
+    }));
+
+    let rgba8 = {
+        let (_, renderer) = harness.runtime_and_renderer_mut();
+        let renderer = renderer.expect("renderer");
+        let desc = ViewportRenderPassDesc::new(id);
+        renderer
+            .sync_viewport_target(id, desc, Some((128, 96)))
+            .expect("sync viewport target");
+        renderer.render(&empty_scene(1)).expect("render frame 1");
+        renderer
+            .readback_viewport_rgba8(id)
+            .expect("readback frame 1")
+            .rgba8
+    };
+
+    let lit_pixels = count_non_dark_pixels(&rgba8);
+    assert!(
+        lit_pixels > 400,
+        "expected substantial lit PBR sphere pixels, got only {lit_pixels}"
+    );
+
+    let diag_after_render = controller.diagnostics();
+    assert_eq!(diag_after_render.rendered_frames, 1);
+    assert_eq!(diag_after_render.last_shadow_resolution, 1024);
+    assert!(
+        diag_after_render.last_vram_bytes > diag_after_attach.last_vram_bytes,
+        "expected VRAM to grow after uploading mesh, texture, HDR targets, and shadow map"
+    );
+
+    // 销毁 harness 触发确定性 on_detach 并清零 VRAM。
+    drop(harness);
+    let diag_after_drop = controller.diagnostics();
+    assert_eq!(diag_after_drop.detach_count, 1);
+    assert_eq!(diag_after_drop.last_vram_bytes, 0);
+}
+
+#[test]
+fn host_bridge_device_lost_recovery_replays_shadow_scene_and_animated_vertices() {
+    let id = ViewportId::new(102);
+    let controller = Viewport3DHostController::new(id);
+    controller.set_clear_color([0.01, 0.02, 0.03, 1.0]);
+    controller.set_quality_tier(RenderQualityTier::Studio);
+    controller.set_lighting(LightingConfig::default());
+    controller.set_camera(Some(CameraState {
+        position: [0.0, 0.4, 3.2],
+        target: [0.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        near: 0.1,
+        far: 100.0,
+        projection: CameraProjection::Perspective {
+            fov_y_rad: 45.0_f32.to_radians(),
+        },
+    }));
+
+    let mesh = build_uv_sphere(0.9, 12, 18, Some(7));
+    let deformed_positions: Vec<[f32; 3]> = mesh
+        .vertices
+        .iter()
+        .map(|v| {
+            [
+                v.position[0] * 1.15,
+                v.position[1] * 0.85,
+                v.position[2] * 1.1,
+            ]
+        })
+        .collect();
+    controller.upload_texture(7, build_checker_rgba8(16));
+    controller.set_mesh(mesh);
+    controller.update_frame_vertices(FrameVertexUpdate::new(deformed_positions));
+
+    let app = HostBridgeTestApp {
+        controller: controller.clone(),
+    };
+    let mut adapter = FacadeAppAdapter::new(AppConfig::default(), app);
+    let factories = adapter.collect_viewport_pass_factories();
+
+    let mut harness = match OffscreenTestHarness::try_new(adapter, 160, 120) {
+        Ok(h) => h,
+        Err(OffscreenInitError::NoVulkanDevice(_)) => return,
+        Err(err) => panic!("unexpected offscreen init error: {err}"),
+    };
+    harness
+        .register_boxed_viewport_pass_factories(factories)
+        .expect("register factories");
+
+    let before_rgba = {
+        let (_, renderer) = harness.runtime_and_renderer_mut();
+        let renderer = renderer.expect("renderer");
+        renderer
+            .sync_viewport_target(id, ViewportRenderPassDesc::new(id), Some((96, 72)))
+            .expect("sync before recovery");
+        renderer.render(&empty_scene(1)).expect("render before");
+        renderer
+            .readback_viewport_rgba8(id)
+            .expect("readback before")
+            .rgba8
+    };
+    assert!(count_non_dark_pixels(&before_rgba) > 250);
+
+    // 触发 DeviceLost 恢复：必须先 detach 旧资源，再重放工厂 attach 并重建全部影子场景。
+    harness
+        .simulate_device_lost_recovery()
+        .expect("simulate DeviceLost recovery");
+
+    let diag_mid = controller.diagnostics();
+    assert_eq!(diag_mid.detach_count, 1);
+    assert_eq!(diag_mid.attach_count, 2);
+    assert!(diag_mid.last_vram_bytes > 0);
+
+    let after_rgba = {
+        let (_, renderer) = harness.runtime_and_renderer_mut();
+        let renderer = renderer.expect("renderer");
+        renderer
+            .sync_viewport_target(id, ViewportRenderPassDesc::new(id), Some((96, 72)))
+            .expect("sync after recovery");
+        renderer.render(&empty_scene(2)).expect("render after");
+        renderer
+            .readback_viewport_rgba8(id)
+            .expect("readback after")
+            .rgba8
+    };
+
+    let diff = mean_abs_pixel_diff(&before_rgba, &after_rgba);
+    assert!(
+        diff < 2.0,
+        "post-DeviceLost frame must match pre-recovery shadow scene + animated vertices, mean diff={diff}"
+    );
+}
+
+#[test]
+fn host_bridge_debug_modes_and_shadow_tiers_render_distinct_outputs() {
+    let id = ViewportId::new(103);
+    let controller = Viewport3DHostController::new(id);
+    controller.set_camera(Some(CameraState {
+        position: [0.0, 0.3, 2.8],
+        target: [0.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        near: 0.1,
+        far: 100.0,
+        projection: CameraProjection::Perspective {
+            fov_y_rad: 45.0_f32.to_radians(),
+        },
+    }));
+    controller.set_mesh(build_uv_sphere(1.0, 12, 18, None));
+    controller.set_ground_grid(true, UpAxis::YUp, -1.0);
+    controller.set_aabb_bounds(true);
+    controller.set_cull_mode(CullMode::Back);
+    controller.set_front_face(FrontFace::CounterClockwise);
+
+    let app = HostBridgeTestApp {
+        controller: controller.clone(),
+    };
+    let mut adapter = FacadeAppAdapter::new(AppConfig::default(), app);
+    let factories = adapter.collect_viewport_pass_factories();
+
+    let mut harness = match OffscreenTestHarness::try_new(adapter, 128, 96) {
+        Ok(h) => h,
+        Err(OffscreenInitError::NoVulkanDevice(_)) => return,
+        Err(err) => panic!("unexpected offscreen init error: {err}"),
+    };
+    harness
+        .register_boxed_viewport_pass_factories(factories)
+        .expect("register factories");
+
+    // Frame 1: Preview 档位（阴影关闭 -> 0） + SolidLit。
+    controller.set_quality_tier(RenderQualityTier::Preview);
+    controller.set_debug_mode(DebugShadingMode::SolidLit);
+    let solid_rgba = {
+        let (_, renderer) = harness.runtime_and_renderer_mut();
+        let renderer = renderer.expect("renderer");
+        renderer
+            .sync_viewport_target(id, ViewportRenderPassDesc::new(id), Some((96, 72)))
+            .expect("sync");
+        renderer.render(&empty_scene(1)).expect("render solid");
+        renderer
+            .readback_viewport_rgba8(id)
+            .expect("readback")
+            .rgba8
+    };
+    assert_eq!(controller.diagnostics().last_shadow_resolution, 0);
+
+    // Frame 2: Studio 档位（阴影 1024） + Normals 调试着色模式。
+    controller.set_quality_tier(RenderQualityTier::Studio);
+    controller.set_debug_mode(DebugShadingMode::Normals);
+    let normals_rgba = {
+        let (_, renderer) = harness.runtime_and_renderer_mut();
+        let renderer = renderer.expect("renderer");
+        renderer.render(&empty_scene(2)).expect("render normals");
+        renderer
+            .readback_viewport_rgba8(id)
+            .expect("readback")
+            .rgba8
+    };
+    assert_eq!(controller.diagnostics().last_shadow_resolution, 1024);
+
+    let mode_diff = mean_abs_pixel_diff(&solid_rgba, &normals_rgba);
+    assert!(
+        mode_diff > 5.0,
+        "Normals mode must produce visually distinct pixels from SolidLit, mean diff={mode_diff}"
+    );
+}

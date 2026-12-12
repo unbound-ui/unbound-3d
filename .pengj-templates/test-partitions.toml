@@ -55,3 +55,17 @@ apt_packages = [
 ]
 [partition.env]
 UNBOUND_TEST_GPU = "cpu"
+
+[[partition]]
+name = "host"
+description = "unbound-ui 宿主桥接、DeviceLost 恢复与交互展台冒烟（Lavapipe 离屏回归）"
+packages = ["unbound-3d-host", "unbound-3d-sandbox"]
+apt_packages = [
+    "mesa-vulkan-drivers",
+    "libvulkan1",
+    "vulkan-tools",
+    "glslc",
+    "spirv-tools",
+]
+[partition.env]
+UNBOUND_TEST_GPU = "cpu"

@@ -1,0 +1,14 @@
+[package]
+name = "unbound-3d-sandbox"
+version.workspace = true
+edition.workspace = true
+license = "MIT OR Apache-2.0"
+description = "Interactive PBR / IBL / shadow / debug-mode showcase sandbox powered by unbound-3d-host and unbound-ui"
+
+[dependencies]
+unbound-3d-core = { path = "../../crates/unbound-3d-core" }
+unbound-3d-host = { path = "../../crates/unbound-3d-host" }
+unbound-3d-render = { path = "../../crates/unbound-3d-render" }
+unbound-app.workspace = true
+unbound-gpu.workspace = true
+unbound-ui.workspace = true

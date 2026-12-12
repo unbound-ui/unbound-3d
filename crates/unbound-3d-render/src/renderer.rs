@@ -23,7 +23,7 @@ use crate::mesh_gpu::GpuMesh;
 use crate::texture::{TextureRgba8, TextureStore};
 use crate::vk_helpers::{
     DeviceContext, GpuBuffer, GpuImage, ImageBarrierDesc, ImageDesc, cmd_transition_image,
-    create_shader_module,
+    create_shader_module, submit_one_time,
 };
 
 const PBR_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pbr.vert.spv"));
@@ -422,6 +422,32 @@ impl MaterialGpuTable {
     }
 }
 
+enum RetiredGpuResource {
+    Buffer(GpuBuffer),
+    Image(GpuImage),
+    Mesh(GpuMesh),
+    MaterialTable(MaterialGpuTable),
+    HdrTargets(HdrTargets),
+    ShadowTarget(ShadowTarget),
+    PbrPipelines(PbrPipelineSet),
+}
+
+impl RetiredGpuResource {
+    fn destroy(&mut self, device: &ash::Device) {
+        match self {
+            Self::Buffer(b) => b.destroy(device),
+            Self::Image(img) => img.destroy(device),
+            Self::Mesh(m) => m.destroy(device),
+            Self::MaterialTable(t) => t.destroy(device),
+            Self::HdrTargets(h) => h.destroy(device),
+            Self::ShadowTarget(s) => s.destroy(device),
+            Self::PbrPipelines(p) => p.destroy(device),
+        }
+    }
+}
+
+type TonemapPipelineKey = (vk::Format, vk::Format, vk::SampleCountFlags);
+
 /// 独立或宿主可嵌入的 Vulkan 1.3 PBR 渲染器。
 pub struct PbrRenderer {
     ctx: DeviceContext,
@@ -459,14 +485,17 @@ pub struct PbrRenderer {
 
     tonemap_pipeline_layout: vk::PipelineLayout,
     tonemap_pipeline: vk::Pipeline,
+    tonemap_pipelines: Vec<(TonemapPipelineKey, vk::Pipeline)>,
 
     material_table: Option<MaterialGpuTable>,
     materials_dirty: bool,
+    current_generation: u64,
+    retired: Vec<(u64, RetiredGpuResource)>,
     destroyed: bool,
 }
 
 impl PbrRenderer {
-    /// 使用外部注入或无头创建的 [`DeviceContext`] 构造 PBR 渲染器。
+    /// 使用无头或自持队列的 [`DeviceContext`] 构造 PBR 渲染器。
     pub fn new(ctx: DeviceContext, output_format: vk::Format) -> RenderResult<Self> {
         let pool_info = vk::CommandPoolCreateInfo::default()
             .queue_family_index(ctx.graphics_queue_family)
@@ -475,9 +504,43 @@ impl PbrRenderer {
                     | vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER,
             );
         let upload_pool = unsafe { ctx.device.create_command_pool(&pool_info, None)? };
+        Self::new_internal(ctx, upload_pool, output_format, &mut |ctx_ref, record| {
+            submit_one_time(ctx_ref, upload_pool, |cmd| {
+                record(cmd);
+                Ok(())
+            })
+        })
+    }
 
-        let ibl = ProceduralIblResources::create(&ctx, upload_pool)?;
-        let textures = TextureStore::create(&ctx, upload_pool)?;
+    /// 通过外部加锁一次性命令提交器构造 PBR 渲染器（供宿主集成零队列冲突调用）。
+    pub fn new_with_submit<F>(
+        ctx: DeviceContext,
+        output_format: vk::Format,
+        submit: &mut F,
+    ) -> RenderResult<Self>
+    where
+        F: FnMut(&mut dyn FnMut(vk::CommandBuffer)) -> RenderResult<()>,
+    {
+        Self::new_internal(
+            ctx,
+            vk::CommandPool::null(),
+            output_format,
+            &mut |_c, record| submit(record),
+        )
+    }
+
+    fn new_internal<F>(
+        ctx: DeviceContext,
+        upload_pool: vk::CommandPool,
+        output_format: vk::Format,
+        submit: &mut F,
+    ) -> RenderResult<Self>
+    where
+        F: FnMut(&DeviceContext, &mut dyn FnMut(vk::CommandBuffer)) -> RenderResult<()>,
+    {
+        let ibl =
+            ProceduralIblResources::create_with_submit(&ctx, &mut |record| submit(&ctx, record))?;
+        let textures = TextureStore::create_with_submit(&ctx, &mut |record| submit(&ctx, record))?;
 
         let frame_ubo = GpuBuffer::new(
             &ctx,
@@ -673,8 +736,13 @@ impl PbrRenderer {
                 None,
             )?
         };
-        let tonemap_pipeline =
-            build_tonemap_pipeline(&ctx.device, tonemap_pipeline_layout, output_format)?;
+        let tonemap_pipeline = build_tonemap_pipeline(
+            &ctx.device,
+            tonemap_pipeline_layout,
+            output_format,
+            vk::Format::UNDEFINED,
+            vk::SampleCountFlags::TYPE_1,
+        )?;
 
         Ok(Self {
             ctx,
@@ -707,10 +775,36 @@ impl PbrRenderer {
             pbr_pipelines: None,
             tonemap_pipeline_layout,
             tonemap_pipeline,
+            tonemap_pipelines: Vec::new(),
             material_table: None,
             materials_dirty: false,
+            current_generation: 0,
+            retired: Vec::new(),
             destroyed: false,
         })
+    }
+
+    /// 推进宿主帧代数并安全回收 GPU 已执行完毕的延迟销毁资源。
+    pub fn set_frame_generation(&mut self, current_generation: u64, completed_generation: u64) {
+        self.current_generation = current_generation;
+        let device = &self.ctx.device;
+        let mut idx = 0;
+        while idx < self.retired.len() {
+            if self.retired[idx].0 <= completed_generation {
+                let (_, mut res) = self.retired.swap_remove(idx);
+                res.destroy(device);
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
+    fn retire_or_destroy(&mut self, mut resource: RetiredGpuResource) {
+        if self.upload_pool == vk::CommandPool::null() {
+            self.retired.push((self.current_generation, resource));
+        } else {
+            resource.destroy(&self.ctx.device);
+        }
     }
 
     /// 上传或更新指定逻辑 ID 的 RGBA8 纹理（可用于 PBR 贴图槽或单槽 `MatCap`）。
@@ -724,14 +818,63 @@ impl PbrRenderer {
         Ok(())
     }
 
+    /// 通过外部加锁一次性命令提交器上传或更新 RGBA8 纹理（适用于宿主 `on_attach` 阶段）。
+    pub fn upload_texture_with_submit<F>(
+        &mut self,
+        texture_id: u32,
+        tex: &TextureRgba8,
+        submit: &mut F,
+    ) -> RenderResult<()>
+    where
+        F: FnMut(&mut dyn FnMut(vk::CommandBuffer)) -> RenderResult<()>,
+    {
+        self.textures
+            .upload_rgba8_with_submit(&self.ctx, submit, texture_id, tex)?;
+        self.materials_dirty = true;
+        if self.bound_matcap_id == Some(texture_id) {
+            self.refresh_matcap_binding(self.bound_matcap_id);
+        }
+        Ok(())
+    }
+
+    /// 在已有帧命令缓冲上录制 RGBA8 纹理上传，暂存缓冲与被替换旧纹理交由帧代数延迟回收。
+    pub fn upload_texture_on_cmd(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        texture_id: u32,
+        tex: &TextureRgba8,
+    ) -> RenderResult<()> {
+        let (staging, old_img) = self
+            .textures
+            .upload_rgba8_on_cmd(&self.ctx, cmd, texture_id, tex)?;
+        self.retired
+            .push((self.current_generation, RetiredGpuResource::Buffer(staging)));
+        if let Some(old) = old_img {
+            self.retire_or_destroy(RetiredGpuResource::Image(old));
+        }
+        self.materials_dirty = true;
+        if self.bound_matcap_id == Some(texture_id) {
+            self.refresh_matcap_binding(self.bound_matcap_id);
+        }
+        Ok(())
+    }
+
     /// 上传网格数据（初始化持久化 IBO 与多帧 `vbo_ring`）。
     pub fn upload_mesh(&mut self, mesh: MeshData) -> RenderResult<()> {
         let gpu_mesh = GpuMesh::upload(&self.ctx, mesh)?;
-        if let Some(mut old) = self.mesh.replace(gpu_mesh) {
-            old.destroy(&self.ctx.device);
+        if let Some(old) = self.mesh.replace(gpu_mesh) {
+            self.retire_or_destroy(RetiredGpuResource::Mesh(old));
         }
         self.materials_dirty = true;
         Ok(())
+    }
+
+    /// 清空当前已上传的网格。
+    pub fn clear_mesh(&mut self) {
+        if let Some(old) = self.mesh.take() {
+            self.retire_or_destroy(RetiredGpuResource::Mesh(old));
+        }
+        self.materials_dirty = true;
     }
 
     /// 帧间动画顶点热更新：轮转 `vbo_ring` 槽位并写入新顶点，零重建 IBO。
@@ -1195,9 +1338,90 @@ impl PbrRenderer {
         Ok(())
     }
 
+    /// 在宿主已开启的 Dynamic Rendering Pass 内录制全屏 ACES Filmic Tonemap + `linear_to_srgb()` 绘制。
+    ///
+    /// 供 `RenderTargetMode::HostManaged` 宿主桥接路径调用：不调用 `cmd_begin_rendering` / `cmd_end_rendering`，
+    /// 并按 `(color_format, depth_format, samples)` 懒创建与缓存兼容的图形管线。
+    pub fn record_tonemap_draw_in_active_pass(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        color_format: vk::Format,
+        depth_format: vk::Format,
+        samples: vk::SampleCountFlags,
+        target_extent: vk::Extent2D,
+        exposure: f32,
+    ) -> RenderResult<()> {
+        if self.hdr_targets.is_none() {
+            return Err(RenderError::InvalidInput(
+                "pre_render must be called before record_tonemap_draw_in_active_pass".to_owned(),
+            ));
+        }
+        let pipeline = self.ensure_host_tonemap_pipeline(color_format, depth_format, samples)?;
+        let render_area = vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: target_extent,
+        };
+        let viewport = vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: target_extent.width as f32,
+            height: target_extent.height as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        unsafe {
+            self.ctx.device.cmd_set_viewport(cmd, 0, &[viewport]);
+            self.ctx.device.cmd_set_scissor(cmd, 0, &[render_area]);
+            self.ctx
+                .device
+                .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+            self.ctx.device.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.tonemap_pipeline_layout,
+                0,
+                &[self.tonemap_set],
+                &[],
+            );
+            self.ctx.device.cmd_push_constants(
+                cmd,
+                self.tonemap_pipeline_layout,
+                vk::ShaderStageFlags::FRAGMENT,
+                0,
+                bytemuck::bytes_of(&exposure),
+            );
+            self.ctx.device.cmd_draw(cmd, 3, 1, 0, 0);
+        }
+        Ok(())
+    }
+
+    fn ensure_host_tonemap_pipeline(
+        &mut self,
+        color_format: vk::Format,
+        depth_format: vk::Format,
+        samples: vk::SampleCountFlags,
+    ) -> RenderResult<vk::Pipeline> {
+        let key = (color_format, depth_format, samples);
+        if let Some((_, pipe)) = self.tonemap_pipelines.iter().find(|(k, _)| *k == key) {
+            return Ok(*pipe);
+        }
+        let pipe = build_tonemap_pipeline(
+            &self.ctx.device,
+            self.tonemap_pipeline_layout,
+            color_format,
+            depth_format,
+            samples,
+        )?;
+        self.tonemap_pipelines.push((key, pipe));
+        Ok(pipe)
+    }
+
     /// 返回当前渲染器持有的显存占用总字节数（IBL + 纹理 + 网格 + 阴影 + HDR/Depth + 辅助线框 + UBO）。
     #[must_use]
     pub fn vram_bytes(&self) -> u64 {
+        if self.destroyed {
+            return 0;
+        }
         let mesh_bytes = self.mesh.as_ref().map_or(0, GpuMesh::vram_bytes);
         let hdr_bytes = self.hdr_targets.as_ref().map_or(0, HdrTargets::vram_bytes);
         let mat_bytes = self
@@ -1238,6 +1462,9 @@ impl PbrRenderer {
         if let Some(mut line_vbo) = self.line_vbo.take() {
             line_vbo.destroy(device);
         }
+        for (_, mut res) in self.retired.drain(..) {
+            res.destroy(device);
+        }
 
         self.shadow_target.destroy(device);
         self.textures.destroy(device);
@@ -1245,6 +1472,9 @@ impl PbrRenderer {
         self.frame_ubo.destroy(device);
 
         unsafe {
+            for (_, pipe) in self.tonemap_pipelines.drain(..) {
+                device.destroy_pipeline(pipe, None);
+            }
             device.destroy_pipeline(self.shadow_pipeline, None);
             device.destroy_pipeline_layout(self.shadow_pipeline_layout, None);
             device.destroy_shader_module(self.line_vert_module, None);
@@ -1261,7 +1491,9 @@ impl PbrRenderer {
             device.destroy_descriptor_set_layout(self.frame_set_layout, None);
             device.destroy_sampler(self.shadow_sampler, None);
             device.destroy_sampler(self.hdr_sampler, None);
-            device.destroy_command_pool(self.upload_pool, None);
+            if self.upload_pool != vk::CommandPool::null() {
+                device.destroy_command_pool(self.upload_pool, None);
+            }
         }
     }
 
@@ -1496,8 +1728,8 @@ impl PbrRenderer {
                 vk::BufferUsageFlags::VERTEX_BUFFER,
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
             )?;
-            if let Some(mut old) = self.line_vbo.replace(buf) {
-                old.destroy(&self.ctx.device);
+            if let Some(old) = self.line_vbo.replace(buf) {
+                self.retire_or_destroy(RetiredGpuResource::Buffer(old));
             }
         }
         self.line_vbo
@@ -1512,7 +1744,7 @@ impl PbrRenderer {
         }
         let mut new_target = ShadowTarget::create(&self.ctx, resolution)?;
         core::mem::swap(&mut self.shadow_target, &mut new_target);
-        new_target.destroy(&self.ctx.device);
+        self.retire_or_destroy(RetiredGpuResource::ShadowTarget(new_target));
 
         let shadow_info = vk::DescriptorImageInfo::default()
             .sampler(self.shadow_sampler)
@@ -1557,8 +1789,8 @@ impl PbrRenderer {
         }
 
         let new_targets = HdrTargets::create(&self.ctx, width, height, samples)?;
-        if let Some(mut old) = self.hdr_targets.replace(new_targets) {
-            old.destroy(&self.ctx.device);
+        if let Some(old) = self.hdr_targets.replace(new_targets) {
+            self.retire_or_destroy(RetiredGpuResource::HdrTargets(old));
         }
 
         let resolved_view = self
@@ -1599,15 +1831,15 @@ impl PbrRenderer {
             self.line_frag_module,
             samples,
         )?;
-        if let Some(mut old) = self.pbr_pipelines.replace(new_pipes) {
-            old.destroy(&self.ctx.device);
+        if let Some(old) = self.pbr_pipelines.replace(new_pipes) {
+            self.retire_or_destroy(RetiredGpuResource::PbrPipelines(old));
         }
         Ok(())
     }
 
     fn rebuild_material_table(&mut self) -> RenderResult<()> {
-        if let Some(mut old) = self.material_table.take() {
-            old.destroy(&self.ctx.device);
+        if let Some(old) = self.material_table.take() {
+            self.retire_or_destroy(RetiredGpuResource::MaterialTable(old));
         }
         let Some(mesh) = &self.mesh else {
             return Ok(());
@@ -2130,6 +2362,8 @@ fn build_tonemap_pipeline(
     device: &ash::Device,
     layout: vk::PipelineLayout,
     output_format: vk::Format,
+    depth_format: vk::Format,
+    samples: vk::SampleCountFlags,
 ) -> RenderResult<vk::Pipeline> {
     let vert = create_shader_module(device, TONEMAP_VERT_SPV)?;
     let frag = create_shader_module(device, TONEMAP_FRAG_SPV)?;
@@ -2156,8 +2390,12 @@ fn build_tonemap_pipeline(
         .cull_mode(vk::CullModeFlags::NONE)
         .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
         .line_width(1.0);
-    let multisampling = vk::PipelineMultisampleStateCreateInfo::default()
-        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let multisampling =
+        vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(samples);
+    let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(false)
+        .depth_write_enable(false)
+        .depth_compare_op(vk::CompareOp::ALWAYS);
     let color_blend_attachment = vk::PipelineColorBlendAttachmentState::default()
         .color_write_mask(vk::ColorComponentFlags::RGBA)
         .blend_enable(false);
@@ -2170,6 +2408,9 @@ fn build_tonemap_pipeline(
     let color_formats = [output_format];
     let mut rendering_info =
         vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&color_formats);
+    if depth_format != vk::Format::UNDEFINED {
+        rendering_info = rendering_info.depth_attachment_format(depth_format);
+    }
 
     let pipeline_info = vk::GraphicsPipelineCreateInfo::default()
         .push_next(&mut rendering_info)
@@ -2179,6 +2420,7 @@ fn build_tonemap_pipeline(
         .viewport_state(&viewport_state)
         .rasterization_state(&rasterizer)
         .multisample_state(&multisampling)
+        .depth_stencil_state(&depth_stencil)
         .color_blend_state(&color_blending)
         .dynamic_state(&dynamic_state)
         .layout(layout);
