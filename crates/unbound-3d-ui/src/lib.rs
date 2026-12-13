@@ -93,14 +93,16 @@ mod tests {
     use unbound_math::{Rect, Vec2};
     use unbound_widgets::ControlState;
 
+    #[cfg(feature = "host-bridge")]
+    use crate::Viewport3DStateHostExt;
     use crate::{
         CAMERA_INSPECTOR_DEFAULT_WIDTH, CameraInspectorPart, ClipPlaneMode, DebugShadingMode,
         EnvironmentSource, GizmoAxis, LIGHT_PAD_MAX_ENV_INTENSITY, LIGHT_PAD_MAX_EXPOSURE,
-        LIGHT_PAD_MIN_EXPOSURE, LightDirectionPad3DDesc, LightDirectionPadPart, LightingConfig, OrbitCamera,
-        OrientationGizmo3DDesc, UpAxis, VIEWPORT_3D_STATS_TOGGLE_SUB_OFFSET, ViewPreset,
-        Viewport3DCameraInspectorDesc, Viewport3DCameraInspectorLabels, Viewport3DController,
-        Viewport3DDesc, Viewport3DDisplaySettings, Viewport3DDragMode, Viewport3DEvent,
-        Viewport3DGesture, Viewport3DNavigationConfig, Viewport3DNavigationPreset,
+        LIGHT_PAD_MIN_EXPOSURE, LightDirectionPad3DDesc, LightDirectionPadPart, LightingConfig,
+        OrbitCamera, OrientationGizmo3DDesc, UpAxis, VIEWPORT_3D_STATS_TOGGLE_SUB_OFFSET,
+        ViewPreset, Viewport3DCameraInspectorDesc, Viewport3DCameraInspectorLabels,
+        Viewport3DController, Viewport3DDesc, Viewport3DDisplaySettings, Viewport3DDragMode,
+        Viewport3DEvent, Viewport3DGesture, Viewport3DNavigationConfig, Viewport3DNavigationPreset,
         Viewport3DPointerTracker, Viewport3DScaleBarDesc, Viewport3DState, Viewport3DStatsData,
         Viewport3DStatsOverlayDesc, Viewport3DToolbarAction, Viewport3DToolbarDesc,
         Viewport3DToolbarLabels, ViewportId, camera_inspector_drag_event,
@@ -109,11 +111,9 @@ mod tests {
         emit_light_direction_pad_3d, emit_orientation_gizmo_3d, emit_viewport_3d,
         emit_viewport_3d_camera_inspector, emit_viewport_3d_scale_bar,
         emit_viewport_3d_stats_overlay, emit_viewport_3d_toolbar, format_camera_metric,
-        hit_test_gizmo_axis, light_pad_event_for_part, project_gizmo_axes,
-        toolbar_action_to_event, translate_viewport_shortcut,
+        hit_test_gizmo_axis, light_pad_event_for_part, project_gizmo_axes, toolbar_action_to_event,
+        translate_viewport_shortcut,
     };
-    #[cfg(feature = "host-bridge")]
-    use crate::Viewport3DStateHostExt;
 
     #[test]
     fn toolbar_cycles_through_all_12_debug_shading_modes_and_returns_to_start() {
@@ -633,7 +633,7 @@ mod tests {
         let Viewport3DEvent::SetCameraPose { distance, .. } = dist_min_ev else {
             panic!("expected SetCameraPose");
         };
-        assert!(distance < 1e-4 && distance >= 1e-6);
+        assert!((1e-6..1e-4).contains(&distance));
 
         // 超大场景动态上限扩展至 auto_far * 20.0。
         let mut huge_cam = OrbitCamera::default();
@@ -647,8 +647,10 @@ mod tests {
 
     #[test]
     fn scale_bar_supports_micro_scale_down_to_1e_minus_6() {
-        let mut micro_cam = OrbitCamera::default();
-        micro_cam.distance = 2e-6;
+        let micro_cam = OrbitCamera {
+            distance: 2e-6,
+            ..OrbitCamera::default()
+        };
         let metrics = compute_world_scale_bar(&micro_cam, 800.0, 96.0);
         assert!(metrics.world_length > 0.0 && metrics.world_length < 1e-5);
         assert!(metrics.pixel_width >= 8.0);

@@ -218,12 +218,8 @@ mod tests {
         ];
 
         for (near, far) in cases {
-            let proj = perspective_rh_zo_reverse_z(
-                core::f32::consts::FRAC_PI_3,
-                16.0 / 9.0,
-                near,
-                far,
-            );
+            let proj =
+                perspective_rh_zo_reverse_z(core::f32::consts::FRAC_PI_3, 16.0 / 9.0, near, far);
             let z_near = project_z_ndc(proj, -near);
             let z_far = project_z_ndc(proj, -far);
             let z_mid = project_z_ndc(proj, -(near * far).sqrt());
@@ -280,7 +276,10 @@ mod tests {
         let z_near = project_z_ndc(proj, -near);
         let z_far = project_z_ndc(proj, -far);
 
-        assert!(z_near.abs() < 1e-6, "shadow ortho near expected 0.0 got {z_near}");
+        assert!(
+            z_near.abs() < 1e-6,
+            "shadow ortho near expected 0.0 got {z_near}"
+        );
         assert!(
             (z_far - 1.0).abs() < 1e-6,
             "shadow ortho far expected 1.0 got {z_far}"

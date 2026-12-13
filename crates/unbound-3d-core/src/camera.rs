@@ -810,12 +810,8 @@ mod tests {
 
             let expected_min_d = (recorded_r * 0.02).max(1e-6);
             let expected_max_d = (recorded_r * 100.0).max(expected_min_d * 1000.0);
-            assert!(
-                (cam.constraints.min_distance - expected_min_d).abs() <= expected_min_d * 1e-5
-            );
-            assert!(
-                (cam.constraints.max_distance - expected_max_d).abs() <= expected_max_d * 1e-5
-            );
+            assert!((cam.constraints.min_distance - expected_min_d).abs() <= expected_min_d * 1e-5);
+            assert!((cam.constraints.max_distance - expected_max_d).abs() <= expected_max_d * 1e-5);
 
             // 首帧对焦透视模式：整个包围球必须完整落在 [near, far] 区间内。
             let (eff_near, eff_far) = cam.effective_clip_planes();
