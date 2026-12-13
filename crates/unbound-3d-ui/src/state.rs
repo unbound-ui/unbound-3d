@@ -34,6 +34,22 @@ const MAX_INERTIA_SPEED_RAD_PER_SEC: f32 = 8.0;
 /// 惯性角速度平方低于该阈值后自动静止归零。
 const INERTIA_STOP_EPSILON_SQ: f32 = 1e-6;
 
+/// 包围球半径最小安全尺度地板。
+const MIN_BOUNDS_RADIUS_FLOOR: f32 = 1e-6;
+
+/// 计算有限包围盒 `(min, max)` 的包围球半径；非有限或退化时返回 `None`。
+#[inline]
+fn bounds_radius(min: [f32; 3], max: [f32; 3]) -> Option<f32> {
+    if !min.iter().all(|v| v.is_finite()) || !max.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let dx = max[0] - min[0];
+    let dy = max[1] - min[1];
+    let dz = max[2] - min[2];
+    let radius = 0.5 * (dx * dx + dy * dy + dz * dz).sqrt();
+    (radius.is_finite() && radius >= MIN_BOUNDS_RADIUS_FLOOR).then_some(radius)
+}
+
 /// 3D 视口辅助显示、清屏背景与可选材质调试覆盖设置。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Viewport3DDisplaySettings {
@@ -108,6 +124,8 @@ pub struct Viewport3DState {
     pub reduced_motion: bool,
     /// 统计叠层是否处于折叠状态。
     pub stats_collapsed: bool,
+    /// 相机检视器面板是否处于展开状态（默认折叠）。
+    pub camera_inspector_open: bool,
 }
 
 impl Viewport3DState {
@@ -132,6 +150,7 @@ impl Viewport3DState {
             angular_velocity: [0.0, 0.0],
             reduced_motion: false,
             stats_collapsed: false,
+            camera_inspector_open: false,
         }
     }
 
@@ -143,10 +162,10 @@ impl Viewport3DState {
         self
     }
 
-    /// 设置场景包围盒 `(min, max)`。
+    /// 设置场景包围盒 `(min, max)`，并在未显式设置 `scene_radius` 时同步推导包围球半径。
     #[must_use]
     pub fn with_bounds(mut self, min: [f32; 3], max: [f32; 3]) -> Self {
-        self.bounds = Some((min, max));
+        self.set_bounds(Some((min, max)));
         self
     }
 
@@ -193,9 +212,18 @@ impl Viewport3DState {
         self.camera.up_axis
     }
 
-    /// 更新场景包围盒。
+    /// 更新场景包围盒，并在相机尚未手动指定 `scene_radius` 时同步记录包围球半径。
     pub fn set_bounds(&mut self, bounds: Option<([f32; 3], [f32; 3])>) {
         self.bounds = bounds;
+        if let Some((min, max)) = bounds
+            && self.camera.scene_radius.is_none()
+            && let Some(radius) = bounds_radius(min, max)
+        {
+            self.camera.scene_radius = Some(radius);
+            if self.default_camera.scene_radius.is_none() {
+                self.default_camera.scene_radius = Some(radius);
+            }
+        }
     }
 
     /// 更新减弱动效标志；开启时立即清除惯性并将进行中的预设视角过渡吸附至终点。
@@ -476,6 +504,17 @@ impl Viewport3DState {
                     return false;
                 }
                 self.display.wireframe_opacity = opacity.clamp(0.0, 1.0);
+                true
+            }
+            Viewport3DEvent::SetClipMode(mode) => {
+                if self.camera.clip_mode == *mode {
+                    return false;
+                }
+                self.camera.set_clip_mode(*mode);
+                true
+            }
+            Viewport3DEvent::ToggleCameraInspector => {
+                self.camera_inspector_open = !self.camera_inspector_open;
                 true
             }
             Viewport3DEvent::SetNavigationConfig(config) => {

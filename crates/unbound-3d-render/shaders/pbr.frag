@@ -214,14 +214,18 @@ void main() {
         return;
     }
 
-    // 9: Depth 线性化深度可视化（近亮远暗）。
+    // 9: Depth Reverse-Z 线性化深度可视化（近亮远暗：near -> 1.0, far -> 0.0）。
     if (pc.debug_mode == 9u) {
-        float z_ndc = clamp(gl_FragCoord.z, 0.0, 1.0);
-        float near_p = max(frame_ubo.env_params.z, 1e-4);
-        float far_p = max(frame_ubo.env_params.w, near_p + 1e-3);
-        float norm_d = (frame_ubo.debug_params.z > 0.5)
-            ? z_ndc
-            : clamp(((near_p * far_p) / max(far_p - z_ndc * (far_p - near_p), 1e-5) - near_p) / (far_p - near_p), 0.0, 1.0);
+        float d = clamp(gl_FragCoord.z, 0.0, 1.0);
+        float near_p = max(frame_ubo.env_params.z, 1e-6);
+        float far_p = max(frame_ubo.env_params.w, near_p * 1.001 + 1e-6);
+        float norm_d;
+        if (frame_ubo.debug_params.z > 0.5) {
+            norm_d = 1.0 - d;
+        } else {
+            float linear = (near_p * far_p) / max(near_p + d * (far_p - near_p), 1e-12);
+            norm_d = clamp((linear - near_p) / (far_p - near_p), 0.0, 1.0);
+        }
         float vis = 1.0 - norm_d;
         out_hdr_color = vec4(vec3(vis), 1.0);
         return;

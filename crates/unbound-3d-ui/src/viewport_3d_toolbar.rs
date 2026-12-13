@@ -61,11 +61,13 @@ pub enum Viewport3DToolbarAction {
     ResetCamera,
     /// Focus the camera on the active scene bounds.
     FocusBounds,
+    /// 切换相机检视器面板的展开/折叠状态。
+    ToggleCameraInspector,
 }
 
 impl Viewport3DToolbarAction {
-    /// All 7 toolbar actions in left-to-right display order.
-    pub const ALL: [Self; 7] = [
+    /// 按从左到右展示顺序排列的全部 8 项工具栏动作。
+    pub const ALL: [Self; 8] = [
         Self::CycleShading,
         Self::ToggleProjection,
         Self::ToggleGrid,
@@ -73,12 +75,12 @@ impl Viewport3DToolbarAction {
         Self::ToggleTurntable,
         Self::ResetCamera,
         Self::FocusBounds,
+        Self::ToggleCameraInspector,
     ];
 
-    /// Deterministic sub-node offset (`101..=107`) added to the toolbar base node id.
+    /// 叠加到工具栏基节点键上的确定性子节点偏移（`101..=108`）。
     ///
-    /// Keeps sub-hit IDs disjoint from [`crate::GizmoAxis`] (`1..=6`) and
-    /// [`crate::Viewport3DStatsOverlayDesc`] (`201`) when hosted on `Viewport3D`.
+    /// 与 [`crate::GizmoAxis`]（`1..=6`）及 [`crate::Viewport3DStatsOverlayDesc`]（`201`）完全不重叠。
     #[must_use]
     pub const fn sub_id_offset(self) -> u64 {
         match self {
@@ -89,6 +91,7 @@ impl Viewport3DToolbarAction {
             Self::ToggleTurntable => 105,
             Self::ResetCamera => 106,
             Self::FocusBounds => 107,
+            Self::ToggleCameraInspector => 108,
         }
     }
 
@@ -109,6 +112,7 @@ impl Viewport3DToolbarAction {
             105 => Some(Self::ToggleTurntable),
             106 => Some(Self::ResetCamera),
             107 => Some(Self::FocusBounds),
+            108 => Some(Self::ToggleCameraInspector),
             _ => None,
         }
     }
@@ -123,6 +127,7 @@ impl Viewport3DToolbarAction {
             Self::ToggleTurntable => 44.0,
             Self::ResetCamera => 46.0,
             Self::FocusBounds => 46.0,
+            Self::ToggleCameraInspector => 52.0,
         }
     }
 }
@@ -162,6 +167,7 @@ pub const fn toolbar_action_to_event(
         Viewport3DToolbarAction::ToggleTurntable => Viewport3DEvent::ToggleTurntable,
         Viewport3DToolbarAction::ResetCamera => Viewport3DEvent::ResetCamera,
         Viewport3DToolbarAction::FocusBounds => Viewport3DEvent::FocusBounds,
+        Viewport3DToolbarAction::ToggleCameraInspector => Viewport3DEvent::ToggleCameraInspector,
     }
 }
 
@@ -206,6 +212,8 @@ pub struct Viewport3DToolbarLabels<'a> {
     pub reset_camera: &'a str,
     /// 聚焦包围盒按钮标签。
     pub focus_bounds: &'a str,
+    /// 相机检视器折叠入口按钮标签。
+    pub camera_inspector: &'a str,
 }
 
 impl Default for Viewport3DToolbarLabels<'static> {
@@ -230,6 +238,7 @@ impl Default for Viewport3DToolbarLabels<'static> {
             turntable: "Spin",
             reset_camera: "Reset",
             focus_bounds: "Focus",
+            camera_inspector: "Camera",
         }
     }
 }
@@ -276,6 +285,8 @@ pub struct Viewport3DToolbarDesc<'a> {
     pub show_aabb: bool,
     /// Whether automatic turntable rotation is active.
     pub turntable_enabled: bool,
+    /// 相机检视器面板当前是否展开（用于反映第 8 项工具栏按钮的选中态）。
+    pub camera_inspector_open: bool,
     /// Anchor position inside the host viewport rectangle (default `TopLeft`).
     pub anchor: Viewport3DHudAnchor,
     /// Inset margin from host edges in logical pixels (default `12.0`).
@@ -310,6 +321,7 @@ impl<'a> Viewport3DToolbarDesc<'a> {
             show_grid: true,
             show_aabb: false,
             turntable_enabled: false,
+            camera_inspector_open: false,
             anchor: Viewport3DHudAnchor::TopLeft,
             margin: VIEWPORT_3D_TOOLBAR_DEFAULT_MARGIN,
             z: VIEWPORT_3D_TOOLBAR_DEFAULT_Z,
@@ -353,6 +365,13 @@ impl<'a> Viewport3DToolbarDesc<'a> {
     #[must_use]
     pub const fn with_turntable_enabled(mut self, enabled: bool) -> Self {
         self.turntable_enabled = enabled;
+        self
+    }
+
+    /// 设置相机检视器折叠入口按钮的选中态。
+    #[must_use]
+    pub const fn with_camera_inspector_open(mut self, open: bool) -> Self {
+        self.camera_inspector_open = open;
         self
     }
 
@@ -441,9 +460,9 @@ impl<'a> Viewport3DToolbarDesc<'a> {
         )
     }
 
-    /// Computes the 7 button rectangles in [`Viewport3DToolbarAction::ALL`] order.
+    /// 按 [`Viewport3DToolbarAction::ALL`] 顺序计算 8 个按钮的布局矩形。
     #[must_use]
-    pub fn button_rects(&self, host_rect: Rect) -> [Rect; 7] {
+    pub fn button_rects(&self, host_rect: Rect) -> [Rect; 8] {
         let pill = self.toolbar_rect(host_rect);
         let inner_w = (pill.width() - PILL_PADDING * 2.0).max(1.0);
         let gaps_w = BUTTON_GAP * (Viewport3DToolbarAction::ALL.len() as f32 - 1.0);
@@ -453,7 +472,7 @@ impl<'a> Viewport3DToolbarDesc<'a> {
             .sum();
         let scale = ((inner_w - gaps_w) / natural_btn_w.max(1.0)).clamp(0.25, 1.0);
 
-        let mut rects = [Rect::ZERO; 7];
+        let mut rects = [Rect::ZERO; 8];
         let mut cursor_x = pill.origin.x + PILL_PADDING;
         let btn_y = pill.origin.y + PILL_PADDING;
         for (idx, action) in Viewport3DToolbarAction::ALL.iter().enumerate() {
@@ -476,6 +495,7 @@ impl<'a> Viewport3DToolbarDesc<'a> {
             Viewport3DToolbarAction::ToggleGrid => self.show_grid,
             Viewport3DToolbarAction::ToggleAabb => self.show_aabb,
             Viewport3DToolbarAction::ToggleTurntable => self.turntable_enabled,
+            Viewport3DToolbarAction::ToggleCameraInspector => self.camera_inspector_open,
             Viewport3DToolbarAction::ResetCamera | Viewport3DToolbarAction::FocusBounds => false,
         }
     }
@@ -492,6 +512,7 @@ impl<'a> Viewport3DToolbarDesc<'a> {
             Viewport3DToolbarAction::ToggleTurntable => self.labels.turntable,
             Viewport3DToolbarAction::ResetCamera => self.labels.reset_camera,
             Viewport3DToolbarAction::FocusBounds => self.labels.focus_bounds,
+            Viewport3DToolbarAction::ToggleCameraInspector => self.labels.camera_inspector,
         }
     }
 }
@@ -538,7 +559,7 @@ where
 
     let mut primitives = Vec::with_capacity(16);
     let mut payloads: Vec<GpuPayload> = Vec::new();
-    let mut sub_hits = Vec::with_capacity(8);
+    let mut sub_hits = Vec::with_capacity(9);
 
     // Floating pill backdrop.
     let mut pill = outlined(

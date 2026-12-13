@@ -1,14 +1,21 @@
-//! 轨道相机交互模型、世界坐标系上轴约定、预设视角与平滑过渡（纯 CPU 单一事实源）。
+//! 轨道相机交互模型、世界坐标系上轴约定、裁剪面模式、预设视角与平滑过渡（纯 CPU 单一事实源）。
 //!
 //! 本模块统一提供 3D 渲染与 3D UI 控件共享的交互相机契约：
 //! - [`UpAxis`]：世界坐标系上轴约定（`YUp` / `ZUp`）；
 //! - [`ProjectionMode`]：透视与正交投影切换枚举；
+//! - [`ClipPlaneMode`]：近/远裁剪面计算模式（`Auto` 自动推导 / `Manual` 手动覆写）；
 //! - [`ViewPreset`]：六向标准预设视角；
 //! - [`CameraConstraints`]：带非有限值与倒置区间消毒的俯仰角/距离约束；
 //! - [`OrbitCamera`]：轨道旋转、视图平面平移、缩放、包围盒聚焦与 [`OrbitCamera::to_camera_state`] 快照转换；
 //! - [`CameraPresetTransition`]：基于指数衰减的帧率无关预设视角平滑过渡控制器。
 
 use crate::config::{CameraProjection, CameraState};
+
+/// 轨道相机全链路尺度下限（覆盖微米级至公里级资产的统一安全地板）。
+const MIN_SCALE_FLOOR: f32 = 1e-6;
+
+/// 轨道相机非有限或非正距离时的默认回退视距。
+const FALLBACK_DISTANCE: f32 = 3.5;
 
 /// 世界坐标系上轴约定（用于轨道相机、预设视角、方向球与地面网格平面）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -48,6 +55,21 @@ pub enum ProjectionMode {
     Perspective,
     /// 正交投影。
     Orthographic,
+}
+
+/// 3D 轨道相机近/远裁剪面计算模式。
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum ClipPlaneMode {
+    /// 自动模式（默认）：结合当前观察距离与场景包围球半径实时推导安全裁剪面。
+    #[default]
+    Auto,
+    /// 手动模式：使用显式指定的近/远裁剪面（求值时执行非有限值与防倒置消毒）。
+    Manual {
+        /// 手动指定的近裁剪面距离。
+        near: f32,
+        /// 手动指定的远裁剪面距离。
+        far: f32,
+    },
 }
 
 /// 3D 视口六向标准预设视角。
@@ -139,7 +161,7 @@ impl CameraConstraints {
         } else {
             100.0
         };
-        let min_distance = (safe_radius * safe_min_factor).max(1e-4);
+        let min_distance = (safe_radius * safe_min_factor).max(MIN_SCALE_FLOOR);
         let max_distance = (safe_radius * safe_max_factor).max(min_distance);
         Self {
             min_distance,
@@ -175,7 +197,7 @@ impl CameraConstraints {
         } else {
             defaults.max_distance
         };
-        let min_distance = raw_min_dist.min(raw_max_dist).max(1e-6);
+        let min_distance = raw_min_dist.min(raw_max_dist).max(MIN_SCALE_FLOOR);
         let max_distance = raw_min_dist.max(raw_max_dist).max(min_distance);
 
         Self {
@@ -220,10 +242,10 @@ pub struct OrbitCamera {
     pub target: [f32; 3],
     /// 垂直视场角（弧度）。
     pub fov_y_rad: f32,
-    /// 近裁剪面。
-    pub near: f32,
-    /// 远裁剪面。
-    pub far: f32,
+    /// 近/远裁剪面计算模式（默认 [`ClipPlaneMode::Auto`]）。
+    pub clip_mode: ClipPlaneMode,
+    /// 场景包围球半径（默认 `None`，由 [`Self::focus_bounds`] 自动刷新）。
+    pub scene_radius: Option<f32>,
     /// 投影模式（透视或正交）。
     pub projection: ProjectionMode,
     /// 世界坐标系上轴约定（默认 `YUp`）。
@@ -237,11 +259,11 @@ impl Default for OrbitCamera {
         Self {
             orbit_yaw: 0.6,
             orbit_pitch: 0.35,
-            distance: 3.5,
+            distance: FALLBACK_DISTANCE,
             target: [0.0, 0.0, 0.0],
             fov_y_rad: core::f32::consts::FRAC_PI_4,
-            near: 0.05,
-            far: 1000.0,
+            clip_mode: ClipPlaneMode::default(),
+            scene_radius: None,
             projection: ProjectionMode::default(),
             up_axis: UpAxis::default(),
             constraints: CameraConstraints::default(),
@@ -276,6 +298,59 @@ impl OrbitCamera {
         self.up_axis = up_axis;
     }
 
+    /// 以链式风格设置裁剪面计算模式。
+    #[must_use]
+    pub const fn with_clip_mode(mut self, clip_mode: ClipPlaneMode) -> Self {
+        self.clip_mode = clip_mode;
+        self
+    }
+
+    /// 原地更新裁剪面计算模式。
+    pub fn set_clip_mode(&mut self, clip_mode: ClipPlaneMode) {
+        self.clip_mode = clip_mode;
+    }
+
+    /// 实时计算当前生效的 `(near, far)` 裁剪面距离。
+    ///
+    /// - [`ClipPlaneMode::Auto`]：按当前视距与 `scene_radius` 自动推导，保证 `near >= 1e-6` 且 `far > near`；
+    /// - [`ClipPlaneMode::Manual`]：消毒非有限值、非正值与倒置区间，不再在 `<= 1e-4` 时静默回弹。
+    #[must_use]
+    pub fn effective_clip_planes(&self) -> (f32, f32) {
+        match self.clip_mode {
+            ClipPlaneMode::Auto => {
+                let safe_distance = if self.distance.is_finite() && self.distance > 0.0 {
+                    self.distance.max(MIN_SCALE_FLOOR)
+                } else {
+                    FALLBACK_DISTANCE
+                };
+                let radius = self
+                    .scene_radius
+                    .filter(|r| r.is_finite() && *r > 0.0)
+                    .unwrap_or(safe_distance * 0.5)
+                    .max(MIN_SCALE_FLOOR);
+                let near = (safe_distance * 0.002).max(MIN_SCALE_FLOOR);
+                let far = (safe_distance + radius * 4.0)
+                    .max(safe_distance * 20.0)
+                    .max(near * 100.0);
+                (near, far)
+            }
+            ClipPlaneMode::Manual { near, far } => {
+                let safe_near = if near.is_finite() {
+                    near.max(MIN_SCALE_FLOOR)
+                } else {
+                    MIN_SCALE_FLOOR
+                };
+                let min_far = safe_near * 1.01 + MIN_SCALE_FLOOR;
+                let safe_far = if far.is_finite() {
+                    far.max(min_far)
+                } else {
+                    (safe_near * 1000.0).max(min_far)
+                };
+                (safe_near, safe_far)
+            }
+        }
+    }
+
     /// 根据二维指针位移增量 `[dx, dy]` 与灵敏度旋转轨道相机（俯仰角按约束钳制）。
     pub fn orbit(&mut self, delta: [f32; 2], sensitivity: f32) {
         if !delta[0].is_finite() || !delta[1].is_finite() || !sensitivity.is_finite() {
@@ -293,7 +368,11 @@ impl OrbitCamera {
             return;
         }
         let (right, up, _) = self.basis_vectors();
-        let scale = self.distance.max(1e-3);
+        let scale = if self.distance.is_finite() {
+            self.distance.max(MIN_SCALE_FLOOR)
+        } else {
+            FALLBACK_DISTANCE
+        };
         let rx = dx * scale;
         let ry = dy * scale;
         self.target[0] += right[0] * rx + up[0] * ry;
@@ -334,7 +413,7 @@ impl OrbitCamera {
         self.projection = mode;
     }
 
-    /// 按包围盒最小/最大角点计算包围球，自动居中目标点并调整观察距离。
+    /// 按包围盒最小/最大角点计算包围球，自动居中目标点、记录 `scene_radius` 并同步刷新距离约束与观察距离。
     pub fn focus_bounds(&mut self, min: [f32; 3], max: [f32; 3]) {
         let valid = min.iter().all(|v| v.is_finite()) && max.iter().all(|v| v.is_finite());
         if !valid {
@@ -351,11 +430,16 @@ impl OrbitCamera {
         let dy = hi[1] - lo[1];
         let dz = hi[2] - lo[2];
         let radius = 0.5 * (dx * dx + dy * dy + dz * dz).sqrt();
-        let safe_radius = if radius.is_finite() && radius > 1e-5 {
+        let safe_radius = if radius.is_finite() && radius >= MIN_SCALE_FLOOR {
             radius
         } else {
             1.0
         };
+        let min_distance = (safe_radius * 0.02).max(MIN_SCALE_FLOOR);
+        let max_distance = (safe_radius * 100.0).max(min_distance * 1000.0);
+        self.scene_radius = Some(safe_radius);
+        self.constraints.min_distance = min_distance;
+        self.constraints.max_distance = max_distance;
         let half_fov = (self.fov_y_rad * 0.5).clamp(0.05, 1.5);
         let fit_distance = (safe_radius / half_fov.sin()) * 1.15;
         self.target = center;
@@ -452,26 +536,17 @@ impl OrbitCamera {
         } else {
             core::f32::consts::FRAC_PI_4
         };
-        let near = if self.near.is_finite() && self.near > 1e-4 {
-            self.near
-        } else {
-            0.05
-        };
-        let far = if self.far.is_finite() && self.far > near + 1e-2 {
-            self.far
-        } else {
-            near + 1000.0
-        };
+        let (near, far) = self.effective_clip_planes();
         let projection = match self.projection {
             ProjectionMode::Perspective => CameraProjection::Perspective { fov_y_rad: fov_y },
             ProjectionMode::Orthographic => {
-                let safe_dist = if self.distance.is_finite() && self.distance > 1e-4 {
-                    self.distance
+                let safe_dist = if self.distance.is_finite() && self.distance > 0.0 {
+                    self.distance.max(MIN_SCALE_FLOOR)
                 } else {
-                    3.5
+                    FALLBACK_DISTANCE
                 };
                 CameraProjection::Orthographic {
-                    half_height: (safe_dist * (fov_y * 0.5).tan()).max(1e-3),
+                    half_height: (safe_dist * (fov_y * 0.5).tan()).max(MIN_SCALE_FLOOR),
                 }
             }
         };
@@ -544,7 +619,11 @@ impl CameraPresetTransition {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        CameraConstraints, CameraPresetTransition, ClipPlaneMode, OrbitCamera, ProjectionMode,
+        UpAxis, ViewPreset,
+    };
+    use crate::config::CameraProjection;
 
     fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
         a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
@@ -594,6 +673,13 @@ mod tests {
         let by_radius = CameraConstraints::for_bounding_radius(2.0, 0.25, 25.0);
         assert!((by_radius.min_distance - 0.5).abs() < 1e-5);
         assert!((by_radius.max_distance - 50.0).abs() < 1e-5);
+
+        let micro = CameraConstraints::for_bounding_radius(1e-4, 0.02, 100.0);
+        assert!((micro.min_distance - 2e-6).abs() < 1e-8);
+        assert!((micro.max_distance - 0.01).abs() < 1e-6);
+
+        let floor_clamped = CameraConstraints::for_bounding_radius(1e-6, 0.01, 100.0);
+        assert!((floor_clamped.min_distance - 1e-6).abs() < 1e-9);
     }
 
     #[test]
@@ -643,7 +729,11 @@ mod tests {
 
         cam.focus_bounds([-1.0, 2.0, -3.0], [3.0, 6.0, 1.0]);
         assert_eq!(cam.target, [1.0, 4.0, -1.0]);
-        assert!(cam.distance >= 1.0 && cam.distance <= 20.0);
+        assert!(cam.scene_radius.is_some());
+        assert!(cam.distance >= cam.constraints.min_distance);
+        assert!(cam.distance <= cam.constraints.max_distance);
+        assert!((cam.constraints.min_pitch_rad - (-0.5)).abs() < 1e-6);
+        assert!((cam.constraints.max_pitch_rad - 0.5).abs() < 1e-6);
     }
 
     #[test]
@@ -675,9 +765,12 @@ mod tests {
             projection: ProjectionMode::Perspective,
             ..OrbitCamera::default()
         };
+        let (eff_near, eff_far) = cam.effective_clip_planes();
         let persp = cam.to_camera_state();
         assert_eq!(persp.position, cam.eye_position());
         assert_eq!(persp.target, cam.target);
+        assert_eq!(persp.near, eff_near);
+        assert_eq!(persp.far, eff_far);
         assert!(matches!(
             persp.projection,
             CameraProjection::Perspective { fov_y_rad } if (fov_y_rad - cam.fov_y_rad).abs() < 1e-5
@@ -685,10 +778,173 @@ mod tests {
 
         assert_eq!(cam.toggle_projection(), ProjectionMode::Orthographic);
         let ortho = cam.to_camera_state();
+        assert_eq!(ortho.near, eff_near);
+        assert_eq!(ortho.far, eff_far);
         let expected_half_h = cam.distance * (cam.fov_y_rad * 0.5).tan();
         assert!(matches!(
             ortho.projection,
             CameraProjection::Orthographic { half_height } if (half_height - expected_half_h).abs() < 1e-4
         ));
+    }
+
+    #[test]
+    fn extreme_scales_focus_bounds_dolly_and_projection_preserve_visibility_invariants() {
+        // 覆盖微模型（1e-4）、原致盲复现点（0.01）、标准尺度（1.0）与超大场景（1e5）四档极端尺度。
+        const SCALES: [f32; 4] = [1e-4, 0.01, 1.0, 1e5];
+
+        for radius in SCALES {
+            let mut cam = OrbitCamera::default();
+            assert_eq!(cam.clip_mode, ClipPlaneMode::Auto);
+            assert_eq!(cam.scene_radius, None);
+
+            let half = radius / 3.0_f32.sqrt();
+            cam.focus_bounds([-half, -half, -half], [half, half, half]);
+
+            let Some(recorded_r) = cam.scene_radius else {
+                panic!("focus_bounds must record scene_radius");
+            };
+            assert!(
+                (recorded_r - radius).abs() <= radius * 1e-4,
+                "recorded radius must match bounding sphere radius"
+            );
+
+            let expected_min_d = (recorded_r * 0.02).max(1e-6);
+            let expected_max_d = (recorded_r * 100.0).max(expected_min_d * 1000.0);
+            assert!((cam.constraints.min_distance - expected_min_d).abs() <= expected_min_d * 1e-5);
+            assert!((cam.constraints.max_distance - expected_max_d).abs() <= expected_max_d * 1e-5);
+
+            // 首帧对焦透视模式：整个包围球必须完整落在 [near, far] 区间内。
+            let (eff_near, eff_far) = cam.effective_clip_planes();
+            let persp = cam.to_camera_state();
+            assert_eq!(persp.near, eff_near);
+            assert_eq!(persp.far, eff_far);
+            assert!(persp.near.is_finite() && persp.far.is_finite());
+            assert!(persp.near >= 1e-6 && persp.far > persp.near);
+            assert!(
+                persp.near < cam.distance - recorded_r,
+                "near plane must stay in front of model front surface"
+            );
+            assert!(
+                persp.far > cam.distance + recorded_r,
+                "far plane must enclose model back surface"
+            );
+
+            // 切换正交投影：裁剪面一致，且 half_height 遵循 1e-6 地板而非旧 1e-3 / 3.5 回退。
+            cam.set_projection(ProjectionMode::Orthographic);
+            let ortho = cam.to_camera_state();
+            assert_eq!(ortho.near, eff_near);
+            assert_eq!(ortho.far, eff_far);
+            let expected_half_h = (cam.distance * (cam.fov_y_rad * 0.5).tan()).max(1e-6);
+            assert!(matches!(
+                ortho.projection,
+                CameraProjection::Orthographic { half_height }
+                    if half_height.is_finite()
+                        && half_height >= 1e-6
+                        && (half_height - expected_half_h).abs() <= expected_half_h * 1e-4
+            ));
+            cam.set_projection(ProjectionMode::Perspective);
+
+            // 极限拉近 dolly：钳制至 min_distance，且裁剪面实时跟随视距收缩。
+            cam.dolly(1e-6);
+            assert!(
+                (cam.distance - cam.constraints.min_distance).abs()
+                    <= cam.constraints.min_distance * 1e-5
+            );
+            let close_state = cam.to_camera_state();
+            assert!(close_state.near.is_finite() && close_state.far.is_finite());
+            assert!(close_state.near >= 1e-6 && close_state.far > close_state.near);
+            assert!(close_state.near < cam.distance);
+            assert!(close_state.far > cam.distance + recorded_r);
+
+            // 极限拉远 dolly：钳制至 max_distance，且远裁剪面持续覆盖完整模型。
+            cam.dolly(1e9);
+            assert!(
+                (cam.distance - cam.constraints.max_distance).abs()
+                    <= cam.constraints.max_distance * 1e-5
+            );
+            let far_state = cam.to_camera_state();
+            assert!(far_state.near.is_finite() && far_state.far.is_finite());
+            assert!(far_state.near >= 1e-6 && far_state.far > far_state.near);
+            assert!(far_state.near < cam.distance - recorded_r);
+            assert!(far_state.far > cam.distance + recorded_r);
+        }
+    }
+
+    #[test]
+    fn micro_scale_pan_and_orthographic_distance_honor_1e_6_floor() {
+        let mut cam = OrbitCamera {
+            orbit_yaw: 0.0,
+            orbit_pitch: 0.0,
+            distance: 2e-6,
+            projection: ProjectionMode::Orthographic,
+            ..OrbitCamera::default()
+        };
+        cam.pan(1.0, 0.0);
+        // 平移缩放步长应为 2e-6 而非旧 1e-3 硬地板。
+        assert!((cam.target[0] - 2e-6).abs() < 1e-9);
+
+        let ortho = cam.to_camera_state();
+        assert!(matches!(
+            ortho.projection,
+            CameraProjection::Orthographic { half_height }
+                if (half_height - 1e-6).abs() < 1e-9
+        ));
+    }
+
+    #[test]
+    fn manual_clip_mode_sanitizes_invalid_values_without_legacy_bounce() {
+        // 原致盲陷阱：<= 1e-4 时绝不能回弹到 0.05。
+        let micro_manual = OrbitCamera::default().with_clip_mode(ClipPlaneMode::Manual {
+            near: 5e-5,
+            far: 1.0,
+        });
+        let micro_state = micro_manual.to_camera_state();
+        assert!((micro_state.near - 5e-5).abs() < 1e-9);
+        assert!((micro_state.far - 1.0).abs() < 1e-6);
+
+        // 非有限值、负值与倒置区间消毒不变量。
+        let cases = [
+            (f32::NAN, f32::NAN),
+            (f32::INFINITY, 10.0),
+            (0.01, f32::NEG_INFINITY),
+            (-5.0, -1.0),
+            (0.0, 0.0),
+            (10.0, 5.0),
+            (1e-9, 1e-8),
+        ];
+
+        for (raw_near, raw_far) in cases {
+            let mut cam = OrbitCamera::default();
+            cam.set_clip_mode(ClipPlaneMode::Manual {
+                near: raw_near,
+                far: raw_far,
+            });
+            let (near, far) = cam.effective_clip_planes();
+            let state = cam.to_camera_state();
+            assert_eq!(state.near, near);
+            assert_eq!(state.far, far);
+            assert!(near.is_finite() && far.is_finite());
+            assert!(near >= 1e-6);
+            assert!(far >= near * 1.01 + 1e-6 - 1e-9);
+            assert!(far > near);
+        }
+
+        // 校验 NaN 双端时的确定性回退：safe_near = 1e-6，safe_far = 1e-3。
+        let nan_cam = OrbitCamera::default().with_clip_mode(ClipPlaneMode::Manual {
+            near: f32::NAN,
+            far: f32::NAN,
+        });
+        let (nan_near, nan_far) = nan_cam.effective_clip_planes();
+        assert!((nan_near - 1e-6).abs() < 1e-12);
+        assert!((nan_far - 1e-3).abs() < 1e-9);
+
+        // 校验倒置区间（near = 10.0, far = 5.0）：safe_far 钳制至 near * 1.01 + 1e-6。
+        let inv_cam = OrbitCamera::default().with_clip_mode(ClipPlaneMode::Manual {
+            near: 10.0,
+            far: 5.0,
+        });
+        let (inv_near, inv_far) = inv_cam.effective_clip_planes();
+        assert!((inv_near - 10.0).abs() < 1e-6);
+        assert!((inv_far - (10.0 * 1.01 + 1e-6)).abs() < 1e-5);
     }
 }

@@ -46,8 +46,8 @@ pub use orientation_gizmo_3d::{
 };
 pub use state::{DEFAULT_TURNTABLE_SPEED_RAD_PER_SEC, Viewport3DDisplaySettings, Viewport3DState};
 pub use unbound_3d_core::{
-    CameraConstraints, CameraPresetTransition, DebugShadingMode, EnvironmentSource, LightingConfig,
-    OrbitCamera, ProjectionMode, UpAxis, ViewPreset,
+    CameraConstraints, CameraPresetTransition, ClipPlaneMode, DebugShadingMode, EnvironmentSource,
+    LightingConfig, OrbitCamera, ProjectionMode, UpAxis, ViewPreset,
 };
 pub use viewport_3d::{
     CustomViewportDesc, VIEWPORT_3D_DEFAULT_Z, VIEWPORT_3D_RADIUS, Viewport3DDesc,
@@ -62,8 +62,8 @@ pub use viewport_3d_camera_inspector::{
     CameraInspectorLayout, CameraInspectorParamRowLayout, CameraInspectorPart,
     Viewport3DCameraInspectorDesc, Viewport3DCameraInspectorLabels, camera_inspector_drag_event,
     camera_inspector_drag_event_with_target_range, camera_inspector_event_for_hit,
-    compute_camera_inspector_layout, emit_viewport_3d_camera_inspector,
-    emit_viewport_3d_camera_inspector_with_shaper,
+    clip_plane_slider_bounds, compute_camera_inspector_layout, emit_viewport_3d_camera_inspector,
+    emit_viewport_3d_camera_inspector_with_shaper, format_camera_metric,
 };
 pub use viewport_3d_scale_bar::{
     VIEWPORT_3D_SCALE_BAR_BG_SUB_OFFSET, VIEWPORT_3D_SCALE_BAR_DEFAULT_MARGIN,
@@ -93,7 +93,27 @@ mod tests {
     use unbound_math::{Rect, Vec2};
     use unbound_widgets::ControlState;
 
-    use super::*;
+    #[cfg(feature = "host-bridge")]
+    use crate::Viewport3DStateHostExt;
+    use crate::{
+        CAMERA_INSPECTOR_DEFAULT_WIDTH, CameraInspectorPart, ClipPlaneMode, DebugShadingMode,
+        EnvironmentSource, GizmoAxis, LIGHT_PAD_MAX_ENV_INTENSITY, LIGHT_PAD_MAX_EXPOSURE,
+        LIGHT_PAD_MIN_EXPOSURE, LightDirectionPad3DDesc, LightDirectionPadPart, LightingConfig,
+        OrbitCamera, OrientationGizmo3DDesc, UpAxis, VIEWPORT_3D_STATS_TOGGLE_SUB_OFFSET,
+        ViewPreset, Viewport3DCameraInspectorDesc, Viewport3DCameraInspectorLabels,
+        Viewport3DController, Viewport3DDesc, Viewport3DDisplaySettings, Viewport3DDragMode,
+        Viewport3DEvent, Viewport3DGesture, Viewport3DNavigationConfig, Viewport3DNavigationPreset,
+        Viewport3DPointerTracker, Viewport3DScaleBarDesc, Viewport3DState, Viewport3DStatsData,
+        Viewport3DStatsOverlayDesc, Viewport3DToolbarAction, Viewport3DToolbarDesc,
+        Viewport3DToolbarLabels, ViewportId, camera_inspector_drag_event,
+        camera_inspector_event_for_hit, clip_plane_slider_bounds, compute_camera_inspector_layout,
+        compute_light_pad_layout, compute_world_scale_bar, cycle_shading_mode,
+        emit_light_direction_pad_3d, emit_orientation_gizmo_3d, emit_viewport_3d,
+        emit_viewport_3d_camera_inspector, emit_viewport_3d_scale_bar,
+        emit_viewport_3d_stats_overlay, emit_viewport_3d_toolbar, format_camera_metric,
+        hit_test_gizmo_axis, light_pad_event_for_part, project_gizmo_axes, toolbar_action_to_event,
+        translate_viewport_shortcut,
+    };
 
     #[test]
     fn toolbar_cycles_through_all_12_debug_shading_modes_and_returns_to_start() {
@@ -399,5 +419,241 @@ mod tests {
         state.sync_to_host(&host);
         assert_eq!(host.viewport_id(), vp_id);
         assert_eq!(host.diagnostics().attach_count, 0);
+    }
+
+    #[test]
+    fn clip_mode_and_camera_inspector_toggle_events_update_state_and_toolbar() {
+        let vp_id = ViewportId::new(11);
+        let node = 2000_u64;
+        let mut state = Viewport3DState::new(vp_id);
+        let mut controller = Viewport3DController::new(vp_id, node);
+        let mut ctx = AppContext::new(Vec2::new(800.0, 600.0));
+
+        // 默认折叠相机检视器且裁剪模式为 Auto。
+        assert!(!state.camera_inspector_open);
+        assert_eq!(state.camera.clip_mode, ClipPlaneMode::Auto);
+
+        // set_bounds 在未手动设置 scene_radius 时自动记录包围球半径。
+        state.set_bounds(Some(([-0.01, -0.01, -0.01], [0.01, 0.01, 0.01])));
+        let auto_radius = state
+            .camera
+            .scene_radius
+            .expect("set_bounds must record scene_radius when unset");
+        assert!((auto_radius - (0.0003_f32).sqrt()).abs() < 1e-6);
+
+        // 若已手动设置 scene_radius，则 set_bounds 不覆写。
+        state.camera.scene_radius = Some(42.0);
+        state.set_bounds(Some(([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0])));
+        assert_eq!(state.camera.scene_radius, Some(42.0));
+
+        // FocusBounds 调用 OrbitCamera::focus_bounds 刷新 scene_radius 与 constraints。
+        assert!(state.apply_event(&Viewport3DEvent::FocusBounds));
+        assert!((state.camera.scene_radius.expect("focused radius") - 3.0_f32.sqrt()).abs() < 1e-4);
+
+        // 工具栏第 8 项映射与点击切换。
+        assert_eq!(Viewport3DToolbarAction::ALL.len(), 8);
+        assert_eq!(
+            Viewport3DToolbarAction::ToggleCameraInspector.sub_id_offset(),
+            108
+        );
+        let toggle_hit = Viewport3DToolbarAction::ToggleCameraInspector.hit_node(node);
+        assert_eq!(
+            Viewport3DToolbarAction::from_hit_node(node, toggle_hit),
+            Some(Viewport3DToolbarAction::ToggleCameraInspector)
+        );
+        assert_eq!(
+            toolbar_action_to_event(
+                Viewport3DToolbarAction::ToggleCameraInspector,
+                DebugShadingMode::SolidLit
+            ),
+            Viewport3DEvent::ToggleCameraInspector
+        );
+
+        assert!(controller.handle_app_event(
+            &AppEvent::Click {
+                node: toggle_hit,
+                pos: Vec2::ZERO,
+                count: 1,
+            },
+            &mut state,
+            &mut ctx,
+        ));
+        assert!(state.camera_inspector_open);
+
+        assert!(state.apply_event(&Viewport3DEvent::ToggleCameraInspector));
+        assert!(!state.camera_inspector_open);
+
+        // SetClipMode 变更检测与去重。
+        let manual = ClipPlaneMode::Manual {
+            near: 5e-5,
+            far: 2.5,
+        };
+        assert!(state.apply_event(&Viewport3DEvent::SetClipMode(manual)));
+        assert_eq!(state.camera.clip_mode, manual);
+        assert!(!state.apply_event(&Viewport3DEvent::SetClipMode(manual)));
+        assert!(state.apply_event(&Viewport3DEvent::SetClipMode(ClipPlaneMode::Auto)));
+        assert_eq!(state.camera.clip_mode, ClipPlaneMode::Auto);
+    }
+
+    #[test]
+    fn camera_inspector_clip_sliders_transition_auto_to_manual_and_prevent_inversion() {
+        let mut cam = OrbitCamera::default();
+        cam.focus_bounds([-0.01, -0.01, -0.01], [0.01, 0.01, 0.01]);
+        assert_eq!(cam.clip_mode, ClipPlaneMode::Auto);
+
+        let rect = Rect::new(
+            0.0,
+            0.0,
+            CAMERA_INSPECTOR_DEFAULT_WIDTH,
+            Viewport3DCameraInspectorDesc::preferred_height(),
+        );
+        let layout = compute_camera_inspector_layout(rect);
+        let base = 4000_u64;
+
+        // 校验默认文案与 39 个交互子命中区。
+        let labels = Viewport3DCameraInspectorLabels::default();
+        assert_eq!(labels.clip_mode, "Clip");
+        assert_eq!(labels.clip_auto, "Auto");
+        assert_eq!(labels.clip_manual, "Manual");
+        assert_eq!(labels.near, "Near");
+        assert_eq!(labels.far, "Far");
+        let out = emit_viewport_3d_camera_inspector(
+            base,
+            rect,
+            &Viewport3DCameraInspectorDesc::new(cam),
+            ControlState::default(),
+        );
+        assert_eq!(out.sub_hits.len(), 39);
+
+        let (eff_near, eff_far) = cam.effective_clip_planes();
+
+        // 点击 Manual 按钮以当前生效值切入 Manual。
+        let manual_click = camera_inspector_event_for_hit(
+            base,
+            CameraInspectorPart::ClipModeManual.hit_node(base),
+            Vec2::ZERO,
+            rect,
+            &cam,
+        );
+        assert_eq!(
+            manual_click,
+            Some(Viewport3DEvent::SetClipMode(ClipPlaneMode::Manual {
+                near: eff_near,
+                far: eff_far,
+            }))
+        );
+
+        // Auto 模式下将 Near 滑条拖至最右端：平滑切入 Manual 且防 near >= far 倒置。
+        let near_track = layout.rect_for_part(CameraInspectorPart::ClipNearTrack);
+        let near_max_pos = Vec2::new(
+            near_track.origin.x + near_track.size.x,
+            near_track.origin.y + 4.0,
+        );
+        let near_ev = camera_inspector_drag_event(
+            CameraInspectorPart::ClipNearTrack,
+            near_max_pos,
+            rect,
+            &cam,
+        )
+        .expect("near drag event");
+        let Viewport3DEvent::SetClipMode(ClipPlaneMode::Manual { near, far }) = near_ev else {
+            panic!("dragging near track must emit SetClipMode(Manual)");
+        };
+        assert!(near >= 1e-6 && near < far);
+        assert!(near <= far / 1.01 + 1e-6);
+        assert!((far - eff_far).abs() < 1e-5);
+
+        // Auto 模式下将 Far 滑条拖至最左端：平滑切入 Manual 且防 far <= near 倒置。
+        let far_track = layout.rect_for_part(CameraInspectorPart::ClipFarTrack);
+        let far_min_pos = Vec2::new(far_track.origin.x, far_track.origin.y + 4.0);
+        let far_ev =
+            camera_inspector_drag_event(CameraInspectorPart::ClipFarTrack, far_min_pos, rect, &cam)
+                .expect("far drag event");
+        let Viewport3DEvent::SetClipMode(ClipPlaneMode::Manual {
+            near: far_drag_near,
+            far: far_drag_far,
+        }) = far_ev
+        else {
+            panic!("dragging far track must emit SetClipMode(Manual)");
+        };
+        assert!((far_drag_near - eff_near).abs() < 1e-6);
+        assert!(far_drag_far >= far_drag_near * 1.01 + 1e-6 - 1e-7);
+
+        // 点击 Auto 按钮切回 Auto。
+        let auto_click = camera_inspector_event_for_hit(
+            base,
+            CameraInspectorPart::ClipModeAuto.hit_node(base),
+            Vec2::ZERO,
+            rect,
+            &cam,
+        );
+        assert_eq!(
+            auto_click,
+            Some(Viewport3DEvent::SetClipMode(ClipPlaneMode::Auto))
+        );
+    }
+
+    #[test]
+    fn camera_metric_formatting_and_dynamic_log_clip_bounds_cover_extreme_scales() {
+        assert_eq!(format_camera_metric(1e-6), "1e-6");
+        assert_eq!(format_camera_metric(1.2e-4), "1.2e-4");
+        assert_eq!(format_camera_metric(5e-5), "5e-5");
+        assert_eq!(format_camera_metric(0.005), "5e-3");
+        assert_eq!(format_camera_metric(0.01), "0.01");
+        assert_eq!(format_camera_metric(0.25), "0.25");
+        assert_eq!(format_camera_metric(3.5), "3.5");
+        assert_eq!(format_camera_metric(120.0), "120");
+        assert_eq!(format_camera_metric(1e5), "1e5");
+        assert_eq!(format_camera_metric(2.5e6), "2.5e6");
+        assert_eq!(format_camera_metric(f32::NAN), "--");
+
+        // 微米级模型动态范围下限 1e-6、上限至少 1e6。
+        let mut micro_cam = OrbitCamera::default();
+        micro_cam.focus_bounds([-1e-4, -1e-4, -1e-4], [1e-4, 1e-4, 1e-4]);
+        let (micro_min, micro_max) = clip_plane_slider_bounds(&micro_cam);
+        assert!((micro_min - 1e-6).abs() < 1e-9);
+        assert!((micro_max - 1e6).abs() < 1.0);
+
+        // 验证 distance_bounds 地板已降至 1e-6（拖动 Distance 滑条至最左端可小于 1e-3）。
+        let rect = Rect::new(
+            0.0,
+            0.0,
+            CAMERA_INSPECTOR_DEFAULT_WIDTH,
+            Viewport3DCameraInspectorDesc::preferred_height(),
+        );
+        let layout = compute_camera_inspector_layout(rect);
+        let dist_track = layout.rect_for_part(CameraInspectorPart::DistanceTrack);
+        let dist_min_ev = camera_inspector_drag_event(
+            CameraInspectorPart::DistanceTrack,
+            Vec2::new(dist_track.origin.x, dist_track.origin.y + 4.0),
+            rect,
+            &micro_cam,
+        )
+        .expect("distance drag event");
+        let Viewport3DEvent::SetCameraPose { distance, .. } = dist_min_ev else {
+            panic!("expected SetCameraPose");
+        };
+        assert!((1e-6..1e-4).contains(&distance));
+
+        // 超大场景动态上限扩展至 auto_far * 20.0。
+        let mut huge_cam = OrbitCamera::default();
+        huge_cam.focus_bounds([-1e5, -1e5, -1e5], [1e5, 1e5, 1e5]);
+        let (_, auto_far) = huge_cam.effective_clip_planes();
+        let (huge_min, huge_max) = clip_plane_slider_bounds(&huge_cam);
+        assert!((huge_min - 1e-6).abs() < 1e-9);
+        assert!(huge_max > 1e6);
+        assert!((huge_max - auto_far * 20.0).abs() <= auto_far * 1e-4);
+    }
+
+    #[test]
+    fn scale_bar_supports_micro_scale_down_to_1e_minus_6() {
+        let micro_cam = OrbitCamera {
+            distance: 2e-6,
+            ..OrbitCamera::default()
+        };
+        let metrics = compute_world_scale_bar(&micro_cam, 800.0, 96.0);
+        assert!(metrics.world_length > 0.0 && metrics.world_length < 1e-5);
+        assert!(metrics.pixel_width >= 8.0);
+        assert!(!metrics.label.is_empty());
     }
 }

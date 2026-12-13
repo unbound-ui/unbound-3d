@@ -8,7 +8,8 @@ pub mod mesh;
 pub mod vertex;
 
 pub use camera::{
-    CameraConstraints, CameraPresetTransition, OrbitCamera, ProjectionMode, UpAxis, ViewPreset,
+    CameraConstraints, CameraPresetTransition, ClipPlaneMode, OrbitCamera, ProjectionMode, UpAxis,
+    ViewPreset,
 };
 pub use config::{
     CameraProjection, CameraState, CullMode, DebugShadingMode, EnvironmentSource, FrontFace,
@@ -24,10 +25,10 @@ mod tests {
     use core::mem::{align_of, offset_of, size_of};
 
     use crate::{
-        Aabb, AlphaMode, CameraProjection, CameraState, CullMode, DebugShadingMode,
+        Aabb, AlphaMode, CameraProjection, CameraState, ClipPlaneMode, CullMode, DebugShadingMode,
         EnvironmentSource, FrameVertexUpdate, FrontFace, GeometryError, LightingConfig, MeshData,
-        PbrMaterial, PbrVertex, RenderQualityTier, SimpleMeshUpload, Submesh, TextureColorSpace,
-        TextureSlot, WrapMode, fallback_tangent_for_normal, generate_tangents,
+        OrbitCamera, PbrMaterial, PbrVertex, RenderQualityTier, SimpleMeshUpload, Submesh,
+        TextureColorSpace, TextureSlot, WrapMode, fallback_tangent_for_normal, generate_tangents,
     };
 
     fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -263,6 +264,7 @@ mod tests {
             CameraProjection::Perspective { .. }
         ));
         assert!((len3(cam.forward()) - 1.0).abs() < 1e-5);
+        assert_eq!(OrbitCamera::default().clip_mode, ClipPlaneMode::Auto);
 
         let mut verts = vec![PbrVertex::default(), PbrVertex::default()];
         let update = FrameVertexUpdate::new(vec![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
