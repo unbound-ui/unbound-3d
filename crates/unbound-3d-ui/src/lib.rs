@@ -50,7 +50,9 @@ pub use unbound_3d_core::{
     LightingConfig, OrbitCamera, ProjectionMode, UpAxis, ViewPreset,
 };
 pub use viewport_3d::{
-    CustomViewportDesc, VIEWPORT_3D_DEFAULT_Z, VIEWPORT_3D_RADIUS, Viewport3DDesc,
+    ADAPTIVE_DEGRADE_BUDGET_RATIO, ADAPTIVE_RECOVER_BUDGET_RATIO, ADAPTIVE_RESOLUTION_STEPS,
+    AdaptiveResolutionConfig, CustomViewportDesc, VIEWPORT_3D_DEFAULT_Z, VIEWPORT_3D_RADIUS,
+    Viewport3DDesc,
     Viewport3DDragMode, Viewport3DEvent, Viewport3DGesture, Viewport3DGestureEvent,
     Viewport3DHudAnchor, Viewport3DHudConfig, Viewport3DNavigationConfig,
     Viewport3DNavigationPreset, Viewport3DPointerTracker, ViewportId, clamp_render_scale,

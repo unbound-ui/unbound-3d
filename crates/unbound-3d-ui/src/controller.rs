@@ -11,7 +11,8 @@
 use unbound_3d_core::ViewPreset;
 use unbound_app::prelude::{CustomLayoutEmitContext, NodeId, RawNodeDesc};
 use unbound_app::{AppContext, AppEvent, AppKey, KeyDiscriminator, Modifiers, ViewBuilder};
-use unbound_widgets::{TextCtx, ViewportId, WidgetOutput};
+use unbound_math::Vec2;
+use unbound_widgets::{PerformanceSnapshot, TextCtx, ViewportId, WidgetOutput};
 
 use crate::orientation_gizmo_3d::GizmoAxis;
 use crate::state::Viewport3DState;
@@ -61,6 +62,49 @@ impl Viewport3DNodeBindings {
     }
 }
 
+/// 裸 `PointerMove` 路径触发有效拖拽的逻辑像素阈值（与宿主默认 `drag_slop` 对齐）。
+const DRAG_SLOP_LOGICAL_PX: f32 = 4.0;
+
+/// 用于对同一渲染帧内多次高频事件去重的性能快照指纹。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PerfSnapshotFingerprint {
+    frame_ms_bits: u32,
+    frame_ms_avg_bits: u32,
+    frame_ms_p95_bits: u32,
+    fps_bits: u32,
+    budget_ms_bits: u32,
+    is_idle: bool,
+    history_len: usize,
+    last_work_ms_bits: u32,
+    last_interval_ms_bits: u32,
+    submitted_primitives: u32,
+    draw_calls: u32,
+    upload_bytes: u32,
+}
+
+impl PerfSnapshotFingerprint {
+    fn from_snapshot(snapshot: &PerformanceSnapshot) -> Self {
+        let (last_work_ms_bits, last_interval_ms_bits) = snapshot
+            .history
+            .last()
+            .map_or((0, 0), |s| (s.work_ms.to_bits(), s.interval_ms.to_bits()));
+        Self {
+            frame_ms_bits: snapshot.frame_ms.to_bits(),
+            frame_ms_avg_bits: snapshot.frame_ms_avg.to_bits(),
+            frame_ms_p95_bits: snapshot.frame_ms_p95.to_bits(),
+            fps_bits: snapshot.fps.to_bits(),
+            budget_ms_bits: snapshot.budget_ms.to_bits(),
+            is_idle: snapshot.is_idle,
+            history_len: snapshot.history.len(),
+            last_work_ms_bits,
+            last_interval_ms_bits,
+            submitted_primitives: snapshot.submitted_primitives,
+            draw_calls: snapshot.draw_calls,
+            upload_bytes: snapshot.upload_bytes,
+        }
+    }
+}
+
 /// 消费通用 [`AppEvent`] 与 `ctx.modifiers()` 的 3D 视口事件控制器。
 #[derive(Debug, Clone)]
 pub struct Viewport3DController {
@@ -68,6 +112,9 @@ pub struct Viewport3DController {
     bindings: Viewport3DNodeBindings,
     tracker: Viewport3DPointerTracker,
     dpi_scale: f32,
+    drag_started: bool,
+    press_pos: Option<Vec2>,
+    last_perf_fingerprint: Option<PerfSnapshotFingerprint>,
 }
 
 impl Viewport3DController {
@@ -79,6 +126,9 @@ impl Viewport3DController {
             bindings: Viewport3DNodeBindings::single_node(viewport_node),
             tracker: Viewport3DPointerTracker::default(),
             dpi_scale: 1.0,
+            drag_started: false,
+            press_pos: None,
+            last_perf_fingerprint: None,
         }
     }
 
@@ -90,6 +140,9 @@ impl Viewport3DController {
             bindings,
             tracker: Viewport3DPointerTracker::default(),
             dpi_scale: 1.0,
+            drag_started: false,
+            press_pos: None,
+            last_perf_fingerprint: None,
         }
     }
 
@@ -148,36 +201,75 @@ impl Viewport3DController {
             } => {
                 if *target == Some(self.bindings.viewport_node) {
                     self.tracker.set_config(state.navigation);
-                    if let Some(mode) = self.tracker.on_pointer_down_with_modifiers(
-                        self.viewport_id,
-                        *button,
-                        modifiers.shift,
-                        modifiers.ctrl,
-                        modifiers.alt,
-                        *pos,
-                    ) {
+                    if self
+                        .tracker
+                        .on_pointer_down_with_modifiers(
+                            self.viewport_id,
+                            *button,
+                            modifiers.shift,
+                            modifiers.ctrl,
+                            modifiers.alt,
+                            *pos,
+                        )
+                        .is_some()
+                    {
+                        self.drag_started = false;
+                        self.press_pos = Some(*pos);
                         ctx.request_capture(self.bindings.viewport_node);
                         ctx.stop_pointer_propagation();
-                        out.push(Viewport3DEvent::DragStart { mode });
+                        // 按下仅建立捕获并按需停止自动转台，待越过 drag_slop 产生实际位移后再发射 DragStart。
+                        if state.turntable_enabled {
+                            out.push(Viewport3DEvent::SetTurntable(false));
+                        }
                     }
                 }
             }
             AppEvent::PointerMove { pos, .. } => {
                 if self.tracker.active_viewport() == Some(self.viewport_id) {
                     self.tracker.set_config(state.navigation);
-                    if let Some(gesture_ev) = self.tracker.on_pointer_move(*pos, self.dpi_scale) {
-                        out.push(Viewport3DEvent::Gesture(gesture_ev.gesture));
+                    if self.drag_started {
+                        if let Some(gesture_ev) = self.tracker.on_pointer_move(*pos, self.dpi_scale)
+                        {
+                            out.push(Viewport3DEvent::Gesture(gesture_ev.gesture));
+                        }
+                    } else {
+                        let scale = if self.dpi_scale.is_finite() && self.dpi_scale > 0.0 {
+                            self.dpi_scale
+                        } else {
+                            1.0
+                        };
+                        let passed_slop = self.press_pos.is_none_or(|origin| {
+                            let dx = (pos.x - origin.x) / scale;
+                            let dy = (pos.y - origin.y) / scale;
+                            dx.hypot(dy) >= DRAG_SLOP_LOGICAL_PX
+                        });
+                        if passed_slop
+                            && let Some(gesture_ev) =
+                                self.tracker.on_pointer_move(*pos, self.dpi_scale)
+                        {
+                            self.drag_started = true;
+                            if let Some(mode) = self.tracker.active_mode() {
+                                out.push(Viewport3DEvent::DragStart { mode });
+                            }
+                            out.push(Viewport3DEvent::Gesture(gesture_ev.gesture));
+                        }
                     }
                 }
             }
             AppEvent::DragStart { node, pos, button } => {
                 if self.tracker.active_viewport() == Some(self.viewport_id) {
-                    // 此前已通过 PointerDown 建立捕获：仅当按键匹配时将越过 drag_slop 的首段位移转为手势增量。
+                    // 此前已通过 PointerDown 建立捕获：越过 drag_slop 产生有效位移时首次发射 DragStart 与手势增量。
                     if self.tracker.active_button() == Some(*button) {
                         self.tracker.set_config(state.navigation);
                         ctx.stop_pointer_propagation();
                         if let Some(gesture_ev) = self.tracker.on_pointer_move(*pos, self.dpi_scale)
                         {
+                            if !self.drag_started {
+                                self.drag_started = true;
+                                if let Some(mode) = self.tracker.active_mode() {
+                                    out.push(Viewport3DEvent::DragStart { mode });
+                                }
+                            }
                             out.push(Viewport3DEvent::Gesture(gesture_ev.gesture));
                         }
                     }
@@ -192,6 +284,8 @@ impl Viewport3DController {
                         modifiers.alt,
                         *pos,
                     ) {
+                        self.drag_started = true;
+                        self.press_pos = Some(*pos);
                         ctx.request_capture(self.bindings.viewport_node);
                         ctx.stop_pointer_propagation();
                         out.push(Viewport3DEvent::DragStart { mode });
@@ -203,6 +297,12 @@ impl Viewport3DController {
                     self.tracker.set_config(state.navigation);
                     ctx.stop_pointer_propagation();
                     if let Some(gesture_ev) = self.tracker.on_pointer_move(*pos, self.dpi_scale) {
+                        if !self.drag_started {
+                            self.drag_started = true;
+                            if let Some(mode) = self.tracker.active_mode() {
+                                out.push(Viewport3DEvent::DragStart { mode });
+                            }
+                        }
                         out.push(Viewport3DEvent::Gesture(gesture_ev.gesture));
                     }
                 }
@@ -212,14 +312,22 @@ impl Viewport3DController {
                     && self.tracker.on_pointer_up(*button)
                 {
                     ctx.release_capture();
-                    out.push(Viewport3DEvent::DragEnd);
+                    self.press_pos = None;
+                    if self.drag_started {
+                        self.drag_started = false;
+                        out.push(Viewport3DEvent::DragEnd);
+                    }
                 }
             }
             AppEvent::PointerCancel { .. } => {
                 if self.tracker.active_viewport() == Some(self.viewport_id) {
                     self.tracker.on_capture_lost();
                     ctx.release_capture();
-                    out.push(Viewport3DEvent::DragEnd);
+                    self.press_pos = None;
+                    if self.drag_started {
+                        self.drag_started = false;
+                        out.push(Viewport3DEvent::DragEnd);
+                    }
                 }
             }
             AppEvent::Wheel { delta, target, .. } => {
@@ -271,8 +379,33 @@ impl Viewport3DController {
         out
     }
 
+    /// 从 [`PerformanceSnapshot`] 提取帧耗时并进行同帧去重，驱动 [`Viewport3DState`] 的 DRS 状态机。
+    ///
+    /// 同一渲染帧内多次高频指针移动事件会命中相同快照指纹并被去重跳过；
+    /// 空闲休眠唤醒帧（`is_idle == true`）及非正/非有限耗时样本将被直接忽略。
+    pub fn sample_performance_snapshot(
+        &mut self,
+        snapshot: &PerformanceSnapshot,
+        state: &mut Viewport3DState,
+    ) -> bool {
+        if snapshot.is_idle
+            || !snapshot.frame_ms.is_finite()
+            || snapshot.frame_ms <= 0.0
+            || !snapshot.budget_ms.is_finite()
+            || snapshot.budget_ms <= 0.0
+        {
+            return false;
+        }
+        let fingerprint = PerfSnapshotFingerprint::from_snapshot(snapshot);
+        if self.last_perf_fingerprint == Some(fingerprint) {
+            return false;
+        }
+        self.last_perf_fingerprint = Some(fingerprint);
+        state.record_frame_timing(snapshot.frame_ms, snapshot.budget_ms, snapshot.is_idle)
+    }
+
     /// 托管式事件处理入口：路由通用 [`AppEvent`]、驱动 [`Viewport3DState`]（含 `AppEvent::Tick`
-    /// 与统计叠层折叠按钮），并在状态变化时自动同步动态渲染缩放至 [`AppContext`]。
+    /// 与统计叠层折叠按钮），并在持续渲染事件上采样 `AppContext::performance_snapshot()` 驱动 DRS。
     ///
     /// 返回 `true` 表示视口状态发生变更，需要触发重绘。
     pub fn handle_app_event(
@@ -308,9 +441,17 @@ impl Viewport3DController {
             }
         }
 
-        if changed {
-            state.sync_render_scale_to_context(ctx);
+        if matches!(
+            event,
+            AppEvent::Tick { .. }
+                | AppEvent::PointerMove { .. }
+                | AppEvent::DragStart { .. }
+                | AppEvent::Drag { .. }
+        ) && self.sample_performance_snapshot(ctx.performance_snapshot(), state)
+        {
+            changed = true;
         }
+
         changed
     }
 }

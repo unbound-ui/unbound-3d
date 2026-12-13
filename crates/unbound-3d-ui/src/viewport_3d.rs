@@ -72,7 +72,86 @@ pub enum Viewport3DNavigationPreset {
     Maya,
 }
 
-/// Navigation, sensitivity, dynamic render scale, and inertia configuration for a 3D viewport.
+/// 自适应分辨率缩放（DRS）离散阶梯（由高到低）。
+pub const ADAPTIVE_RESOLUTION_STEPS: [f32; 3] = [1.0, 0.75, 0.50];
+
+/// 判定单帧超预算的倍率阈值（`frame_ms > budget_ms * 1.25`）。
+pub const ADAPTIVE_DEGRADE_BUDGET_RATIO: f32 = 1.25;
+
+/// 判定单帧低负载恢复的倍率阈值（`frame_ms < budget_ms * 0.80`）。
+pub const ADAPTIVE_RECOVER_BUDGET_RATIO: f32 = 0.80;
+
+/// 3D 视口稳帧自适应分辨率缩放（DRS）策略配置。
+///
+/// 仅在持续渲染态（活跃拖拽、惯性滑行、自动转台）下生效；稳帧态锁定 `base_render_scale` 绝不降采。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AdaptiveResolutionConfig {
+    /// 是否启用自适应分辨率缩放（默认 `true`）。
+    pub enabled: bool,
+    /// 允许降采到的最低渲染缩放下限（钳制至 `[0.25, 1.0]`，默认 `0.50`）。
+    pub min_scale: f32,
+    /// 连续超预算帧数达到该阈值后降一档（默认 `5`）。
+    pub degrade_frame_threshold: u32,
+    /// 连续低负载帧数达到该阈值且满足确定性冷却时长后升一档（默认 `12`）。
+    pub recover_frame_threshold: u32,
+    /// 升档前需累计的确定性冷却时长（秒，默认 `0.6`）。
+    pub cooldown_secs: f32,
+}
+
+impl Default for AdaptiveResolutionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            min_scale: 0.50,
+            degrade_frame_threshold: 5,
+            recover_frame_threshold: 12,
+            cooldown_secs: 0.6,
+        }
+    }
+}
+
+impl AdaptiveResolutionConfig {
+    /// 启用或禁用自适应分辨率缩放。
+    #[must_use]
+    pub const fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    /// 设置允许降采的最低渲染缩放下限（钳制至 `[0.25, 1.0]`）。
+    #[must_use]
+    pub fn with_min_scale(mut self, min_scale: f32) -> Self {
+        self.min_scale = clamp_render_scale(min_scale);
+        self
+    }
+
+    /// 设置触发降档所需的连续超预算帧数阈值（至少为 `1`）。
+    #[must_use]
+    pub fn with_degrade_frame_threshold(mut self, frames: u32) -> Self {
+        self.degrade_frame_threshold = frames.max(1);
+        self
+    }
+
+    /// 设置触发升档所需的连续低负载帧数阈值（至少为 `1`）。
+    #[must_use]
+    pub fn with_recover_frame_threshold(mut self, frames: u32) -> Self {
+        self.recover_frame_threshold = frames.max(1);
+        self
+    }
+
+    /// 设置升档前的确定性冷却时长（秒；非有限或负值回退至 `0.6`）。
+    #[must_use]
+    pub fn with_cooldown_secs(mut self, cooldown_secs: f32) -> Self {
+        self.cooldown_secs = if cooldown_secs.is_finite() && cooldown_secs >= 0.0 {
+            cooldown_secs
+        } else {
+            0.6
+        };
+        self
+    }
+}
+
+/// Navigation, sensitivity, adaptive resolution, and inertia configuration for a 3D viewport.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Viewport3DNavigationConfig {
     /// Pointer button and modifier mapping preset.
@@ -85,8 +164,8 @@ pub struct Viewport3DNavigationConfig {
     pub zoom_sensitivity: f32,
     /// Invert vertical orbit axis when `true` (default `false`).
     pub invert_y: bool,
-    /// Render resolution scale applied during active pointer drags (default `0.5`).
-    pub dynamic_render_scale: f32,
+    /// 持续渲染态下的稳帧自适应分辨率缩放（DRS）策略配置。
+    pub adaptive_resolution: AdaptiveResolutionConfig,
     /// Enable post-drag orbit inertia damping when reduced motion is disabled (default `true`).
     pub inertia_enabled: bool,
     /// Exponential damping rate (1/s) for orbit inertia decay (default `8.0`).
@@ -101,7 +180,7 @@ impl Default for Viewport3DNavigationConfig {
             pan_sensitivity: 1.0,
             zoom_sensitivity: 1.0,
             invert_y: false,
-            dynamic_render_scale: 0.5,
+            adaptive_resolution: AdaptiveResolutionConfig::default(),
             inertia_enabled: true,
             inertia_damping: 8.0,
         }
@@ -153,10 +232,10 @@ impl Viewport3DNavigationConfig {
         self
     }
 
-    /// Sets the dynamic render scale used while dragging (clamped to `[0.25, 1.0]`).
+    /// 设置稳帧自适应分辨率缩放（DRS）配置。
     #[must_use]
-    pub fn with_dynamic_render_scale(mut self, scale: f32) -> Self {
-        self.dynamic_render_scale = clamp_render_scale(scale);
+    pub const fn with_adaptive_resolution(mut self, config: AdaptiveResolutionConfig) -> Self {
+        self.adaptive_resolution = config;
         self
     }
 
@@ -293,6 +372,8 @@ pub enum Viewport3DEvent {
     SetClipMode(ClipPlaneMode),
     /// 切换相机检视器面板的展开/折叠状态。
     ToggleCameraInspector,
+    /// 设置画质档位对应的基准渲染缩放倍率（DRS 阶梯上限与静止恢复目标）。
+    SetBaseRenderScale(f32),
     /// Replace the viewport navigation configuration.
     SetNavigationConfig(Viewport3DNavigationConfig),
 }
