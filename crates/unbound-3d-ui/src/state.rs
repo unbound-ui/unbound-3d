@@ -256,6 +256,7 @@ impl Viewport3DState {
             }
             Viewport3DEvent::FocusBounds => {
                 self.transition = None;
+                self.turntable_enabled = false;
                 self.angular_velocity = [0.0, 0.0];
                 if let Some((min, max)) = self.bounds {
                     self.camera.focus_bounds(min, max);
@@ -270,6 +271,7 @@ impl Viewport3DState {
                 self.camera = self.default_camera;
                 self.camera.set_up_axis(up_axis);
                 self.transition = None;
+                self.turntable_enabled = false;
                 self.angular_velocity = [0.0, 0.0];
                 true
             }
@@ -285,6 +287,7 @@ impl Viewport3DState {
                 true
             }
             Viewport3DEvent::SnapPreset(preset) => {
+                self.turntable_enabled = false;
                 self.angular_velocity = [0.0, 0.0];
                 if self.reduced_motion {
                     self.camera.snap_to_preset(*preset);
@@ -360,6 +363,7 @@ impl Viewport3DState {
                     return false;
                 }
                 self.transition = None;
+                self.turntable_enabled = false;
                 self.angular_velocity = [0.0, 0.0];
                 self.camera.orbit_yaw = *yaw;
                 self.camera.orbit_pitch = *pitch;
@@ -495,6 +499,7 @@ impl Viewport3DState {
                     return false;
                 }
                 self.transition = None;
+                self.turntable_enabled = false;
                 self.camera.orbit([-dx, dy], ORBIT_RAD_PER_PX);
                 if self.navigation.inertia_enabled && !self.reduced_motion {
                     let vx = (-dx * ORBIT_RAD_PER_PX * INERTIA_VELOCITY_FPS).clamp(
@@ -516,6 +521,7 @@ impl Viewport3DState {
                     return false;
                 }
                 self.transition = None;
+                self.turntable_enabled = false;
                 self.angular_velocity = [0.0, 0.0];
                 self.camera
                     .pan(-dx * PAN_UNITS_PER_PX, dy * PAN_UNITS_PER_PX);
@@ -526,6 +532,7 @@ impl Viewport3DState {
                     return false;
                 }
                 self.transition = None;
+                self.turntable_enabled = false;
                 let factor = 0.9_f32.powf(delta.clamp(-6.0, 6.0));
                 self.camera.dolly(factor);
                 true

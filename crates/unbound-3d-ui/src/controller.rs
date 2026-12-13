@@ -170,7 +170,44 @@ impl Viewport3DController {
                     }
                 }
             }
-            AppEvent::PointerUp { button, .. } => {
+            AppEvent::DragStart { node, pos, button } => {
+                if self.tracker.active_viewport() == Some(self.viewport_id) {
+                    // 此前已通过 PointerDown 建立捕获：仅当按键匹配时将越过 drag_slop 的首段位移转为手势增量。
+                    if self.tracker.active_button() == Some(*button) {
+                        self.tracker.set_config(state.navigation);
+                        ctx.stop_pointer_propagation();
+                        if let Some(gesture_ev) = self.tracker.on_pointer_move(*pos, self.dpi_scale)
+                        {
+                            out.push(Viewport3DEvent::Gesture(gesture_ev.gesture));
+                        }
+                    }
+                } else if *node == self.bindings.viewport_node {
+                    // 未经前置 PointerDown 直接进入拖拽时，按当前导航预设与修饰符启动拖拽追踪。
+                    self.tracker.set_config(state.navigation);
+                    if let Some(mode) = self.tracker.on_pointer_down_with_modifiers(
+                        self.viewport_id,
+                        *button,
+                        modifiers.shift,
+                        modifiers.ctrl,
+                        modifiers.alt,
+                        *pos,
+                    ) {
+                        ctx.request_capture(self.bindings.viewport_node);
+                        ctx.stop_pointer_propagation();
+                        out.push(Viewport3DEvent::DragStart { mode });
+                    }
+                }
+            }
+            AppEvent::Drag { pos, .. } => {
+                if self.tracker.active_viewport() == Some(self.viewport_id) {
+                    self.tracker.set_config(state.navigation);
+                    ctx.stop_pointer_propagation();
+                    if let Some(gesture_ev) = self.tracker.on_pointer_move(*pos, self.dpi_scale) {
+                        out.push(Viewport3DEvent::Gesture(gesture_ev.gesture));
+                    }
+                }
+            }
+            AppEvent::PointerUp { button, .. } | AppEvent::DragEnd { button, .. } => {
                 if self.tracker.active_viewport() == Some(self.viewport_id)
                     && self.tracker.on_pointer_up(*button)
                 {
