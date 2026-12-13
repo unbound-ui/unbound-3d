@@ -967,21 +967,22 @@ fn drs_degrades_on_five_overload_frames_and_recovers_with_cooldown() {
         assert!((state.active_render_scale - 0.50).abs() < 1e-6);
     }
 
-    // 3. 低负载恢复（10.0 < 16.67 * 0.80）：满 12 帧但确定性冷却仅 0.12s < 0.6s，不得提前升档。
+    // 3. 低负载恢复（10.0 < 16.67 * 0.80）：
+    //    前序 6 帧钳制超载已累计 0.15s，再加 12 帧低负载（累计 0.27s < 0.6s）仍不得提前升档。
     for _ in 0..12 {
         assert!(!state.record_frame_timing(10.0, 16.67, false));
         assert!((state.active_render_scale - 0.50).abs() < 1e-6);
     }
 
-    // 继续累计至第 59 帧（0.59s < 0.6s）仍维持 0.50；第 60 帧（0.60s >= 0.6s 且连击 >= 12）升至 0.75。
-    for _ in 12..59 {
+    // 继续累计至第 44 帧（0.15s + 0.44s = 0.59s < 0.6s）仍维持 0.50；第 45 帧（0.60s >= 0.6s 且连击 >= 12）升至 0.75。
+    for _ in 12..44 {
         assert!(!state.record_frame_timing(10.0, 16.67, false));
         assert!((state.active_render_scale - 0.50).abs() < 1e-6);
     }
     assert!(state.record_frame_timing(10.0, 16.67, false));
     assert!((state.active_render_scale - 0.75).abs() < 1e-6);
 
-    // 4. 再满足连续 12 帧低负载与 0.6s 确定性冷却（60 帧 * 10ms = 0.6s）升回 1.0。
+    // 4. 刚升档后冷却清零：前 12 帧（0.12s）乃至第 59 帧（0.59s < 0.6s）均不升档，第 60 帧（0.60s >= 0.6s）升回 1.0。
     for _ in 0..59 {
         assert!(!state.record_frame_timing(10.0, 16.67, false));
         assert!((state.active_render_scale - 0.75).abs() < 1e-6);
