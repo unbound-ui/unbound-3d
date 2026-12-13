@@ -437,7 +437,9 @@ fn host_bridge_single_source_render_scale_avoids_double_downsampling() {
         renderer
             .sync_viewport_target(id, desc, Some((128, 96)))
             .expect("sync native extent with 0.5 desc");
-        renderer.render(&empty_scene(1)).expect("render default 1.0");
+        renderer
+            .render(&empty_scene(1))
+            .expect("render default 1.0");
         let rgba8 = renderer
             .readback_viewport_rgba8(id)
             .expect("readback default 1.0")

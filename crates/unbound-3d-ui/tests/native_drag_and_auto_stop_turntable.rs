@@ -70,10 +70,7 @@ fn native_drag_left_orbit_full_loop_updates_camera_preserves_inertia_and_restore
             Viewport3DEvent::DragStart {
                 mode: Viewport3DDragMode::Orbit,
             },
-            Viewport3DEvent::Gesture(Viewport3DGesture::OrbitDelta {
-                dx: 12.0,
-                dy: 6.0,
-            }),
+            Viewport3DEvent::Gesture(Viewport3DGesture::OrbitDelta { dx: 12.0, dy: 6.0 }),
         ]
     );
     for ev in &start_events {
@@ -1022,9 +1019,8 @@ fn preview_base_scale_restores_on_drag_inertia_and_turntable_stop() {
     assert!(state.apply_event(&Viewport3DEvent::DragStart {
         mode: Viewport3DDragMode::Orbit,
     }));
-    assert!(state.apply_event(&Viewport3DEvent::Gesture(
-        Viewport3DGesture::OrbitDelta { dx: 20.0, dy: 0.0 },
-    )));
+    let orbit_ev = Viewport3DEvent::Gesture(Viewport3DGesture::OrbitDelta { dx: 20.0, dy: 0.0 });
+    assert!(state.apply_event(&orbit_ev));
     for _ in 0..5 {
         let _ = state.record_frame_timing(25.0, 16.67, false);
     }

@@ -52,8 +52,7 @@ pub use unbound_3d_core::{
 pub use viewport_3d::{
     ADAPTIVE_DEGRADE_BUDGET_RATIO, ADAPTIVE_RECOVER_BUDGET_RATIO, ADAPTIVE_RESOLUTION_STEPS,
     AdaptiveResolutionConfig, CustomViewportDesc, VIEWPORT_3D_DEFAULT_Z, VIEWPORT_3D_RADIUS,
-    Viewport3DDesc,
-    Viewport3DDragMode, Viewport3DEvent, Viewport3DGesture, Viewport3DGestureEvent,
+    Viewport3DDesc, Viewport3DDragMode, Viewport3DEvent, Viewport3DGesture, Viewport3DGestureEvent,
     Viewport3DHudAnchor, Viewport3DHudConfig, Viewport3DNavigationConfig,
     Viewport3DNavigationPreset, Viewport3DPointerTracker, ViewportId, clamp_render_scale,
     compute_viewport_physical_extent, emit_viewport_3d, emit_viewport_3d_with_shaper,
