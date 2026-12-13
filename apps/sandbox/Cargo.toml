@@ -19,4 +19,4 @@ unbound-theme.workspace = true
 unbound-widgets.workspace = true
 
 [dev-dependencies]
-unbound-app = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "90c6c0678a37b03eb7ddf2c2ac61655cf3281247", features = ["offscreen"] }
+unbound-app = { workspace = true, features = ["offscreen"] }
