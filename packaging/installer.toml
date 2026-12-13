@@ -1,0 +1,49 @@
+# Unbound 3D Showcase — Windows Fluent 安装程序声明式清单（unbound-installer schema v1）
+# 版本号与品牌 PNG 图标由 packaging/build-windows-installer.ps1 在打包时动态注入。
+schema_version = 1
+
+[app]
+id = "dev.unbound-ui.unbound-3d-showcase"
+name = "Unbound 3D Showcase"
+version = "0.1.0"
+publisher = "Unbound UI"
+description = "Official interactive 3D PBR, IBL, shadow, and debug-shading showcase built with Unbound 3D and Unbound UI."
+homepage = "https://github.com/unbound-ui/unbound-3d"
+support_url = "https://github.com/unbound-ui/unbound-3d/issues"
+executable = "unbound-3d-showcase.exe"
+icon = "assets/icons/unbound-3d-showcase.ico"
+
+[install]
+scope = "user_choice"
+default_scope = "per_user"
+default_dir_user = "%LOCALAPPDATA%\\Programs\\Unbound 3D Showcase"
+default_dir_machine = "%PROGRAMFILES%\\Unbound 3D Showcase"
+allow_dir_change = true
+allow_scope_change = true
+min_disk_space_bytes = 52428800
+register_uninstaller = true
+running_processes = ["unbound-3d-showcase.exe", "unbound-3d-showcase-updater.exe"]
+data_dirs = ["%LOCALAPPDATA%\\Unbound 3D Showcase"]
+cache_dirs = ["%LOCALAPPDATA%\\Unbound 3D Showcase\\cache"]
+
+[[components]]
+id = "core"
+name = "Unbound 3D Showcase"
+description = "3D Showcase application executable, companion updater binary, and icon assets."
+required = true
+default_selected = true
+payload_prefix = "core"
+
+[[shortcuts]]
+name = "Unbound 3D Showcase"
+target = "unbound-3d-showcase.exe"
+description = "Launch Unbound 3D Showcase"
+icon = "assets/icons/unbound-3d-showcase.ico"
+location = "start_menu_program_folder"
+component = "core"
+
+[theme]
+mode = "system"
+use_mica = true
+welcome_title = "Unbound 3D Showcase"
+welcome_subtitle = "Interactive 3D PBR / IBL / shadow showcase built with Unbound 3D"

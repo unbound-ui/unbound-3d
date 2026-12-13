@@ -1,0 +1,61 @@
+name: 3D Showcase 手动发版流水线
+
+# 纯手动触发的双平台桌面发版工作流（发布 apps/sandbox：unbound-3d-showcase + unbound-3d-showcase-updater）。
+# 委托 pengjiaxusz/pengj-templates/.github/workflows/release-manual-reusable.yml@main 执行：
+#   - Windows x64：Fluent Setup .exe（预编译 unbound-installer v0.1.0 + SHA-256 校验）+ Portable .zip + Delta 清单；
+#   - Linux x64：Portable .tar.gz（含桌面集成脚本）+ FHS .deb + Delta 清单；
+#   - 统一汇总 SHA256SUMS.txt，支持 draft 与 dry_run（不污染正式 Release Tag）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "目标发布版本标签（如 v0.1.0 或 0.1.0，缺省前导 v 时自动补全）"
+        required: true
+        type: string
+      target_ref:
+        description: "创建新 tag 或试运行时指向的目标分支或提交（留空则使用当前触发分支/提交）"
+        required: false
+        type: string
+        default: ""
+      prerelease:
+        description: "是否强制标记为预发布（tag 含 '-' 时也会自动标记）"
+        required: false
+        type: boolean
+        default: false
+      draft:
+        description: "是否将 GitHub Release 创建为草稿（draft）模式"
+        required: false
+        type: boolean
+        default: false
+      dry_run:
+        description: "试运行模式：跳过创建远端 Tag 与 GitHub Release，完整执行构建、打包、增量校验与 SHA256SUMS.txt 汇总"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    uses: pengjiaxusz/pengj-templates/.github/workflows/release-manual-reusable.yml@main
+    with:
+      tag_name: ${{ inputs.tag_name }}
+      target_ref: ${{ inputs.target_ref }}
+      prerelease: ${{ inputs.prerelease }}
+      draft: ${{ inputs.draft }}
+      dry_run: ${{ inputs.dry_run }}
+      package_name: unbound-3d-sandbox
+      binary_name: unbound-3d-showcase
+      archive_prefix: unbound-3d-showcase
+      stage_dir_name: unbound-3d-showcase
+      skip_default_archive: true
+      upload_installers: false
+      delta_enabled: true
+      delta_window: 3
+      delta_patch_threshold: "0.70"
+      delta_compression: lz
+      delta_manifest_prefix: update-manifest
+      linux_apt_packages: "dpkg lld pkg-config libvulkan-dev libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libfontconfig1-dev"
+      matrix_json: '{"include":[{"id":"windows-x64","runner":"windows-latest","os":"windows","arch":"x86_64","rust_target":"x86_64-pc-windows-msvc","delta_platform":"windows-x64","delta_root":".release-delta/windows-x64","full_package_asset":"unbound-3d-showcase-windows-x64.zip","package_cmd":"pwsh -NoProfile -File packaging/build-windows-portable.ps1 -Version \"$RELEASE_VERSION\" -TargetDir \"target/$RUST_TARGET/release\" -OutDir \"$RELEASE_OUT_DIR\" -DeltaRoot \".release-delta/windows-x64\" && pwsh -NoProfile -File packaging/build-windows-installer.ps1 -Version \"$RELEASE_VERSION\" -TargetDir \"target/$RUST_TARGET/release\" -OutDir \"$RELEASE_OUT_DIR\""},{"id":"linux-x64","runner":"ubuntu-latest","os":"linux","arch":"x86_64","rust_target":"x86_64-unknown-linux-gnu","delta_platform":"linux-x64","delta_root":".release-delta/linux-x64","full_package_asset":"unbound-3d-showcase-linux-x64.tar.gz","package_cmd":"bash packaging/build-linux-portable.sh \"$RELEASE_VERSION\" \"target/$RUST_TARGET/release\" \"$RELEASE_OUT_DIR\" \".release-delta/linux-x64\" && bash packaging/build-linux-deb.sh \"$RELEASE_VERSION\" \"target/$RUST_TARGET/release\" \"$RELEASE_OUT_DIR\""}]}'

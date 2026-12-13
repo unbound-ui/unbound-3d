@@ -3,9 +3,23 @@ name = "unbound-3d-sandbox"
 version.workspace = true
 edition.workspace = true
 license = "MIT OR Apache-2.0"
+default-run = "unbound-3d-showcase"
 description = "Official interactive 3D PBR / IBL / shadow / debug-mode showcase powered by unbound-3d-ui, unbound-3d-host, and unbound-ui"
 
+[lib]
+name = "unbound_3d_sandbox"
+path = "src/lib.rs"
+
+[[bin]]
+name = "unbound-3d-showcase"
+path = "src/main.rs"
+
+[[bin]]
+name = "unbound-3d-showcase-updater"
+path = "src/bin/unbound-3d-showcase-updater.rs"
+
 [dependencies]
+pengj-updater.workspace = true
 unbound-3d-core = { path = "../../crates/unbound-3d-core" }
 unbound-3d-host = { path = "../../crates/unbound-3d-host" }
 unbound-3d-render = { path = "../../crates/unbound-3d-render" }
@@ -16,6 +30,7 @@ unbound-input.workspace = true
 unbound-math.workspace = true
 unbound-text.workspace = true
 unbound-theme.workspace = true
+unbound-updater.workspace = true
 unbound-widgets.workspace = true
 
 [dev-dependencies]

@@ -10,6 +10,7 @@
 //!   统一由 `AppEvent::Tick { dt }` 调度，静止态返回 `DirtyFlags::NONE`。
 
 pub mod scenes;
+pub mod updater;
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -31,10 +32,12 @@ use unbound_3d_ui::{
     emit_viewport_3d_toolbar_with_shaper, light_pad_event_for_interaction,
     light_pad_event_for_part, mount_custom_3d_widget, mount_viewport_3d_with_overlay,
 };
+use unbound_app::WindowCommand;
 use unbound_app::prelude::{
     AlignX, AlignY, AppContext, AppEvent, AppKey, Application, ButtonDesc, Dim, DirtyFlags,
     EventOutcome, PointerButton, RawNodeDesc, Rect, TextCtx, Token, Vec2, ViewBuilder,
 };
+use crate::updater::{ShowcaseUpdater, UpdateActionOutcome, UpdateUiProjection};
 use unbound_gpu::ViewportId;
 use unbound_text::GlyphQuad;
 
@@ -72,6 +75,8 @@ const NODE_QUALITY_ROW: u64 = 2_040;
 const NODE_RASTER_ROW: u64 = 2_050;
 const NODE_AXIS_NAV_ROW: u64 = 2_060;
 const NODE_ANIM_ROW: u64 = 2_070;
+const NODE_UPDATE_STATUS: u64 = 2_080;
+const NODE_UPDATE_ROW: u64 = 2_081;
 
 const BTN_PRESET_TORUS: u64 = 3_001;
 const BTN_PRESET_SPHERE: u64 = 3_002;
@@ -91,6 +96,8 @@ const BTN_NAV_MAYA: u64 = 3_043;
 const BTN_TOGGLE_ANIM: u64 = 3_050;
 const BTN_TOGGLE_TURNTABLE: u64 = 3_051;
 const BTN_TOGGLE_MATCAP: u64 = 3_052;
+const BTN_UPDATE_PRIMARY: u64 = 3_060;
+const BTN_UPDATE_SECONDARY: u64 = 3_061;
 
 const SIDEBAR_WIDTH: f32 = 316.0;
 
@@ -147,6 +154,8 @@ pub struct ShowcaseState {
     active_inspector_drag: Option<CameraInspectorPart>,
     /// 光照方向面板当前拖拽中的半球/滑条部件。
     active_light_pad_drag: Option<LightDirectionPadPart>,
+    /// 侧边栏更新区最近一次投影快照（用于仅在状态变化时触发重绘）。
+    pub update_ui: UpdateUiProjection,
 }
 
 impl ShowcaseState {
@@ -238,6 +247,7 @@ impl ShowcaseState {
 /// 基于 `unbound_app::Application` 的官方 3D Showcase 应用入口。
 pub struct ShowcaseApp {
     host: Viewport3DHostController,
+    updater: ShowcaseUpdater,
 }
 
 impl Default for ShowcaseApp {
@@ -252,7 +262,23 @@ impl ShowcaseApp {
     pub fn new() -> Self {
         let host = Viewport3DHostController::new(SHOWCASE_VIEWPORT_ID)
             .with_debug_label("unbound-3d-official-showcase");
-        Self { host }
+        Self {
+            host,
+            updater: ShowcaseUpdater::new_default(),
+        }
+    }
+
+    /// 启用或禁用窗口启动阶段的自动更新检查（默认关闭以保持无头与单测 0-FPS 休眠）。
+    #[must_use]
+    pub fn with_startup_auto_check(mut self, enabled: bool) -> Self {
+        self.updater = self.updater.with_startup_auto_check(enabled);
+        self
+    }
+
+    /// 返回自更新控制器克隆句柄（供窗口退出后执行 `on_exit` 延迟交接）。
+    #[must_use]
+    pub fn updater_handle(&self) -> ShowcaseUpdater {
+        self.updater.clone()
     }
 
     /// 返回底层线程安全宿主控制器句柄（供诊断与测试校验）。
@@ -476,7 +502,10 @@ impl Application for ShowcaseApp {
             last_light_pad_rect: Rc::new(Cell::new(Rect::ZERO)),
             active_inspector_drag: None,
             active_light_pad_drag: None,
+            update_ui: self.updater.ui_projection(),
         };
+        let _ = self.updater.on_startup();
+        state.update_ui = self.updater.ui_projection();
         state.load_preset(GeometryPreset::TorusKnot, &self.host);
         state
     }
@@ -495,8 +524,18 @@ impl Application for ShowcaseApp {
             if state.step_vertex_animation(dt, &self.host) {
                 changed = true;
             }
+            let next_update_ui = self.updater.ui_projection();
+            let update_ui_changed = next_update_ui != state.update_ui;
+            if update_ui_changed {
+                state.update_ui = next_update_ui;
+            }
             if changed {
                 state.viewport.sync_to_host(&self.host);
+            }
+            if update_ui_changed {
+                return EventOutcome::new(DirtyFlags::ALL);
+            }
+            if changed {
                 return EventOutcome::new(DirtyFlags::PAINT);
             }
             return EventOutcome::new(DirtyFlags::NONE);
@@ -577,7 +616,20 @@ impl Application for ShowcaseApp {
                 }
             }
             AppEvent::Click { node, pos, .. } => {
-                if self.handle_button_click(state, *node) {
+                if *node == BTN_UPDATE_PRIMARY {
+                    if matches!(
+                        self.updater.handle_primary_click(),
+                        UpdateActionOutcome::RequestAppExit(_)
+                    ) {
+                        ctx.push_window_command(WindowCommand::Close);
+                    }
+                    state.update_ui = self.updater.ui_projection();
+                    changed = true;
+                } else if *node == BTN_UPDATE_SECONDARY {
+                    let _ = self.updater.handle_secondary_click();
+                    state.update_ui = self.updater.ui_projection();
+                    changed = true;
+                } else if self.handle_button_click(state, *node) {
                     changed = true;
                 } else if let Some(ev) = camera_inspector_event_for_hit(
                     NODE_CAMERA_INSPECTOR,
@@ -830,6 +882,25 @@ impl Application for ShowcaseApp {
                             ),
                             11.5,
                         );
+
+                        // 自更新状态与一键检查/下载/重启交接入口。
+                        col.text_muted(
+                            NODE_UPDATE_STATUS,
+                            state.update_ui.status_line.clone(),
+                            11.5,
+                        );
+                        col.row_wrap(NODE_UPDATE_ROW, 6.0, |row| {
+                            row.button(
+                                BTN_UPDATE_PRIMARY,
+                                ButtonDesc::new(Rect::ZERO, state.update_ui.primary_label.clone()),
+                            );
+                            if let Some(secondary) = &state.update_ui.secondary_label {
+                                row.button(
+                                    BTN_UPDATE_SECONDARY,
+                                    ButtonDesc::new(Rect::ZERO, secondary.clone()),
+                                );
+                            }
+                        });
 
                         // 几何体预设切换（TorusKnot / UV Sphere / BeveledCube）。
                         col.row_wrap(NODE_PRESET_ROW, 6.0, |row| {
