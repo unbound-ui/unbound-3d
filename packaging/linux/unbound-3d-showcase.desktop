@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Unbound 3D Showcase
+Comment=Official interactive 3D PBR / IBL / shadow showcase built with Unbound 3D
+Exec=@EXEC_PATH@
+Icon=unbound-3d-showcase
+Terminal=false
+Categories=Graphics;3DGraphics;Development;
+StartupNotify=true
+StartupWMClass=unbound-3d-showcase
