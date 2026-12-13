@@ -52,7 +52,7 @@ impl Default for GroundGridConfig {
 /// 向顶点缓冲追加世界坐标地面网格线段（含红/蓝或红/绿主轴标识）。
 pub fn append_ground_grid(out: &mut Vec<LineVertex>, cfg: &GroundGridConfig) {
     let n = cfg.half_extent.clamp(1, 64);
-    let step = cfg.step.max(1e-3);
+    let step = cfg.step.max(1e-6);
     let max_coord = (n as f32) * step;
     let minor_col = [0.22, 0.24, 0.28, 0.85];
     let x_axis_col = [0.85, 0.20, 0.20, 1.0];
@@ -161,4 +161,48 @@ pub fn generate_default_matcap_rgba8(size: u32) -> RenderResult<TextureRgba8> {
         }
     }
     TextureRgba8::new(dim, dim, pixels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GroundGridConfig, UpAxis, append_ground_grid};
+
+    #[test]
+    fn ground_grid_supports_micro_scale_step_down_to_1e_6() {
+        let mut lines = Vec::new();
+        let cfg = GroundGridConfig {
+            up_axis: UpAxis::YUp,
+            half_extent: 2,
+            step: 1e-5,
+            elevation: 0.0,
+        };
+        append_ground_grid(&mut lines, &cfg);
+        assert_eq!(lines.len(), 20);
+
+        let max_abs_x = lines
+            .iter()
+            .map(|v| v.position[0].abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            (max_abs_x - 2e-5).abs() < 1e-8,
+            "expected micro grid extent 2e-5, got {max_abs_x}"
+        );
+
+        let mut clamped = Vec::new();
+        let tiny_cfg = GroundGridConfig {
+            up_axis: UpAxis::ZUp,
+            half_extent: 1,
+            step: 1e-9,
+            elevation: 0.0,
+        };
+        append_ground_grid(&mut clamped, &tiny_cfg);
+        let max_clamped_x = clamped
+            .iter()
+            .map(|v| v.position[0].abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            (max_clamped_x - 1e-6).abs() < 1e-9,
+            "expected floor-clamped grid extent 1e-6, got {max_clamped_x}"
+        );
+    }
 }

@@ -1,9 +1,15 @@
 //! 轻量级列主序 4x4 矩阵与右手坐标系相机投影数学工具（零额外数学 crate 依赖）。
+//!
+//! 主渲染通道采用 Vulkan Reverse-Z（`D32_SFLOAT`：近平面映射至 `1.0`，远平面映射至 `0.0`），
+//! 定向光阴影贴图维持标准正交 `[0, 1]`（近平面 `0.0`，远平面 `1.0`）。
 
 use unbound_3d_core::{CameraProjection, CameraState};
 
 /// 4x4 列主序浮点矩阵（与 GLSL `mat4` 内存布局一致）。
 pub type Mat4 = [[f32; 4]; 4];
+
+/// 投影与裁剪面尺度安全下限，覆盖微米级到公里级全尺度资产。
+pub const MIN_CLIP_SCALE: f32 = 1e-6;
 
 /// 三维向量点积。
 #[must_use]
@@ -53,6 +59,23 @@ pub fn mul_mat4(a: Mat4, b: Mat4) -> Mat4 {
     out
 }
 
+/// 消毒近/远裁剪面范围，确保满足 `safe_near >= 1e-6` 且 `safe_far > safe_near`。
+#[must_use]
+pub fn sanitize_clip_range(near: f32, far: f32) -> (f32, f32) {
+    let safe_near = if near.is_finite() {
+        near.max(MIN_CLIP_SCALE)
+    } else {
+        MIN_CLIP_SCALE
+    };
+    let min_far = safe_near * 1.001 + MIN_CLIP_SCALE;
+    let safe_far = if far.is_finite() {
+        far.max(min_far)
+    } else {
+        min_far
+    };
+    (safe_near, safe_far)
+}
+
 /// 构建右手坐标系 LookAt 视图矩阵。
 #[must_use]
 pub fn look_at_rh(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> Mat4 {
@@ -69,14 +92,13 @@ pub fn look_at_rh(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> Mat4 {
     ]
 }
 
-/// 构建右手坐标系、深度范围 `[0, 1]`（Vulkan 标准）的透视投影矩阵。
+/// 构建右手坐标系、标准深度范围 `[0, 1]`（`near -> 0.0, far -> 1.0`）的透视投影矩阵。
 ///
 /// 配合 Vulkan 负视口高度（`height = -h`）使用，使世界 `+Y` 映射至图像顶部且保持逆时针正面绕序。
 #[must_use]
 pub fn perspective_rh_zo(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
-    let safe_aspect = aspect.max(1e-4);
-    let safe_near = near.max(1e-4);
-    let safe_far = far.max(safe_near + 1e-3);
+    let safe_aspect = aspect.max(MIN_CLIP_SCALE);
+    let (safe_near, safe_far) = sanitize_clip_range(near, far);
     let f = (fov_y_rad.clamp(0.05, core::f32::consts::PI - 0.05) * 0.5)
         .tan()
         .recip();
@@ -90,13 +112,36 @@ pub fn perspective_rh_zo(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Ma
     ]
 }
 
-/// 构建右手坐标系、深度范围 `[0, 1]`（Vulkan 标准）的正交投影矩阵。
+/// 构建右手坐标系、Reverse-Z 深度范围 `[1, 0]`（`near -> 1.0, far -> 0.0`）的透视投影矩阵。
+///
+/// 主渲染通道使用此矩阵配合 `D32_SFLOAT`、`GREATER_OR_EQUAL` 与清屏深度 `0.0`，
+/// 消除微尺度近裁剪面与高纵深比下的远处深度精度坍塌。
+#[must_use]
+pub fn perspective_rh_zo_reverse_z(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+    let safe_aspect = aspect.max(MIN_CLIP_SCALE);
+    let (safe_near, safe_far) = sanitize_clip_range(near, far);
+    let f = (fov_y_rad.clamp(0.05, core::f32::consts::PI - 0.05) * 0.5)
+        .tan()
+        .recip();
+    let c22 = safe_near / (safe_far - safe_near);
+    let c32 = safe_far * c22;
+
+    [
+        [f / safe_aspect, 0.0, 0.0, 0.0],
+        [0.0, f, 0.0, 0.0],
+        [0.0, 0.0, c22, -1.0],
+        [0.0, 0.0, c32, 0.0],
+    ]
+}
+
+/// 构建右手坐标系、标准深度范围 `[0, 1]`（`near -> 0.0, far -> 1.0`）的正交投影矩阵。
+///
+/// 定向光阴影贴图因正交深度天然线性，维持标准 `[0, 1]` 约定使用此函数。
 #[must_use]
 pub fn orthographic_rh_zo(half_height: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
-    let h = half_height.max(1e-4);
-    let w = h * aspect.max(1e-4);
-    let safe_near = near.max(1e-4);
-    let safe_far = far.max(safe_near + 1e-3);
+    let h = half_height.max(MIN_CLIP_SCALE);
+    let w = h * aspect.max(MIN_CLIP_SCALE);
+    let (safe_near, safe_far) = sanitize_clip_range(near, far);
     let inv_z = 1.0 / (safe_near - safe_far);
 
     [
@@ -107,17 +152,165 @@ pub fn orthographic_rh_zo(half_height: f32, aspect: f32, near: f32, far: f32) ->
     ]
 }
 
-/// 根据相机状态与视口宽高比计算 `proj * view` 矩阵。
+/// 构建右手坐标系、Reverse-Z 深度范围 `[1, 0]`（`near -> 1.0, far -> 0.0`）的正交投影矩阵。
+#[must_use]
+pub fn orthographic_rh_zo_reverse_z(half_height: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+    let h = half_height.max(MIN_CLIP_SCALE);
+    let w = h * aspect.max(MIN_CLIP_SCALE);
+    let (safe_near, safe_far) = sanitize_clip_range(near, far);
+    let inv_z = 1.0 / (safe_far - safe_near);
+
+    [
+        [1.0 / w, 0.0, 0.0, 0.0],
+        [0.0, 1.0 / h, 0.0, 0.0],
+        [0.0, 0.0, inv_z, 0.0],
+        [0.0, 0.0, safe_far * inv_z, 1.0],
+    ]
+}
+
+/// 将透视 Reverse-Z NDC 深度（`d ∈ [0, 1]`）线性反演为视空间正距离（`[near, far]`）。
+///
+/// 与 `shaders/pbr.frag` 中 `DebugShadingMode::Depth` 的反演公式严格同构。
+#[must_use]
+pub fn linearize_reverse_z_depth(ndc_z: f32, near: f32, far: f32) -> f32 {
+    let d = ndc_z.clamp(0.0, 1.0);
+    let (near_p, far_p) = sanitize_clip_range(near, far);
+    let denom = (near_p + d * (far_p - near_p)).max(1e-12);
+    (near_p * far_p) / denom
+}
+
+/// 根据相机状态与视口宽高比计算主渲染通道的 Reverse-Z `proj * view` 矩阵。
 #[must_use]
 pub fn camera_view_proj(camera: &CameraState, aspect: f32) -> Mat4 {
     let view = look_at_rh(camera.position, camera.target, camera.up);
     let proj = match camera.projection {
         CameraProjection::Perspective { fov_y_rad } => {
-            perspective_rh_zo(fov_y_rad, aspect, camera.near, camera.far)
+            perspective_rh_zo_reverse_z(fov_y_rad, aspect, camera.near, camera.far)
         }
         CameraProjection::Orthographic { half_height } => {
-            orthographic_rh_zo(half_height, aspect, camera.near, camera.far)
+            orthographic_rh_zo_reverse_z(half_height, aspect, camera.near, camera.far)
         }
     };
     mul_mat4(proj, view)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Mat4, linearize_reverse_z_depth, orthographic_rh_zo, orthographic_rh_zo_reverse_z,
+        perspective_rh_zo_reverse_z,
+    };
+
+    /// 将视空间坐标 `(0, 0, z_view, 1)` 经投影矩阵变换并执行齐次除法返回 `ndc_z`。
+    fn project_z_ndc(proj: Mat4, z_view: f32) -> f32 {
+        let clip_z = proj[2][2] * z_view + proj[3][2];
+        let clip_w = proj[2][3] * z_view + proj[3][3];
+        clip_z / clip_w
+    }
+
+    #[test]
+    fn perspective_reverse_z_maps_near_to_one_and_far_to_zero() {
+        let cases = [
+            (0.1_f32, 100.0_f32),
+            (1e-6_f32, 1.0_f32),
+            (1e-6_f32, 1e-2_f32),
+            (1.0_f32, 1e6_f32),
+        ];
+
+        for (near, far) in cases {
+            let proj = perspective_rh_zo_reverse_z(
+                core::f32::consts::FRAC_PI_3,
+                16.0 / 9.0,
+                near,
+                far,
+            );
+            let z_near = project_z_ndc(proj, -near);
+            let z_far = project_z_ndc(proj, -far);
+            let z_mid = project_z_ndc(proj, -(near * far).sqrt());
+
+            assert!(
+                (z_near - 1.0).abs() < 1e-6,
+                "near={near} far={far} expected ndc_z=1.0 got {z_near}"
+            );
+            assert!(
+                z_far.abs() < 1e-6,
+                "near={near} far={far} expected ndc_z=0.0 got {z_far}"
+            );
+            assert!(
+                z_mid > 0.0 && z_mid < 1.0,
+                "near={near} far={far} expected mid ndc_z in (0, 1) got {z_mid}"
+            );
+        }
+    }
+
+    #[test]
+    fn orthographic_reverse_z_maps_near_to_one_and_far_to_zero() {
+        let cases = [
+            (1e-6_f32, 1e-6_f32, 1.0_f32),
+            (0.01_f32, 1e-5_f32, 10.0_f32),
+            (100.0_f32, 0.1_f32, 1e5_f32),
+        ];
+
+        for (half_h, near, far) in cases {
+            let proj = orthographic_rh_zo_reverse_z(half_h, 1.5, near, far);
+            let z_near = project_z_ndc(proj, -near);
+            let z_far = project_z_ndc(proj, -far);
+            let z_mid = project_z_ndc(proj, -0.5 * (near + far));
+
+            assert!(
+                (z_near - 1.0).abs() < 1e-6,
+                "ortho reverse-z near={near} far={far} expected 1.0 got {z_near}"
+            );
+            assert!(
+                z_far.abs() < 1e-6,
+                "ortho reverse-z near={near} far={far} expected 0.0 got {z_far}"
+            );
+            assert!(
+                (z_mid - 0.5).abs() < 1e-5,
+                "ortho reverse-z mid expected 0.5 got {z_mid}"
+            );
+        }
+    }
+
+    #[test]
+    fn standard_orthographic_remains_zero_to_one_for_shadows() {
+        let near = 5e-6_f32;
+        let far = 6e-4_f32;
+        let proj = orthographic_rh_zo(1.35e-4, 1.0, near, far);
+        let z_near = project_z_ndc(proj, -near);
+        let z_far = project_z_ndc(proj, -far);
+
+        assert!(z_near.abs() < 1e-6, "shadow ortho near expected 0.0 got {z_near}");
+        assert!(
+            (z_far - 1.0).abs() < 1e-6,
+            "shadow ortho far expected 1.0 got {z_far}"
+        );
+    }
+
+    #[test]
+    fn reverse_z_depth_linearization_roundtrips_within_1e_5() {
+        let ranges = [
+            (0.1_f32, 100.0_f32),
+            (1e-6_f32, 1.0_f32),
+            (1e-4_f32, 100.0_f32),
+            (1.0_f32, 1e6_f32),
+        ];
+        let fractions = [0.0_f32, 1e-4, 1e-2, 0.1, 0.25, 0.5, 0.75, 0.99, 1.0];
+
+        for (near, far) in ranges {
+            let proj = perspective_rh_zo_reverse_z(core::f32::consts::FRAC_PI_3, 1.0, near, far);
+            let span = far - near;
+            for t in fractions {
+                let depth = near + t * span;
+                let ndc_z = project_z_ndc(proj, -depth);
+                let recovered = linearize_reverse_z_depth(ndc_z, near, far);
+                let rel_err = (recovered - depth).abs() / depth.max(near);
+                let norm_err = (recovered - depth).abs() / span;
+                assert!(
+                    rel_err < 1e-5 || norm_err < 1e-5,
+                    "linearize error too large for near={near} far={far} depth={depth}: ndc_z={ndc_z} recovered={recovered} rel_err={rel_err}"
+                );
+            }
+        }
+    }
 }

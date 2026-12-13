@@ -1,6 +1,6 @@
 //! 核心 Vulkan 1.3 PBR 渲染器（[`PbrRenderer`]）：
 //! - 前置单向主光阴影贴图 Pass（按 [`RenderQualityTier`] 控制 0 / 1024² / 2048² 与 PCF 软阴影）；
-//! - 内部线性 HDR（`R16G16B16A16_SFLOAT`）+ 4x MSAA（不支持时回退 1x）+ `D32_SFLOAT` 深度缓冲；
+//! - 内部线性 HDR（`R16G16B16A16_SFLOAT`）+ 4x MSAA（不支持时回退 1x）+ `D32_SFLOAT` Reverse-Z 深度缓冲（清屏 `0.0`、`GREATER_OR_EQUAL`）；
 //! - 全套 11 种 [`DebugShadingMode`] 调试着色模式 + 单槽 `MatCap`；
 //! - 动态光栅化状态（[`CullMode`] + [`FrontFace`]）；
 //! - Y-Up / Z-Up 世界地面网格与 AABB 包围盒框线叠加；
@@ -1000,7 +1000,7 @@ impl PbrRenderer {
         } else {
             1.0
         };
-        let normal_bias = (scene_aabb.radius().max(1.0) * 0.008).clamp(0.004, 0.05);
+        let normal_bias = compute_shadow_normal_bias(scene_aabb);
         let texel_step = if shadow_active {
             shadow_cfg.pcf_radius / (shadow_cfg.resolution as f32)
         } else {
@@ -1112,7 +1112,7 @@ impl PbrRenderer {
         };
         let clear_depth = vk::ClearValue {
             depth_stencil: vk::ClearDepthStencilValue {
-                depth: 1.0,
+                depth: 0.0,
                 stencil: 0,
             },
         };
@@ -2058,9 +2058,16 @@ fn write_frame_descriptor_set(
     unsafe { device.update_descriptor_sets(&writes, &[]) };
 }
 
+/// 按场景包围球半径动态计算定向光阴影法线偏移，避免微尺度模型偏移超过自身尺寸。
+fn compute_shadow_normal_bias(bounds: Aabb) -> f32 {
+    let radius = bounds.radius().max(1e-5);
+    (radius * 0.008).clamp(1e-6, 0.05)
+}
+
+/// 构建定向光标准 `[0, 1]` 正交阴影视图投影矩阵（解除大尺度半径与近平面硬地板）。
 fn compute_light_view_proj(bounds: Aabb, light_dir: [f32; 3]) -> Mat4 {
     let center = bounds.center();
-    let radius = bounds.radius().max(1.5);
+    let radius = bounds.radius().max(1e-5);
     let dir = normalize3(light_dir, [0.55, 0.78, 0.55]);
     let eye = [
         center[0] + dir[0] * radius * 2.5,
@@ -2073,7 +2080,9 @@ fn compute_light_view_proj(bounds: Aabb, light_dir: [f32; 3]) -> Mat4 {
         [0.0, 1.0, 0.0]
     };
     let view = look_at_rh(eye, center, up);
-    let proj = orthographic_rh_zo(radius * 1.35, 1.0, 0.1, radius * 6.0);
+    let shadow_near = (radius * 0.05).max(1e-6);
+    let shadow_far = (radius * 6.0).max(shadow_near * 1.001 + 1e-6);
+    let proj = orthographic_rh_zo(radius * 1.35, 1.0, shadow_near, shadow_far);
     mul_mat4(proj, view)
 }
 
@@ -2127,8 +2136,8 @@ fn build_pbr_pipeline(
         .cull_mode(vk::CullModeFlags::BACK)
         .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
         .depth_bias_enable(spec.depth_bias)
-        .depth_bias_constant_factor(if spec.depth_bias { -1.5 } else { 0.0 })
-        .depth_bias_slope_factor(if spec.depth_bias { -1.5 } else { 0.0 })
+        .depth_bias_constant_factor(if spec.depth_bias { 1.5 } else { 0.0 })
+        .depth_bias_slope_factor(if spec.depth_bias { 1.5 } else { 0.0 })
         .line_width(1.0);
 
     let multisampling =
@@ -2137,7 +2146,7 @@ fn build_pbr_pipeline(
     let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
         .depth_test_enable(spec.depth_test)
         .depth_write_enable(spec.depth_write)
-        .depth_compare_op(vk::CompareOp::LESS_OR_EQUAL);
+        .depth_compare_op(vk::CompareOp::GREATER_OR_EQUAL);
 
     let color_blend_attachment = match spec.blend_mode {
         BlendMode::Opaque => vk::PipelineColorBlendAttachmentState::default()
@@ -2316,7 +2325,7 @@ fn build_line_pipeline(
     let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
         .depth_test_enable(true)
         .depth_write_enable(false)
-        .depth_compare_op(vk::CompareOp::LESS_OR_EQUAL);
+        .depth_compare_op(vk::CompareOp::GREATER_OR_EQUAL);
     let color_blend_attachment = vk::PipelineColorBlendAttachmentState::default()
         .color_write_mask(vk::ColorComponentFlags::RGBA)
         .blend_enable(true)
@@ -2437,4 +2446,80 @@ fn build_tonemap_pipeline(
     }
 
     Ok(res?[0])
+}
+
+#[cfg(test)]
+mod tests {
+    use unbound_3d_core::Aabb;
+
+    use super::{compute_light_view_proj, compute_shadow_normal_bias};
+
+    fn transform_point(m: [[f32; 4]; 4], p: [f32; 3]) -> [f32; 3] {
+        let x = m[0][0] * p[0] + m[1][0] * p[1] + m[2][0] * p[2] + m[3][0];
+        let y = m[0][1] * p[0] + m[1][1] * p[1] + m[2][1] * p[2] + m[3][1];
+        let z = m[0][2] * p[0] + m[1][2] * p[1] + m[2][2] * p[2] + m[3][2];
+        let w = m[0][3] * p[0] + m[1][3] * p[1] + m[2][3] * p[2] + m[3][3];
+        [x / w, y / w, z / w]
+    }
+
+    #[test]
+    fn micro_scale_shadow_frustum_frames_bounds_without_clipping() {
+        let scales = [1e-4_f32, 0.01_f32, 1.0_f32, 1e5_f32];
+        let light_dir = [0.55_f32, 0.78, 0.55];
+
+        for r in scales {
+            let aabb = Aabb::new([-r, -r, -r], [r, r, r]);
+            let light_vp = compute_light_view_proj(aabb, light_dir);
+            let center_ndc = transform_point(light_vp, [0.0, 0.0, 0.0]);
+            let corner_ndc = transform_point(light_vp, [r, r, r]);
+
+            assert!(
+                center_ndc[0].abs() < 1e-4 && center_ndc[1].abs() < 1e-4,
+                "scale={r} center should project near origin, got {center_ndc:?}"
+            );
+            assert!(
+                center_ndc[2] > 0.1 && center_ndc[2] < 0.9,
+                "scale={r} center depth must stay well inside [0, 1], got {}",
+                center_ndc[2]
+            );
+            assert!(
+                corner_ndc[0].abs() < 1.0
+                    && corner_ndc[1].abs() < 1.0
+                    && corner_ndc[2] > 0.0
+                    && corner_ndc[2] < 1.0,
+                "scale={r} corner must stay inside shadow frustum, got {corner_ndc:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shadow_normal_bias_scales_proportionally_with_scene_radius() {
+        let micro = Aabb::new([-1e-4, -1e-4, -1e-4], [1e-4, 1e-4, 1e-4]);
+        let cm = Aabb::new([-0.01, -0.01, -0.01], [0.01, 0.01, 0.01]);
+        let unit = Aabb::new([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0]);
+        let huge = Aabb::new([-1e5, -1e5, -1e5], [1e5, 1e5, 1e5]);
+
+        let b_micro = compute_shadow_normal_bias(micro);
+        let b_cm = compute_shadow_normal_bias(cm);
+        let b_unit = compute_shadow_normal_bias(unit);
+        let b_huge = compute_shadow_normal_bias(huge);
+
+        assert!(
+            b_micro >= 1e-6 && b_micro < micro.radius(),
+            "micro normal_bias must stay below micro radius: bias={b_micro} radius={}",
+            micro.radius()
+        );
+        assert!(
+            b_cm < 0.004 && b_cm < cm.radius(),
+            "cm normal_bias must drop below legacy 0.004 floor: bias={b_cm}"
+        );
+        assert!(
+            b_unit > b_cm && b_unit <= 0.05,
+            "unit normal_bias expected in (b_cm, 0.05], got {b_unit}"
+        );
+        assert!(
+            (b_huge - 0.05).abs() < 1e-6,
+            "huge normal_bias expected clamped at 0.05, got {b_huge}"
+        );
+    }
 }
