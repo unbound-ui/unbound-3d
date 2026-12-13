@@ -479,6 +479,12 @@ impl Viewport3DPointerTracker {
         self.active.map(|drag| drag.viewport_id)
     }
 
+    /// 返回当前捕获拖拽所绑定的鼠标按键（若无活跃拖拽则为 `None`）。
+    #[must_use]
+    pub fn active_button(&self) -> Option<PointerButton> {
+        self.active.map(|drag| drag.button)
+    }
+
     /// Returns the currently active drag mode, if any.
     #[must_use]
     pub fn active_mode(&self) -> Option<Viewport3DDragMode> {
