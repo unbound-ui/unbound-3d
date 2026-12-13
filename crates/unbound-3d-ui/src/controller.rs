@@ -176,8 +176,7 @@ impl Viewport3DController {
                     if self.tracker.active_button() == Some(*button) {
                         self.tracker.set_config(state.navigation);
                         ctx.stop_pointer_propagation();
-                        if let Some(gesture_ev) =
-                            self.tracker.on_pointer_move(*pos, self.dpi_scale)
+                        if let Some(gesture_ev) = self.tracker.on_pointer_move(*pos, self.dpi_scale)
                         {
                             out.push(Viewport3DEvent::Gesture(gesture_ev.gesture));
                         }

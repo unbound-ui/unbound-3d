@@ -703,20 +703,28 @@ fn controller_auto_stops_turntable_on_wheel_gizmo_double_click_and_ignores_noop_
 
     // 4. 边界值：零增量/非有限手势、非有限姿态与非相机显示事件均不得误停转台。
     assert!(state.apply_event(&Viewport3DEvent::SetTurntable(true)));
-    assert!(!state.apply_event(&Viewport3DEvent::Gesture(Viewport3DGesture::OrbitDelta {
-        dx: 0.0,
-        dy: 0.0,
-    })));
-    assert!(!state.apply_event(&Viewport3DEvent::Gesture(Viewport3DGesture::PanDelta {
-        dx: f32::NAN,
-        dy: 0.0,
-    })));
-    assert!(!state.apply_event(&Viewport3DEvent::Gesture(Viewport3DGesture::ZoomDelta {
-        delta: 0.0,
-    })));
-    assert!(!state.apply_event(&Viewport3DEvent::Gesture(Viewport3DGesture::ZoomDelta {
-        delta: f32::INFINITY,
-    })));
+    assert!(
+        !state.apply_event(&Viewport3DEvent::Gesture(Viewport3DGesture::OrbitDelta {
+            dx: 0.0,
+            dy: 0.0,
+        }))
+    );
+    assert!(
+        !state.apply_event(&Viewport3DEvent::Gesture(Viewport3DGesture::PanDelta {
+            dx: f32::NAN,
+            dy: 0.0,
+        }))
+    );
+    assert!(
+        !state.apply_event(&Viewport3DEvent::Gesture(Viewport3DGesture::ZoomDelta {
+            delta: 0.0,
+        }))
+    );
+    assert!(
+        !state.apply_event(&Viewport3DEvent::Gesture(Viewport3DGesture::ZoomDelta {
+            delta: f32::INFINITY,
+        }))
+    );
     assert!(!state.apply_event(&Viewport3DEvent::SetCameraPose {
         yaw: f32::NAN,
         pitch: 0.0,
@@ -725,8 +733,6 @@ fn controller_auto_stops_turntable_on_wheel_gizmo_double_click_and_ignores_noop_
         fov_y_rad: 0.8,
     }));
     assert!(state.apply_event(&Viewport3DEvent::ToggleGrid));
-    assert!(state.apply_event(&Viewport3DEvent::SetShadingMode(
-        DebugShadingMode::MatCap
-    )));
+    assert!(state.apply_event(&Viewport3DEvent::SetShadingMode(DebugShadingMode::MatCap)));
     assert!(state.turntable_enabled);
 }
