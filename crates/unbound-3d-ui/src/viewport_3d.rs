@@ -2,8 +2,8 @@
 //!
 //! 本模块提供：
 //! - [`Viewport3DDesc`]：声明 3D 视口尺寸、圆角、边框、渲染缩放与绑定纹理槽位；
-//! - [`emit_viewport_3d`]：在所有 24 种 [`ControlState`] 组合下发射恒定 3 个图元
-//!   （内容表面/占位表面、边框描边、焦点环），确保悬停与聚焦仅触发局部字段更新；
+//! - [`emit_viewport_3d`]：在所有 24 种 [`ControlState`] 组合下发射恒定 2 个图元
+//!   （内容表面/占位表面、边框描边），并按 `focus_visible` 声明式上报 [`FocusVisualSpec`]；
 //! - [`Viewport3DPointerTracker`]：将左键轨道旋转（Orbit）、右键/Shift+左键平移（Pan）
 //!   与滚轮缩放（Zoom）统一归一化为逻辑像素增量事件 [`Viewport3DGestureEvent`]。
 
@@ -15,7 +15,7 @@ pub use unbound_3d_core::{
 use unbound_a11y::A11yNode;
 use unbound_gpu::data::{GpuPayload, GpuPrimitiveInstance, PrimType, SubElement};
 use unbound_input::{CursorKind, HitRegion, PointerButton, Shape};
-use unbound_math::{Rect, Vec2, f16};
+use unbound_math::{Rect, Vec2};
 use unbound_text::GlyphQuad;
 use unbound_theme::Token;
 pub use unbound_widgets::{
@@ -31,8 +31,8 @@ use crate::viewport_3d_stats_overlay::{
 };
 use crate::viewport_3d_toolbar::{Viewport3DToolbarDesc, emit_viewport_3d_toolbar_with_shaper};
 use unbound_widgets::CONTROL_LAYER;
-use unbound_widgets::primitive::{focus_ring, instance};
-use unbound_widgets::{ControlState, PointerPhase, WidgetOutput};
+use unbound_widgets::primitive::instance;
+use unbound_widgets::{ControlState, FocusVisualSpec, PointerPhase, WidgetOutput};
 
 /// 3D 视口默认圆角半径（对齐 WinUI `OverlayCornerRadius = 8px`）。
 pub const VIEWPORT_3D_RADIUS: f32 = 8.0;
@@ -887,10 +887,11 @@ impl<'a> Viewport3DDesc<'a> {
 /// 发射 3D 视口控件的图元、命中区域与无障碍节点。
 ///
 /// 退化矩形（宽高 `<= 0.0` 或包含非有限值）直接返回空输出；
-/// 其余情形在全部 24 种 [`ControlState`] 组合下恒定输出 3 个图元：
+/// 其余情形在全部 24 种 [`ControlState`] 组合下恒定输出 2 个图元：
 /// 1. 绑定纹理图像或占位圆角背景；
-/// 2. 响应悬停/按下/禁用状态的边框描边；
-/// 3. 键盘焦点环（通过不透明度显隐）。
+/// 2. 响应悬停/按下/禁用状态的边框描边。
+///
+/// 键盘焦点框通过 `focus_visual`（[`FocusVisualSpec`]）声明式交由 Focus Adorner Pass 绘制。
 #[must_use]
 pub fn emit_viewport_3d(
     node: u64,
@@ -950,9 +951,8 @@ where
     };
     let z_content = desc.z;
     let z_border = desc.z.saturating_add(1);
-    let z_focus = desc.z.saturating_add(2);
 
-    let mut primitives = Vec::with_capacity(3);
+    let mut primitives = Vec::with_capacity(2);
     let mut payloads = Vec::with_capacity(1);
 
     // 1. 内容层：已绑定纹理槽位时发射 `PrimType::Image`，否则发射占位圆角表面。
@@ -1032,18 +1032,6 @@ where
     border.z_and_opacity = GpuPrimitiveInstance::pack_z_opacity(z_border, opacity);
     primitives.push(border);
 
-    // 3. 焦点环：始终发射，仅按聚焦状态切换不透明度。
-    let mut ring = focus_ring(
-        rect,
-        desc.radius[0],
-        Token::FOCUS_RING,
-        2.0,
-        z_focus,
-        state.focused && !state.disabled,
-    );
-    ring.corner_radii = f16::pack_radii(desc.radius);
-    primitives.push(ring);
-
     let hit = (desc.interactive && !state.disabled).then(|| {
         HitRegion::new(node, CONTROL_LAYER, u32::from(desc.z), rect)
             .with_shape(Shape::Rounded {
@@ -1096,6 +1084,9 @@ where
         a11y = a11y.clickable();
     }
 
+    let focus_visual = (desc.interactive && state.focus_visible && !state.disabled)
+        .then(|| FocusVisualSpec::standard(rect, desc.radius[0]));
+
     WidgetOutput {
         primitives,
         payloads,
@@ -1103,6 +1094,7 @@ where
         sub_hits: sub_hits.into(),
         a11y: Some(a11y),
         focusable: desc.interactive && !state.disabled,
+        focus_visual,
         ..Default::default()
     }
 }
@@ -1257,10 +1249,23 @@ mod tests {
         let p_pressed = emit_viewport_3d(10, rect, &placeholder_desc, pressed_state);
         let t_idle = emit_viewport_3d(10, rect, &textured_desc, idle_state);
 
-        assert_eq!(p_idle.primitives.len(), 3);
-        assert_eq!(p_hover.primitives.len(), 3);
-        assert_eq!(p_pressed.primitives.len(), 3);
-        assert_eq!(t_idle.primitives.len(), 3);
+        assert_eq!(p_idle.primitives.len(), 2);
+        assert_eq!(p_hover.primitives.len(), 2);
+        assert_eq!(p_pressed.primitives.len(), 2);
+        assert_eq!(t_idle.primitives.len(), 2);
+        assert!(p_idle.focus_visual.is_none());
+
+        let focused_state = ControlState {
+            focused: true,
+            focus_visible: true,
+            ..ControlState::default()
+        };
+        let p_focused = emit_viewport_3d(10, rect, &placeholder_desc, focused_state);
+        assert_eq!(p_focused.primitives.len(), 2);
+        assert_eq!(
+            p_focused.focus_visual,
+            Some(FocusVisualSpec::standard(rect, placeholder_desc.radius[0]))
+        );
 
         // 占位与纹理图元类型区分清晰，且绑定槽位写入 border_token_or_tex。
         assert_eq!(p_idle.primitives[0].prim_type(), PrimType::RoundedRect);
@@ -1284,8 +1289,9 @@ mod tests {
         assert_eq!(hit.cursor, Some(CursorKind::Grab));
 
         let non_interactive = placeholder_desc.with_interactive(false);
-        let ni_out = emit_viewport_3d(10, rect, &non_interactive, idle_state);
-        assert_eq!(ni_out.primitives.len(), 3);
+        let ni_out = emit_viewport_3d(10, rect, &non_interactive, focused_state);
+        assert_eq!(ni_out.primitives.len(), 2);
         assert!(ni_out.hit.is_none());
+        assert!(ni_out.focus_visual.is_none());
     }
 }
