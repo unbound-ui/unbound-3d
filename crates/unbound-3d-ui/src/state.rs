@@ -7,14 +7,16 @@ use unbound_3d_core::{
     CameraPresetTransition, DebugShadingMode, EnvironmentSource, LightingConfig, OrbitCamera,
     UpAxis,
 };
-use unbound_app::AppContext;
 use unbound_widgets::{ViewportId, clamp_render_scale};
 
 use crate::light_direction_pad_3d::{
     LIGHT_PAD_MAX_ENV_INTENSITY, LIGHT_PAD_MAX_EXPOSURE, LIGHT_PAD_MAX_ROUGHNESS,
     LIGHT_PAD_MIN_EXPOSURE, LIGHT_PAD_MIN_ROUGHNESS,
 };
-use crate::viewport_3d::{Viewport3DEvent, Viewport3DGesture, Viewport3DNavigationConfig};
+use crate::viewport_3d::{
+    ADAPTIVE_DEGRADE_BUDGET_RATIO, ADAPTIVE_RECOVER_BUDGET_RATIO, ADAPTIVE_RESOLUTION_STEPS,
+    Viewport3DEvent, Viewport3DGesture, Viewport3DNavigationConfig,
+};
 
 /// 指针拖拽每逻辑像素对应的轨道旋转弧度。
 const ORBIT_RAD_PER_PX: f32 = 0.008;
@@ -106,7 +108,7 @@ pub struct Viewport3DState {
     pub lighting: LightingConfig,
     /// 辅助显示、清屏背景、线框、MatCap 与可选材质调试覆盖设置。
     pub display: Viewport3DDisplaySettings,
-    /// 指针导航预设、灵敏度、拖拽期动态分辨率缩放与惯性设置。
+    /// 指针导航预设、灵敏度、自适应分辨率缩放（DRS）与惯性设置。
     pub navigation: Viewport3DNavigationConfig,
     /// 是否开启自动旋转（Turntable）。
     pub turntable_enabled: bool,
@@ -116,7 +118,9 @@ pub struct Viewport3DState {
     pub transition: Option<CameraPresetTransition>,
     /// 用户是否正在拖拽当前视口。
     pub is_interacting: bool,
-    /// 当前生效的离屏渲染缩放系数（拖拽期使用 `dynamic_render_scale`，静止态恢复 `1.0`）。
+    /// 画质档位对应的基准渲染缩放倍率（DRS 阶梯上限与静止恢复目标，默认 `1.0`）。
+    pub base_render_scale: f32,
+    /// 当前生效的内部 HDR 渲染缩放系数（稳帧态恒定等于 `base_render_scale`）。
     pub active_render_scale: f32,
     /// 拖拽释放后的残留轨道角速度 `[yaw_rad_s, pitch_rad_s]`。
     pub angular_velocity: [f32; 2],
@@ -126,6 +130,12 @@ pub struct Viewport3DState {
     pub stats_collapsed: bool,
     /// 相机检视器面板是否处于展开状态（默认折叠）。
     pub camera_inspector_open: bool,
+    /// 连续超预算帧计数（供 DRS 降档判定）。
+    drs_degrade_streak: u32,
+    /// 连续低负载帧计数（供 DRS 升档判定）。
+    drs_recover_streak: u32,
+    /// 自上次 DRS 变档以来的确定性冷却累计时长（秒，基于 `frame_ms` 累加，零 `Instant` 依赖）。
+    drs_cooldown_elapsed_secs: f64,
 }
 
 impl Viewport3DState {
@@ -146,11 +156,15 @@ impl Viewport3DState {
             turntable_speed_rad_per_sec: DEFAULT_TURNTABLE_SPEED_RAD_PER_SEC,
             transition: None,
             is_interacting: false,
+            base_render_scale: 1.0,
             active_render_scale: 1.0,
             angular_velocity: [0.0, 0.0],
             reduced_motion: false,
             stats_collapsed: false,
             camera_inspector_open: false,
+            drs_degrade_streak: 0,
+            drs_recover_streak: 0,
+            drs_cooldown_elapsed_secs: 0.0,
         }
     }
 
@@ -206,6 +220,13 @@ impl Viewport3DState {
         self
     }
 
+    /// 设置初始基准渲染缩放倍率（DRS 阶梯上限与静止恢复目标）。
+    #[must_use]
+    pub fn with_base_render_scale(mut self, scale: f32) -> Self {
+        let _ = self.set_base_render_scale(scale);
+        self
+    }
+
     /// 返回当前世界坐标系上轴约定。
     #[must_use]
     pub const fn up_axis(&self) -> UpAxis {
@@ -226,6 +247,162 @@ impl Viewport3DState {
         }
     }
 
+    /// 设置画质档位对应的基准渲染缩放倍率（DRS 阶梯上限与静止恢复目标）。
+    ///
+    /// 非有限值将被忽略并返回 `false`；静止态或关闭 DRS 时立即同步更新 `active_render_scale`。
+    pub fn set_base_render_scale(&mut self, scale: f32) -> bool {
+        if !scale.is_finite() {
+            return false;
+        }
+        let clamped = clamp_render_scale(scale);
+        let prev_base = self.base_render_scale;
+        let prev_active = self.active_render_scale;
+        self.base_render_scale = clamped;
+        if !self.is_continuous_rendering() || !self.navigation.adaptive_resolution.enabled {
+            self.active_render_scale = clamped;
+            self.reset_drs_counters();
+        } else if (prev_active - prev_base).abs() <= f32::EPSILON
+            || self.active_render_scale > clamped
+        {
+            self.active_render_scale = clamped;
+        }
+        (prev_base - self.base_render_scale).abs() > f32::EPSILON
+            || (prev_active - self.active_render_scale).abs() > f32::EPSILON
+    }
+
+    /// 记录单帧渲染耗时并驱动稳帧自适应分辨率缩放（DRS）状态机。
+    ///
+    /// - 仅在持续渲染态（活跃拖拽、惯性滑行或自动转台）下生效；
+    /// - 忽略 `is_idle == true`、`frame_ms <= 0.0`、`budget_ms <= 0.0` 或非有限值样本；
+    /// - 稳帧态（`frame_ms <= budget_ms * 1.25`）恒定保持当前缩放绝不降采；
+    /// - 连续超预算达 `degrade_frame_threshold` 帧时沿 `[1.0, 0.75, 0.50]` 降一档；
+    /// - 连续低负载达 `recover_frame_threshold` 帧且确定性冷却累计 `>= cooldown_secs` 时升一档。
+    ///
+    /// 若 `active_render_scale` 发生实际切换返回 `true`。
+    pub fn record_frame_timing(&mut self, frame_ms: f32, budget_ms: f32, is_idle: bool) -> bool {
+        let cfg = self.navigation.adaptive_resolution;
+        if !cfg.enabled || !self.is_continuous_rendering() {
+            return self.restore_scale_if_idle();
+        }
+        if is_idle
+            || !frame_ms.is_finite()
+            || frame_ms <= 0.0
+            || !budget_ms.is_finite()
+            || budget_ms <= 0.0
+        {
+            return false;
+        }
+
+        self.drs_cooldown_elapsed_secs += f64::from(frame_ms) * 1e-3;
+
+        let degrade_threshold_ms = budget_ms * ADAPTIVE_DEGRADE_BUDGET_RATIO;
+        let recover_threshold_ms = budget_ms * ADAPTIVE_RECOVER_BUDGET_RATIO;
+
+        if frame_ms > degrade_threshold_ms {
+            self.drs_degrade_streak = self.drs_degrade_streak.saturating_add(1);
+            self.drs_recover_streak = 0;
+            if self.drs_degrade_streak >= cfg.degrade_frame_threshold.max(1)
+                && let Some(lower) = self.next_lower_scale()
+            {
+                self.active_render_scale = lower;
+                self.reset_drs_counters();
+                return true;
+            }
+            return false;
+        }
+
+        if frame_ms < recover_threshold_ms {
+            self.drs_degrade_streak = 0;
+            let base = clamp_render_scale(self.base_render_scale);
+            if self.active_render_scale < base - 1e-4 {
+                self.drs_recover_streak = self.drs_recover_streak.saturating_add(1);
+                let cooldown_secs = if cfg.cooldown_secs.is_finite() && cfg.cooldown_secs >= 0.0 {
+                    f64::from(cfg.cooldown_secs)
+                } else {
+                    0.6
+                };
+                if self.drs_recover_streak >= cfg.recover_frame_threshold.max(1)
+                    && self.drs_cooldown_elapsed_secs + 1e-6 >= cooldown_secs
+                    && let Some(higher) = self.next_higher_scale()
+                {
+                    self.active_render_scale = higher;
+                    self.reset_drs_counters();
+                    return true;
+                }
+            } else {
+                self.drs_recover_streak = 0;
+            }
+            return false;
+        }
+
+        // 稳帧带内重置连击计数，维持当前清晰度不变。
+        self.drs_degrade_streak = 0;
+        self.drs_recover_streak = 0;
+        false
+    }
+
+    #[inline]
+    fn is_continuous_rendering(&self) -> bool {
+        if self.is_interacting {
+            return true;
+        }
+        if self.turntable_enabled && !self.reduced_motion {
+            return true;
+        }
+        if !self.reduced_motion
+            && self.navigation.inertia_enabled
+            && (self.angular_velocity[0] * self.angular_velocity[0]
+                + self.angular_velocity[1] * self.angular_velocity[1])
+                > INERTIA_STOP_EPSILON_SQ
+        {
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    fn reset_drs_counters(&mut self) {
+        self.drs_degrade_streak = 0;
+        self.drs_recover_streak = 0;
+        self.drs_cooldown_elapsed_secs = 0.0;
+    }
+
+    fn restore_scale_if_idle(&mut self) -> bool {
+        if !self.is_continuous_rendering() || !self.navigation.adaptive_resolution.enabled {
+            self.reset_drs_counters();
+            let target = clamp_render_scale(self.base_render_scale);
+            if (self.active_render_scale - target).abs() > f32::EPSILON {
+                self.active_render_scale = target;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn next_lower_scale(&self) -> Option<f32> {
+        let base = clamp_render_scale(self.base_render_scale);
+        let min_scale = clamp_render_scale(self.navigation.adaptive_resolution.min_scale).min(base);
+        for step in ADAPTIVE_RESOLUTION_STEPS {
+            let clamped = step.clamp(min_scale, base);
+            if clamped < self.active_render_scale - 1e-4 {
+                return Some(clamped);
+            }
+        }
+        None
+    }
+
+    fn next_higher_scale(&self) -> Option<f32> {
+        let base = clamp_render_scale(self.base_render_scale);
+        let min_scale = clamp_render_scale(self.navigation.adaptive_resolution.min_scale).min(base);
+        for step in ADAPTIVE_RESOLUTION_STEPS.into_iter().rev() {
+            let clamped = step.clamp(min_scale, base);
+            if clamped > self.active_render_scale + 1e-4 {
+                return Some(clamped);
+            }
+        }
+        None
+    }
+
     /// 更新减弱动效标志；开启时立即清除惯性并将进行中的预设视角过渡吸附至终点。
     pub fn set_reduced_motion(&mut self, reduced_motion: bool) {
         self.reduced_motion = reduced_motion;
@@ -234,6 +411,7 @@ impl Viewport3DState {
             if let Some(transition) = self.transition.take() {
                 self.camera.snap_to_preset(transition.target);
             }
+            let _ = self.restore_scale_if_idle();
         }
     }
 
@@ -266,7 +444,6 @@ impl Viewport3DState {
             Viewport3DEvent::Gesture(gesture) => self.apply_gesture(*gesture),
             Viewport3DEvent::DragStart { .. } => {
                 self.is_interacting = true;
-                self.active_render_scale = clamp_render_scale(self.navigation.dynamic_render_scale);
                 self.transition = None;
                 self.turntable_enabled = false;
                 self.angular_velocity = [0.0, 0.0];
@@ -274,13 +451,12 @@ impl Viewport3DState {
             }
             Viewport3DEvent::DragEnd => {
                 let was_interacting = self.is_interacting;
-                let prev_scale = self.active_render_scale;
                 self.is_interacting = false;
-                self.active_render_scale = 1.0;
                 if !self.navigation.inertia_enabled || self.reduced_motion {
                     self.angular_velocity = [0.0, 0.0];
                 }
-                was_interacting || (prev_scale - 1.0).abs() > f32::EPSILON
+                let scale_restored = self.restore_scale_if_idle();
+                was_interacting || scale_restored
             }
             Viewport3DEvent::FocusBounds => {
                 self.transition = None;
@@ -292,6 +468,7 @@ impl Viewport3DState {
                     self.camera.target = self.default_camera.target;
                     self.camera.distance = self.default_camera.distance;
                 }
+                let _ = self.restore_scale_if_idle();
                 true
             }
             Viewport3DEvent::ResetCamera => {
@@ -301,6 +478,7 @@ impl Viewport3DState {
                 self.transition = None;
                 self.turntable_enabled = false;
                 self.angular_velocity = [0.0, 0.0];
+                let _ = self.restore_scale_if_idle();
                 true
             }
             Viewport3DEvent::ToggleProjection => {
@@ -325,6 +503,7 @@ impl Viewport3DState {
                     transition.start(*preset);
                     self.transition = Some(transition);
                 }
+                let _ = self.restore_scale_if_idle();
                 true
             }
             Viewport3DEvent::SetShadingMode(mode) => {
@@ -358,6 +537,7 @@ impl Viewport3DState {
             }
             Viewport3DEvent::ToggleTurntable => {
                 self.turntable_enabled = !self.turntable_enabled;
+                let _ = self.restore_scale_if_idle();
                 true
             }
             Viewport3DEvent::SetTurntable(enabled) => {
@@ -365,6 +545,7 @@ impl Viewport3DState {
                     return false;
                 }
                 self.turntable_enabled = *enabled;
+                let _ = self.restore_scale_if_idle();
                 true
             }
             Viewport3DEvent::SetUpAxis(axis) => {
@@ -399,6 +580,7 @@ impl Viewport3DState {
                 self.camera.target = *target;
                 self.camera.fov_y_rad = fov_y_rad.clamp(0.05, core::f32::consts::PI - 0.05);
                 self.camera.set_constraints(self.camera.constraints);
+                let _ = self.restore_scale_if_idle();
                 true
             }
             Viewport3DEvent::SetKeyLightDir(dir) => {
@@ -517,14 +699,18 @@ impl Viewport3DState {
                 self.camera_inspector_open = !self.camera_inspector_open;
                 true
             }
+            Viewport3DEvent::SetBaseRenderScale(scale) => self.set_base_render_scale(*scale),
             Viewport3DEvent::SetNavigationConfig(config) => {
                 self.navigation = *config;
-                if self.is_interacting {
-                    self.active_render_scale =
-                        clamp_render_scale(self.navigation.dynamic_render_scale);
-                }
                 if !self.navigation.inertia_enabled {
                     self.angular_velocity = [0.0, 0.0];
+                }
+                let _ = self.restore_scale_if_idle();
+                if self.navigation.adaptive_resolution.enabled {
+                    let base = clamp_render_scale(self.base_render_scale);
+                    let min_scale =
+                        clamp_render_scale(self.navigation.adaptive_resolution.min_scale).min(base);
+                    self.active_render_scale = self.active_render_scale.clamp(min_scale, base);
                 }
                 true
             }
@@ -643,11 +829,10 @@ impl Viewport3DState {
             }
         }
 
-        changed
-    }
+        if self.restore_scale_if_idle() {
+            changed = true;
+        }
 
-    /// 将动态渲染分辨率缩放系数同步至宿主 [`AppContext`]。
-    pub fn sync_render_scale_to_context(&self, ctx: &mut AppContext) {
-        ctx.set_viewport_render_scale(self.viewport_id, self.active_render_scale);
+        changed
     }
 }

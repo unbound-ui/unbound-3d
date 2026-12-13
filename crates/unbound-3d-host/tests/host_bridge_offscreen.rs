@@ -393,3 +393,104 @@ fn host_bridge_debug_modes_and_shadow_tiers_render_distinct_outputs() {
         "Normals mode must produce visually distinct pixels from SolidLit, mean diff={mode_diff}"
     );
 }
+
+#[test]
+fn host_bridge_single_source_render_scale_avoids_double_downsampling() {
+    let id = ViewportId::new(104);
+    let controller = Viewport3DHostController::new(id);
+    controller.set_clear_color([0.01, 0.01, 0.02, 1.0]);
+    controller.set_quality_tier(RenderQualityTier::Studio);
+    controller.set_camera(Some(CameraState {
+        position: [0.0, 0.3, 2.8],
+        target: [0.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        near: 0.1,
+        far: 100.0,
+        projection: CameraProjection::Perspective {
+            fov_y_rad: 45.0_f32.to_radians(),
+        },
+    }));
+    controller.set_mesh(build_uv_sphere(1.0, 12, 18, None));
+
+    let app = HostBridgeTestApp {
+        controller: controller.clone(),
+    };
+    let mut adapter = FacadeAppAdapter::new(AppConfig::default(), app);
+    let factories = adapter.collect_viewport_pass_factories();
+
+    let mut harness = match OffscreenTestHarness::try_new(adapter, 160, 120) {
+        Ok(h) => h,
+        Err(OffscreenInitError::NoVulkanDevice(_)) => return,
+        Err(err) => panic!("unexpected offscreen init error: {err}"),
+    };
+    harness
+        .register_boxed_viewport_pass_factories(factories)
+        .expect("register factories");
+
+    // 1. 未设置显式覆盖时默认使用 1.0，即使宿主描述符携带 0.5 也不回退读取。
+    controller.set_render_scale(None);
+    {
+        let (_, renderer) = harness.runtime_and_renderer_mut();
+        let renderer = renderer.expect("renderer");
+        let mut desc = ViewportRenderPassDesc::new(id);
+        desc.render_scale = 0.5;
+        renderer
+            .sync_viewport_target(id, desc, Some((128, 96)))
+            .expect("sync native extent with 0.5 desc");
+        renderer
+            .render(&empty_scene(1))
+            .expect("render default 1.0");
+        let rgba8 = renderer
+            .readback_viewport_rgba8(id)
+            .expect("readback default 1.0")
+            .rgba8;
+        assert!(count_non_dark_pixels(&rgba8) > 250);
+    }
+    assert_eq!(
+        controller.diagnostics().last_hdr_extent,
+        Some((128, 96)),
+        "host bridge without explicit override must default to 1.0 instead of reading host desc.render_scale"
+    );
+
+    // 2. 宿主 1.0x 原生尺寸传入 + render_scale = 0.75：内部 HDR 仅单次缩放到 96x72。
+    controller.set_render_scale(Some(0.75));
+    {
+        let (_, renderer) = harness.runtime_and_renderer_mut();
+        let renderer = renderer.expect("renderer");
+        renderer
+            .sync_viewport_target(id, ViewportRenderPassDesc::new(id), Some((128, 96)))
+            .expect("sync 1.0x native extent for 0.75");
+        renderer.render(&empty_scene(2)).expect("render 0.75");
+        let rgba8 = renderer
+            .readback_viewport_rgba8(id)
+            .expect("readback 0.75")
+            .rgba8;
+        assert!(count_non_dark_pixels(&rgba8) > 250);
+    }
+    assert_eq!(
+        controller.diagnostics().last_hdr_extent,
+        Some((96, 72)),
+        "internal HDR extent must scale once by 0.75 without double downsampling"
+    );
+
+    // 3. 宿主 1.0x 原生尺寸传入 + render_scale = 0.5：内部 HDR 仅单次缩放到 64x48（绝非 32x24）。
+    controller.set_render_scale(Some(0.5));
+    {
+        let (_, renderer) = harness.runtime_and_renderer_mut();
+        let renderer = renderer.expect("renderer");
+        renderer
+            .sync_viewport_target(id, ViewportRenderPassDesc::new(id), Some((128, 96)))
+            .expect("sync 1.0x native extent for 0.5");
+        renderer.render(&empty_scene(3)).expect("render 0.5");
+        let rgba8 = renderer
+            .readback_viewport_rgba8(id)
+            .expect("readback 0.5")
+            .rgba8;
+        assert!(count_non_dark_pixels(&rgba8) > 250);
+    }
+    assert_eq!(
+        controller.diagnostics().last_hdr_extent,
+        Some((64, 48)),
+        "internal HDR extent must scale once by 0.5 without double downsampling"
+    );
+}

@@ -677,8 +677,8 @@ impl Application for ShowcaseApp {
                 .height(Dim::percent(100.0))
                 .fill(Token::SURFACE.raw());
             ui.container(NODE_STAGE, stage_desc, |stage_ui| {
+                // 宿主离屏目标恒定保持 1.0x 原生分辨率，由内部 HDR 单一路径承担 render_scale 缩放。
                 let vp_desc = Viewport3DDesc::new(SHOWCASE_VIEWPORT_ID)
-                    .with_render_scale(state.viewport.active_render_scale)
                     .with_alt("Unbound 3D Official Showcase Viewport");
                 let vp_node_desc = RawNodeDesc::container()
                     .width(Dim::percent(100.0))

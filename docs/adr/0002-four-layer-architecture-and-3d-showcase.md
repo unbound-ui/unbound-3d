@@ -42,7 +42,8 @@
 
 `apps/sandbox` 升格为官方 3D Showcase，采用 `unbound-app::Application` + `ViewBuilder` 架构挂载完整 `CustomViewport`、7 控件套件、`host-bridge` 与内置程序化展品（`TorusKnot` / `UvSphere` / `BeveledCube`、多子网格 `Opaque`/`Mask`/`Blend` 与程序化 PBR/MatCap 贴图）：
 
-- **0-FPS 休眠契约**：`view()` 必须严格只读，严禁在绘制阶段推进动画相位；顶点热更新动画、Turntable 自动旋转、惯性阻尼与方向球视角过渡统一由 `AppEvent::Tick { dt }` 调度，静止态返回 `DirtyFlags::NONE`。
+- **单一 `render_scale` 真相源与宿主恒定 `1.0x` 契约**：`unbound-3d-render` 内部 HDR 渲染目标独占 `render_scale` 缩放职责，经单次 Tonemap 上采样输出至 `1.0x` 原生分辨率宿主离屏目标；`unbound-3d-host` 在未显式设置缩放覆盖时默认传 `1.0`，不再回退读取宿主 `ViewportRenderPassDesc::render_scale`，彻底消除宿主与内核双重降采样。
+- **稳帧自适应 DRS 与 0-FPS 休眠契约**：`view()` 必须严格只读，严禁在绘制阶段推进动画相位；顶点热更新动画、Turntable 自动旋转、惯性阻尼与方向球视角过渡统一由 `AppEvent::Tick { dt }` 调度，静止态返回 `DirtyFlags::NONE`。交互期稳帧恒定保持 `base_render_scale` 绝不降采，单纯点击视口不进入交互态；仅在持续渲染态且连续超预算时按离散阶梯 `[1.0, 0.75, 0.50]` 受控降采，交互/惯性/转台结束时立即单次归位至 `base_render_scale`，绝不为分辨率恢复持有额外 `Tick` 定时器。
 - **Lavapipe L3 离屏回归**：通过 `OffscreenTestHarness` 端到端验收 UI+3D 全栈合成、着色模式切换像素差分、方向球点击视角过渡、0-FPS 休眠与 `DeviceLost` 恢复，并纳入 `.pengj-templates/test-partitions.toml` CI 门禁。
 
 ## 后果
