@@ -26,7 +26,7 @@ description: >-
 | **Rust 工具链与测试** | **`nightly` + `edition = "2024"` + `cargo-nextest`（强制默认）** | 仅在强兼容要求时指定 `stable` 或固定版本号 |
 | **语言规范** | **英文代码 + 中文注释 + 中文提交**（`--skill-lang zh --commit-zh`） | 中文编程加 `--chinese`；纯英文项目用 `--skill-lang en --no-commit-zh` |
 | **GitHub 仓库设置** | 开启 GitHub Issues（`has_issues = true`）+ **开启合并后自动删除分支**（`delete_branch_on_merge = true`） | 按仓库需求调整 |
-| **Matt Pocock 工程环境** | 默认开启：GitHub Issues tracker + 五个默认分诊标签（`needs-triage` / `needs-info` / `ready-for-agent` / `ready-for-human` / `wontfix`）+ `GLOSSARY.md` + `docs/adr/` + `AGENTS.md` 托管块外 `## Agent skills` | 本地 Markdown tracker 或跳过 |
+| **Matt Pocock 工程环境** | 默认开启：GitHub Issues tracker + 受管工单与例外分诊标签（`spec`、`ticket:*`、`wayfinder:*`、`bug`、`needs-triage`、`needs-info`、`ready-for-human`）+ `GLOSSARY.md` + `docs/adr/` + `AGENTS.md` 托管块外 `## Agent skills` | 本地 Markdown tracker 或跳过 |
 | **初始代码状态** | 极简空白态：保留最小入口输出 `hello pengj-templates` 与 1 条可通过的单元测试，首提交即可过全量 CI | 按需自定义初始业务骨架 |
 
 ## 2. 一键建仓脚本

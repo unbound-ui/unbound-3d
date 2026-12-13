@@ -16,6 +16,7 @@ concurrency:
 # 本地提交钩子的服务端对应物。它不需要贡献者机器上的任何配置，所以即使作者从未安装 CLI，PR 一样会被校验。
 permissions:
   contents: read
+  issues: read
   pull-requests: read
 
 jobs:
@@ -165,6 +166,124 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
           fi
           exit "$status"
+
+      - name: 校验视觉交付证据
+        if: github.event_name == 'pull_request'
+        env:
+          GATE_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          GITHUB_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          SUMMARY_TITLE: "视觉交付门禁未通过"
+          SUMMARY_HINT: "请使用 `gh >= v2.107.0 --attach` 上传 PNG 对比/诊断图或 `<= 20s, <= 10 MiB` H.264 MP4；若为无视觉变化的纯重构，请在 PR 正文或评论中显式声明 `[skip-visual: <理由>]`。"
+        run: |
+          python3 - << 'PY'
+          import json, os, re, subprocess, sys, tomllib, urllib.request
+
+          manifest_path = ".github/visual-manifest.toml"
+          if not os.path.isfile(manifest_path):
+              print("No .github/visual-manifest.toml found; skipping visual evidence gate.")
+              sys.exit(0)
+
+          with open(manifest_path, "rb") as fh:
+              cfg = tomllib.load(fh)
+
+          ui_paths = cfg.get("ui_paths") or cfg.get("gate", {}).get("ui_paths") or []
+          if not ui_paths:
+              print("No ui_paths configured in .github/visual-manifest.toml; skipping visual evidence gate.")
+              sys.exit(0)
+
+          base = os.environ.get("GATE_BASE", "").strip()
+          if not base:
+              print("Missing PR base SHA; skipping visual evidence gate.")
+              sys.exit(0)
+
+          changed = subprocess.check_output(
+              ["git", "diff", "--name-only", f"{base}..HEAD"],
+              text=True,
+          ).splitlines()
+          changed = [c.strip() for c in changed if c.strip()]
+
+          def glob_to_regex(pattern: str) -> re.Pattern:
+              p = pattern.strip().lstrip("./")
+              out = ["^"]
+              i, n = 0, len(p)
+              while i < n:
+                  if p[i:i + 2] == "**":
+                      if i + 2 < n and p[i + 2] == "/":
+                          out.append("(?:.*/)?")
+                          i += 3
+                      else:
+                          out.append(".*")
+                          i += 2
+                  elif p[i] == "*":
+                      out.append("[^/]*")
+                      i += 1
+                  elif p[i] == "?":
+                      out.append("[^/]")
+                      i += 1
+                  else:
+                      out.append(re.escape(p[i]))
+                      i += 1
+              out.append("$")
+              return re.compile("".join(out))
+
+          matchers = [glob_to_regex(pat) for pat in ui_paths]
+          matched_files = [f for f in changed if any(m.match(f) for m in matchers)]
+          if not matched_files:
+              print("No changed files matched ui_paths; skipping visual evidence gate.")
+              sys.exit(0)
+
+          texts = [os.environ.get("PR_BODY") or ""]
+          repo = os.environ["GITHUB_REPO"]
+          pr_num = os.environ["PR_NUMBER"]
+          token = os.environ["GH_TOKEN"]
+          page = 1
+          while page <= 10:
+              url = f"https://api.github.com/repos/{repo}/issues/{pr_num}/comments?per_page=100&page={page}"
+              req = urllib.request.Request(
+                  url,
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/vnd.github+json",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  items = json.loads(resp.read().decode("utf-8"))
+              if not items:
+                  break
+              for item in items:
+                  texts.append(item.get("body") or "")
+              if len(items) < 100:
+                  break
+              page += 1
+
+          combined = "\n".join(texts)
+          skip_match = re.search(r"\[skip-visual:\s*(\S[^\]]*)\]", combined, re.IGNORECASE)
+          if skip_match:
+              print(f"Visual evidence gate exempted via [skip-visual: {skip_match.group(1).strip()}].")
+              sys.exit(0)
+
+          attachment_re = re.compile(
+              r"https://github\.com/user-attachments/(?:assets/[A-Za-z0-9-]+|files/[0-9]+/[^\s)\"'>]+)"
+          )
+          attachments = attachment_re.findall(combined)
+          if attachments:
+              print(f"Visual evidence verified: found {len(attachments)} GitHub user-attachments link(s).")
+              sys.exit(0)
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write(f"## {os.environ['SUMMARY_TITLE']}\n\n")
+                  for f in matched_files[:20]:
+                      fh.write(f"- `{f}`\n")
+                  fh.write(f"\n{os.environ['SUMMARY_HINT']}\n")
+
+          print("Visual evidence gate failed: matched ui_paths without user-attachments or [skip-visual: <reason>].", file=sys.stderr)
+          sys.exit(1)
+          PY
 
       # 本地 pre-commit 钩子会格式化暂存的 Rust 文件；没装 CLI 时这一步不会发生，所以由服务端补上。
       - name: 校验 Cargo.lock 一致性

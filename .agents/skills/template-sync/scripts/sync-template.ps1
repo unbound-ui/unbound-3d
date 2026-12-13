@@ -169,22 +169,25 @@ function Invoke-Git {
 function Get-DefaultCommitMessage {
     param([string]$ProjectDir)
     $scope = "template"
-    # The commit gate keeps the scope whitelist in `.pengj-templates/gate.toml`:
-    # `commit.scopes = []` means "any scope allowed".
+    # The commit gate uses a three-state scope policy in `.pengj-templates/gate.toml`:
+    # `[]` or missing rejects every scope; `["*"]` accepts any well-formed scope;
+    # a non-empty list without `"*"` pins a whitelist.
     $gateConfigPath = Join-Path $ProjectDir ".pengj-templates/gate.toml"
     if (Test-Path $gateConfigPath) {
         $config = Get-Content $gateConfigPath -Raw
-        if ($config -match "commit\.scopes\s*=\s*\[(?<scopes>[^\]]*)\]") {
-            $scopes = $Matches["scopes"]
-            if ($scopes.Trim() -ne "") {
-                if ($scopes -notmatch "['""]template['""]") {
-                    if ($scopes -match "['""]ai-skill['""]") {
-                        $scope = "ai-skill"
-                    } else {
-                        $scope = ""
-                    }
+        if ($config -match "(?:^|\r?\n)\s*(?:commit\.)?scopes\s*=\s*\[(?<scopes>[^\]]*)\]") {
+            $scopes = $Matches["scopes"].Trim()
+            if ($scopes -eq "") {
+                $scope = ""
+            } elseif ($scopes -notmatch "['""]\*['""]" -and $scopes -notmatch "['""]template['""]") {
+                if ($scopes -match "['""]ai-skill['""]") {
+                    $scope = "ai-skill"
+                } else {
+                    $scope = ""
                 }
             }
+        } else {
+            $scope = ""
         }
     }
     # Commit language axis: follow the applied project's commit_zh, otherwise the

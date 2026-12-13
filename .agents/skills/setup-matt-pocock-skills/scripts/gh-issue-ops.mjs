@@ -11,23 +11,23 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 export const MANAGED_LABELS = [
-  { name: "spec", color: "5319e7", description: "Parent specification issue" },
-  { name: "ticket:feat", color: "0e8a16", description: "Implementation ticket: new feature" },
-  { name: "ticket:fix", color: "d93f0b", description: "Implementation ticket: bug fix" },
-  { name: "ticket:refactor", color: "1d76db", description: "Implementation ticket: refactoring" },
-  { name: "ticket:perf", color: "0052cc", description: "Implementation ticket: performance optimization" },
-  { name: "ticket:test", color: "006b75", description: "Implementation ticket: testing and verification" },
-  { name: "ticket:docs", color: "0075ca", description: "Implementation ticket: documentation and ADR" },
-  { name: "ticket:chore", color: "cfd3d7", description: "Implementation ticket: build, CI, or maintenance" },
-  { name: "wayfinder:map", color: "5319e7", description: "Wayfinder decision map" },
-  { name: "wayfinder:research", color: "0075ca", description: "Wayfinder research ticket" },
-  { name: "wayfinder:prototype", color: "fbca04", description: "Wayfinder prototype ticket" },
-  { name: "wayfinder:grilling", color: "d876e3", description: "Wayfinder grilling ticket" },
-  { name: "wayfinder:task", color: "0e8a16", description: "Wayfinder prerequisite task" },
-  { name: "bug", color: "d73a4a", description: "Standalone bug report" },
-  { name: "ready-for-human", color: "fbca04", description: "Requires human implementation or decision" },
-  { name: "needs-info", color: "d876e3", description: "Waiting for more information" },
-  { name: "needs-triage", color: "ededed", description: "Needs maintainer triage" },
+  { name: "spec", color: "5319e7", description: "Parent specification issue", descriptionZh: "\u7236\u7ea7\u89c4\u683c\u8bf4\u660e\uff08Spec\uff09issue" },
+  { name: "ticket:feat", color: "0e8a16", description: "Implementation ticket: new feature", descriptionZh: "\u5b9e\u65bd\u5de5\u5355\uff1a\u65b0\u7279\u6027" },
+  { name: "ticket:fix", color: "d93f0b", description: "Implementation ticket: bug fix", descriptionZh: "\u5b9e\u65bd\u5de5\u5355\uff1a\u7f3a\u9677\u4fee\u590d" },
+  { name: "ticket:refactor", color: "1d76db", description: "Implementation ticket: refactoring", descriptionZh: "\u5b9e\u65bd\u5de5\u5355\uff1a\u91cd\u6784" },
+  { name: "ticket:perf", color: "0052cc", description: "Implementation ticket: performance optimization", descriptionZh: "\u5b9e\u65bd\u5de5\u5355\uff1a\u6027\u80fd\u4f18\u5316" },
+  { name: "ticket:test", color: "006b75", description: "Implementation ticket: testing and verification", descriptionZh: "\u5b9e\u65bd\u5de5\u5355\uff1a\u6d4b\u8bd5\u4e0e\u95e8\u7981\u9a8c\u6536" },
+  { name: "ticket:docs", color: "0075ca", description: "Implementation ticket: documentation and ADR", descriptionZh: "\u5b9e\u65bd\u5de5\u5355\uff1a\u6587\u6863\u3001\u672f\u8bed\u8868\u4e0e ADR" },
+  { name: "ticket:chore", color: "cfd3d7", description: "Implementation ticket: build, CI, or maintenance", descriptionZh: "\u5b9e\u65bd\u5de5\u5355\uff1a\u6784\u5efa\u3001CI \u6216\u7ef4\u62a4" },
+  { name: "wayfinder:map", color: "5319e7", description: "Wayfinder decision map", descriptionZh: "Wayfinder \u51b3\u7b56\u4e3b\u5730\u56fe" },
+  { name: "wayfinder:research", color: "0075ca", description: "Wayfinder research ticket", descriptionZh: "Wayfinder \u8c03\u7814\u5de5\u5355" },
+  { name: "wayfinder:prototype", color: "fbca04", description: "Wayfinder prototype ticket", descriptionZh: "Wayfinder \u539f\u578b\u5de5\u5355" },
+  { name: "wayfinder:grilling", color: "d876e3", description: "Wayfinder grilling ticket", descriptionZh: "Wayfinder \u8ffd\u95ee\u51b3\u7b56\u5de5\u5355" },
+  { name: "wayfinder:task", color: "0e8a16", description: "Wayfinder prerequisite task", descriptionZh: "Wayfinder \u524d\u7f6e\u4efb\u52a1\u5de5\u5355" },
+  { name: "bug", color: "d73a4a", description: "Standalone bug report", descriptionZh: "\u72ec\u7acb\u7f3a\u9677\u62a5\u544a" },
+  { name: "ready-for-human", color: "fbca04", description: "Requires human implementation or decision", descriptionZh: "\u9700\u4eba\u7c7b\u4eb2\u81ea\u5b9e\u73b0\u6216\u62cd\u677f\uff08\u9ed8\u8ba4\u5de5\u5355\u5f52 Agent\uff09" },
+  { name: "needs-info", color: "d876e3", description: "Waiting for more information", descriptionZh: "\u4fe1\u606f\u4e0d\u8db3\uff0c\u7b49\u5f85\u8865\u5145" },
+  { name: "needs-triage", color: "ededed", description: "Needs maintainer triage", descriptionZh: "\u5916\u90e8\u6216\u672a\u6574\u7406 issue\uff0c\u7b49\u5f85\u7ef4\u62a4\u8005\u8bc4\u4f30" },
 ];
 
 export const PRIMARY_MANAGED_LABELS = new Set([
@@ -744,7 +744,48 @@ async function fetchNativeStatus(repo, issueNum) {
   return resp?.data?.repository?.issue?.status?.name || null;
 }
 
-async function syncLabels(repo, pruneDefaults) {
+async function detectRepoLang(repo, explicitLang = null) {
+  if (explicitLang === "zh" || explicitLang === "en") {
+    return explicitLang;
+  }
+  try {
+    const manifestObj = await apiRest("GET", `repos/${repo}/contents/.pengj-templates/manifest.json`);
+    if (manifestObj && manifestObj.content) {
+      const parsed = JSON.parse(Buffer.from(manifestObj.content, "base64").toString("utf8"));
+      const opts = parsed?.options || {};
+      if (opts.skill_lang === "zh" || opts.commit_zh === true) {
+        return "zh";
+      }
+      if (opts.skill_lang === "en" && opts.commit_zh === false) {
+        return "en";
+      }
+    }
+  } catch {
+    // Fallback to recent commit language detection.
+  }
+  try {
+    const commits = (await apiRest("GET", `repos/${repo}/commits?per_page=5`)) || [];
+    for (const c of commits) {
+      const msg = c?.commit?.message || "";
+      if (/[\u4e00-\u9fff]/.test(msg)) {
+        return "zh";
+      }
+    }
+  } catch {
+    // Default to English if detection fails.
+  }
+  return "en";
+}
+
+function labelDescription(spec, lang) {
+  if (lang === "zh" && spec.descriptionZh) {
+    return spec.descriptionZh;
+  }
+  return spec.description || "";
+}
+
+async function syncLabels(repo, pruneDefaults, langOpt = null) {
+  const lang = await detectRepoLang(repo, langOpt);
   const existing = (await apiRest("GET", `repos/${repo}/labels?per_page=100`, null, { paginate: true })) || [];
   const existingMap = new Map(existing.map((l) => [l.name.toLowerCase(), l]));
   const created = [];
@@ -752,22 +793,23 @@ async function syncLabels(repo, pruneDefaults) {
   const deleted = [];
 
   for (const spec of MANAGED_LABELS) {
+    const desc = labelDescription(spec, lang);
     const cur = existingMap.get(spec.name.toLowerCase());
     if (!cur) {
       await apiRest("POST", `repos/${repo}/labels`, {
         name: spec.name,
         color: spec.color,
-        description: spec.description,
+        description: desc,
       });
       created.push(spec.name);
     } else if (
       cur.color.toLowerCase() !== spec.color.toLowerCase() ||
-      (cur.description || "") !== spec.description
+      (cur.description || "") !== desc
     ) {
       await apiRest("PATCH", `repos/${repo}/labels/${encodeURIComponent(cur.name)}`, {
         new_name: spec.name,
         color: spec.color,
-        description: spec.description,
+        description: desc,
       });
       updated.push(spec.name);
     }
@@ -786,15 +828,19 @@ async function syncLabels(repo, pruneDefaults) {
     }
   }
 
-  console.log(JSON.stringify({ repo, created, updated, deleted }, null, 2));
+  console.log(JSON.stringify({ repo, lang, created, updated, deleted }, null, 2));
 }
 
-async function ensureLabelsExist(repo, labelList) {
+async function ensureLabelsExist(repo, labelList, langOpt = null) {
   const existing = (await apiRest("GET", `repos/${repo}/labels?per_page=100`, null, { paginate: true })) || [];
   const existingNames = new Set(existing.map((l) => l.name.toLowerCase()));
+  const missing = labelList.filter((name) => !existingNames.has(name.toLowerCase()));
+  if (missing.length === 0) return;
+
+  const lang = await detectRepoLang(repo, langOpt);
   const managedMap = new Map(MANAGED_LABELS.map((l) => [l.name.toLowerCase(), l]));
 
-  for (const name of labelList) {
+  for (const name of missing) {
     if (!existingNames.has(name.toLowerCase())) {
       const def = managedMap.get(name.toLowerCase()) || {
         name,
@@ -804,7 +850,7 @@ async function ensureLabelsExist(repo, labelList) {
       await apiRest("POST", `repos/${repo}/labels`, {
         name: def.name,
         color: def.color,
-        description: def.description,
+        description: labelDescription(def, lang),
       });
       existingNames.add(name.toLowerCase());
     }
@@ -1084,7 +1130,7 @@ async function main() {
       [
         "Usage: node gh-issue-ops.mjs <command> [options]",
         "Commands:",
-        "  sync-labels      [--repo owner/repo] [--prune-defaults]",
+        "  sync-labels      [--repo owner/repo] [--prune-defaults] [--lang zh|en]",
         "  ensure-labels    --issue <N> --labels <a,b> [--repo owner/repo]",
         "  create-issue     --title <title> (--body <body> | --body-file <path>) [--labels <a,b>] [--assignee <@me|user>] [--status <Status>] [--draft] [--sub-ticket] [--repo owner/repo]",
         "  close-issue      --issue <N1,N2> [--status Done] [--repo owner/repo]",
@@ -1168,7 +1214,7 @@ async function main() {
   const repo = resolveRepo(flags.repo);
   switch (cmd) {
     case "sync-labels":
-      await syncLabels(repo, Boolean(flags["prune-defaults"]));
+      await syncLabels(repo, Boolean(flags["prune-defaults"]), typeof flags.lang === "string" ? flags.lang : null);
       break;
     case "ensure-labels": {
       const [issueNum] = parseNumberList(flags.issue, "issue");

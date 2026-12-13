@@ -17,9 +17,9 @@
 #   commit.subject_min_han   中文主题至少要包含的汉字数。
 #   commit.max_header        标题行字符上限。
 #   commit.types             允许的约定式提交类型。
-#   commit.scopes            scope 三态：整行或整段删掉 = 拒绝所有 scope；["*"] = 放行
-#                            任意 scope；列出条目 = 只放行这些（`a/b` 这类分段 scope
-#                            要求每一段都命中）。
+#   commit.scopes            scope 三态：整行或整段删掉 = 拒绝所有 scope；["*"]（推荐默认）=
+#                            放行任意合规格式的小写 scope；列出条目 = 收紧为静态白名单
+#                            （`a/b` 这类分段 scope 要求每一段都命中）。
 #   prepush.commands         pre-push 钩子在「内置秒级检查（`cargo fmt --check` + 语言守卫）」
 #                            之后按序执行的可选命令。默认留空（[]）以保持推送秒级响应——
 #                            clippy / 全量测试等重型检查应交由 CI。每条是「程序 + 参数」，
@@ -36,7 +36,7 @@
 #
 # 改这一块没有意义——下次 update 会覆盖。要改就改下面的值。
 # 块以下只有键值、没有注释：这是刻意的——说明放在块外就成了永远不更新的冻结文案，
-# 正是本块要根治的那种腐烂。`commit.scopes` 默认放行任意 scope，项目稳定后再收紧成 crate 名列表。
+# 正是本块要根治的那种腐烂。`commit.scopes = ["*"]` 为推荐默认（仅做格式校验，避免卡住 Agent）；仅当自动化链路依赖固定 scope 枚举时再收紧为白名单。
 # PENGJ_TEMPLATE_END
 
 mode = "english"
