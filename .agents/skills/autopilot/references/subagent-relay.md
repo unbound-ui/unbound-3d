@@ -5,37 +5,53 @@
 上下文越长，模型越容易分心与退化。**主编排 Agent（Commander）**全程必须保持极薄上下文：
 - **主上下文只保留**：精简状态面板（当前档位/阶段、工单 DAG 状态、固定 Worker Pool 槽位表、Spec/检查点/交接文件/PR 的路径与 URL 指针）、纯指针派单（**只传目标 `SKILL.md` 路径与上下文指针**）、波次级聚合合并核验脚本、整波并发派发/回收、对 Griller 轮次的裁决作答，以及对 Planner 反向请示的批复。
 - **主上下文严禁**：直接通读大段源码（含为回答 Grill 读源码）、拉取冗长 CI 日志、亲自编写业务代码、在主上下文直接撰写 `wayfinder:map`/Spec/工单、在派单提示词中转述/复述技能细则、逐个串行调用 `gh` 建单或合并、在主循环里多轮排错，或亲自下场手解 PR 合并冲突——全部重型与规划建单工作一律委派给全新上下文子 Agent。
+- **子 → 主汇报精炼度硬约束与固定 5 态回执协议（双向薄主控）**：
+  - **硬长度红线（≤ 15 行）**：除**唯一两类结构化对话豁免**——① `Planner` 的单次合批反向请示（测试接缝 + Spec 7 节骨架 + 拟拆工单表）与 ② `Griller` 的对抗拷打轮次（每轮 3–5 题 + 源码实证 + 推荐选项）——外，所有子代理返回 Commander 的最终消息**严格不超过 15 行**（精简要点或紧凑表格）。
+  - **详细产物外置指针**：`Scout`/`Researcher`、`Evaluator`、`QA Shard Inspector`、`Prototyper`、`Reviewer`、`Implementer`、`Merger`、`Fixer`、`Downstream Propagator` 的完整排查日志、评估报告、审查清单或 diff 分析一律落盘至 `$TMPDIR`（Windows `%TEMP%`）或 PR/Issue 评论，返回 Commander 的最终消息仅保留结构化回执与路径/URL 指针。
+  - **固定 5 态回执枚举**：
+    - `OK`：任务完成且验收通过；
+    - `NEED_DECISION`：执行中遇未决边界/歧义，发起反向请示；
+    - `HANDOFF`：命中事中接力阈值，已按规范落盘交接文件待换新接力；
+    - `SPEC_INVALIDATED`：一手代码实证推翻 Spec 核心前提或并行契约，触发计划级硬回退；
+    - `BLOCKED`：命中外部硬阻断或安全红线。
+  - **固定回执字段**：状态码（`OK | NEED_DECISION | HANDOFF | SPEC_INVALIDATED | BLOCKED`）、Commit/PR/Issue 指针、验证结果一句话、阻塞或需决策点（无则省略）、详细产物/交接落盘路径或评论 URL。
 
 ## 2. 子 Agent 角色矩阵与反向请示协议
 
-每个子 Agent 必须以**全新上下文窗口**启动，仅通过**指针**（目标 `SKILL.md` 路径、文件路径、Issue/PR URL、Commit SHA）传递上下文，绝不整段复制粘贴原文或在派单提示词中复述技能细则。子 Agent 首步必须完整实读目标 `SKILL.md`：
+每个子 Agent **槽位首次启动及换新时**必须以**全新上下文窗口**启动，仅通过**指针**（目标 `SKILL.md` 路径、文件路径、Issue/PR URL、Commit SHA）传递上下文，绝不整段复制粘贴原文或在派单提示词中复述技能细则（同角色跨波次复用严格受第 3 节无报错老化上限、禁复用角色清单与强制接力线约束）。子 Agent 首步必须完整实读目标 `SKILL.md`：
 
-- **规划/决策类技能（`wayfinder:map`、`to-spec`、`to-tickets`）**：面向人类的确认点统一重定向为向 Commander 发起**反向请示（Reverse Check-in）**。`Planner` 合并执行 `to-spec` + `to-tickets` 时采用**单次合批反向请示**（呈报测试接缝 + Spec 7 节骨架 + 拟拆工单表含标题/标签/阻塞边/同边界合包理由），获批后再发布。
+- **规划/决策类技能（`wayfinder:map`、`to-spec`、`to-tickets`）**：面向人类的确认点统一重定向为向 Commander 发起**反向请示（Reverse Check-in）**。`Planner` 合并执行 `to-spec` + `to-tickets` 时采用**单次合批反向请示**（呈报测试接缝 + Spec 7 节骨架含 Grill/Prototype 产出的 `### 硬约束与不变量` 与 `### 已否决方案及原因` + 拟拆工单表含标题/标签/阻塞边/同边界合包理由），获批后再发布。
 - **执行类技能（`implement-spec`、`tdd`、`code-review`、`qa-accept` 等）**：首步完整实读对应 `SKILL.md` 后自主执行，仅在遇未决边界或歧义时向主代理发起反向请示。
 
 | 角色 | 职责边界 | 隔离方式 |
 | :--- | :--- | :--- |
 | **Scout / Researcher（侦察/调研）** | 读取仓库规范、问题路径或一手官方文档，沉淀精简带引用的 Markdown 笔记 | 只读 / 临时笔记 |
 | **Griller（对抗拷打官）** | 首步自读 `grilling` / `grill-with-docs`，以严苛 Staff Engineer 视角每轮打包向 Commander 抛出 3–5 个最尖锐未决问题（严禁逐题单问），经 `send_message` 最多 2–3 轮收敛至 `GRILL_CONVERGED` 并产出《拷打裁决纪要》 | 只读全新上下文（严禁与 `Planner` 混用） |
+| **Evaluator（独立评估官）** | 自主评估执行中浮现的后续建议及冲突 ADR 是否值得修订/替代，输出三向裁决（直接采纳实施 / 驳回舍弃 / 仅真正大规模或颠覆核心定位者留给人类参考） | 只读全新上下文 |
 | **QA Shard Inspector（QA 分片巡检员）** | 首步自读 `qa-accept`，在隔离 worktree/验证环境中执行 1 个串行 QA 批次（总计 3–5 批），回传结构化缺陷实证供主代理归集至唯一 `--draft` 草稿 `spec` | 独立 QA worktree / DAG |
 | **Prototyper（原型/基准）** | 构建一次性 Spike 或性能基准对比多方案，输出量化结论 | 临时目录或 `prototype/<slug>` 分支 |
-| **Planner（规划）** | 首步自读 `wayfinder` / `to-spec` / `to-tickets`，向 Commander 发起**单次合批反向请示**（测试接缝 + Spec 7 节骨架 + 拟拆工单表），获批后以单次聚合脚本完成建单（`gh-issue-ops.mjs create-issue` 写前预检、原生挂链、`verify-spec`）并同步 `GLOSSARY.md` 与 ADR | 与 `Griller` 严格隔离的全新上下文 + GitHub Issue 操作 |
-| **Implementer（实现）** | 首步自读目标技能（`implement-spec`、`tdd`、`git-workflow`、`pr`），严格在无交集文件边界内完成 **1 张垂直切片工单**（或 1 张同边界合包工单 / A 档改动）；`git push` 前强制 `git fetch && git rebase` 至目标分支最新 tip | 独立 git worktree + 分支 |
-| **Merger（合并）** | 将已完成工单合入集成分支、协调合并顺序并维护 Draft PR | 集成分支 worktree |
-| **Reviewer（独立审查）** | 首步自读 `code-review`，对完整集成分支 diff 执行独立审查与架构健康度门禁 | 集成分支只读审查 |
-| **Fixer（集中修复）** | 一次性清零 Reviewer 提出的全部问题；推送前强制 `git fetch && git rebase` | 集成分支 worktree |
-| **Downstream Propagator（下游传播）** | 负责 **1 个下游仓库** 的同步、破坏性适配、CI 验收与直合主分支 | 独立仓库克隆/worktree |
+| **Planner（规划）** | 首步自读 `wayfinder` / `to-spec` / `to-tickets`，向 Commander 发起**单次合批反向请示**（测试接缝 + Spec 7 节骨架含 Grill/Prototype 产出的负向实现决策子节 + 拟拆工单表），获批后以单次聚合脚本完成建单（`gh-issue-ops.mjs create-issue` 写前预检、原生挂链、`verify-spec`）并同步 `GLOSSARY.md` 与 ADR | 与 `Griller` 严格隔离的全新上下文 + GitHub Issue 操作 |
+| **Implementer（实现）** | 首步自读目标技能（`implement-spec`、`tdd`、`git-workflow`、`pr`），严格在无交集文件边界内完成 **1 张垂直切片工单**（或 1 张同边界合包工单 / A 档改动）；`git push` 前强制 `git fetch && git rebase` 至目标分支最新 tip。CI 失败日志拉取与根因诊断一律由当前子代理承担，仅向 Commander 回传精炼根因摘要；遇疑难或非确定性故障按指针自读 `diagnosing-bugs/SKILL.md`，若日志阅读饱和则按事中接力规则 3 落盘 `handoff` 换新再改写 | 独立 git worktree + 分支 |
+| **Merger（合并）** | 将已完成工单合入集成分支、协调合并顺序并维护 Draft PR（单波合并后即退） | 集成分支 worktree |
+| **Reviewer（独立审查）** | 首步自读 `code-review`，对完整集成分支 diff 执行独立审查与架构健康度门禁；完整审查清单落盘 `$TMPDIR`/评论并回传 ≤ 15 行摘要回执 | 集成分支只读全新上下文 |
+| **Fixer（集中修复）** | 一次性清零 Reviewer 提出的全部问题；推送前强制 `git fetch && git rebase`。CI 失败日志拉取与根因诊断一律由当前子代理承担，仅向 Commander 回传精炼根因摘要；遇疑难或非确定性故障按指针自读 `diagnosing-bugs/SKILL.md`，若日志阅读饱和则按事中接力规则 3 落盘 `handoff` 换新再改写 | 集成分支 worktree |
+| **Downstream Propagator（下游传播）** | 负责 **1 个下游仓库** 的同步、破坏性适配、CI 验收与直合主分支 | 严格 1 仓 1 全新上下文（严禁跨仓复用） |
 
 ## 3. 步数压缩、固定槽位池、跨技能槽位隔离与强制接力触发线
 
-严禁让单个子 Agent 硬撑到上下文臃肿失焦，严禁无节制新开子 Agent 触及会话上限，严禁跨技能混用上下文槽位污染判断，也严禁在串行杂务上浪费主代理步数。必须同时执行 **4 条步数压缩规则**、**跨技能槽位隔离纪律**、**三态检查点续跑**与**事中强制接力**：
+严禁让单个子 Agent 硬撑到上下文臃肿失焦，严禁无节制新开子 Agent 触及会话上限，严禁跨技能混用上下文槽位污染判断，也严禁在串行杂务上浪费主代理步数。必须同时执行 **4 条步数压缩规则**、**跨技能槽位隔离纪律**、**二态检查点续跑**与**事中强制接力**：
 
 - **聚合脚本优先铁律（Batching-First）**：
   - `Planner` 获批后批量建 Spec + N 张工单/挂链/切状态/`verify-spec`，以及主代理整波合并 PR + 核验 `MERGED` + 关单，必须写成**单次聚合脚本（带 `set -e`）一步完成**，严禁逐个串行调用 `gh`。
   - 派发整波子代理与 `conversations:read` 读取整波结果强制在**同一回合并发**发出。
 - **固定 4–5 槽位复用子代理池与跨技能槽位隔离**：
   - **跨技能槽位隔离铁律**：跨技能角色——尤其是 **`Griller` 与 `Planner`**——**严禁混用同一上下文槽位**。`Planner` 必须以全新上下文启动，防止前序对抗辩论上下文污染 Spec 与工单结构判断。
-  - **仅同角色跨波次复用**：优先维护 **4–5 个固定执行槽位**（如 `Worker-1..4`）。每波结束后仅允许通过 `send_message` 复用已完成**同角色**槽位领取下一波工单、合后终验、环境清理、CI 监控或 Fixer 修复，避免触及新建子代理上限并减少错峰空检损耗（命中强制接力触发线时换新槽位）。
+  - **同角色跨波次复用、无报错老化上限与禁复用角色矩阵**：优先维护 **4–5 个固定执行槽位**（如 `Worker-1..4`）。每波结束后仅允许对以下执行池角色通过 `send_message` 同角色复用，且严格服从**无报错老化上限**（即便零报错，达上限必须强制退休换新）：
+    - `Implementer`：连续完成 **≤ 2 张常规切片工单**，或 **1 张重型工单**后强制退休换新（仅对本人当前 PR 执行轻量 `rebase`/补测不计新额度）；
+    - `QA Shard Inspector`：连续完成 **≤ 2 个 QA 分片批次**后强制退休换新；
+    - `Fixer`：连续完成 **≤ 2 轮集中修复**后强制退休换新（本人当前 PR 轻量 `rebase`/补测不计新额度）。
+    - **“重型工单”客观判据（命中任一即按 `1/1` 计满退休）**：① 曾触发深度排错或拉取大段 CI 日志（含调用 `diagnosing-bugs`）；② 单单改动跨多模块/crate 且规模显著（如 `≥ 10` 文件或 `≥ 500` 行净变更）；③ 属扩展—收缩（expand–contract）大重构切片。
+    - **严禁跨任务/跨仓复用角色（每次全新上下文）**：`Scout`/`Researcher`、`Griller`、`Evaluator`、`Prototyper`、`Planner`、`Reviewer`、`Merger`（单波合并后即退），以及 **`Downstream Propagator`（严格 1 仓 1 全新上下文，杜绝公私仓上下文串台与隐私泄露）**。
   - QA 分片严格控制在 **3–5 批**，同 crate / 同 `giant_file_locks` / 同类配置文件的小改动按 `to-tickets` 合包为 1 张工单。
 - **推送前强制 `rebase` 与主干漂移冲突回派**：
   - 每个实现/修复子代理在 `git push` 开 PR 前必须先执行 `git fetch && git rebase` 对齐目标分支最新 tip，从源头消除大部分合并漂移冲突。
@@ -45,17 +61,24 @@
   1. **重试封顶**：同一个构建/测试/CI 报错连续修复达 **3 轮**仍未收敛；
   2. **任务膨胀**：做到一半发现需要额外前置重构或改动面明显超出单窗口预算；
   3. **阶段切换 / 日志饱和**：子 Agent 已阅读大量源码或失败日志，即将从“深度排查”转入“大规模改写”。
+- **计划级硬伤硬回退（`SPEC_INVALIDATED`）与波次挂起流程**：
+  1. 当一手代码实证推翻 Spec 核心前提、外部 API/类型不变量或并行工单文件/接口边界（二分边界见 `references/decision-and-evidence.md` 第 4 节）时，`Implementer` 必须立即停手（严禁就地魔改或静默绕过 Spec），将代码实证与失效前提落盘 `$TMPDIR`，并回传 `≤ 15` 行 `SPEC_INVALIDATED` 精炼回执。
+  2. Commander 复核属实后**挂起本波新派单**：同波无冲突的独立在途槽位可等收口，受失效契约污染的在途槽位立即停止合并。
+  3. Commander 退回阶段 1：视严重度派发全新 `Griller`（方向重裁）+ 全新 `Planner` **原地修订** Spec（同步更新 `## 实现决策` 及其 `### 已否决方案及原因`）与受影响工单。
+  4. **工单与 `verify-spec` 一致性纪律（不改 `gh-issue-ops.mjs`）**：受影响的未完工子单优先**原地改写**标题/正文/阻塞边以维持分母 `N` 不变；确需新增子单时，由 `Planner` 在单次聚合脚本中批量重编号所有挂链子单的 `[i/N]`（满足 `N == subIssues.length`），对彻底作废的子单标记 `Done`、注明“已被修订替代”并保留 `--assignee @me`；最后重跑 `gh-issue-ops.mjs verify-spec` 验绿。
+  5. **集成分支清理责任**：恢复阶段 2 前，对集成分支上已被失效前提污染的提交显式 `revert` 或重建干净集成分支，受影响 worktree 按新契约重建或 rebase。
 
-## 4. 波次边界外置检查点与三态看门狗续跑
+## 4. 波次边界外置检查点与二态看门狗续跑
 
 每完成 1–2 个大阶段或感知主代理剩余步数紧张（约余 15–20 步）时：
 1. **停止开启新波次**，等待当前波次全部活跃后台子代理收口完毕（确保活跃后台子代理为 `0`）。
 2. **外置检查点**：在主 Spec Issue 评论（或约定状态文件）写入精确恢复指针：
    - 主 Spec 编号、已合并 PR 与已关工单列表
    - 下一波待派工单及阻塞关系
-   - 可复用同角色 Worker Pool 槽位 ID/角色（`Worker-1..N`；严禁把 `Griller` 标记为可复用于 `Planner`）
+   - `spec_invalidated_count: <0|1|2>`（随 `AUTOPILOT_CONTINUE` 跨回合持久化，强制落实 2 次防抖动上限）
+   - 可复用同角色 Worker Pool 槽位 ID、角色与已执行额度（例如 `Worker-1 (Implementer, 1/2)`；严禁将 `Griller`、`Planner`、`Reviewer`、`Merger`、`Downstream Propagator` 等禁复用角色列为可复用）
    - 恢复后首步精确动作
-3. **末行独占输出三态哨兵**：在回复最后一行裸输出 `AUTOPILOT_CONTINUE:<step_fingerprint>`、`AUTOPILOT_BLOCKED_HUMAN:<reason>` 或 `AUTOPILOT_DONE`（前后无标点与代码块包裹）。配套外部看门狗脚本应配置 `MAX_AUTO_CONTINUES` 上限，并在连续两次 `<step_fingerprint>` 无前进时强制熔断停机告警。
+3. **末行独占输出二态哨兵（禁 `HUMAN`、禁漏发）**：在回复最后一行裸输出 `AUTOPILOT_CONTINUE:<step_fingerprint>`（仍有未合 PR/剩余缺陷/后续波次时）或 `AUTOPILOT_DONE`（仅 100% 合并终验完成时），前后不得有任何标点、加粗或代码块包裹。**严禁**输出 `AUTOPILOT_BLOCKED_HUMAN`，**严禁**漏发哨兵，**严禁**以“如需继续推进……”停下问人。外部看门狗在 `AUTOPILOT_CONTINUE` 后冷静等待自动发“继续”，在 `AUTOPILOT_DONE` 时立即自动停止刷新与续跑。
 
 ## 5. 标准化交接载体（零仓库污染）
 

@@ -28,4 +28,4 @@
 | `needs-info` | `needs-info` | 信息不足，等待补充 |
 | `ready-for-human` | `ready-for-human` | 例外标记：需人类亲自实现或拍板（默认工单归 Agent） |
 
-运行 `node .agents/skills/setup-matt-pocock-skills/scripts/gh-issue-ops.mjs sync-labels --prune-defaults` 即可一键初始化上述标签并清理 GitHub 默认噪音标签（严格保护 `autorelease:*`）。
+运行 `node .agents/skills/setup-matt-pocock-skills/scripts/gh-issue-ops.mjs sync-labels --prune-defaults` 即可一键初始化上述标签并清理 GitHub 默认噪音标签（严格保护 `autorelease:*`）；脚本会自动识别中/英文仓库并写入对应语言的标签说明（也可用 `--lang zh|en` 显式指定）。

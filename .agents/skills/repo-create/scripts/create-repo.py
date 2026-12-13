@@ -25,13 +25,38 @@ from pathlib import Path
 DEFAULT_LAYERS_SINGLE = "common,just,gate,ci,agent,rust,rust-ci,vscode"
 DEFAULT_LAYERS_WORKSPACE = "common,just,gate,ci,agent,rust-workspace,rust-ci,vscode"
 
-TRIAGE_LABELS = [
-    ("needs-triage", "d93f0b", "New issue waiting for initial triage"),
-    ("needs-info", "fbca04", "Waiting for more details from the reporter"),
-    ("ready-for-agent", "0e8a16", "Scoped and ready for autonomous agent execution"),
-    ("ready-for-human", "1d76db", "Requires human judgment or manual intervention"),
-    ("wontfix", "cfd3d7", "Out of scope or intentionally not planned"),
+MANAGED_LABELS = [
+    ("spec", "5319e7", "Parent specification issue", "\u7236\u7ea7\u89c4\u683c\u8bf4\u660e\uff08Spec\uff09issue"),
+    ("ticket:feat", "0e8a16", "Implementation ticket: new feature", "\u5b9e\u65bd\u5de5\u5355\uff1a\u65b0\u7279\u6027"),
+    ("ticket:fix", "d93f0b", "Implementation ticket: bug fix", "\u5b9e\u65bd\u5de5\u5355\uff1a\u7f3a\u9677\u4fee\u590d"),
+    ("ticket:refactor", "1d76db", "Implementation ticket: refactoring", "\u5b9e\u65bd\u5de5\u5355\uff1a\u91cd\u6784"),
+    ("ticket:perf", "0052cc", "Implementation ticket: performance optimization", "\u5b9e\u65bd\u5de5\u5355\uff1a\u6027\u80fd\u4f18\u5316"),
+    ("ticket:test", "006b75", "Implementation ticket: testing and verification", "\u5b9e\u65bd\u5de5\u5355\uff1a\u6d4b\u8bd5\u4e0e\u95e8\u7981\u9a8c\u6536"),
+    ("ticket:docs", "0075ca", "Implementation ticket: documentation and ADR", "\u5b9e\u65bd\u5de5\u5355\uff1a\u6587\u6863\u3001\u672f\u8bed\u8868\u4e0e ADR"),
+    ("ticket:chore", "cfd3d7", "Implementation ticket: build, CI, or maintenance", "\u5b9e\u65bd\u5de5\u5355\uff1a\u6784\u5efa\u3001CI \u6216\u7ef4\u62a4"),
+    ("wayfinder:map", "5319e7", "Wayfinder decision map", "Wayfinder \u51b3\u7b56\u4e3b\u5730\u56fe"),
+    ("wayfinder:research", "0075ca", "Wayfinder research ticket", "Wayfinder \u8c03\u7814\u5de5\u5355"),
+    ("wayfinder:prototype", "fbca04", "Wayfinder prototype ticket", "Wayfinder \u539f\u578b\u5de5\u5355"),
+    ("wayfinder:grilling", "d876e3", "Wayfinder grilling ticket", "Wayfinder \u8ffd\u95ee\u51b3\u7b56\u5de5\u5355"),
+    ("wayfinder:task", "0e8a16", "Wayfinder prerequisite task", "Wayfinder \u524d\u7f6e\u4efb\u52a1\u5de5\u5355"),
+    ("bug", "d73a4a", "Standalone bug report", "\u72ec\u7acb\u7f3a\u9677\u62a5\u544a"),
+    ("ready-for-human", "fbca04", "Requires human implementation or decision", "\u9700\u4eba\u7c7b\u4eb2\u81ea\u5b9e\u73b0\u6216\u62cd\u677f\uff08\u9ed8\u8ba4\u5de5\u5355\u5f52 Agent\uff09"),
+    ("needs-info", "d876e3", "Waiting for more information", "\u4fe1\u606f\u4e0d\u8db3\uff0c\u7b49\u5f85\u8865\u5145"),
+    ("needs-triage", "ededed", "Needs maintainer triage", "\u5916\u90e8\u6216\u672a\u6574\u7406 issue\uff0c\u7b49\u5f85\u7ef4\u62a4\u8005\u8bc4\u4f30"),
 ]
+
+DEPRECATED_LABELS = {
+    "enhancement",
+    "documentation",
+    "duplicate",
+    "invalid",
+    "question",
+    "good first issue",
+    "help wanted",
+    "accessibility",
+    "wontfix",
+    "ready-for-agent",
+}
 
 
 def load_token() -> str:
@@ -128,8 +153,9 @@ def ensure_github_repo(
     return updated
 
 
-def ensure_triage_labels(owner: str, name: str, token: str) -> None:
-    for label_name, color, desc in TRIAGE_LABELS:
+def ensure_triage_labels(owner: str, name: str, token: str, skill_lang: str = "zh") -> None:
+    for label_name, color, desc_en, desc_zh in MANAGED_LABELS:
+        desc = desc_zh if skill_lang == "zh" else desc_en
         code, _ = github_api(
             "POST",
             f"/repos/{owner}/{name}/labels",
@@ -145,7 +171,21 @@ def ensure_triage_labels(owner: str, name: str, token: str) -> None:
                 payload={"color": color, "description": desc},
                 allow_status=(404,),
             )
-    print(f"[repo-create] Ensured {len(TRIAGE_LABELS)} triage labels on {owner}/{name}.")
+    _, existing = github_api("GET", f"/repos/{owner}/{name}/labels?per_page=100", token)
+    if isinstance(existing, list):
+        for lb in existing:
+            lb_name = lb.get("name", "")
+            lower = lb_name.lower()
+            if lower.startswith("autorelease:"):
+                continue
+            if lower in DEPRECATED_LABELS:
+                github_api(
+                    "DELETE",
+                    f"/repos/{owner}/{name}/labels/{urllib.request.quote(lb_name, safe='')}",
+                    token,
+                    allow_status=(404,),
+                )
+    print(f"[repo-create] Ensured {len(MANAGED_LABELS)} managed labels ({skill_lang}) on {owner}/{name}.")
 
 
 def apply_matt_setup(repo_dir: Path, owner: str, name: str, skill_lang: str) -> None:
@@ -168,9 +208,7 @@ def apply_matt_setup(repo_dir: Path, owner: str, name: str, skill_lang: str) -> 
             "| :--- | :--- |\n"
             "| `needs-triage` | `needs-triage` |\n"
             "| `needs-info` | `needs-info` |\n"
-            "| `ready-for-agent` | `ready-for-agent` |\n"
             "| `ready-for-human` | `ready-for-human` |\n"
-            "| `wontfix` | `wontfix` |\n"
         )
         domain_md = (
             "# Domain Docs\n\n"
@@ -187,7 +225,7 @@ def apply_matt_setup(repo_dir: Path, owner: str, name: str, skill_lang: str) -> 
             "### Issue tracker\n\n"
             f"Issues live in GitHub Issues (`{full_name}`), managed via `gh` CLI. See `docs/agents/issue-tracker.md`.\n\n"
             "### Triage labels\n\n"
-            "Default 5-label vocabulary: `needs-triage` / `needs-info` / `ready-for-agent` / `ready-for-human` / `wontfix`. See `docs/agents/triage-labels.md`.\n\n"
+            "Workflow readiness uses GitHub native Issue Status (`Backlog` / `Todo` / `In progress` / `In review`); exception triage labels are `needs-triage` / `needs-info` / `ready-for-human`. See `docs/agents/triage-labels.md`.\n\n"
             "### Domain docs\n\n"
             "single-context layout: `GLOSSARY.md` at repository root + `docs/adr/`. See `docs/agents/domain.md`.\n"
         )
@@ -204,9 +242,7 @@ def apply_matt_setup(repo_dir: Path, owner: str, name: str, skill_lang: str) -> 
             "| :--- | :--- |\n"
             "| `needs-triage` | `needs-triage` |\n"
             "| `needs-info` | `needs-info` |\n"
-            "| `ready-for-agent` | `ready-for-agent` |\n"
             "| `ready-for-human` | `ready-for-human` |\n"
-            "| `wontfix` | `wontfix` |\n"
         )
         domain_md = (
             "# \u9886\u57df\u6587\u6863\u5e03\u5c40\n\n"
@@ -223,7 +259,7 @@ def apply_matt_setup(repo_dir: Path, owner: str, name: str, skill_lang: str) -> 
             "### Issue tracker\n\n"
             f"Issue \u5b58\u653e\u5728\u672c\u4ed3\u5e93\u7684 GitHub Issues\uff08`{full_name}`\uff09\uff0c\u7edf\u4e00\u7528 `gh` CLI \u64cd\u4f5c\u3002\u8be6\u89c1 `docs/agents/issue-tracker.md`\u3002\n\n"
             "### Triage labels\n\n"
-            "\u4f7f\u7528\u9ed8\u8ba4\u4e94\u6807\u7b7e\u8bcd\u6c47\u8868\uff1a`needs-triage` / `needs-info` / `ready-for-agent` / `ready-for-human` / `wontfix`\u3002\u8be6\u89c1 `docs/agents/triage-labels.md`\u3002\n\n"
+            "\u5de5\u4f5c\u6d41\u72b6\u6001\u7531 GitHub \u539f\u751f Issue Status\uff08`Backlog` / `Todo` / `In progress` / `In review`\uff09\u627f\u8f7d\uff0c\u4f8b\u5916\u5206\u8bca\u6807\u7b7e\u4e3a `needs-triage` / `needs-info` / `ready-for-human`\u3002\u8be6\u89c1 `docs/agents/triage-labels.md`\u3002\n\n"
             "### Domain docs\n\n"
             "single-context \u5e03\u5c40\uff1a\u4ed3\u5e93\u6839\u76ee\u5f55 `GLOSSARY.md` + `docs/adr/`\u3002\u8be6\u89c1 `docs/agents/domain.md`\u3002\n"
         )
@@ -452,7 +488,7 @@ def main() -> int:
     if args.matt_setup:
         apply_matt_setup(repo_dir, args.owner, args.name, args.skill_lang)
         if not args.skip_github:
-            ensure_triage_labels(args.owner, args.name, token)
+            ensure_triage_labels(args.owner, args.name, token, args.skill_lang)
 
     if args.blank_hello:
         write_blank_hello_main(repo_dir, args.skill_lang)

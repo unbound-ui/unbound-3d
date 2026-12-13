@@ -1,7 +1,7 @@
 # PENGJ_TEMPLATE_START
 # .pengj-templates/test-partitions.toml —— 声明式测试分区（本机与 CI 唯一事实源）
 #
-# 【本块由模板托管】update 只替换 START/END 之间的说明，块以下的配置值归项目所有，永不被覆盖。
+# 【本块由模板托管】update 只替换 START/END 之间的说明，块以下的配置归项目所有，永不被覆盖。
 #
 # 工作方式：
 #   - 本机：`just test-part <分区名>` / `just test-affected` / `just list-partitions`

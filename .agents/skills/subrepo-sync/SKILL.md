@@ -37,6 +37,7 @@ path = "submodules/example-subrepo"
 mode = "submodule"        # submodule | fetch | local
 upstream = "origin/main"
 has_workspace = false
+expose_skills = ["example-skill"]   # 可选：由 `doctor --fix` 投影到根仓 .agents/skills/
 ```
 
 由此有两条规矩：
@@ -104,8 +105,9 @@ pengj-templates-cli subrepo list --dir .
 
 ### 步骤 5：门禁验证与规范提交
 1. 执行宿主技术栈的编译、类型检查与单元测试；
-2. 运行项目专属的卫生门禁与界面真实环境核验；
-3. 撰写规范提交信息（如 `chore(deps): 更新 <subrepo> 至 <hash> 并适配组件规范`），提交后立即 push。
+2. 若该条目声明了 `expose_skills`，运行 `just doctor --fix` 刷新或自愈根仓 `.agents/skills/` 投影链接；
+3. 运行项目专属的卫生门禁与界面真实环境核验；
+4. 撰写规范提交信息（如 `chore(deps): 更新 <subrepo> 至 <hash> 并适配组件规范`），提交后立即 push。
 
 ## 详细指南与实战案例（渐进式披露）
 

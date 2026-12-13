@@ -39,7 +39,7 @@ description: >-
 ### 1.2 提交前完整性检查 —— 项目自定义
 本步骤归**项目**所有，模板不硬编码具体检查：按下方托管块外「项目专属提交流程与红线」的定义执行。项目专属区未定义时执行兜底自检（扫 diff 校验构建/更新文档/跑格式化）。
 改动涉及模块边界、公共 API、数据流、生命周期或新增模块/子系统时，同步更新对应的架构/设计文档再提交。
-- **Rust 静态检查**：运行 `just check`（或 `cargo clippy --all-targets --all-features -- -D warnings`，工作区加 `--workspace`），warnings 清零后再提交。若处于**免编译环境**（总内存 `<= 4 GiB` 或可用 `< 3 GiB`），跳过本地编译检查，推送后交由远程 CI 验证（见 `verify-routing` 技能）。
+- **Rust 静态检查**：运行 `just check`（或 `cargo clippy --all-targets --all-features -- -D warnings`，工作区加 `--workspace`），warnings 清零后再提交。若处于**云端沙盒 / 免编译环境**（`PENGJ_CLOUD_SANDBOX=1`、`<= 2` 核、总内存 `<= 4 GiB` 或可用 `< 3 GiB`），跳过本地一切编译、测试与静态检查（含 `fmt`/`gate-check`），统一交由云端热机池 `devbox sync-exec` 验证（见 `verify-routing` 技能）。
 
 ### 1.3 提交格式与立即推送
 执行 `git commit -m "<type>(<scope>): <标题>"` 后立即 `git push`。
@@ -50,7 +50,7 @@ description: >-
 - 适用于所有提交入口（含宿主提供的 `/commit` 命令与手写 `git commit`）：此类命令生成的英文标题必须先改写为中文再提交。
 
 
-- 允许的提交 `<scope>` 白名单以 `.pengj-templates/gate.toml`（`[commit].scopes`）为准。
+- 提交 `<scope>` 默认写简洁小写模块名（`.pengj-templates/gate.toml` 中 `commit.scopes = ["*"]` 仅做格式校验）；仅当项目显式配置了静态白名单时按白名单填写。
 
 提交规范、语义拆分与 Amend 约束详见：[references/commit.md](references/commit.md)。
 
