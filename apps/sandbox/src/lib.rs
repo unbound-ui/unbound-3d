@@ -15,6 +15,7 @@ pub mod updater;
 use std::cell::Cell;
 use std::rc::Rc;
 
+use crate::updater::{ShowcaseUpdater, UpdateActionOutcome, UpdateUiProjection};
 use unbound_3d_core::{
     CullMode, DebugShadingMode, FrameVertexUpdate, FrontFace, LightingConfig, OrbitCamera,
     RenderQualityTier, UpAxis,
@@ -37,7 +38,6 @@ use unbound_app::prelude::{
     AlignX, AlignY, AppContext, AppEvent, AppKey, Application, ButtonDesc, Dim, DirtyFlags,
     EventOutcome, PointerButton, RawNodeDesc, Rect, TextCtx, Token, Vec2, ViewBuilder,
 };
-use crate::updater::{ShowcaseUpdater, UpdateActionOutcome, UpdateUiProjection};
 use unbound_gpu::ViewportId;
 use unbound_text::GlyphQuad;
 

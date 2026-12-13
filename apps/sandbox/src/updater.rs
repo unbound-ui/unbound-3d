@@ -281,13 +281,15 @@ impl ShowcaseUpdater {
                 let _ = self.runtime.resume_download();
                 UpdateActionOutcome::Dispatched
             }
-            UpdateBannerSnapshot::ReadyToRestart { .. } => match self.runtime.commit_and_restart() {
-                Ok(plan) => UpdateActionOutcome::RequestAppExit(plan),
-                Err(err) => {
-                    self.last_error_note = Some(format!("Restart handoff failed: {err}"));
-                    UpdateActionOutcome::Dispatched
+            UpdateBannerSnapshot::ReadyToRestart { .. } => {
+                match self.runtime.commit_and_restart() {
+                    Ok(plan) => UpdateActionOutcome::RequestAppExit(plan),
+                    Err(err) => {
+                        self.last_error_note = Some(format!("Restart handoff failed: {err}"));
+                        UpdateActionOutcome::Dispatched
+                    }
                 }
-            },
+            }
             UpdateBannerSnapshot::Failed { can_resume, .. } => {
                 if can_resume {
                     let _ = self.runtime.resume_download();
