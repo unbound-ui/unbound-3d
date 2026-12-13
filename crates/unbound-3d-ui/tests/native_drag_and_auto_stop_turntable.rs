@@ -789,7 +789,7 @@ fn click_without_drag_never_enters_interacting_or_downsamples_and_stops_turntabl
     assert!(!controller.handle_app_event(
         &AppEvent::PointerMove {
             pos: Vec2::new(102.0, 101.0),
-            target: Some(VIEWPORT_NODE),
+            hovered: Some(VIEWPORT_NODE),
         },
         &mut state,
         &mut ctx,
