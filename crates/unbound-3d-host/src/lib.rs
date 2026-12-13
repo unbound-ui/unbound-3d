@@ -271,7 +271,7 @@ impl Viewport3DHostController {
         state.up_axis = camera.up_axis;
     }
 
-    /// 显式覆盖内部 HDR 渲染缩放系数（`None` 时跟随宿主 `ViewportRenderPassDesc::render_scale`）。
+    /// 显式覆盖内部 HDR 渲染缩放系数（`None` 时默认使用 `1.0`，不再回退读取宿主 `ViewportRenderPassDesc::render_scale`）。
     pub fn set_render_scale(&self, scale: Option<f32>) {
         let mut state = self.state.lock().expect("host scene lock poisoned");
         state.render_scale_override = scale;
@@ -495,7 +495,8 @@ impl CustomViewportPass for Unbound3DViewportPass {
             let camera = state.camera_override.unwrap_or_default();
             let render_scale = state
                 .render_scale_override
-                .unwrap_or_else(|| ctx.desc.clamped_render_scale());
+                .filter(|scale| scale.is_finite() && *scale > 0.0)
+                .unwrap_or(1.0);
             let requested_msaa = state
                 .requested_msaa_override
                 .unwrap_or_else(|| state.quality_tier.msaa_samples());
