@@ -9,8 +9,8 @@
 
 use accesskit::Role;
 pub use unbound_3d_core::{
-    CameraConstraints, CameraPresetTransition, DebugShadingMode, OrbitCamera, ProjectionMode,
-    UpAxis, ViewPreset,
+    CameraConstraints, CameraPresetTransition, ClipPlaneMode, DebugShadingMode, OrbitCamera,
+    ProjectionMode, UpAxis, ViewPreset,
 };
 use unbound_a11y::A11yNode;
 use unbound_gpu::data::{GpuPayload, GpuPrimitiveInstance, PrimType, SubElement};
@@ -289,6 +289,10 @@ pub enum Viewport3DEvent {
     SetEnvironmentRotation(f32),
     /// 绑定或清空单槽 `MatCap` 纹理逻辑 ID。
     SetMatCapTextureId(Option<u32>),
+    /// 设置轨道相机的近/远裁剪面计算模式（`Auto` 或 `Manual`）。
+    SetClipMode(ClipPlaneMode),
+    /// 切换相机检视器面板的展开/折叠状态。
+    ToggleCameraInspector,
     /// Replace the viewport navigation configuration.
     SetNavigationConfig(Viewport3DNavigationConfig),
 }

@@ -94,6 +94,19 @@ const BTN_TOGGLE_MATCAP: u64 = 3_052;
 
 const SIDEBAR_WIDTH: f32 = 316.0;
 
+/// 按包围盒包围球半径比例计算地面网格高程偏移（覆盖微米级至超大尺度）。
+fn compute_ground_elevation(min: [f32; 3], max: [f32; 3], up_axis: UpAxis) -> f32 {
+    let dx = max[0] - min[0];
+    let dy = max[1] - min[1];
+    let dz = max[2] - min[2];
+    let bounds_radius = 0.5 * (dx * dx + dy * dy + dz * dz).sqrt();
+    let offset = (bounds_radius * 0.02).max(1e-6);
+    match up_axis {
+        UpAxis::YUp => min[1] - offset,
+        UpAxis::ZUp => min[2] - offset,
+    }
+}
+
 /// 官方 3D Showcase 运行时状态（纯 CPU 权威状态，经由 `host-bridge` 同步至 GPU 宿主）。
 pub struct ShowcaseState {
     /// 3D 视口权威交互状态机（相机、12 种着色模式、光照、显示、Turntable、过渡与惯性）。
@@ -170,10 +183,8 @@ impl ShowcaseState {
         self.triangle_count = (mesh.indices.len() / 3) as u32;
         if let Some(bounds) = mesh.bounds {
             self.viewport.set_bounds(Some((bounds.min, bounds.max)));
-            self.viewport.display.ground_elevation = match self.viewport.up_axis() {
-                UpAxis::YUp => bounds.min[1] - 0.05,
-                UpAxis::ZUp => bounds.min[2] - 0.05,
-            };
+            self.viewport.display.ground_elevation =
+                compute_ground_elevation(bounds.min, bounds.max, self.viewport.up_axis());
         }
         self.anim_phase = 0.0;
         host.set_mesh(mesh);
@@ -184,11 +195,8 @@ impl ShowcaseState {
     pub fn set_up_axis(&mut self, up_axis: UpAxis, host: &Viewport3DHostController) {
         self.viewport.camera.set_up_axis(up_axis);
         self.viewport.default_camera.set_up_axis(up_axis);
-        if let Some((min, _)) = self.viewport.bounds {
-            self.viewport.display.ground_elevation = match up_axis {
-                UpAxis::YUp => min[1] - 0.05,
-                UpAxis::ZUp => min[2] - 0.05,
-            };
+        if let Some((min, max)) = self.viewport.bounds {
+            self.viewport.display.ground_elevation = compute_ground_elevation(min, max, up_axis);
         }
         self.sync_all_to_host(host);
     }
@@ -681,6 +689,7 @@ impl Application for ShowcaseApp {
                 let show_grid = state.viewport.display.show_grid;
                 let show_aabb = state.viewport.display.show_aabb;
                 let turntable_enabled = state.viewport.turntable_enabled;
+                let camera_inspector_open = state.viewport.camera_inspector_open;
                 let stats_collapsed = state.viewport.stats_collapsed;
                 let bounds_size = state.viewport.bounds.map_or([0.0, 0.0, 0.0], |(min, max)| {
                     [max[0] - min[0], max[1] - min[1], max[2] - min[2]]
@@ -727,6 +736,7 @@ impl Application for ShowcaseApp {
                                     .with_show_grid(show_grid)
                                     .with_show_aabb(show_aabb)
                                     .with_turntable_enabled(turntable_enabled)
+                                    .with_camera_inspector_open(camera_inspector_open)
                                     .with_z(emit_ctx.z_base);
                                 emit_viewport_3d_toolbar_with_shaper(
                                     emit_ctx.key,
@@ -964,31 +974,33 @@ impl Application for ShowcaseApp {
                             );
                         });
 
-                        // 独立侧边控件 1/2: Viewport3DCameraInspector。
-                        let cam_snapshot = state.viewport.camera;
-                        let cam_rect_cell = Rc::clone(&state.last_camera_inspector_rect);
-                        let cam_node_desc = RawNodeDesc::container()
-                            .width(Dim::percent(100.0))
-                            .height(Dim::px(Viewport3DCameraInspectorDesc::preferred_height()));
-                        mount_custom_3d_widget(
-                            col,
-                            NODE_CAMERA_INSPECTOR,
-                            cam_node_desc,
-                            move |emit_ctx, text_ctx| {
-                                cam_rect_cell.set(emit_ctx.rect);
-                                let desc = Viewport3DCameraInspectorDesc::new(cam_snapshot)
-                                    .with_z(emit_ctx.z_base);
-                                emit_viewport_3d_camera_inspector_with_shaper(
-                                    emit_ctx.key,
-                                    emit_ctx.rect,
-                                    &desc,
-                                    emit_ctx.state,
-                                    |text, origin, size| {
-                                        shape_with_text_ctx(text_ctx, text, origin, size)
-                                    },
-                                )
-                            },
-                        );
+                        // 独立侧边控件 1/2: 折叠式 Viewport3DCameraInspector（由工具栏第 8 项按需展开）。
+                        if state.viewport.camera_inspector_open {
+                            let cam_snapshot = state.viewport.camera;
+                            let cam_rect_cell = Rc::clone(&state.last_camera_inspector_rect);
+                            let cam_node_desc = RawNodeDesc::container()
+                                .width(Dim::percent(100.0))
+                                .height(Dim::px(Viewport3DCameraInspectorDesc::preferred_height()));
+                            mount_custom_3d_widget(
+                                col,
+                                NODE_CAMERA_INSPECTOR,
+                                cam_node_desc,
+                                move |emit_ctx, text_ctx| {
+                                    cam_rect_cell.set(emit_ctx.rect);
+                                    let desc = Viewport3DCameraInspectorDesc::new(cam_snapshot)
+                                        .with_z(emit_ctx.z_base);
+                                    emit_viewport_3d_camera_inspector_with_shaper(
+                                        emit_ctx.key,
+                                        emit_ctx.rect,
+                                        &desc,
+                                        emit_ctx.state,
+                                        |text, origin, size| {
+                                            shape_with_text_ctx(text_ctx, text, origin, size)
+                                        },
+                                    )
+                                },
+                            );
+                        }
 
                         // 独立侧边控件 2/2: LightDirectionPad3D（主光方向 + 曝光 + IBL 旋转/强度）。
                         let lighting_snapshot = state.viewport.lighting;
@@ -1104,5 +1116,11 @@ mod tests {
         app.set_preset(&mut state, GeometryPreset::BeveledCube);
         assert_eq!(state.preset, GeometryPreset::BeveledCube);
         assert!(state.vertex_count > 0);
+
+        // 默认折叠相机检视器，且微尺度地面高程按包围半径比例偏移而非固定 -0.05。
+        assert!(!state.viewport.camera_inspector_open);
+        let micro_elev =
+            compute_ground_elevation([-0.01, -0.01, -0.01], [0.01, 0.01, 0.01], UpAxis::YUp);
+        assert!(micro_elev < -0.01 && micro_elev > -0.012);
     }
 }

@@ -70,7 +70,7 @@ pub fn compute_world_scale_bar_with_unit(
     unit_label: &str,
 ) -> Viewport3DScaleBarMetrics {
     let distance = if camera.distance.is_finite() {
-        camera.distance.abs().max(1e-4)
+        camera.distance.abs().max(1e-6)
     } else {
         1.0
     };
@@ -91,8 +91,8 @@ pub fn compute_world_scale_bar_with_unit(
     };
 
     let world_height = 2.0 * distance * (fov_y * 0.5).tan();
-    let world_per_px = (world_height / vp_h).max(1e-8);
-    let raw_world = (world_per_px * target_px).max(1e-8);
+    let world_per_px = (world_height / vp_h).max(1e-12);
+    let raw_world = (world_per_px * target_px).max(1e-12);
 
     let exp = raw_world.log10().floor();
     let pow10 = 10.0_f32.powf(exp);
