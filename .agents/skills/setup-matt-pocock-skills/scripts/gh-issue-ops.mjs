@@ -5,7 +5,7 @@
 // Pure English output and zero literal Han characters to satisfy pengj-templates bidirectional i18n audit.
 
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -1273,8 +1273,19 @@ async function main() {
   }
 }
 
-const isDirectEntry =
-  process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+// Compare the entry path through its real location: Node resolves
+// `import.meta.url` to the real file while `process.argv[1]` keeps the path the
+// caller typed, so a junction or symlink path would otherwise skip the whole run
+// and exit silently with no output.
+const isDirectEntry = (() => {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return import.meta.url === pathToFileURL(realpathSync(entry)).href;
+  } catch {
+    return import.meta.url === pathToFileURL(entry).href;
+  }
+})();
 
 if (isDirectEntry) {
   main().catch((err) => {

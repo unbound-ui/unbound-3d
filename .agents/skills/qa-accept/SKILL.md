@@ -2,7 +2,7 @@
 name: qa-accept
 description: >-
 
-  通用 Agent 自动化验收与自愈工作流：串联 L1/L2 单元测试、L3 无头/GPU 渲染回归与 L3.5 云端桌面热机（软光栅实机 / Live DevBox：Windows 2025 VDD 1080p 副屏或 Ubuntu Xvfb :99 + Mesa Lavapipe + live-desktop 实时 /screenshot、/uia 控件树、/burst-shot 连拍、ffmpeg 录屏、Pillow 调试叠加与热工作区增量重编），支持单独手动模式（分片巡检 → 唯一草稿 Spec 归集 → 拆单停在人工审阅）与 `/autopilot /qa-accept`（或 `/qa-accept --auto`）Q 档全自动闭环，内置物理显卡实机零破坏安全红线、采集前脱敏门禁与 `gh >= v2.107.0 --attach` 原生视觉交付规范。
+  通用 Agent 自动化验收与自愈工作流：串联 L1/L2 单元测试、L3 无头/GPU 渲染回归与 L3.5 云端桌面热机（软光栅实机 / Live DevBox：Windows 2025 VDD 1080p 副屏或 Ubuntu Xvfb :99 + Mesa Lavapipe + live-desktop 实时 /screenshot、/uia 控件树、/burst-shot 连拍、ffmpeg 高压缩 H.264 MP4 录屏、Pillow 调试叠加与热工作区增量重编），支持单独手动模式（分片巡检 → 唯一草稿 Spec 归集 → 拆单停在人工审阅）与 `/autopilot /qa-accept`（或 `/qa-accept --auto`）Q 档全自动闭环，内置物理显卡实机零破坏安全红线、采集前脱敏门禁、6 项采图即 QA 一票否决视觉门禁与自动缺陷分流、省流量 WebP/MP4 `gh >= v2.107.0 --attach` 原生交付及 `visual-boards` 画廊委派规范。
   Triggers: /qa-accept, qa-accept, 自动化验收, 桌面验收, 视觉验收, 批量自愈.
 
 ---
@@ -52,8 +52,8 @@ description: >-
    - `window list/focus/maximize/restore/move` 实测真实 Win32 窗口协议与跨屏 1080p 布局；
    - 优先调用 `uia` 导出窗口 UI Automation 控件树（`name`、`automation_id`、`rect`、`enabled`、`focused`）获取精确控件坐标，避免盲估像素；
    - 使用 `input click/double_click/right_click/drag/wheel/keys` 驱动真实交互；
-   - 静态图用 `screenshot --mode display2|window` 或 Pillow Before/After 拼图，闪烁检测用 `burst-shot --count 5 --interval-ms 250`，动态交互/拖拽/缩放/动画/3D 旋转用 `ffmpeg` 录制 H.264 MP4（`yuv420p`、`<= 20s`、`15–30fps`、`<= 10 MiB`）；
-   - **调试叠加层双层协作**：默认由热机侧 Pillow 通用叠加鼠标点击点、拖拽轨迹与视口标尺（`[overlay].bridge_input_trace = true`），涉及控件内部几何热区/安全区时按需开启 `[overlay].app_debug_env`，统一输出**干净成品图 + 调试诊断叠加图**双帧对照；
+   - 静态图用 `screenshot --mode display2|window`（转码为省流量 **WebP `q=82–85`**，目标 `< 300 KB`、硬上限 `1 MiB`）或 Pillow Before/After 拼图，闪烁检测用 `burst-shot --count 5 --interval-ms 250`，动态交互/拖拽/缩放/动画/3D 旋转用 `ffmpeg` 录制高压缩 **H.264 MP4**（`libx264` + `yuv420p` + `CRF 28` + `15–20fps` + `-movflags +faststart`，无声加 `-an`，`<= 20s`，目标 `< 1.5 MiB`、硬上限 `4 MiB`）；
+   - **调试叠加层双层协作**：默认由热机侧 Pillow 通用叠加鼠标点击点、拖拽轨迹与视口标尺（`[overlay].bridge_input_trace = true`），涉及控件内部几何热区/安全区时按需开启 `[overlay].app_debug_env`，统一输出**干净成品图 + 调试诊断叠加图**双帧对照（默认 WebP，仅在 PR 明确要求无损像素级比对时可特例附 PNG）；
    - **热工作区增量重编**：推送修复提交后，直接执行 `git-sync --ref <branch>` + `exec "<增量构建命令>"` 原地复验，避免反复冷启动 Runner。
 3. **归还优先退场**：验收完毕优先调用 `release --owner <agent-id>` 归还热机复用（仅在主动缩容时调用 `shutdown` 优雅退出并自动销毁 `ci-live-sessions` 握手资产）；**严禁**直接 `gh run cancel` 强杀工作流。
 
@@ -67,12 +67,12 @@ description: >-
   2. 严禁静默跳过找不到的窗口或控件——预期元素缺失一律判 `S1` 阻断（显式 `optional_when_absent: false`）；
   3. 正反例双验：除验证正向交互生效外，必须验证关闭、还原、移出悬停、静置自动隐藏或卸载清理后的状态回收。
 
-## 7. PR 视觉交付规范（`gh >= v2.107.0 --attach` 原生 `user-attachments`）
+## 7. 省流量视觉交付规范（`gh >= v2.107.0 --attach` 原生 `user-attachments`）
 
-- **按 `.github/visual-manifest.toml` `ui_paths` 触发与媒介分工**：
+- **按 `.github/visual-manifest.toml` `ui_paths` 触发与统一媒体口径**：
   - 仅当 PR 改动命中 `ui_paths` 时，通过 **`gh >= v2.107.0 --attach`** 上传 **1–3 个精选成品视觉文件**至目标仓 GitHub 原生 `user-attachments`（**彻底废弃**草稿 Release `untagged-*` 链接与孤儿分支方案）。
-  - **静态对比与诊断图**：统一使用 **PNG**（`< 10 MiB`）；热区/焦点/拖拽/避让改动额外附 1 张“干净图 + 轨迹/热区叠加”诊断图。
-  - **动态交互/拖拽/缩放/动画/3D 旋转**：统一使用 **H.264 MP4**（`yuv420p`、`<= 20s`、`15–30fps`、`<= 10 MiB`），不再使用大体积 GIF。
+  - **静态图（对比图与诊断图）**：统一使用 **WebP（`q=82–85`）**，单张目标 **`< 300 KB`**、硬上限 **`1 MiB`**（含 Before/After 拼图及热区/焦点/拖拽/避让双帧诊断图）。画廊端 `sync-visual-board.mjs --check-file` **硬拦截 PNG**；PR 诊断图仅在明确要求无损像素级比对时可特例附 PNG。
+  - **短视频（动态交互/拖拽/缩放/动画/3D 旋转）**：统一使用**高压缩 H.264 MP4**（`libx264` + `yuv420p` + `CRF 28` + `15–20fps` + `-movflags +faststart`，无声加 `-an`），时长 **`<= 20s`**、目标 **`< 1.5 MiB`**、硬上限 **`4 MiB`**，裸链接独占一行（严禁 `#alt`、严禁进 Markdown 表格）；**硬拦截 WebM 与 GIF**。
   - 纯重构等无视觉变化改动须在 PR 正文或评论中显式声明 `[skip-visual: <理由>]` 豁免；未命中 `ui_paths` 的纯后端/CI/文档 PR 自动放行。
 - **采集前脱敏门禁与私有仓零泄漏红线**：
   - 截录前强制清屏且仅保留目标应用窗口，**严禁** PAT、密钥、环境变量或非目标窗口入镜。
@@ -82,8 +82,28 @@ description: >-
   - 同一 PR 多轮迭代时通过 `--edit-last` 原地更新唯一视觉验收评论，严禁重复盖楼。
 - **云端桌面热机实操避坑铁律**：
   1. **分段短步执行，禁单条长阻塞**：不要把 `live-desktop` 派发 + 等待握手 + 启动程序 + 截屏 + 关机塞进一条 3 分钟同步命令，拆成“派发 → 握手启动 → 抓图关机”短步执行。
-  2. **`gh --attach` 视频严禁带 `#alt`**：图片支持 `--attach a.png#说明`，但视频（`.mp4`/`.mov`/`.webm`）带 `#alt` 会报错 `cannot set alt text on video`；视频须裸传 `--attach demo.mp4` 且裸链接独占一行，正文不用 `![...](demo.mp4)` 语法。
+  2. **`gh --attach` 视频严禁带 `#alt` 或进表格**：图片支持 `--attach a.webp#说明`，但视频（`.mp4`/`.mov`/`.webm`）带 `#alt` 会报错 `cannot set alt text on video`；视频须裸传 `--attach demo.mp4` 且裸链接独占一行，正文不用 `![...](demo.mp4)` 语法，且严禁嵌入 Markdown 表格。
   3. **Lavapipe 软光栅收敛等待**：在 Lavapipe 软光栅下启动程序或缩放窗口后，预留 3–6 秒（或配合 `wait_stable` / `burst-shot` 观察 `changed_from_prev`）再抓成品图，避免截到未绘制完的过渡帧。
   4. **`shutdown` 幂等容忍 `404`**：若会话已因空闲超时自动退出并清理握手文件，`shutdown` 返回 `404` 视为已安全关闭，不判失败。
+
+## 8. 采图即 QA 6 项一票否决门禁、自动缺陷分流与 `visual-boards` 画廊委派
+
+将每次截图与录屏采集视为带一票否决权的质量关卡——**严禁盲传**原始产出：
+
+- **6 项一票否决视觉 QA 门禁**（每张静态图与每段短视频在附入 PR 或上墙画廊前，必须逐项通过肉眼验收）：
+  1. **字形完整**：无缺字、豆腐块（□）、乱码或文字裁切（覆盖中/英/数字与状态标签）。
+  2. **图标与主题材质完整**：无白方块/缺失图标、SVG 破损、黑块/透明噪斑或明暗主题撕裂。
+  3. **页面 100% 对号入座**：画面严格匹配声明的场景、状态与焦点/选中目标，无错页、空占位或未绘制完的过渡帧。
+  4. **零异常环境污染**：画面内无意外报错条、崩溃弹窗、非诊断帧的调试 HUD 残留，以及非目标窗口或敏感凭据。
+  5. **平台标签真实一致**：平台标注（`Windows` / `Linux` 或自定义平台对）与实际产图环境 100% 一致，严禁拿单平台截图冒充另一平台。
+  6. **省流量格式与体积达标**：静态图为 WebP（`q=82–85`，目标 `< 300 KB`、硬上限 `1 MiB`，画廊禁 PNG），短视频为高压缩 H.264 MP4（`libx264`、`yuv420p`、`CRF 28`、`15–20fps`、`+faststart`、`<= 20s`，目标 `< 1.5 MiB`、硬上限 `4 MiB`，禁 WebM/GIF），并通过 `sync-visual-board.mjs --check-file` 预检。
+- **自动缺陷分流**：
+  - **采图脚本或热机环境问题**：当场自修脚本或环境并重采，直至 6 项门禁全部通过。
+  - **产品真实渲染或 UI 缺陷**：**严禁将残次图硬塞画廊充数**；保持对应槽位为 `_待修复后补采_`，并按本技能第 2 节规则归集进唯一 `Backlog` 草稿 `spec` Issue。
+- **四技能职责边界与 `visual-boards` 委派**：
+  - **`qa-accept`（本技能）**：负责热机验收、L1–L4 巡检、原始截录与转码、6 项采图即 QA 门禁与自动缺陷分流，**不重复维护**常驻画廊排版；采集通过全部 6 项门禁与 `--check-file` 后，统一委派 **`visual-boards`**（带 `--qa-checked` 调用 `sync-visual-board.mjs`）原地更新画廊。
+  - **`visual-boards`**：负责常驻画廊展示维度与排版（单板/多板、单/双平台）、上墙前 6 项一票否决视觉门禁、5 条纯展示铁律（全展开、零 `<details>`、零工程噪声）与确定性原地换图。
+  - **`pr`**：仅在 PR 正文或评论放 1–3 个精选省流量 `user-attachments` 视觉证据以通过 `gate.yml`，不维护主干常驻画廊。
+  - **`autopilot`**：负责端到端编排；涉及 UI 改动合入或父 `spec` 关单时发布 4 段式《视觉收口简报》并委派 `visual-boards` 更新画廊（不再手写 `<details>` 折叠面板）。
 
 <!-- PENGJ_TEMPLATE_END -->
