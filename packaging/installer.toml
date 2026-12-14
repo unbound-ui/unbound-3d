@@ -1,6 +1,6 @@
-# Unbound 3D Showcase — Windows Fluent 安装程序声明式清单（unbound-installer schema v1）
+# Unbound 3D Showcase — Windows Fluent 安装程序声明式清单（unbound-installer schema v2）
 # 版本号与品牌 PNG 图标由 packaging/build-windows-installer.ps1 在打包时动态注入。
-schema_version = 1
+schema_version = 2
 
 [app]
 id = "dev.unbound-ui.unbound-3d-showcase"
@@ -23,8 +23,16 @@ allow_scope_change = true
 min_disk_space_bytes = 52428800
 register_uninstaller = true
 running_processes = ["unbound-3d-showcase.exe", "unbound-3d-showcase-updater.exe"]
-data_dirs = ["%LOCALAPPDATA%\\Unbound 3D Showcase"]
-cache_dirs = ["%LOCALAPPDATA%\\Unbound 3D Showcase\\cache"]
+
+[[storage_paths]]
+path = "%LOCALAPPDATA%\\Unbound 3D Showcase"
+category = "user_data"
+cleanup_policy = "keep_by_default"
+
+[[storage_paths]]
+path = "%LOCALAPPDATA%\\Unbound 3D Showcase\\cache"
+category = "cache"
+cleanup_policy = "remove_by_default"
 
 [[components]]
 id = "core"
@@ -41,6 +49,18 @@ description = "Launch Unbound 3D Showcase"
 icon = "assets/icons/unbound-3d-showcase.ico"
 location = "start_menu_program_folder"
 component = "core"
+default_enabled = true
+optional = true
+
+[[shortcuts]]
+name = "Unbound 3D Showcase"
+target = "unbound-3d-showcase.exe"
+description = "Launch Unbound 3D Showcase"
+icon = "assets/icons/unbound-3d-showcase.ico"
+location = "desktop"
+component = "core"
+default_enabled = true
+optional = true
 
 [theme]
 mode = "system"
