@@ -49,6 +49,7 @@ pub use unbound_3d_core::{
     CameraConstraints, CameraPresetTransition, ClipPlaneMode, DebugShadingMode, EnvironmentSource,
     LightingConfig, OrbitCamera, ProjectionMode, UpAxis, ViewPreset,
 };
+pub use unbound_app::{CategoryMotionPolicy, MotionCategory, MotionPolicy};
 pub use viewport_3d::{
     ADAPTIVE_DEGRADE_BUDGET_RATIO, ADAPTIVE_RECOVER_BUDGET_RATIO, ADAPTIVE_RESOLUTION_STEPS,
     AdaptiveResolutionConfig, CustomViewportDesc, VIEWPORT_3D_DEFAULT_Z, VIEWPORT_3D_RADIUS,
@@ -656,5 +657,79 @@ mod tests {
         assert!(metrics.world_length > 0.0 && metrics.world_length < 1e-5);
         assert!(metrics.pixel_width >= 8.0);
         assert!(!metrics.label.is_empty());
+    }
+
+    #[test]
+    fn viewport_state_respects_four_category_motion_policy() {
+        use crate::{CategoryMotionPolicy, MotionCategory, MotionPolicy};
+
+        // 1. Movement 分类控制预设视角过渡：关闭时立即瞬切，2.0x 速率加速收敛。
+        let mut state = Viewport3DState::new(ViewportId::new(801));
+        let no_movement = MotionPolicy::normal().with_category(
+            MotionCategory::Movement,
+            CategoryMotionPolicy::new(false, 1.0),
+        );
+        state.set_motion_policy(no_movement);
+        assert!(state.apply_event(&Viewport3DEvent::SnapPreset(ViewPreset::Top)));
+        assert!(state.transition.is_none());
+        assert!(!state.is_animating());
+
+        let mut fast_state = Viewport3DState::new(ViewportId::new(802));
+        let mut norm_state = Viewport3DState::new(ViewportId::new(803));
+        assert!(fast_state.apply_event(&Viewport3DEvent::SnapPreset(ViewPreset::Right)));
+        assert!(norm_state.apply_event(&Viewport3DEvent::SnapPreset(ViewPreset::Right)));
+        let fast_movement = MotionPolicy::normal().with_category(
+            MotionCategory::Movement,
+            CategoryMotionPolicy::new(true, 2.0),
+        );
+        assert!(fast_state.tick(0.05, fast_movement));
+        assert!(norm_state.tick(0.05, MotionPolicy::normal()));
+        assert!(
+            fast_state.camera.orbit_yaw.abs() > norm_state.camera.orbit_yaw.abs() + 1e-4,
+            "2.0x Movement speed must advance preset transition faster"
+        );
+
+        // 2. Scrolling 分类控制轨道拖拽惯性阻尼：关闭时清零角速度并停止保活。
+        let mut scroll_state = Viewport3DState::new(ViewportId::new(804));
+        assert!(scroll_state.apply_event(&Viewport3DEvent::DragStart {
+            mode: Viewport3DDragMode::Orbit,
+        }));
+        assert!(scroll_state.apply_event(&Viewport3DEvent::Gesture(
+            Viewport3DGesture::OrbitDelta { dx: 24.0, dy: 0.0 },
+        )));
+        assert!(scroll_state.apply_event(&Viewport3DEvent::DragEnd));
+        assert!(scroll_state.is_animating());
+        let no_scrolling = MotionPolicy::normal().with_category(
+            MotionCategory::Scrolling,
+            CategoryMotionPolicy::new(false, 1.0),
+        );
+        assert!(!scroll_state.tick(0.05, no_scrolling));
+        assert_eq!(scroll_state.angular_velocity, [0.0, 0.0]);
+        assert!(!scroll_state.is_animating());
+
+        // 3. Decorative 分类控制自动转台：关闭时停止旋转与连续保活，2.0x 速率倍增角位移。
+        let mut spin_state = Viewport3DState::new(ViewportId::new(805));
+        assert!(spin_state.apply_event(&Viewport3DEvent::SetTurntable(true)));
+        let no_decorative = MotionPolicy::normal().with_category(
+            MotionCategory::Decorative,
+            CategoryMotionPolicy::new(false, 1.0),
+        );
+        spin_state.set_motion_policy(no_decorative);
+        assert!(
+            !spin_state.is_animating(),
+            "disabling Decorative must stop turntable keep-alive"
+        );
+        let yaw_before = spin_state.camera.orbit_yaw;
+        assert!(!spin_state.tick(0.1, no_decorative));
+        assert!((spin_state.camera.orbit_yaw - yaw_before).abs() < 1e-6);
+
+        let fast_decorative = MotionPolicy::normal().with_category(
+            MotionCategory::Decorative,
+            CategoryMotionPolicy::new(true, 2.0),
+        );
+        assert!(spin_state.tick(0.1, fast_decorative));
+        let delta_fast = spin_state.camera.orbit_yaw - yaw_before;
+        let expected_fast = crate::DEFAULT_TURNTABLE_SPEED_RAD_PER_SEC * 0.2;
+        assert!((delta_fast - expected_fast).abs() < 1e-4);
     }
 }

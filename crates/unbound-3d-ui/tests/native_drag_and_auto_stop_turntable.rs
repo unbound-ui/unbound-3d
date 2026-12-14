@@ -647,7 +647,7 @@ fn state_machine_auto_stops_turntable_on_all_camera_actions_and_supports_re_enab
         let _ = state.apply_event(&Viewport3DEvent::DragEnd);
         state.transition = None;
         state.angular_velocity = [0.0, 0.0];
-        assert!(state.tick(0.1, false));
+        assert!(state.tick(0.1, unbound_3d_ui::MotionPolicy::normal()));
         assert!(
             state.camera.orbit_yaw > yaw_before_tick + 1e-4,
             "{label}: re-enabled turntable must rotate camera on tick"
@@ -1033,7 +1033,7 @@ fn preview_base_scale_restores_on_drag_inertia_and_turntable_stop() {
         if !state.is_animating() {
             break;
         }
-        let _ = state.tick(0.05, false);
+        let _ = state.tick(0.05, unbound_3d_ui::MotionPolicy::normal());
     }
     assert!(!state.is_animating());
     assert!((state.active_render_scale - 0.75).abs() < 1e-6);
