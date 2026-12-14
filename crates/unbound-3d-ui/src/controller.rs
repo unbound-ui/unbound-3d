@@ -425,14 +425,14 @@ impl Viewport3DController {
             changed = true;
         }
 
-        let reduced_motion = ctx.reduced_motion();
-        state.reduced_motion = reduced_motion;
+        let motion_policy = ctx.motion_policy();
 
         if let AppEvent::Tick { dt } = event {
-            if state.tick(*dt, reduced_motion) {
+            if state.tick(*dt, motion_policy) {
                 changed = true;
             }
         } else {
+            state.set_motion_policy(motion_policy);
             let events = self.translate_app_event(event, state, ctx);
             for ev in &events {
                 if state.apply_event(ev) {

@@ -7,6 +7,7 @@ use unbound_3d_core::{
     CameraPresetTransition, DebugShadingMode, EnvironmentSource, LightingConfig, OrbitCamera,
     UpAxis,
 };
+use unbound_app::{MotionCategory, MotionPolicy};
 use unbound_widgets::{ViewportId, clamp_render_scale};
 
 use crate::light_direction_pad_3d::{
@@ -124,8 +125,8 @@ pub struct Viewport3DState {
     pub active_render_scale: f32,
     /// 拖拽释放后的残留轨道角速度 `[yaw_rad_s, pitch_rad_s]`。
     pub angular_velocity: [f32; 2],
-    /// 缓存的减弱动效偏好（`true` 时跳过惯性并立即对齐预设视角）。
-    pub reduced_motion: bool,
+    /// 缓存的四分类全局动效策略（视角过渡归属 `Movement`、轨道惯性归属 `Scrolling`、自动转台归属 `Decorative`）。
+    pub motion_policy: MotionPolicy,
     /// 统计叠层是否处于折叠状态。
     pub stats_collapsed: bool,
     /// 相机检视器面板是否处于展开状态（默认折叠）。
@@ -159,7 +160,7 @@ impl Viewport3DState {
             base_render_scale: 1.0,
             active_render_scale: 1.0,
             angular_velocity: [0.0, 0.0],
-            reduced_motion: false,
+            motion_policy: MotionPolicy::normal(),
             stats_collapsed: false,
             camera_inspector_open: false,
             drs_degrade_streak: 0,
@@ -346,10 +347,16 @@ impl Viewport3DState {
         if self.is_interacting {
             return true;
         }
-        if self.turntable_enabled && !self.reduced_motion {
+        if self.turntable_enabled
+            && self
+                .motion_policy
+                .effective_enabled(MotionCategory::Decorative)
+        {
             return true;
         }
-        if !self.reduced_motion
+        if self
+            .motion_policy
+            .effective_enabled(MotionCategory::Scrolling)
             && self.navigation.inertia_enabled
             && (self.angular_velocity[0] * self.angular_velocity[0]
                 + self.angular_velocity[1] * self.angular_velocity[1])
@@ -403,16 +410,18 @@ impl Viewport3DState {
         None
     }
 
-    /// 更新减弱动效标志；开启时立即清除惯性并将进行中的预设视角过渡吸附至终点。
-    pub fn set_reduced_motion(&mut self, reduced_motion: bool) {
-        self.reduced_motion = reduced_motion;
-        if reduced_motion {
+    /// 更新四分类动效策略；当对应分类关闭或处于减弱动效态时立即清理惯性、吸附进行中的预设视角过渡并尝试恢复渲染缩放。
+    pub fn set_motion_policy(&mut self, policy: MotionPolicy) {
+        self.motion_policy = policy;
+        if !policy.effective_enabled(MotionCategory::Scrolling) {
             self.angular_velocity = [0.0, 0.0];
-            if let Some(transition) = self.transition.take() {
-                self.camera.snap_to_preset(transition.target);
-            }
-            let _ = self.restore_scale_if_idle();
         }
+        if policy.should_snap_for(MotionCategory::Movement, false)
+            && let Some(transition) = self.transition.take()
+        {
+            self.camera.snap_to_preset(transition.target);
+        }
+        let _ = self.restore_scale_if_idle();
     }
 
     /// 返回当前是否仍有连续动画（视角过渡、自动旋转或惯性阻尼）需要 `AppEvent::Tick` 驱动。
@@ -423,11 +432,18 @@ impl Viewport3DState {
         if self.transition.is_some() {
             return true;
         }
-        if self.turntable_enabled && !self.is_interacting && !self.reduced_motion {
+        if self.turntable_enabled
+            && !self.is_interacting
+            && self
+                .motion_policy
+                .effective_enabled(MotionCategory::Decorative)
+        {
             return true;
         }
         if !self.is_interacting
-            && !self.reduced_motion
+            && self
+                .motion_policy
+                .effective_enabled(MotionCategory::Scrolling)
             && self.navigation.inertia_enabled
             && (self.angular_velocity[0] * self.angular_velocity[0]
                 + self.angular_velocity[1] * self.angular_velocity[1])
@@ -452,7 +468,11 @@ impl Viewport3DState {
             Viewport3DEvent::DragEnd => {
                 let was_interacting = self.is_interacting;
                 self.is_interacting = false;
-                if !self.navigation.inertia_enabled || self.reduced_motion {
+                if !self.navigation.inertia_enabled
+                    || !self
+                        .motion_policy
+                        .effective_enabled(MotionCategory::Scrolling)
+                {
                     self.angular_velocity = [0.0, 0.0];
                 }
                 let scale_restored = self.restore_scale_if_idle();
@@ -495,7 +515,10 @@ impl Viewport3DState {
             Viewport3DEvent::SnapPreset(preset) => {
                 self.turntable_enabled = false;
                 self.angular_velocity = [0.0, 0.0];
-                if self.reduced_motion {
+                if self
+                    .motion_policy
+                    .should_snap_for(MotionCategory::Movement, false)
+                {
                     self.camera.snap_to_preset(*preset);
                     self.transition = None;
                 } else {
@@ -726,7 +749,11 @@ impl Viewport3DState {
                 self.transition = None;
                 self.turntable_enabled = false;
                 self.camera.orbit([-dx, dy], ORBIT_RAD_PER_PX);
-                if self.navigation.inertia_enabled && !self.reduced_motion {
+                if self.navigation.inertia_enabled
+                    && self
+                        .motion_policy
+                        .effective_enabled(MotionCategory::Scrolling)
+                {
                     let vx = (-dx * ORBIT_RAD_PER_PX * INERTIA_VELOCITY_FPS).clamp(
                         -MAX_INERTIA_SPEED_RAD_PER_SEC,
                         MAX_INERTIA_SPEED_RAD_PER_SEC,
@@ -765,9 +792,9 @@ impl Viewport3DState {
         }
     }
 
-    /// 推进一帧连续动画（预设视角过渡、自动旋转与轨道惯性阻尼），若相机发生变更返回 `true`。
-    pub fn tick(&mut self, dt_secs: f32, reduced_motion: bool) -> bool {
-        self.reduced_motion = reduced_motion;
+    /// 按四分类 [`MotionPolicy`] 推进一帧连续动画（预设视角过渡归属 `Movement`、自动旋转归属 `Decorative`、轨道惯性归属 `Scrolling`），若相机或渲染缩放发生变更返回 `true`。
+    pub fn tick(&mut self, dt_secs: f32, policy: MotionPolicy) -> bool {
+        self.motion_policy = policy;
         let dt = if dt_secs.is_finite() && dt_secs > 0.0 {
             dt_secs
         } else {
@@ -775,57 +802,70 @@ impl Viewport3DState {
         };
         let mut changed = false;
 
+        // 1. 预设视角平滑过渡（MotionCategory::Movement）。
         if let Some(mut transition) = self.transition {
-            if reduced_motion {
+            if policy.should_snap_for(MotionCategory::Movement, false) {
                 self.camera.snap_to_preset(transition.target);
                 self.transition = None;
                 changed = true;
-            } else if dt > 0.0 {
-                let still_active = transition.step(&mut self.camera, dt);
-                self.transition = if still_active { Some(transition) } else { None };
-                changed = true;
+            } else {
+                let movement_dt = policy.effective_dt_for(MotionCategory::Movement, dt);
+                if movement_dt > 0.0 {
+                    let still_active = transition.step(&mut self.camera, movement_dt);
+                    self.transition = if still_active { Some(transition) } else { None };
+                    changed = true;
+                }
             }
         }
 
+        // 2. 自动转台循环旋转（MotionCategory::Decorative，关闭时停止步进与保活）。
+        let decorative_dt = policy.effective_dt_for(MotionCategory::Decorative, dt);
         if self.turntable_enabled
             && !self.is_interacting
-            && !reduced_motion
-            && dt > 0.0
+            && decorative_dt > 0.0
             && self.turntable_speed_rad_per_sec.is_finite()
             && self.turntable_speed_rad_per_sec.abs() > 1e-6
         {
-            self.camera.orbit_yaw += self.turntable_speed_rad_per_sec * dt;
+            self.camera.orbit_yaw += self.turntable_speed_rad_per_sec * decorative_dt;
             changed = true;
         }
 
-        if reduced_motion || !self.navigation.inertia_enabled {
+        // 3. 轨道拖拽惯性阻尼（MotionCategory::Scrolling）。
+        if !policy.effective_enabled(MotionCategory::Scrolling) || !self.navigation.inertia_enabled
+        {
             self.angular_velocity = [0.0, 0.0];
-        } else if !self.is_interacting && dt > 0.0 {
-            let speed_sq = self.angular_velocity[0] * self.angular_velocity[0]
-                + self.angular_velocity[1] * self.angular_velocity[1];
-            if speed_sq > INERTIA_STOP_EPSILON_SQ {
-                self.camera.orbit(
-                    [self.angular_velocity[0] * dt, self.angular_velocity[1] * dt],
-                    1.0,
-                );
-                let damping = if self.navigation.inertia_damping.is_finite()
-                    && self.navigation.inertia_damping > 0.0
-                {
-                    self.navigation.inertia_damping
-                } else {
-                    8.0
-                };
-                let decay = (-damping * dt).exp();
-                self.angular_velocity[0] *= decay;
-                self.angular_velocity[1] *= decay;
-                let next_sq = self.angular_velocity[0] * self.angular_velocity[0]
+        } else if !self.is_interacting {
+            let scrolling_dt = policy.effective_dt_for(MotionCategory::Scrolling, dt);
+            if scrolling_dt > 0.0 {
+                let speed_sq = self.angular_velocity[0] * self.angular_velocity[0]
                     + self.angular_velocity[1] * self.angular_velocity[1];
-                if next_sq <= INERTIA_STOP_EPSILON_SQ {
+                if speed_sq > INERTIA_STOP_EPSILON_SQ {
+                    self.camera.orbit(
+                        [
+                            self.angular_velocity[0] * scrolling_dt,
+                            self.angular_velocity[1] * scrolling_dt,
+                        ],
+                        1.0,
+                    );
+                    let damping = if self.navigation.inertia_damping.is_finite()
+                        && self.navigation.inertia_damping > 0.0
+                    {
+                        self.navigation.inertia_damping
+                    } else {
+                        8.0
+                    };
+                    let decay = (-damping * scrolling_dt).exp();
+                    self.angular_velocity[0] *= decay;
+                    self.angular_velocity[1] *= decay;
+                    let next_sq = self.angular_velocity[0] * self.angular_velocity[0]
+                        + self.angular_velocity[1] * self.angular_velocity[1];
+                    if next_sq <= INERTIA_STOP_EPSILON_SQ {
+                        self.angular_velocity = [0.0, 0.0];
+                    }
+                    changed = true;
+                } else if self.angular_velocity != [0.0, 0.0] {
                     self.angular_velocity = [0.0, 0.0];
                 }
-                changed = true;
-            } else if self.angular_velocity != [0.0, 0.0] {
-                self.angular_velocity = [0.0, 0.0];
             }
         }
 
