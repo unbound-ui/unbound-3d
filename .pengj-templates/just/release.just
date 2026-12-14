@@ -20,12 +20,8 @@ _release-dispatch VERSION REF DRAFT DRY_RUN:
     $ref = '{{REF}}'; \
     $draft = '{{DRAFT}}'; \
     $dryRun = '{{DRY_RUN}}'; \
-    if ([string]::IsNullOrWhiteSpace($ver) -and (Test-Path 'Cargo.toml')) { \
-        $m = Select-String -Path 'Cargo.toml' -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1; \
-        if ($m) { $ver = $m.Matches[0].Groups[1].Value } \
-    }; \
-    if ([string]::IsNullOrWhiteSpace($ver)) { Write-Error "必须提供 VERSION（未能从 Cargo.toml 自动读取版本号），例如：just release v0.1.0"; exit 1 }; \
-    $tag = if ($ver.StartsWith('v')) { $ver } else { "v$ver" }; \
+    if ([string]::IsNullOrWhiteSpace($ver)) { $ver = 'auto' }; \
+    $tag = if ($ver -ieq 'auto') { 'auto' } elseif ($ver.StartsWith('v')) { $ver } else { "v$ver" }; \
     $refLabel = if ([string]::IsNullOrWhiteSpace($ref)) { '<默认分支>' } else { $ref }; \
     Write-Host "正在触发本仓 release.yml（tag_name=$tag, target_ref=$refLabel, draft=$draft, dry_run=$dryRun）..."; \
     $ghArgs = @('workflow', 'run', 'release.yml', '-f', "tag_name=$tag"); \
@@ -44,14 +40,8 @@ _release-dispatch VERSION REF DRAFT DRY_RUN:
     REF='{{REF}}'; \
     DRAFT='{{DRAFT}}'; \
     DRY_RUN='{{DRY_RUN}}'; \
-    if [ -z "$VER" ] && [ -f Cargo.toml ]; then \
-        VER="$(sed -n -E 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' Cargo.toml | head -n 1)"; \
-    fi; \
-    if [ -z "$VER" ]; then \
-        printf '%s\n' "错误：必须提供 VERSION（未能从 Cargo.toml 自动读取版本号），例如：just release v0.1.0" >&2; \
-        exit 1; \
-    fi; \
-    case "$VER" in v*) TAG="$VER" ;; *) TAG="v$VER" ;; esac; \
+    [ -n "$VER" ] || VER="auto"; \
+    case "$VER" in auto|AUTO) TAG="auto" ;; v*) TAG="$VER" ;; *) TAG="v$VER" ;; esac; \
     printf '%s\n' "正在触发本仓 release.yml（tag_name=${TAG}, target_ref=${REF:-<默认分支>}, draft=${DRAFT}, dry_run=${DRY_RUN}）..."; \
     set -- workflow run release.yml -f "tag_name=$TAG"; \
     if [ -n "$REF" ]; then set -- "$@" -f "target_ref=$REF"; fi; \
