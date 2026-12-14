@@ -10,9 +10,10 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: "目标发布版本标签（如 v0.1.0 或 0.1.0，缺省前导 v 时自动补全）"
-        required: true
+        description: "目标发布版本标签（默认 auto 自动计算下一个补丁版本 vX.Y.(Z+1)，也可手动指定如 v0.1.0 或 0.1.0）"
+        required: false
         type: string
+        default: "auto"
       target_ref:
         description: "创建新 tag 或试运行时指向的目标分支或提交（留空则使用当前触发分支/提交）"
         required: false
