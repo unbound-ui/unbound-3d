@@ -31,14 +31,14 @@ issue tracker 的配置应当已经提供给你；如果没有，请提示用户
    - **严格 WIP 状态（GitHub）**：仅在某张工单的**实现者 subagent 即将动工时**，调用 `gh-issue-ops.mjs set-status --issue <ticket> --status "In progress"` 将**该张工单**（以及首张开工时的父 spec）转为 `In progress`。严禁提前把尚在排队或被阻塞的工单批量标为 `In progress`。
    - 每个实现者 subagent 需做到：
      - 动工前确认自己的 worktree 基于当前集成分支创建，若不是则 reset 到集成分支；
-     - 调用 Skill 工具执行 `tdd` 来完成该工单；
+     - 调用 Skill 工具执行 `tdd` 来完成该工单；增量实现阶段优先将单测下沉至 L1/L2 子 crate，避开巨型根 crate 链接超时；
      - 在汇报完成前，先把集成分支最新 tip 合并回自己的分支。
 
 5. 一旦某个**实现者 subagent** 完成，通过一个**合并者 subagent（merger subagent）**将其工作合并到集成分支。
 
 6. 如果这次合并推进了可用工单的**前沿**，立刻拉起更多**实现者 subagent**（同步把新开工的工单切为 `In progress`）处理新解锁的工单，保持最大并发。
 
-7. 所有工单合入集成分支后，先调用 `gh-issue-ops.mjs set-status --issue <spec,t1,t2,...> --status "In review"` 将 **父 spec 与所有已完成工单** 转为 `In review`，再在集成分支上调用 Skill 工具执行 `code-review`。用一个全新的**实现者 subagent** 集中修复 code review 提出的所有问题。
+7. 所有工单合入集成分支后，先调用 `gh-issue-ops.mjs set-status --issue <spec,t1,t2,...> --status "In review"` 将 **父 spec 与所有已完成工单** 转为 `In review`，再在集成分支上调用 Skill 工具执行 `code-review`。用一个全新的**实现者 subagent** 集中修复 code review 提出的所有问题。凡 PR 升级 git submodule 指针，`FinalVerify` 必跑宿主全量 `--lib` 回归测试后再转为 Ready for Review。
 
 8. 如果存在草稿 PR，将其标记为 **Ready for Review**（保持 spec 与工单为 `In review`，待 PR 合并后自动关闭为 `Done`）；否则按 issue tracker 的关闭方式逐一关闭工单，并汇报集成分支情况。
 
