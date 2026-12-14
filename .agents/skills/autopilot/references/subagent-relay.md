@@ -66,6 +66,10 @@
   - **编辑前查准签名 + 本地零编译秒检前置**：新增测试或跨 crate 改动前，先做 1 次精准 `grep` 核对枚举/结构体/方法签名；提交热机编译前，纯编码 Worker 必须在本地跑完所有零编译秒级门禁（如 `dep-guard.py`、行数棘轮、静态脚本检查），0.5 秒内前置拦截。
   - **远程复合命令、日志重定向与 `rustfmt` 一次回传**：把远程 clippy + 定向 nextest + smoke 合并为单条复合 `sync-exec` 命令；冗长日志重定向至远端 `/tmp/*.log`，stdout 仅回传失败摘要（配合 `--tail 80` 与 `cargo clippy --message-format=short`）。严禁 Agent 肉眼手改空格多轮重跑 `rustfmt`——在热机侧对变动文件直接跑 `rustfmt` 并一次回传 diff 应用（或用 `rustfmt --skip-children --check <file>` 校验）。
   - **严禁 LLM 亲自轮询编译**：严禁后台启动远程编译后再由模型发起多轮 `sleep` + 查日志回合；所有编译等待与心跳保活一律在客户端同步完成（如 `devbox sync-exec`），做到等待零模型回合、零额外 Token。
+  - **轻实现 + 单次全量终检（禁逐单 `--workspace --all-targets`）**：子工单实现阶段只跑最小增量检查（`cargo check -p <受影响crate>` + 本工单新增精确单测名），严禁每个子工单都跑 `--workspace --all-targets`；全量 clippy/终检只在集成分支合拢后跑 **1 次**。
+  - **先 Review 后终检（严禁抢跑 FinalVerify）**：先由 2–7 分钟的只读 `Reviewer` 出结论、`Fixer` 一次性修完并 `rebase` 后，再启动唯一一次 `FinalVerify`，杜绝审查打回导致重型编译作废。
+  - **粘性热机复用（透传 `run_id`）**：同一条集成 PR 的后续波次、`Fixer` 与变基复验，由 Commander 优先透传已有最新 `target/` 缓存的热机 `run_id` 接力（而非随机重新 `acquire`），将增量编译压至 1–3 分钟。
+  - **冲突变基后走极速复验通道直合**：因 `main` 漂移触发的纯变基同步，只跑 `cargo check --lib --bins` + 本 Spec 专属回归测试，推完立刻 `gh pr merge`，把二次撞车窗口压到最低。
   - **纯指针派单**：只传 Issue 号、文件路径与行号范围，严禁在子代理提示词里内联整篇 Spec 或大段源码。
 - **计划级硬伤硬回退（`SPEC_INVALIDATED`）与波次挂起流程**：
   1. 当一手代码实证推翻 Spec 核心前提、外部 API/类型不变量或并行工单文件/接口边界（二分边界见 `references/decision-and-evidence.md` 第 4 节）时，`Implementer` 必须立即停手（严禁就地魔改或静默绕过 Spec），将代码实证与失效前提落盘 `$TMPDIR`，并回传 `≤ 15` 行 `SPEC_INVALIDATED` 精炼回执。
