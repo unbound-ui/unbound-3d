@@ -72,6 +72,8 @@
   - **先 Review 后终检（严禁抢跑 FinalVerify）**：先由 2–7 分钟的只读 `Reviewer` 出结论、`Fixer` 一次性修完并 `rebase` 后，再启动唯一一次 `FinalVerify`，杜绝审查打回导致重型编译作废。
   - **粘性热机复用（透传 `run_id`）**：同一条集成 PR 的后续波次、`Fixer` 与变基复验，由 Commander 优先透传已有最新 `target/` 缓存的热机 `run_id` 接力（而非随机重新 `acquire`），将增量编译压至 1–3 分钟。
   - **冲突变基后走极速复验通道直合**：因 `main` 漂移触发的纯变基同步，只跑 `cargo check --lib --bins` + 本 Spec 专属回归测试，推完立刻 `gh pr merge`，把二次撞车窗口压到最低。
+  - **静态门禁与重型 `--test integration` 严格分离执行**：终检必须将零编译/轻量静态门禁（`fmt` / `gate-check` / Python 门禁）与重型 `--test integration` 分开独立执行；常规路径优先 `--lib` + 精确单测，仅改动触及集成测试覆盖面时才编译运行 `--test integration`，杜绝复合命令 600s 超时连带跳过静态门禁。
+  - **高并发主干 `git merge-tree` 毫秒级冲突预判闭环**：触发终检或执行合并前，先运行 `git fetch origin <base> && git merge-tree --write-tree origin/<base> HEAD` 做毫秒级冲突预判；若检出主干漂移冲突，先变基对齐再跑唯一一次极速复验并立即合并，避免白跑重型终检。
   - **纯指针派单**：只传 Issue 号、文件路径与行号范围，严禁在子代理提示词里内联整篇 Spec 或大段源码。
 - **计划级硬伤硬回退（`SPEC_INVALIDATED`）与波次挂起流程**：
   1. 当一手代码实证推翻 Spec 核心前提、外部 API/类型不变量或并行工单文件/接口边界（二分边界见 `references/decision-and-evidence.md` 第 4 节）时，`Implementer` 必须立即停手（严禁就地魔改或静默绕过 Spec），将代码实证与失效前提落盘 `~/.cache/autopilot/<run-slug>/`，并回传 `≤ 15` 行 `SPEC_INVALIDATED` 精炼回执。

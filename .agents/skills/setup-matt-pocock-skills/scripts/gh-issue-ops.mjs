@@ -90,6 +90,107 @@ const TOOL_SCRIPT_CMD_RE =
 const CONCRETE_SOURCE_PATH_RE =
   /(?<![A-Za-z0-9_:/.-])(?:\.{1,2}\/)?(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.(?:rs|ts|tsx|mts|cts|js|jsx|mjs|cjs|py|go|java|kt|c|cc|cpp|h|hpp|cs|rb|php|swift|sh|bash|zsh|ps1|cmd|bat|toml|yml|yaml|json|jsonc|md|mdx|sql|css|scss|less|html|htm|xml|vue|svelte|just|lock)(?![A-Za-z0-9_/-])/gi;
 
+export const DEFAULT_PRIVATE_REPO_KEYWORDS = [];
+export const PRIVATE_KEYWORDS_CONFIG_PATH = join(homedir(), ".config", "pengj-private-keywords");
+export const KNOWN_PUBLIC_OWNERS = new Set(["unbound-ui", "pengjiaxusz"]);
+export const KNOWN_PUBLIC_REPOS = new Set([
+  "unbound-ui/unbound-ui",
+  "unbound-ui/unbound-3d",
+  "pengjiaxusz/pengj-templates",
+  "pengjiaxusz/bque",
+  "pengjiaxusz/ci-worker",
+]);
+
+export function isKnownPublicRepo(repo) {
+  if (typeof repo !== "string") {
+    return null;
+  }
+  const normalized = repo.trim().toLowerCase();
+  if (!normalized || !normalized.includes("/")) {
+    return null;
+  }
+  const [owner] = normalized.split("/");
+  if (KNOWN_PUBLIC_REPOS.has(normalized) || KNOWN_PUBLIC_OWNERS.has(owner)) {
+    return true;
+  }
+  return null;
+}
+
+function parseKeywordList(raw) {
+  if (Array.isArray(raw)) {
+    return raw.map((item) => String(item || "").trim()).filter(Boolean);
+  }
+  if (typeof raw !== "string") {
+    return [];
+  }
+  return raw
+    .split(/[\r\n,|]+/)
+    .map((token) => token.trim())
+    .filter(Boolean);
+}
+
+export function loadPrivateRepoKeywords({
+  privateRepoKeywords = undefined,
+  keywordsFilePath = PRIVATE_KEYWORDS_CONFIG_PATH,
+} = {}) {
+  if (privateRepoKeywords !== undefined && privateRepoKeywords !== null) {
+    return parseKeywordList(privateRepoKeywords);
+  }
+  const envRaw = (process.env.PENGJ_PRIVATE_REPO_KEYWORDS || "").trim();
+  if (envRaw) {
+    return parseKeywordList(envRaw);
+  }
+  if (keywordsFilePath && existsSync(keywordsFilePath)) {
+    try {
+      const lines = readFileSync(keywordsFilePath, "utf8")
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line && !line.startsWith("#"));
+      const parsed = [];
+      for (const line of lines) {
+        parsed.push(...parseKeywordList(line));
+      }
+      if (parsed.length > 0) {
+        return parsed;
+      }
+    } catch {
+      // Ignore unreadable optional local config file.
+    }
+  }
+  return [...DEFAULT_PRIVATE_REPO_KEYWORDS];
+}
+
+export function findPrivateRefMatches(text, options = {}) {
+  const keywords = loadPrivateRepoKeywords(options);
+  if (keywords.length === 0) {
+    return [];
+  }
+  const rawPattern = keywords.join("|");
+  let re;
+  try {
+    re = new RegExp(rawPattern, "gi");
+  } catch (err) {
+    throw new Error(`Invalid private keyword regex "${rawPattern}": ${err.message}`);
+  }
+  const found = [];
+  const seen = new Set();
+  const content = String(text || "");
+  let match;
+  while ((match = re.exec(content)) !== null) {
+    const token = match[0];
+    if (!token) {
+      re.lastIndex += 1;
+      continue;
+    }
+    const key = token.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      found.push(token);
+    }
+  }
+  return found;
+}
+
 const GITHUB_API_BASE = (process.env.GITHUB_API_URL || "https://api.github.com").replace(/\/+$/, "");
 
 let cachedGhAvailable = null;
@@ -362,6 +463,26 @@ export function validateIssueRecord(issue, options = {}) {
     }
   }
 
+  const allowPrivateRef = Boolean(options.allowPrivateRef);
+  let isPublicRepo = false;
+  if (typeof options.isPublicRepo === "boolean") {
+    isPublicRepo = options.isPublicRepo;
+  } else if (typeof options.repo === "string" && options.repo.trim()) {
+    isPublicRepo = isKnownPublicRepo(options.repo) === true;
+  }
+
+  if (isPublicRepo && !allowPrivateRef) {
+    const matchedPrivateRefs = findPrivateRefMatches(`${title}\n${body}`, {
+      privateRepoKeywords: options.privateRepoKeywords,
+      keywordsFilePath: options.keywordsFilePath,
+    });
+    if (matchedPrivateRefs.length > 0) {
+      violations.push(
+        `Public repository privacy guard: title/body references private project keyword(s) (${matchedPrivateRefs.join(", ")}). Remove private references or pass --allow-private-ref explicitly.`
+      );
+    }
+  }
+
   return {
     ok: violations.length === 0,
     violations,
@@ -467,7 +588,17 @@ export function preflightCreateIssue({
   status = null,
   draft = false,
   subTicket = false,
+  repo = null,
+  isPublicRepo = undefined,
+  allowPrivateRef = false,
+  privateRepoKeywords = undefined,
+  keywordsFilePath = undefined,
 }) {
+  let resolvedIsPublic = isPublicRepo;
+  if (typeof resolvedIsPublic !== "boolean") {
+    const effectiveRepo = (typeof repo === "string" && repo.trim()) ? repo.trim() : parseRepoFromGitRemote();
+    resolvedIsPublic = effectiveRepo ? isKnownPublicRepo(effectiveRepo) === true : false;
+  }
   return validateIssueRecord(
     {
       title,
@@ -480,6 +611,11 @@ export function preflightCreateIssue({
       requireStatus: Boolean(status),
       draft: Boolean(draft),
       requireSubTicketIndex: Boolean(subTicket),
+      repo,
+      isPublicRepo: resolvedIsPublic,
+      allowPrivateRef: Boolean(allowPrivateRef),
+      privateRepoKeywords,
+      keywordsFilePath,
     }
   );
 }
@@ -708,6 +844,23 @@ function resolveRepo(repoArg) {
   throw new Error("Unable to resolve owner/repo; pass --repo owner/repo explicitly.");
 }
 
+function detectIsPublicRepo(repo, { allowNetwork = false } = {}) {
+  const known = isKnownPublicRepo(repo);
+  if (typeof known === "boolean") {
+    return known;
+  }
+  if (allowNetwork && repo && isGhAvailable()) {
+    const out = runGh(["repo", "view", repo, "--json", "isPrivate", "--jq", ".isPrivate"], true);
+    if (out === "false") {
+      return true;
+    }
+    if (out === "true") {
+      return false;
+    }
+  }
+  return false;
+}
+
 function parseArgs(argv) {
   const cmd = argv[2];
   const flags = {};
@@ -865,7 +1018,16 @@ async function ensureLabelsOnIssue(repo, issueNum, labelList) {
 
 async function createIssue(
   repo,
-  { title, body, labels = [], assignee = null, status = null, draft = false, subTicket = false }
+  {
+    title,
+    body,
+    labels = [],
+    assignee = null,
+    status = null,
+    draft = false,
+    subTicket = false,
+    allowPrivateRef = false,
+  }
 ) {
   if (!title || !title.trim()) {
     throw new Error("Missing required flag --title");
@@ -873,6 +1035,7 @@ async function createIssue(
   if (!body || !body.trim()) {
     throw new Error("Missing required flag --body or --body-file");
   }
+  const isPublicRepo = detectIsPublicRepo(repo, { allowNetwork: true });
   const preflight = preflightCreateIssue({
     title,
     body,
@@ -881,6 +1044,9 @@ async function createIssue(
     status,
     draft,
     subTicket,
+    repo,
+    isPublicRepo,
+    allowPrivateRef,
   });
   if (!preflight.ok) {
     console.log(
@@ -1132,7 +1298,7 @@ async function main() {
         "Commands:",
         "  sync-labels      [--repo owner/repo] [--prune-defaults] [--lang zh|en]",
         "  ensure-labels    --issue <N> --labels <a,b> [--repo owner/repo]",
-        "  create-issue     --title <title> (--body <body> | --body-file <path>) [--labels <a,b>] [--assignee <@me|user>] [--status <Status>] [--draft] [--sub-ticket] [--repo owner/repo]",
+        "  create-issue     --title <title> (--body <body> | --body-file <path>) [--labels <a,b>] [--assignee <@me|user>] [--status <Status>] [--draft] [--sub-ticket] [--allow-private-ref] [--repo owner/repo]",
         "  close-issue      --issue <N1,N2> [--status Done] [--repo owner/repo]",
         "  link-sub-issue   --parent <N> --child <M> [--repo owner/repo]",
         "  link-blocked-by  --child <M> --blocker <B1,B2> [--repo owner/repo]",
@@ -1165,6 +1331,7 @@ async function main() {
     const title = typeof flags.title === "string" ? flags.title : "";
     const draft = Boolean(flags.draft);
     const subTicket = Boolean(flags["sub-ticket"]);
+    const allowPrivateRef = Boolean(flags["allow-private-ref"]);
 
     if (!title.trim()) {
       throw new Error("Missing required flag --title");
@@ -1182,6 +1349,8 @@ async function main() {
       status,
       draft,
       subTicket,
+      repo: typeof flags.repo === "string" ? flags.repo : null,
+      allowPrivateRef,
     });
     if (!preflight.ok) {
       console.log(
@@ -1207,6 +1376,7 @@ async function main() {
       status,
       draft,
       subTicket,
+      allowPrivateRef,
     });
     return;
   }
