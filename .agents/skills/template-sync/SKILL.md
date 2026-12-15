@@ -13,6 +13,8 @@ description: >-
 
 用于将 `pengj-templates` 上游模板更新同步到下游项目，或将分层模板应用/纳管到存量现有项目的工作流。
 
+> **主动级联触发铁律**：每当 `pengjiaxusz/pengj-templates` 的 `templates/` 有新合入时，**无需等待用户提醒**，Agent 必须立即主动触发 `template-sync`（结合 `pengj-templates-cli fleet` 动态发现）级联同步受影响的下游仓库并验绿直合默认分支。
+
 ## 快速开始
 
 ### 极速流水线通道（推荐）
