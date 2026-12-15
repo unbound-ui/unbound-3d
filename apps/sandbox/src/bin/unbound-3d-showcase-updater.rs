@@ -7,7 +7,7 @@
 
 use std::process::ExitCode;
 
-use pengj_updater::external_updater::{ExternalUpdaterOptions, run_cli};
+use unbound_updater_core::external_updater::{ExternalUpdaterOptions, run_cli};
 
 fn main() -> ExitCode {
     run_cli(ExternalUpdaterOptions::new(

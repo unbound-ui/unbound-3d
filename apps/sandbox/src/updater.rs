@@ -11,7 +11,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use unbound_updater::{
+use unbound_updater_ui::{
     AppUpdaterConfig, AppUpdaterRuntime, ExternalUpdaterLaunchPlan, UpdateBannerSnapshot,
     UpdaterBackend, UpdaterResult,
 };

@@ -19,7 +19,7 @@ name = "unbound-3d-showcase-updater"
 path = "src/bin/unbound-3d-showcase-updater.rs"
 
 [dependencies]
-pengj-updater.workspace = true
+unbound-updater-core.workspace = true
 unbound-3d-core = { path = "../../crates/unbound-3d-core" }
 unbound-3d-host = { path = "../../crates/unbound-3d-host" }
 unbound-3d-render = { path = "../../crates/unbound-3d-render" }
@@ -30,7 +30,7 @@ unbound-input.workspace = true
 unbound-math.workspace = true
 unbound-text.workspace = true
 unbound-theme.workspace = true
-unbound-updater.workspace = true
+unbound-updater-ui.workspace = true
 unbound-widgets.workspace = true
 
 [dev-dependencies]
