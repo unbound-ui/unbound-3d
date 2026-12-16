@@ -403,8 +403,7 @@ jobs:
           output=$( (cargo hakari generate --diff && cargo hakari manage-deps --dry-run) 2>&1 )
           status=$?
           set -e
-          printf '%s
-' "$output"
+          printf '%s\n' "$output"
           if [ "$status" -ne 0 ]; then
             {
               echo "## cargo-hakari workspace-hack 未同步"
