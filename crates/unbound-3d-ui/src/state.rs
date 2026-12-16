@@ -125,7 +125,7 @@ pub struct Viewport3DState {
     pub active_render_scale: f32,
     /// 拖拽释放后的残留轨道角速度 `[yaw_rad_s, pitch_rad_s]`。
     pub angular_velocity: [f32; 2],
-    /// 缓存的四分类全局动效策略（视角过渡归属 `Movement`、轨道惯性归属 `Scrolling`、自动转台归属 `Decorative`）。
+    /// 缓存的五分类全局动效策略（视角过渡归属 `Movement`、轨道惯性归属 `Scrolling`、自动转台归属 `Decorative`）。
     pub motion_policy: MotionPolicy,
     /// 统计叠层是否处于折叠状态。
     pub stats_collapsed: bool,
@@ -410,7 +410,7 @@ impl Viewport3DState {
         None
     }
 
-    /// 更新四分类动效策略；当对应分类关闭或处于减弱动效态时立即清理惯性、吸附进行中的预设视角过渡并尝试恢复渲染缩放。
+    /// 更新五分类动效策略；当对应分类关闭或处于减弱动效态时立即清理惯性、吸附进行中的预设视角过渡并尝试恢复渲染缩放。
     pub fn set_motion_policy(&mut self, policy: MotionPolicy) {
         self.motion_policy = policy;
         if !policy.effective_enabled(MotionCategory::Scrolling) {
@@ -792,7 +792,7 @@ impl Viewport3DState {
         }
     }
 
-    /// 按四分类 [`MotionPolicy`] 推进一帧连续动画（预设视角过渡归属 `Movement`、自动旋转归属 `Decorative`、轨道惯性归属 `Scrolling`），若相机或渲染缩放发生变更返回 `true`。
+    /// 按五分类 [`MotionPolicy`] 推进一帧连续动画（预设视角过渡归属 `Movement`、自动旋转归属 `Decorative`、轨道惯性归属 `Scrolling`），若相机或渲染缩放发生变更返回 `true`。
     pub fn tick(&mut self, dt_secs: f32, policy: MotionPolicy) -> bool {
         self.motion_policy = policy;
         let dt = if dt_secs.is_finite() && dt_secs > 0.0 {

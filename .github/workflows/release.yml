@@ -2,7 +2,7 @@ name: 3D Showcase 手动发版流水线
 
 # 纯手动触发的双平台桌面发版工作流（发布 apps/sandbox：unbound-3d-showcase + unbound-3d-showcase-updater）。
 # 委托 pengjiaxusz/pengj-templates/.github/workflows/release-manual-reusable.yml@main 执行：
-#   - Windows x64：Fluent Setup .exe（预编译 unbound-installer v0.2.0 + SHA-256 校验）+ Portable .zip + Delta 清单；
+#   - Windows x64：Fluent Setup .exe（预编译 unbound-installer v0.3.0 + SHA-256 校验）+ Portable .zip + Delta 清单；
 #   - Linux x64：Portable .tar.gz（含桌面集成脚本）+ FHS .deb + Delta 清单；
 #   - 统一汇总 SHA256SUMS.txt，支持 draft 与 dry_run（不污染正式 Release Tag）。
 
