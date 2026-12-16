@@ -65,6 +65,7 @@
 - **工具经济性与编辑前预检（低 Token 高速执行）**：
   - **编辑前查准签名 + 本地零编译秒检前置**：新增测试或跨 crate 改动前，先做 1 次精准 `grep` 核对枚举/结构体/方法签名；提交热机编译前，纯编码 Worker 必须在本地跑完所有零编译秒级门禁（如 `dep-guard.py`、行数棘轮、静态脚本检查），0.5 秒内前置拦截。
   - **远程复合命令、日志重定向与 `rustfmt` 一次回传**：把远程 clippy + 定向 nextest + smoke 合并为单条复合 `sync-exec` 命令；冗长日志重定向至远端 `/tmp/*.log`，stdout 仅回传失败摘要（配合 `--tail 80` 与 `cargo clippy --message-format=short`）。严禁 Agent 肉眼手改空格多轮重跑 `rustfmt`——在热机侧对变动文件直接跑 `rustfmt` 并一次回传 diff 应用（或用 `rustfmt --skip-children --check <file>` 校验）。
+  - **本地单一真值改码与 REST API 省配额**：严禁通过 `devbox exec` 注入 `python3 -c` / `sed` 在热机侧原地改仓库源码（易转义出错、造成本地/热机漂移，在 `github-relay` 降级通道下会成倍消耗 GitHub REST API 限额）；所有持久化改码必须在本地批量完成后走单次复合 `devbox sync-exec` 验证。
   - **严禁 LLM 亲自轮询编译**：严禁后台启动远程编译后再由模型发起多轮 `sleep` + 查日志回合；所有编译等待与心跳保活一律在客户端同步完成（如 `devbox sync-exec`），做到等待零模型回合、零额外 Token。
   - **轻实现 + 单次全量终检（禁逐单 `--workspace --all-targets`）**：子工单实现阶段只跑最小增量检查（`cargo check -p <受影响crate>` + 本工单新增精确单测名），严禁每个子工单都跑 `--workspace --all-targets`；全量 clippy/终检只在集成分支合拢后跑 **1 次**。
   - **单测优先下沉至 L1/L2 子 crate**：增量实现阶段优先将单测下沉至 L1/L2 子 crate（`cargo nextest run -p <子crate>`），保持编译链接轻快，避开巨型根 crate 链接超时。

@@ -353,7 +353,7 @@ def parse_args() -> argparse.Namespace:
         help="Use rust-workspace default layers when --layers is omitted",
     )
     parser.add_argument("--edition", default="2024", help="Rust edition (default: 2024)")
-    parser.add_argument("--channel", default="nightly", help="Rust toolchain channel (default: nightly)")
+    parser.add_argument("--channel", default="nightly-2026-12-15", help="Rust toolchain channel (default: nightly-2026-12-15)")
     parser.add_argument("--chinese", action="store_true", help="Enable Chinese programming mode")
     parser.add_argument(
         "--skill-lang",

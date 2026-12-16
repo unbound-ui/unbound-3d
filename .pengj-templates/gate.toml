@@ -20,6 +20,8 @@
 #   commit.scopes            scope 三态：整行或整段删掉 = 拒绝所有 scope；["*"]（推荐默认）=
 #                            放行任意合规格式的小写 scope；列出条目 = 收紧为静态白名单
 #                            （`a/b` 这类分段 scope 要求每一段都命中）。
+#   fmt.scope                all（默认，全仓 `cargo fmt --all -- --check`）| diff（仅校验
+#                            本次 PR/推送变更的 `.rs` 文件，自动跳过 `submodules/`）。
 #   prepush.commands         pre-push 钩子在「内置秒级检查（`cargo fmt --check` + 语言守卫）」
 #                            之后按序执行的可选命令。默认留空（[]）以保持推送秒级响应——
 #                            clippy / 全量测试等重型检查应交由 CI。每条是「程序 + 参数」，
@@ -33,6 +35,16 @@
 #   test_layout.allowed_top_level_files
 #                            上述目录中允许保留的顶层入口文件名白名单（默认：
 #                            main.rs、integration.rs、common.rs）。
+#   migration.watch_paths    可选：上游库监控路径 glob 列表（例如 ["crates/core/src/**"]），
+#                            命中变更时必须同步新增或修改 `migration.doc_dir` 下的迁移账本，
+#                            或在提交说明 / PR 正文中显式携带 `[skip-migration: <具体理由>]`；
+#                            留空或省略表示不启用。
+#   migration.doc_dir        上游迁移账本目录（默认："docs/migrations"）。
+#
+# 可选 `[migration]` 配置示例（上游库可在托管块下方按需取消注释启用）：
+#   [migration]
+#   watch_paths = ["crates/core/src/**"]
+#   doc_dir = "docs/migrations"
 #
 # 改这一块没有意义——下次 update 会覆盖。要改就改下面的值。
 # 块以下只有键值、没有注释：这是刻意的——说明放在块外就成了永远不更新的冻结文案，
@@ -48,3 +60,7 @@ commit.max_header = 100
 commit.types = ["feat", "fix", "docs", "style", "refactor", "perf", "test", "build", "ci", "chore", "revert"]
 commit.scopes = ["*"]
 prepush.commands = []
+
+[migration]
+watch_paths = ["crates/*/src/**"]
+doc_dir = "docs/migrations"

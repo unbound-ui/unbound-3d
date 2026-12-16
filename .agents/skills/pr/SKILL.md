@@ -166,6 +166,9 @@ function expandSkill(command: string): string {
   - 在**云端桌面热机（软光栅实机 / Live DevBox）**采集并严格执行采集前脱敏（清屏且仅留目标窗口，禁令牌入镜）及 6 项采图即 QA 门禁；仅涉及物理 GPU 驱动/解码/高刷等硬件项时才标注**物理显卡实机（L4 硬件实机）**待验项。
   - **四技能职责边界**：`pr` 仅负责在 PR 正文或评论交付 1–3 个精选省流量视觉证据以通过门禁，**不维护**主干常驻视觉画廊（常驻画廊更新委派 `visual-boards`，热机巡检/采图/缺陷分流归 `qa-accept`，端到端编排与父 Spec 视觉收口归 `autopilot`）。
   - 命中 `ui_paths` 的纯重构无视觉变化改动须显式声明 `[skip-visual: <理由>]`；同 PR 多轮迭代原地编辑更新唯一视觉评论（`--edit-last`），禁止盖楼。
+- **迁移账本与水位线门禁（命中 `[migration]` 或 `.pengj-templates/migrations.toml` 时强制）**：
+  - **上游仓库**：凡改动公开 API、引入新子系统或命中 `.pengj-templates/gate.toml` 中 `[migration].watch_paths`，必须同步提交分片迁移条目 `docs/migrations/YYYY-MM-DD-<slug>.md` 并在 PR 正文注明；若确无下游迁移影响（纯内部重构、测试补充或纯打包变更），须在 PR 正文显式填写 `[skip-migration: <具体理由>]`（严禁留空理由）。
+  - **下游仓库**：凡改动升级了 `.pengj-templates/migrations.toml` 登记的依赖指针，须确认已运行 `dependency-migrate` 并推进 `last_migrated_ref`，并在 PR 正文简要说明已应用的 `applied_ids` 或显式忽略的 `dismissed_ids` 理由。
 - **非视觉改动**使用基于执行的 A 级证据：测试结果、控制台输出，用伪代码或真实片段展示原本失败、如今通过的具体测试。
 
 ### Merge Danger（合并风险）

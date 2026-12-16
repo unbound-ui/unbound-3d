@@ -20,6 +20,7 @@
 #   apt_packages      —— 可选，Linux CI 仅在本分区按需安装的 apt 系统包（如 Mesa / Vulkan）
 #   env               —— 可选，本分区运行期注入的环境变量表
 #   shards            —— 可选，并发分片数（>= 2 时在 `gha-matrix` 自动展开为 `--partition slice:i/N`）
+# 可选 `[[module_filter]]` 条目（`{ path_prefix, package, filter }`）支持对巨无霸单 crate 做路径前缀→nextest 模块级裁剪。
 # PENGJ_TEMPLATE_END
 
 # 从 nextest 中排除的包（例如零测试示例二进制或仅需预构建的 cdylib）

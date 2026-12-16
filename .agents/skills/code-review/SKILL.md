@@ -58,6 +58,8 @@ issue tracker 的配置应当已经提供给你；如果没有，请提示用户
 
 针对 Rust 改动，同步对照 `clippy::all` / `clippy::pedantic` 惯用法、官方 Rust API Guidelines、Microsoft Pragmatic Rust Guidelines 与 Google Rust Style Guide 评审（重点留意多余 `.clone()`、glob import、库代码无理由 `unwrap`/`expect`、可用 `#[expect]` 替代的 `#[allow]` 及缺失 `// SAFETY:` 注释；与项目本地约定如中文编程冲突时以项目为准，且跳过工具链已自动拦截的项）。
 
+- **迁移账本与水位线核对（硬规范）**：凡改动触及公开 API、引入新子系统或命中 `.pengj-templates/gate.toml` 中 `[migration].watch_paths`，必须核查是否同步提交了合规的 `docs/migrations/YYYY-MM-DD-<slug>.md` 迁移条目（含完整 `id`/`kind`/`crates`/`adrs`/`summary`/`verification` Frontmatter），或是否存在真实合理的 `[skip-migration: <具体理由>]` 豁免；凡改动推进了 `.pengj-templates/migrations.toml` 中已登记的依赖指针，必须核查对应 `last_migrated_ref` 已推进且完成了 `dependency-migrate` 适配。
+
 ### 4. 并行拉起两个 sub-agent
 
 在前台同时发起两个 sub-agent 调用，并汇总它们返回的报告。
@@ -66,7 +68,7 @@ issue tracker 的配置应当已经提供给你；如果没有，请提示用户
 
 - 完整的 diff 命令与提交列表。
 - 第 3 步找到的规范源文件列表，**加上完整粘贴的第 3 步异味基线**（sub-agent 没有其他途径看到它）。
-- 任务简报：“按文件/hunk（在相关处）汇报：(a) diff 违反仓库成文规范的每一处：引用具体规范（文件 + 规则）；(b) 你发现的任何基线异味：点出异味名称并引用对应 hunk。明确区分硬性违规与判断性建议：成文规范违例可以是硬性问题，但基线异味永远只是判断性建议，且仓库成文规范优先于基线。跳过工具链已自动强制检查的内容。控制在 400 词以内。”
+- 任务简报：“按文件/hunk（在相关处）汇报：(a) diff 违反仓库成文规范的每一处（含上游 `docs/migrations/` 迁移账本与下游 `.pengj-templates/migrations.toml` 水位线合规性）：引用具体规范（文件 + 规则）；(b) 你发现的任何基线异味：点出异味名称并引用对应 hunk。明确区分硬性违规与判断性建议：成文规范违例可以是硬性问题，但基线异味永远只是判断性建议，且仓库成文规范优先于基线。跳过工具链已自动强制检查的内容。控制在 400 词以内。”
 
 **Spec sub-agent 提示词**应包含：
 
