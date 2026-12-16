@@ -906,21 +906,21 @@ impl Application for ShowcaseApp {
                         col.row_wrap(NODE_PRESET_ROW, 6.0, |row| {
                             row.button(
                                 BTN_PRESET_TORUS,
-                                ButtonDesc::pill_filter(
+                                ButtonDesc::toggle_button(
                                     GeometryPreset::TorusKnot.label(),
                                     state.preset == GeometryPreset::TorusKnot,
                                 ),
                             );
                             row.button(
                                 BTN_PRESET_SPHERE,
-                                ButtonDesc::pill_filter(
+                                ButtonDesc::toggle_button(
                                     GeometryPreset::UvSphere.label(),
                                     state.preset == GeometryPreset::UvSphere,
                                 ),
                             );
                             row.button(
                                 BTN_PRESET_CUBE,
-                                ButtonDesc::pill_filter(
+                                ButtonDesc::toggle_button(
                                     GeometryPreset::BeveledCube.label(),
                                     state.preset == GeometryPreset::BeveledCube,
                                 ),
@@ -950,21 +950,21 @@ impl Application for ShowcaseApp {
                         col.row_wrap(NODE_QUALITY_ROW, 6.0, |row| {
                             row.button(
                                 BTN_QUALITY_PREVIEW,
-                                ButtonDesc::pill_filter(
+                                ButtonDesc::toggle_button(
                                     "Preview",
                                     state.quality_tier == RenderQualityTier::Preview,
                                 ),
                             );
                             row.button(
                                 BTN_QUALITY_STUDIO,
-                                ButtonDesc::pill_filter(
+                                ButtonDesc::toggle_button(
                                     "Studio",
                                     state.quality_tier == RenderQualityTier::Studio,
                                 ),
                             );
                             row.button(
                                 BTN_QUALITY_ULTRA,
-                                ButtonDesc::pill_filter(
+                                ButtonDesc::toggle_button(
                                     "Ultra",
                                     state.quality_tier == RenderQualityTier::Ultra,
                                 ),
@@ -1009,21 +1009,21 @@ impl Application for ShowcaseApp {
                             let preset = state.viewport.navigation.preset;
                             row.button(
                                 BTN_NAV_STANDARD,
-                                ButtonDesc::pill_filter(
+                                ButtonDesc::toggle_button(
                                     "Standard",
                                     preset == Viewport3DNavigationPreset::Standard,
                                 ),
                             );
                             row.button(
                                 BTN_NAV_BLENDER,
-                                ButtonDesc::pill_filter(
+                                ButtonDesc::toggle_button(
                                     "Blender",
                                     preset == Viewport3DNavigationPreset::Blender,
                                 ),
                             );
                             row.button(
                                 BTN_NAV_MAYA,
-                                ButtonDesc::pill_filter(
+                                ButtonDesc::toggle_button(
                                     "Maya",
                                     preset == Viewport3DNavigationPreset::Maya,
                                 ),
