@@ -42,36 +42,49 @@ jobs:
           GATE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           base="${GATE_BASE:-}"
+          has_hakari=false
+          [ -f .config/hakari.toml ] && has_hakari=true
           if printf '%s' "$base" | grep -qE '^0+$' || [ -z "$base" ] || ! git rev-parse --verify --quiet "$base^{commit}" >/dev/null 2>&1; then
             echo "code_changed=true" >> "$GITHUB_OUTPUT"
+            echo "hakari_check_needed=$has_hakari" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           changed=$(git diff --name-only "$base"..HEAD 2>/dev/null || true)
           if [ -z "$changed" ]; then
             echo "code_changed=false" >> "$GITHUB_OUTPUT"
+            echo "hakari_check_needed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           code_changed=false
+          hakari_touched=false
           while IFS= read -r file; do
             [ -z "$file" ] && continue
+            case "$file" in
+              Cargo.toml|*/Cargo.toml|Cargo.lock|.config/hakari.toml|submodules/*)
+                hakari_touched=true
+                ;;
+            esac
             case "$file" in
               docs/*|.agents/*|prototypes/*|.github/pull_request_template.md|LICENSE*)
                 ;;
               */*)
                 code_changed=true
-                break
                 ;;
               *.md)
                 ;;
               *)
                 code_changed=true
-                break
                 ;;
             esac
           done <<EOF
           $changed
           EOF
           echo "code_changed=$code_changed" >> "$GITHUB_OUTPUT"
+          if [ "$has_hakari" = "true" ] && [ "$hakari_touched" = "true" ]; then
+            echo "hakari_check_needed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "hakari_check_needed=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: 安装 pengj-templates-cli
         run: |
@@ -128,8 +141,42 @@ jobs:
           fi
           exit "$status"
 
+      - name: 校验迁移文档与下游水位线
+        env:
+          GATE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          PENGJ_GATE_PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          base="${GATE_BASE:-}"
+          if printf '%s' "$base" | grep -qE '^0+$' || { [ -n "$base" ] && ! git rev-parse --verify --quiet "$base^{commit}" >/dev/null 2>&1; }; then
+            base=""
+          fi
+          set +e
+          if [ -n "$base" ]; then
+            output=$(pengj-templates-cli gate check-migration --base "$base" 2>&1)
+          else
+            output=$(pengj-templates-cli gate check-migration 2>&1)
+          fi
+          status=$?
+          set -e
+          printf '%s\n' "$output"
+          if [ "$status" -ne 0 ]; then
+            {
+              echo "## 迁移门禁未通过"
+              echo ""
+              echo '```'
+              printf '%s\n' "$output"
+              echo '```'
+              echo ""
+              echo '请在 `docs/migrations/` 新增或更新迁移账本条目、同步推进 `.pengj-templates/migrations.toml` 中的 `last_migrated_ref`，或在 PR 正文 / 提交说明中显式声明 `[skip-migration: <具体理由>]`。'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
+
       - name: 运行代码语言守卫
         if: steps.changes.outputs.code_changed == 'true'
+        env:
+          GATE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          PENGJ_GATE_PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           set +e
           output=$(pengj-templates-cli gate check 2>&1)
@@ -290,6 +337,108 @@ jobs:
         if: steps.changes.outputs.code_changed == 'true'
         run: cargo metadata --locked --format-version 1 >/dev/null
 
+      - name: 校验集成测试合并布局
+        if: steps.changes.outputs.code_changed == 'true'
+        run: |
+          python3 - << 'PY'
+          import os, pathlib, sys, tomllib
+
+          if os.path.isfile("scripts/check_integration_test_layout.py"):
+              print("Project defines custom scripts/check_integration_test_layout.py; skipping generic check.")
+              sys.exit(0)
+
+          root = pathlib.Path(".").resolve()
+          allow = set()
+          max_shards = 6
+          gate_cfg = root / ".pengj-templates" / "gate.toml"
+          if gate_cfg.is_file():
+              with open(gate_cfg, "rb") as fh:
+                  cfg = tomllib.load(fh)
+              sec = cfg.get("integration_test_layout", {})
+              allow = {pathlib.Path(p) for p in sec.get("allow", [])}
+              max_shards = int(sec.get("max_shards", 6))
+
+          violations = []
+          checked = 0
+          for dirpath, dirnames, _ in os.walk(root):
+              dirnames[:] = [d for d in dirnames if d not in (".git", "target", "submodules", "node_modules")]
+              p = pathlib.Path(dirpath)
+              if p.name != "tests":
+                  continue
+              entries = []
+              if (p / "integration" / "main.rs").is_file():
+                  entries.append(p / "integration" / "main.rs")
+              entries.extend(sorted(p.glob("integration_*/main.rs")))
+              if not entries:
+                  continue
+              checked += 1
+              rel_dir = p.relative_to(root)
+              if len(entries) > max_shards:
+                  violations.append(f"ERROR: too many integration shards under {rel_dir}: {len(entries)} > {max_shards}")
+              for rs in sorted(p.glob("*.rs")):
+                  rel_rs = rs.relative_to(root)
+                  if rel_rs in allow:
+                      continue
+                  violations.append(
+                      f"ERROR: standalone top-level integration test file is forbidden: {rel_rs} "
+                      f"(move into {entries[0].parent.relative_to(root)}/ and register `mod {rs.stem};` in main.rs)"
+                  )
+
+          if violations:
+              print("\n".join(violations), file=sys.stderr)
+              sys.exit(1)
+          print(f"Generic integration test layout check: OK ({checked} consolidated suite(s) checked).")
+          PY
+
+      - name: 安装 cargo-hakari
+        if: steps.changes.outputs.hakari_check_needed == 'true'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-hakari
+
+      - name: 校验 cargo-hakari 依赖特性同步
+        if: steps.changes.outputs.hakari_check_needed == 'true'
+        run: |
+          set +e
+          output=$( (cargo hakari generate --diff && cargo hakari manage-deps --dry-run) 2>&1 )
+          status=$?
+          set -e
+          printf '%s\n' "$output"
+          if [ "$status" -ne 0 ]; then
+            {
+              echo "## cargo-hakari workspace-hack 未同步"
+              echo ""
+              echo '请运行 `just hakari`（或 `cargo hakari generate && cargo hakari manage-deps -y`）并提交更新后的文件。'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
+
       - name: 检查代码格式
         if: steps.changes.outputs.code_changed == 'true'
-        run: cargo fmt --all -- --check
+        env:
+          GATE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          fmt_scope="all"
+          if [ -f .pengj-templates/gate.toml ]; then
+            parsed=$(sed -n 's/^[[:space:]]*fmt\.scope[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' .pengj-templates/gate.toml | tail -n 1)
+            [ -n "$parsed" ] && fmt_scope="$parsed"
+          fi
+          if [ "$fmt_scope" = "diff" ]; then
+            base="${GATE_BASE:-}"
+            if printf '%s' "$base" | grep -qE '^0+$' || [ -z "$base" ] || ! git rev-parse --verify --quiet "$base^{commit}" >/dev/null 2>&1; then
+              echo "[gate] fmt.scope=diff：无有效基准提交，跳过全仓格式校验。"
+              exit 0
+            fi
+            changed_rs=$(git -c core.quotepath=false diff --name-only --diff-filter=ACMR "$base"..HEAD -- '*.rs' | grep -v '^submodules/' || true)
+            if [ -z "$changed_rs" ]; then
+              echo "[gate] fmt.scope=diff：本次变更未涉及 .rs 文件，跳过格式校验。"
+              exit 0
+            fi
+            if [ -f rustfmt.toml ]; then
+              printf '%s\n' "$changed_rs" | xargs -r -d '\n' rustfmt --check --config-path rustfmt.toml
+            else
+              printf '%s\n' "$changed_rs" | xargs -r -d '\n' rustfmt --check
+            fi
+          else
+            cargo fmt --all -- --check
+          fi

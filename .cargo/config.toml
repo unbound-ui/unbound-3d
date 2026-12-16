@@ -16,5 +16,10 @@ linker = "cc"
 rustflags = [
     "-C",
     "link-arg=-fuse-ld=lld",
+    "-Z",
+    "threads=4",
 ]
+
+[unstable]
+embed-metadata = false
 # PENGJ_TEMPLATE_END

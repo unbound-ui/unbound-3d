@@ -9,7 +9,7 @@ build *ARGS:
 
 # 全工作区检查
 check *ARGS:
-    cargo clippy --workspace --all-targets --all-features -- -D warnings {{ARGS}}
+    cargo clippy --no-deps --workspace --all-targets --all-features -- -D warnings {{ARGS}}
 
 # 全工作区测试（cargo-nextest）
 test *ARGS:
@@ -48,6 +48,22 @@ fmt-diff-check:
 [unix]
 fmt-diff-check:
     @files=$(git diff --name-only --diff-filter=ACMR origin/main..HEAD -- '*.rs'); if [ -z "$files" ]; then exit 0; fi; if [ -f rustfmt.toml ]; then printf '%s\n' "$files" | xargs rustfmt --check --config-path rustfmt.toml; else printf '%s\n' "$files" | xargs rustfmt --check; fi
+
+# 同步 cargo-hakari workspace-hack 依赖特性（存在 .config/hakari.toml 时生效）
+[windows]
+hakari:
+    @if (-not (Test-Path .config/hakari.toml)) { Write-Host 'No .config/hakari.toml found; skipping hakari.'; exit 0 }; cargo hakari generate; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cargo hakari manage-deps -y; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cargo hakari verify
+[unix]
+hakari:
+    @if [ ! -f .config/hakari.toml ]; then echo 'No .config/hakari.toml found; skipping hakari.'; exit 0; fi; cargo hakari generate && cargo hakari manage-deps -y && cargo hakari verify
+
+# 只读校验 cargo-hakari workspace-hack 是否同步
+[windows]
+hakari-check:
+    @if (-not (Test-Path .config/hakari.toml)) { Write-Host 'No .config/hakari.toml found; skipping hakari-check.'; exit 0 }; cargo hakari generate --diff; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cargo hakari manage-deps --dry-run; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cargo hakari verify
+[unix]
+hakari-check:
+    @if [ ! -f .config/hakari.toml ]; then echo 'No .config/hakari.toml found; skipping hakari-check.'; exit 0; fi; cargo hakari generate --diff && cargo hakari manage-deps --dry-run && cargo hakari verify
 
 # 修剪陈旧的 target/ 编译产物（保留近期已编译依赖；支持 --dry-run / --keep-days / --max-size）
 clean-stale *ARGS:

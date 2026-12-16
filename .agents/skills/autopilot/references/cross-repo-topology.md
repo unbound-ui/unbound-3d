@@ -2,30 +2,37 @@
 
 将当前凭证可访问的个人账号及全部组织下的关联仓库视为**同一个完整工程整体**。
 
-## 1. 全账号动态仓库发现（零手工清单）
+## 1. 全账号动态仓库发现与强制 DAG 清账表
 
 每当上游仓库合入默认分支（包括 `pengj-templates` 模板变更、公共基础库/子仓 API 破坏性变更、或共享 CI/工具链升级）：
-1. 以最低 REST 额度消耗获取可访问仓库列表：优先读取已挂载的私有中枢清单（如私有中枢的 `config/repos.yaml`）或使用单次 GraphQL 查询（独立 5,000 点/小时桶），仅在缺失时才完整分页调用 `GET /user/repos?affiliation=owner,organization_member&per_page=100`（单会话复用结果，不重复拉取）。
-2. **自动排除规则**：
-   - 排除已归档仓库（`archived == true`）；
-   - 排除 Fork 仓库（`fork == true`）及 `ci-worker*` CI 代理仓；
-   - 排除可选忽略清单中明确跳过的实验性仓库。
-3. **构建实时依赖拓扑图**：
-   - 轻量探测候选仓库默认分支的声明文件：
-     - 含 `.pengj-templates/manifest.json` → 依赖 `pengj-templates`；
-     - 含 `.pengj-templates/subrepo.toml` / `.gitmodules` → 依赖对应子仓库；
-     - 含 `Cargo.toml` / `package.json` 等构建清单 → 匹配同账号/组织内的 git/path 上游库依赖。
-   - 按**拓扑序**分层排列（例如：`pengj-templates` → 共享基础库/框架仓 → 终端业务宿主仓）。
+1. **级联前强制运行全拓扑扫描脚本**：发起下游级联前，必须运行内置零依赖跨平台脚本生成权威的全账号 **DAG 级联清账表**：
 
-## 2. 级联更新与破坏性适配规则
+```bash
+# 生成 Markdown 格式 DAG 级联清账表（供检查点与结案核账）
+node .agents/skills/autopilot/scripts/discover-dependents.mjs --upstream <owner/repo> --markdown
 
-- **上游先行、零下游兼容债**：上游先验绿合入默认分支；绝不在上游为了照顾下游而写临时兼容壳。
+# 输出结构化 JSON（供波次调度与子代理派单消费）
+node .agents/skills/autopilot/scripts/discover-dependents.mjs --upstream <owner/repo> --json
+```
+
+2. **自动排除与默认分支自适应**：
+   - 自动扫描全部可访问的非归档、非 Fork 活跃仓库（自动排除 `ci-worker*` 代理仓及可选忽略清单）；
+   - 通过 GitHub API 动态读取每个仓库真实的 `default_branch`（如 `main`、`dev`，**严禁**硬编码 `main`）。
+3. **全依赖形态拓扑探测**：
+   - 统一扫描 `.pengj-templates/manifest.json`（模板依赖）、`.pengj-templates/subrepo.toml` / `.gitmodules`（`submodule`）、`.pengj-templates/migrations.toml`（已登记水位线）、`Cargo.toml`（`cargo-git`）以及 `packaging/` / `.github/workflows/release*.yml`（`release-pin`）。
+   - 按**拓扑序**分层排列（例如：`pengj-templates` → 共享基础库/框架仓 → 终端业务宿主仓），并显式标注潜在互依环。
+
+## 2. 级联更新、迁移账本消费与破坏性适配规则
+
+- **防漏清账硬门禁**：`discover-dependents.mjs` 生成的 DAG 级联清账表中列出的**全部受影响活跃仓库**，必须全部完成升级、验绿并直合默认分支（或在清账表中显式记录具体豁免理由），否则严禁结案输出 `AUTOPILOT_DONE`。
+- **上游先行、零下游兼容债**：上游先验绿合入默认分支（涉及公开 API/新系统变动须同步落盘分片 `docs/migrations/YYYY-MM-DD-<slug>.md`）；绝不在上游为了照顾下游而写临时兼容壳。
 - **跨仓流水线预热（Interface-Ready Pre-warm）**：当上游核心公开接口/Schema 已在集成分支稳定（例如上游仅剩独立 UI 尾单或远程收尾阶段）时，允许提前拉起下游仓库的隔离分支与只读适配调研准备；上游默认分支一推进，立即 bump submodule/依赖并直接运行适配实现与验收，消除纯粹的跨仓串行等待窗口。
+- **源码↔二进制互依环打破协议**：当源码依赖与发布二进制依赖形成有向环（如 B 仓源码依赖 A 仓，而 A 仓打包工作流锁定 B 仓的 Release 二进制）时，严格按拓扑序先升并发布源码消费方（B 仓），再升级 A 仓打包版本锁定，并在 A 仓纯打包 PR 中携带 `[skip-migration: <具体理由>]` 终结级联，杜绝无限循环。
 - **单仓独立有界子 Agent**：
   - 同一拓扑层的多个下游仓并行派发独立的 **下游传播子 Agent（Downstream Propagator）**（涉及 Dagu 本机节点时遵守串行排队）。
   - **模板级联（`pengj-templates` 变更）**：执行 `pengj-templates-cli update --sync-skills`（或等价同步），自动裁决 `needs_review` / `conflicted` 与破坏性模板变更，精准暂存（严禁 `git add .`），按目标仓 `manifest.json` 的 `commit_zh` 语言提交。
   - **上游 `pengjiaxusz/ci-worker` 合入即自动同步下游 Fork**：每当 `pengjiaxusz/ci-worker` 的 `main` 分支有新合入时，无需等待用户提醒，Agent 必须立即通过 `gh api repos/pengjiaxusz/ci-worker/forks --jq '.[].full_name'` 动态枚举全部下游 Fork，并调用 `gh api -X POST repos/<fork>/merge-upstream -f branch=main` 将其 100% fast-forward 同步至与上游 `main` 完全一致。
-  - **基础库 / 子仓级联**：按 `subrepo-sync` 规范升级子模块指针或依赖版本，干净重构所有受破坏调用点（不留兼容壳），顺手清理旧临时规避代码。
+  - **基础库 / 子仓 / 发布版本锁定级联**：升级子模块指针、`Cargo.toml` git `rev` 或发布版本锁定后，统一调用 `dependency-migrate`（`migration-ledger.mjs pending` → 消费全部 `breaking`/`new-system`/`deprecation` 条目 → `mark-applied`）消化上游 `docs/migrations/*.md` 账本并推进 `.pengj-templates/migrations.toml` 水位线，干净重构所有受破坏调用点（不留兼容壳），顺手清理旧临时规避代码。
 
 ## 3. 合入硬门禁与强制直合默认分支
 

@@ -2,7 +2,7 @@
 name: subrepo-sync
 description: >-
 
-  通用的子仓库与子模块依赖同步、变动语义聚类分析与宿主适配技能。自动化比对子仓库未应用提交（自旧指针到目标最新提交）、按约定式提交及领域子系统（破坏性变动、动效、高亮、样式、设计令牌、规范组件等）聚类分析影响面、执行安全更新签出、指导宿主代码重构替换与门禁核验。当需要升级 Git Submodule、CMake FetchContent 或独立子仓库依赖、同步子模块最新提交、排查子仓库变动影响面或适配新特性时使用。 Triggers: subrepo-sync, submodule-sync, subrepo, submodule, update-subrepo, upgrade-subrepo, sync-submodule.
+  通用的子仓库与子模块依赖同步、确定性迁移账本消费、变动语义聚类分析与宿主适配技能。升级指针后优先联动 dependency-migrate 消费上游 docs/migrations/*.md 分片迁移账本并推进 .pengj-templates/migrations.toml 水位线，无账本时回落按约定式提交与领域子系统聚类分析影响面、指导宿主代码重构与门禁核验。当需要升级 Git Submodule、CMake FetchContent 或独立子仓库依赖、同步子模块最新提交、排查子仓库变动影响面或适配新特性时使用。 Triggers: subrepo-sync, submodule-sync, subrepo, submodule, update-subrepo, upgrade-subrepo, sync-submodule.
 
 ---
 
@@ -10,25 +10,30 @@ description: >-
 
 # 子仓库同步与升级 (Subrepo Sync)
 
-用于在宿主项目中受控升级外部依赖子仓库（Git Submodule、CMake FetchContent、独立子仓库等），提取未应用提交、按子系统聚类分析影响面、指导业务组件重构与门禁回归。
+用于在宿主项目中受控升级外部依赖子仓库（Git Submodule、CMake FetchContent、独立子仓库等），升级指针后优先联动 `dependency-migrate` 确定性消费上游分片迁移账本（`docs/migrations/*.md`）并推进 `.pengj-templates/migrations.toml` 水位线，无账本时回落按子系统聚类分析未应用提交、指导业务组件重构与门禁回归。
 
 ## 快速开始
 
-在宿主仓库根目录下执行内置脚本，自动化分析提交差异与影响面：
+只要仓库存在 `.pengj-templates/migrations.toml`，优先使用零依赖跨平台迁移账本脚本；仅当旧上游尚未建立 `docs/migrations/` 账本时，回落使用 PowerShell 提交聚类脚本：
+
+```bash
+# 1. 跨平台提取全部已登记上游的待消费迁移账本条目
+node .agents/skills/dependency-migrate/scripts/migration-ledger.mjs pending
+
+# 2. 精确提取指定上游在 (old_ref, new_ref] 区间内的 docs/migrations/*.md
+node .agents/skills/dependency-migrate/scripts/migration-ledger.mjs diff \
+  --upstream <name> --from <old_ref> --to <new_ref>
+```
 
 ```powershell
-# 1. 查看未应用提交记录并聚类分析影响面
+# 兜底（无 docs/migrations/ 的旧上游）：PowerShell 按提交标题聚类分析影响面
 pwsh .agents/skills/subrepo-sync/scripts/show-unapplied-commits.ps1 -SubrepoPath "<子仓库路径>"
-
-# 2. 确认升级，附加 -Update 一键签出最新目标提交
 pwsh .agents/skills/subrepo-sync/scripts/show-unapplied-commits.ps1 -SubrepoPath "<子仓库路径>" -Update
 ```
 
 ## 登记表是唯一事实源
 
-**先读 `.pengj-templates/subrepo.toml`。** 它是本项目全部外部子仓库的机器可读登记表：
-每个子仓库一张 `[[subrepo]]` 表，记着名称、相对路径、依赖模式、上游跟踪分支，
-以及该子仓库是否自带工作区定义。
+**先读 `.pengj-templates/subrepo.toml` 与 `.pengj-templates/migrations.toml`。** `.pengj-templates/subrepo.toml` 是本项目全部外部子仓库的机器可读登记表：每个子仓库一张 `[[subrepo]]` 表，记着名称、相对路径、依赖模式、上游跟踪分支，以及该子仓库是否自带工作区定义。`.pengj-templates/migrations.toml` 负责追踪 `submodule`、`cargo-git` 与 `release-pin` 三类上游的迁移水位线（`last_migrated_ref`、`applied_ids`、`dismissed_ids`）。
 
 ```toml
 [[subrepo]]
@@ -58,7 +63,7 @@ pengj-templates-cli subrepo list --dir .
 ## 标准升级工作流
 
 ```
-[0. 读取登记表] ──► [1. 识别基线与目标] ──► [2. 提取未应用提交与聚类] ──► [3. 安全签出与更新] ──► [4. 宿主适配与重构] ──► [5. 门禁验证与提交]
+[0. 读取登记表与水位线] ──► [1. 识别基线与目标] ──► [2. 安全签出与指针更新] ──► [3. 迁移账本消费 (dependency-migrate) / 提交聚类兜底] ──► [4. 宿主适配与水位线推进] ──► [5. 门禁验证与提交]
 ```
 
 ### 步骤 1：识别基线与目标
@@ -73,22 +78,31 @@ pengj-templates-cli subrepo list --dir .
    `git fetch origin <sha>` 之后（本地常缺该对象，**必须先 fetch**）用
    `git merge-base --is-ancestor <旧> <新>` 判定；最后再对照实际构建用的源码目录确认目标能力确实存在。
 
-### 步骤 2：提取未应用提交并进行语义聚类
-提取区间提交（`git log <旧Commit>..<新Commit> --oneline --no-merges`），按子系统聚类：
-- **💥 破坏性变动 (Breaking Changes)**：`feat!:`, `fix!:`, `BREAKING CHANGE:` ➔ 重点研判 API 破坏与类型变动；
-- **🎬 动效与过渡 (Motion)**：`motion`, `easing`, `animate` ➔ 检查退出动画、缓动曲线与时钟坍缩契约；
-- **🎨 设计令牌与色彩 (Tokens & Themes)**：`token`, `theme`, `palette` ➔ 遵循背景/前景色成对自洽律；
-- **📐 样式与层叠 (Styles & Layers)**：`styles`, `cascade-layer`, `css` ➔ 确保样式层叠优先级不被覆盖；
-- **🧩 规范组件与接口 (Components)**：`component`, `feat(...)` ➔ 遵循组件自举律，替换业务自研轮子；
-- **⚡ 性能与 🐛 缺陷修复 (Perf & Fixes)**：`perf:`, `fix:` ➔ 清理宿主内临时规避代码。
-
-### 步骤 3：安全签出与指针更新
+### 步骤 2：安全签出与指针更新
 - 确认子仓库与宿主工作区干净无脏改动（`git status --short`）；
 - 签出目标提交（`git checkout <新Commit>` 或执行项目专用更新命令）。
 
-### 步骤 4：宿主代码适配与重构
-1. 检索宿主项目中是否有对应功能的自研手写实现，将其重构替换为规范组件；
-2. 严格遵循宿主架构红线（见托管块外的项目专属区）。
+### 步骤 3：确定性迁移账本消费（首选）与提交聚类（兜底）
+1. **首选（联动 `dependency-migrate`）**：只要 `.pengj-templates/migrations.toml` 已登记该上游（或上游维护了 `docs/migrations/`），立即运行 `node .agents/skills/dependency-migrate/scripts/migration-ledger.mjs pending`（或 `diff --upstream <name> --from <old> --to <new>`），严格按 `dependency-migrate` 技能逐条消化 `breaking`、`new-system` 与 `deprecation` 迁移条目。
+2. **兜底（语义提交聚类）**：仅当上游尚未提供 `docs/migrations/` 账本时，提取区间提交（`git log <旧Commit>..<新Commit> --oneline --no-merges`）并按子系统聚类：
+   - **💥 破坏性变动 (Breaking Changes)**：`feat!:`, `fix!:`, `BREAKING CHANGE:` ➔ 重点研判 API 破坏与类型变动；
+   - **🎬 动效与过渡 (Motion)**：`motion`, `easing`, `animate` ➔ 检查退出动画、缓动曲线与时钟坍缩契约；
+   - **🎨 设计令牌与色彩 (Tokens & Themes)**：`token`, `theme`, `palette` ➔ 遵循背景/前景色成对自洽律；
+   - **📐 样式与层叠 (Styles & Layers)**：`styles`, `cascade-layer`, `css` ➔ 确保样式层叠优先级不被覆盖；
+   - **🧩 规范组件与接口 (Components)**：`component`, `feat(...)` ➔ 遵循组件自举律，替换业务自研轮子；
+   - **⚡ 性能与 🐛 缺陷修复 (Perf & Fixes)**：`perf:`, `fix:` ➔ 清理宿主内临时规避代码。
+
+### 步骤 4：宿主代码适配、重构与推进水位线
+1. 检索宿主项目中是否有对应功能的自研手写实现，将其重构替换为规范组件，并完成 `dependency-migrate` 列出的全部适配项；
+2. 严格遵循宿主架构红线（见托管块外的项目专属区）；
+3. 适配与自检通过后，原子推进 `.pengj-templates/migrations.toml` 水位线：
+
+```bash
+node .agents/skills/dependency-migrate/scripts/migration-ledger.mjs mark-applied \
+  --upstream <name> --ref <new_ref> --apply <id1,id2> [--dismiss <id3>]
+```
+
+随后运行 `node .agents/skills/dependency-migrate/scripts/migration-ledger.mjs pending --fail-on-pending` 确认无遗留水位线漂移。
 
 ### ⚠️ 升级后先重建测试目标（陈旧产物陷阱）
 
@@ -106,8 +120,8 @@ pengj-templates-cli subrepo list --dir .
 ### 步骤 5：门禁验证与规范提交
 1. 执行宿主技术栈的编译、类型检查与单元测试；
 2. 若该条目声明了 `expose_skills`，运行 `just doctor --fix` 刷新或自愈根仓 `.agents/skills/` 投影链接；
-3. 运行项目专属的卫生门禁与界面真实环境核验；
-4. 撰写规范提交信息（如 `chore(deps): 更新 <subrepo> 至 <hash> 并适配组件规范`），提交后立即 push。
+3. 运行项目专属的卫生门禁、迁移水位线校验（`pengj-templates-cli migration check` / `gate check-migration`）与界面真实环境核验；
+4. 撰写规范提交信息（含已更新的 `.pengj-templates/migrations.toml`，如 `chore(deps): 更新 <subrepo> 至 <hash> 并适配组件规范`），提交后立即 push。
 
 ## 详细指南与实战案例（渐进式披露）
 

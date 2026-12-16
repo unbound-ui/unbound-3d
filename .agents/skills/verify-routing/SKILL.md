@@ -71,6 +71,15 @@ description: >-
   3. **原地洁净合并主干终检**：准备合入 `main` 前，在当前活热机上执行 `sync merge_main`（强制校验 `git status --porcelain` 工作区洁净），原地跑通终检后再推送合并。
   4. **归还（`release`）而非销毁**：任务结束后执行 `release --owner <agent-id>`，控制桥自动 `git reset --hard && git clean -fd` 洗净源码与未跟踪文件但**完整保留 `target/`** 并切回 `idle`，供下一个任务首轮即命中增量编译；仅在主动缩容时调用 `shutdown`。
   5. **薄入口秒启与防退化红线**：`live-desktop.yml` 仅作**极薄快速启动入口**（已彻底移除 `startup_cmd`，严禁将编译、依赖安装或测试放进热机启动流程）；必须先启动热机至 `Session READY`，再由 Agent 在热机内部通过控制桥 `acquire -> git-sync -> exec -> release` 执行一切编译、预热与测试。**严禁**压低 `idle_timeout_minutes`（最低 15 分钟）或在跑完后直接 `gh run cancel` 强杀工作流（`transport=auto` 已支持 `cloudflared` + ETag `github-relay` 双通道无缝回退）。
+  6. **本地单一真值改码与 GitHub REST API 省配额纪律**：
+     - **严禁热机侧原地改业务代码**：凡需保留进提交的源码、测试与配置改动，**一律在本地沙盒完成**，统一经 `devbox sync-exec` 同步（底层为 gzip 压缩的 `git diff --binary` + 未跟踪 `.tar.gz`，单次 raw 上限各 8 MiB）。**严禁**通过 `devbox exec` 传入 `python3 -c`、`sed -i` 或 heredoc 脚本在热机侧原地替换仓库源码——长代码段极易因引号/缩进转义出错重跑，且会造成本地与热机状态漂移，最终仍需回本地重改并额外复验。仅允许两类例外：不入库的一次性排障探针（如写入 `/tmp/` 或由下次 `sync-exec` 自动回退的临时日志），以及热机侧工具格式化后一次回传 diff 本地 `git apply`（如 `rustfmt`）。
+     - **压缩往返次数以保护 GitHub REST API 限额**：`cloudflared` 通道命中本地握手缓存时 `devbox sync-exec` 消耗 **0 次 GitHub REST API**；但一旦降级为 `github-relay`，**每一次** `devbox` 往返都会消耗约 3–4 次 REST API（上传 `cmd` + 下载 `resp` + 清理资产）。因此必须先在本地批量改完相关文件，再用 **1 次 `devbox sync-exec`** 执行复合验证命令（`clippy` + 定向 `nextest`），杜绝多文件 `fs write`、拆分 `sync` + `exec` 或远端脚本试错重跑；仅当改动超过 8 MiB 上限，或长链路迭代至阶段绿灯需推进 `@{u}` 基线避免重复打包大 diff 时，才执行 `git push` + `sync git_ref`。
 - **生命周期与缓存保鲜**：默认 **20 分钟智能空闲自动关机**（命令执行期间暂停计时，任意控制请求重置计时，支持 `set-idle-timeout` 动态调整）；单机运行至 **330 分钟（5.5 小时）软上限**自动切入 `draining` 等当前命令完成后优雅退场（回执含 `max_duration_reached: true` 供接力）；退出阶段（`if: always()`）仅按 `Cargo.lock` 哈希回写第三方依赖缓存，严禁将工作区 `incremental` 目录写入平台缓存。
+
+### E. Agent 三拍验证节奏（PR 快测门禁 + 30 分钟定时全量巡检）
+- **第一拍 · 内循环（5～15 秒）**：改码调错期间在热机内只跑定向单测 `cargo nextest run --profile fast -p <crate> -E 'test(<module>)'`，不跑无关用例。
+- **第二拍 · PR 快测门禁（30～90 秒）**：合并前运行 `just test-pr`（精确受影响 crate 与可选 `[[module_filter]]`、`[profile.pr]` 跳过 `slow_`/`gui_`/`e2e_`，同时自动以 `default` 档显式放行本次 PR 新增/修改的测试）+ `just clippy-affected` + `cargo fmt --all -- --check` + `just gate-check`。归还热机前可顺手执行 `pengj-templates-cli target prune --auto --dir .`，清掉陈旧增量会话并保住热依赖缓存。
+- **第三拍 · 后台主干定时全量（每 30 分钟，零等待）**：`scheduled-full-sweep.yml` 先比对 `CI_FULL_GREEN_SHA`（无新提交 5 秒退出），有新提交时并行拉满多台热机跑完全量无头 + GUI + E2E 测试；变红时自动维护唯一 `ci:main-red` 追踪 Issue 供后续 Agent 感知。
+
 
 <!-- PENGJ_TEMPLATE_END -->
