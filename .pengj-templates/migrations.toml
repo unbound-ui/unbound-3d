@@ -32,9 +32,9 @@ name = "unbound-ui"
 repo = "unbound-ui/unbound-ui"
 kind = "cargo-git"
 manifest_path = "Cargo.toml"
-last_migrated_ref = "818e364705b2cb308d19bf8f53baf5e497c9081d"
-applied_ids = ["2026-12-13-keyboard-semantics-and-command-pipeline", "2026-12-14-unified-declarative-settings-center", "2026-12-15-updater-ui-thin-bridge", "2026-12-16-categorized-motion-policy-explicit", "2026-12-16-icon-hover-motion-system", "2026-12-16-layout-transition-flip-and-collapsible-pane", "2026-12-16-roi-blit-hover-preview-and-snapshot-pool", "2026-12-16-single-surface-ownership-and-four-way-split", "2026-12-16-solid-dialog-surface-semantics", "2026-12-16-unified-fluent2-notice-system", "2026-12-16-light-theme-ux-and-flip-defaults", "2026-12-16-hybrid-docking-preview-and-tab-sizing"]
-dismissed_ids = ["2026-12-16-date-time-format-and-i18n", "2026-12-16-external-dnd-and-path-picker-dropzone", "2026-12-16-installer-artifacts-settings-and-bridge"]
+last_migrated_ref = "a9063571910790b2df2b145f14eb679d47d9ff10"
+applied_ids = ["2026-12-13-keyboard-semantics-and-command-pipeline", "2026-12-14-unified-declarative-settings-center", "2026-12-15-updater-ui-thin-bridge", "2026-12-16-categorized-motion-policy-explicit", "2026-12-16-icon-hover-motion-system", "2026-12-16-layout-transition-flip-and-collapsible-pane", "2026-12-16-roi-blit-hover-preview-and-snapshot-pool", "2026-12-16-single-surface-ownership-and-four-way-split", "2026-12-16-solid-dialog-surface-semantics", "2026-12-16-unified-fluent2-notice-system", "2026-12-16-light-theme-ux-and-flip-defaults", "2026-12-16-hybrid-docking-preview-and-tab-sizing", "2026-12-16-frame-pacing-and-present-sync-mode", "2026-12-16-pre-overlay-live-hover-preview"]
+dismissed_ids = ["2026-12-16-date-time-format-and-i18n", "2026-12-16-external-dnd-and-path-picker-dropzone", "2026-12-16-installer-artifacts-settings-and-bridge", "2026-12-16-zoom-bounds-and-crash-diagnostics"]
 
 [[upstream]]
 name = "unbound-updater"
