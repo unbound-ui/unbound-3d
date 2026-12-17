@@ -15,7 +15,9 @@ use unbound_theme::Token;
 use crate::viewport_3d::VIEWPORT_3D_DEFAULT_Z;
 use unbound_widgets::CONTROL_LAYER;
 use unbound_widgets::primitive::{instance, quad_bezier_stroke};
-use unbound_widgets::{ControlState, PointerPhase, WidgetOutput};
+use unbound_widgets::{
+    ControlState, OverlayElevationTier, PointerPhase, SurfaceChrome, WidgetOutput,
+};
 
 /// 方向轴指示器默认尺寸（逻辑像素）。
 pub const ORIENTATION_GIZMO_DEFAULT_SIZE: f32 = 84.0;
@@ -396,29 +398,20 @@ pub fn emit_orientation_gizmo_3d(
     let mut payloads = Vec::with_capacity(6);
     let mut sub_hits = Vec::with_capacity(6);
 
-    // 1. Translucent circular backdrop with hover/pressed border and opacity feedback.
-    let (bg_border, bg_alpha) = if state.disabled || !desc.interactive {
-        (Token::OUTLINE, 0.72)
-    } else if state.phase == PointerPhase::Pressed {
-        (Token::ACCENT, 0.94)
-    } else if state.phase == PointerPhase::Hovered || desc.hovered_axis.is_some() {
-        (Token::OUTLINE_STRONG, 0.88)
-    } else {
-        (Token::OUTLINE, 0.72)
-    };
-    let mut bg = instance(
-        gizmo_rect,
-        [radius; 4],
-        Token::OVERLAY_BG,
-        bg_border,
-        1.0,
-        0.0,
-        PrimType::RoundedRect,
-        SubElement::Background,
-        desc.z,
-    );
-    bg.z_and_opacity = GpuPrimitiveInstance::pack_z_opacity(desc.z, bg_alpha * opacity);
-    primitives.push(bg);
+    // 1. 圆形浮层底板统一经 `SurfaceChrome::overlay` 解析（响应全局 `SurfaceStyle` 与高对比度降级）。
+    let mut chrome = SurfaceChrome::overlay(gizmo_rect, desc.z)
+        .with_node(node)
+        .with_radius(radius)
+        .with_elevation(OverlayElevationTier::Island)
+        .with_border_width(1.0)
+        .with_opacity(opacity);
+    if !(state.disabled || !desc.interactive) {
+        if state.phase == PointerPhase::Pressed {
+            chrome = chrome.with_border_token(Token::ACCENT);
+        } else if state.phase == PointerPhase::Hovered || desc.hovered_axis.is_some() {
+            chrome = chrome.with_border_token(Token::OUTLINE_STRONG);
+        }
+    }
 
     let projected = project_gizmo_axes(gizmo_rect, &desc.camera);
 
@@ -555,6 +548,7 @@ pub fn emit_orientation_gizmo_3d(
         focusable: false,
         ..Default::default()
     }
+    .with_surface(chrome)
 }
 
 #[cfg(test)]

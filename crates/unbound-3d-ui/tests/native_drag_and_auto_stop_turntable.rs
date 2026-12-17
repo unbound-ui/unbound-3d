@@ -17,7 +17,9 @@ fn new_harness(vp_id: u64) -> (Viewport3DController, Viewport3DState, AppContext
     let id = ViewportId::new(vp_id);
     let controller = Viewport3DController::new(id, VIEWPORT_NODE);
     let state = Viewport3DState::new(id).with_bounds([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0]);
-    let ctx = AppContext::new(Vec2::new(800.0, 600.0));
+    let mut ctx = AppContext::new(Vec2::new(800.0, 600.0));
+    // 显式关闭减弱动效，确保 Windows Server CI 下轨道惯性与过渡动画测试行为确定。
+    ctx.set_reduced_motion(false);
     (controller, state, ctx)
 }
 

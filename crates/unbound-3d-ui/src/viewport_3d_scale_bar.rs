@@ -16,8 +16,8 @@ use unbound_theme::Token;
 
 use crate::viewport_3d::{VIEWPORT_3D_DEFAULT_Z, Viewport3DHudAnchor, anchor_hud_rect};
 use unbound_widgets::CONTROL_LAYER;
-use unbound_widgets::primitive::{glyphs_with_opacity, instance, outlined};
-use unbound_widgets::{ControlState, WidgetOutput};
+use unbound_widgets::primitive::{glyphs_with_opacity, instance};
+use unbound_widgets::{ControlState, OverlayElevationTier, SurfaceChrome, WidgetOutput};
 
 /// Default target bar width in logical pixels.
 pub const VIEWPORT_3D_SCALE_BAR_DEFAULT_WIDTH_PX: f32 = 96.0;
@@ -31,7 +31,7 @@ pub const VIEWPORT_3D_SCALE_BAR_DEFAULT_Z: u16 = VIEWPORT_3D_DEFAULT_Z + 10;
 /// Sub-node offset for the scale bar hit region.
 pub const VIEWPORT_3D_SCALE_BAR_BG_SUB_OFFSET: u64 = 300;
 
-const PILL_RADIUS: f32 = 6.0;
+const PILL_RADIUS: f32 = 8.0;
 const PILL_HEIGHT: f32 = 30.0;
 const PILL_PAD_X: f32 = 10.0;
 const BAR_STROKE: f32 = 2.0;
@@ -315,17 +315,13 @@ where
     let mut payloads: Vec<GpuPayload> = Vec::new();
     let mut sub_hits = Vec::with_capacity(1);
 
-    let mut pill = outlined(
-        pill_rect,
-        PILL_RADIUS,
-        Token::SURFACE_RAISED,
-        Token::OUTLINE,
-        1.0,
-        2.0,
-        base_z,
-    );
-    pill.z_and_opacity = GpuPrimitiveInstance::pack_z_opacity(base_z, opacity * 0.90);
-    primitives.push(pill);
+    // 比例尺浮层底板统一经 `SurfaceChrome::overlay` 解析（8dp 圆角与 Island 20dp 海拔阴影）。
+    let chrome = SurfaceChrome::overlay(pill_rect, base_z)
+        .with_node(node)
+        .with_radius(PILL_RADIUS)
+        .with_elevation(OverlayElevationTier::Island)
+        .with_border_width(1.0)
+        .with_opacity(opacity);
 
     let bar_w = metrics
         .pixel_width
@@ -439,4 +435,5 @@ where
         focusable: false,
         ..Default::default()
     }
+    .with_surface(chrome)
 }

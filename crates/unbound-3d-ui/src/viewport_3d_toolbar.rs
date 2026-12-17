@@ -25,8 +25,8 @@ use crate::viewport_3d::{
     VIEWPORT_3D_DEFAULT_Z, Viewport3DEvent, Viewport3DHudAnchor, anchor_hud_rect,
 };
 use unbound_widgets::CONTROL_LAYER;
-use unbound_widgets::primitive::{glyphs_with_opacity, instance, outlined};
-use unbound_widgets::{ControlState, WidgetOutput};
+use unbound_widgets::primitive::{glyphs_with_opacity, instance, surface};
+use unbound_widgets::{ControlState, OverlayElevationTier, SurfaceChrome, WidgetOutput};
 
 /// Default inset margin from the host viewport edges in logical pixels.
 pub const VIEWPORT_3D_TOOLBAR_DEFAULT_MARGIN: f32 = 12.0;
@@ -38,11 +38,13 @@ pub const VIEWPORT_3D_TOOLBAR_DEFAULT_Z: u16 = VIEWPORT_3D_DEFAULT_Z + 10;
 pub const VIEWPORT_3D_TOOLBAR_BG_SUB_OFFSET: u64 = 100;
 
 const PILL_RADIUS: f32 = 8.0;
-const BUTTON_RADIUS: f32 = 5.0;
+const BUTTON_RADIUS: f32 = 4.0;
 const PILL_PADDING: f32 = 4.0;
-const BUTTON_HEIGHT: f32 = 24.0;
+const BUTTON_HEIGHT: f32 = 28.0;
 const BUTTON_GAP: f32 = 4.0;
 const PILL_HEIGHT: f32 = BUTTON_HEIGHT + PILL_PADDING * 2.0;
+const ACTIVE_INDICATOR_HEIGHT: f32 = 2.0;
+const ACTIVE_INDICATOR_INSET_X: f32 = 6.0;
 
 /// Interactive actions exposed by [`Viewport3DToolbarDesc`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -561,18 +563,13 @@ where
     let mut payloads: Vec<GpuPayload> = Vec::new();
     let mut sub_hits = Vec::with_capacity(9);
 
-    // Floating pill backdrop.
-    let mut pill = outlined(
-        pill_rect,
-        PILL_RADIUS,
-        Token::SURFACE_RAISED,
-        Token::OUTLINE,
-        1.0,
-        4.0,
-        base_z,
-    );
-    pill.z_and_opacity = GpuPrimitiveInstance::pack_z_opacity(base_z, opacity);
-    primitives.push(pill);
+    // 浮层底板统一经 `SurfaceChrome::overlay` 解析（8dp 圆角、1px 描边与 Island 20dp 海拔阴影）。
+    let chrome = SurfaceChrome::overlay(pill_rect, base_z)
+        .with_node(node)
+        .with_radius(PILL_RADIUS)
+        .with_elevation(OverlayElevationTier::Island)
+        .with_border_width(1.0)
+        .with_opacity(opacity);
 
     let active_interactive = desc.interactive && !state.disabled;
 
@@ -599,28 +596,49 @@ where
         let selected = desc.action_selected(*action);
         let hovered = desc.hovered_action == Some(*action);
         let active = desc.active_action == Some(*action);
-        let (fill, border, text_tok) = if selected {
-            (Token::ACCENT, Token::ACCENT, Token::ON_ACCENT)
+        // 选中态采用 `Token::PRIMARY_SOFT` 柔底 + 2px 底部 `Token::PRIMARY` 激活条，
+        // 非选中态保持幽灵透明底（悬停显现 `Token::HOVER`），严守单浮层单主 CTA 约束。
+        let (fill, text_tok) = if selected {
+            (Token::PRIMARY_SOFT, Token::TEXT_PRIMARY)
         } else if active {
-            (Token::PRESSED, Token::OUTLINE_STRONG, Token::TEXT_PRIMARY)
+            (Token::PRESSED, Token::TEXT_PRIMARY)
         } else if hovered {
-            (Token::HOVER, Token::OUTLINE_STRONG, Token::TEXT_PRIMARY)
+            (Token::HOVER, Token::TEXT_PRIMARY)
         } else {
-            (Token::SURFACE_SUNKEN, Token::NONE, Token::TEXT_PRIMARY)
+            (Token::NONE, Token::TEXT_PRIMARY)
         };
-        let mut bg = instance(
-            btn_rect,
-            [BUTTON_RADIUS; 4],
-            fill,
-            border,
-            if border == Token::NONE { 0.0 } else { 1.0 },
-            0.0,
-            PrimType::RoundedRect,
-            SubElement::Background,
-            btn_z,
-        );
-        bg.z_and_opacity = GpuPrimitiveInstance::pack_z_opacity(btn_z, opacity);
-        primitives.push(bg);
+        if fill != Token::NONE {
+            let mut bg = instance(
+                btn_rect,
+                [BUTTON_RADIUS; 4],
+                fill,
+                Token::NONE,
+                0.0,
+                0.0,
+                PrimType::RoundedRect,
+                SubElement::Background,
+                btn_z,
+            );
+            bg.z_and_opacity = GpuPrimitiveInstance::pack_z_opacity(btn_z, opacity);
+            primitives.push(bg);
+        }
+        if selected {
+            let bar_w = (btn_rect.width() - ACTIVE_INDICATOR_INSET_X * 2.0).max(4.0);
+            let bar_rect = Rect::new(
+                btn_rect.origin.x + (btn_rect.width() - bar_w) * 0.5,
+                btn_rect.max().y - ACTIVE_INDICATOR_HEIGHT,
+                bar_w,
+                ACTIVE_INDICATOR_HEIGHT,
+            );
+            let mut indicator = surface(
+                bar_rect,
+                ACTIVE_INDICATOR_HEIGHT * 0.5,
+                Token::PRIMARY,
+                text_z,
+            );
+            indicator.z_and_opacity = GpuPrimitiveInstance::pack_z_opacity(text_z, opacity);
+            primitives.push(indicator);
+        }
 
         let label = desc.action_label(*action);
         let font_size = 11.0;
@@ -678,4 +696,5 @@ where
         focusable: false,
         ..Default::default()
     }
+    .with_surface(chrome)
 }

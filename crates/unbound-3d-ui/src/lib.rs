@@ -162,6 +162,16 @@ mod tests {
         assert!(!vp_out.primitives.is_empty());
         assert!(vp_out.hit.is_some());
         assert!(!vp_out.sub_hits.is_empty());
+        assert_eq!(vp_out.surfaces.len(), 4);
+        for chrome in &vp_out.surfaces {
+            assert_eq!(chrome.role, unbound_theme::SurfaceRole::Overlay);
+            assert!(
+                (chrome.elevation_shadow
+                    - unbound_widgets::OverlayElevationTier::Island.shadow_radius())
+                .abs()
+                    < 1e-4
+            );
+        }
 
         let gizmo_out = emit_orientation_gizmo_3d(
             200,
@@ -170,17 +180,28 @@ mod tests {
             state,
         );
         assert!(!gizmo_out.primitives.is_empty());
+        assert_eq!(gizmo_out.surfaces.len(), 1);
+        assert_eq!(
+            gizmo_out.surfaces[0].role,
+            unbound_theme::SurfaceRole::Overlay
+        );
         assert_eq!(gizmo_out.sub_hits.len(), 6);
 
-        let tb_out = emit_viewport_3d_toolbar(
-            300,
-            rect,
-            &Viewport3DToolbarDesc::new()
-                .with_shading_mode(DebugShadingMode::UvChecker)
-                .with_projection(cam.projection),
-            state,
-        );
+        let tb_desc = Viewport3DToolbarDesc::new()
+            .with_shading_mode(DebugShadingMode::UvChecker)
+            .with_projection(cam.projection);
+        assert!((tb_desc.toolbar_rect(rect).height() - 36.0).abs() < 1e-4);
+        let tb_out = emit_viewport_3d_toolbar(300, rect, &tb_desc, state);
         assert!(!tb_out.primitives.is_empty());
+        assert_eq!(tb_out.surfaces.len(), 1);
+        assert_eq!(tb_out.surfaces[0].role, unbound_theme::SurfaceRole::Overlay);
+        assert_eq!(tb_out.surfaces[0].corner_radii, [8.0; 4]);
+        assert!(
+            (tb_out.surfaces[0].elevation_shadow
+                - unbound_widgets::OverlayElevationTier::Island.shadow_radius())
+            .abs()
+                < 1e-4
+        );
         assert!(!tb_out.sub_hits.is_empty());
 
         let insp_out = emit_viewport_3d_camera_inspector(
@@ -190,6 +211,8 @@ mod tests {
             state,
         );
         assert!(!insp_out.primitives.is_empty());
+        assert_eq!(insp_out.surfaces.len(), 1);
+        assert_eq!(insp_out.surfaces[0].role, unbound_theme::SurfaceRole::Card);
         assert!(!insp_out.sub_hits.is_empty());
 
         let stats_out = emit_viewport_3d_stats_overlay(
@@ -198,11 +221,36 @@ mod tests {
             &Viewport3DStatsOverlayDesc::new(Viewport3DStatsData::default()),
             state,
         );
-        assert!(!stats_out.primitives.is_empty());
+        assert_eq!(stats_out.surfaces.len(), 1);
+        assert_eq!(
+            stats_out.surfaces[0].role,
+            unbound_theme::SurfaceRole::Overlay
+        );
+        assert_eq!(stats_out.surfaces[0].corner_radii, [8.0; 4]);
+
+        let stats_collapsed_out = emit_viewport_3d_stats_overlay(
+            501,
+            rect,
+            &Viewport3DStatsOverlayDesc::new(Viewport3DStatsData::default())
+                .with_expanded_override(Some(false)),
+            state,
+        );
+        assert_eq!(stats_collapsed_out.surfaces.len(), 1);
+        assert_eq!(
+            stats_collapsed_out.surfaces[0].role,
+            unbound_theme::SurfaceRole::Overlay
+        );
+        assert_eq!(stats_collapsed_out.surfaces[0].corner_radii, [8.0; 4]);
 
         let scale_out =
             emit_viewport_3d_scale_bar(600, rect, &Viewport3DScaleBarDesc::new(cam), state);
         assert!(!scale_out.primitives.is_empty());
+        assert_eq!(scale_out.surfaces.len(), 1);
+        assert_eq!(
+            scale_out.surfaces[0].role,
+            unbound_theme::SurfaceRole::Overlay
+        );
+        assert_eq!(scale_out.surfaces[0].corner_radii, [8.0; 4]);
 
         let pad_desc = LightDirectionPad3DDesc::from_lighting(
             &LightingConfig::default(),
@@ -211,6 +259,8 @@ mod tests {
         let pad_rect = Rect::new(0.0, 0.0, 280.0, pad_desc.preferred_height());
         let pad_out = emit_light_direction_pad_3d(700, pad_rect, &pad_desc, state);
         assert!(!pad_out.primitives.is_empty());
+        assert_eq!(pad_out.surfaces.len(), 1);
+        assert_eq!(pad_out.surfaces[0].role, unbound_theme::SurfaceRole::Card);
         assert!(!pad_out.sub_hits.is_empty());
     }
 
@@ -333,6 +383,8 @@ mod tests {
             Viewport3DState::new(vp_id).with_bounds([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0]);
         let mut controller = Viewport3DController::new(vp_id, node);
         let mut ctx = AppContext::new(Vec2::new(800.0, 600.0));
+        // 显式关闭减弱动效，避免 Windows Server CI 默认系统动效开关影响动画过渡确定性断言。
+        ctx.set_reduced_motion(false);
 
         // 1. 滚轮缩放。
         let before_dist = state.camera.distance;
