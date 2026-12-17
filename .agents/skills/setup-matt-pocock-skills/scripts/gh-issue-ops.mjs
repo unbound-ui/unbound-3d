@@ -5,7 +5,7 @@
 // Pure English output and zero literal Han characters to satisfy pengj-templates bidirectional i18n audit.
 
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -861,7 +861,7 @@ function detectIsPublicRepo(repo, { allowNetwork = false } = {}) {
   return false;
 }
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const cmd = argv[2];
   const flags = {};
   for (let i = 3; i < argv.length; i++) {
@@ -880,7 +880,15 @@ function parseArgs(argv) {
   return { cmd, flags };
 }
 
-function parseNumberList(raw, flagName) {
+export function resolveIssueIdsFlag(flags) {
+  return flags.issue ?? flags.issues;
+}
+
+export function resolveSpecIdFlag(flags) {
+  return flags.spec ?? flags.issue;
+}
+
+export function parseNumberList(raw, flagName) {
   if (!raw) {
     throw new Error(`Missing required flag --${flagName}`);
   }
@@ -1289,6 +1297,116 @@ async function verifySpec(repo, specNum, { draft = false } = {}) {
   }
 }
 
+const ADR_FILENAME_RE = /^(\d{4})-[^/]+\.md$/;
+const ADR_MENTION_RE = /\badr-(\d{4})\b/gi;
+
+export function extractAdrNumbersFromFilenames(fileNames = []) {
+  const numbers = new Set();
+  for (const name of fileNames) {
+    const base = String(name || "").split("/").pop() || "";
+    const match = base.match(ADR_FILENAME_RE);
+    if (match) {
+      numbers.add(Number(match[1]));
+    }
+  }
+  return [...numbers].sort((a, b) => a - b);
+}
+
+export function extractAdrNumbersFromIssues(issues = []) {
+  const numbers = new Set();
+  const refs = [];
+  for (const issue of issues) {
+    if (!issue || issue.pull_request) {
+      continue;
+    }
+    const text = `${issue.title || ""}\n${issue.body || ""}`;
+    const found = new Set();
+    ADR_MENTION_RE.lastIndex = 0;
+    let match;
+    while ((match = ADR_MENTION_RE.exec(text)) !== null) {
+      const n = Number(match[1]);
+      if (Number.isInteger(n) && n > 0) {
+        numbers.add(n);
+        found.add(n);
+      }
+    }
+    if (found.size > 0) {
+      refs.push({
+        issue: issue.number ?? null,
+        title: issue.title || "",
+        adr_numbers: [...found].sort((a, b) => a - b).map((n) => String(n).padStart(4, "0")),
+      });
+    }
+  }
+  return {
+    numbers: [...numbers].sort((a, b) => a - b),
+    refs,
+  };
+}
+
+export function computeNextAdr({ fileNames = [], issues = [] } = {}) {
+  const fileNumbers = extractAdrNumbersFromFilenames(fileNames);
+  const issueScan = extractAdrNumbersFromIssues(issues);
+  const maxFromFiles = fileNumbers.length > 0 ? fileNumbers[fileNumbers.length - 1] : 0;
+  const maxFromIssues =
+    issueScan.numbers.length > 0 ? issueScan.numbers[issueScan.numbers.length - 1] : 0;
+  const maxNumber = Math.max(maxFromFiles, maxFromIssues);
+  const nextNumber = maxNumber + 1;
+  return {
+    next: String(nextNumber).padStart(4, "0"),
+    next_number: nextNumber,
+    max_number: maxNumber,
+    max_from_files: maxFromFiles,
+    max_from_issues: maxFromIssues,
+    file_count: fileNumbers.length,
+    issue_refs: issueScan.refs,
+  };
+}
+
+function listAdrFilesFromGitOrLocal(dir) {
+  const normalizedDir = String(dir || "docs/adr")
+    .replace(/\\/g, "/")
+    .replace(/^\.\/+/, "")
+    .replace(/\/+$/, "") || "docs/adr";
+  try {
+    const out = execFileSync("git", ["ls-tree", "--name-only", `origin/main:${normalizedDir}`], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+    const files = out ? out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean) : [];
+    return { dir: normalizedDir, source: "origin/main", files };
+  } catch {
+    if (existsSync(normalizedDir)) {
+      const files = readdirSync(normalizedDir);
+      return { dir: normalizedDir, source: "local", files };
+    }
+    return { dir: normalizedDir, source: "local", files: [] };
+  }
+}
+
+async function nextAdrCommand(repo, dir = "docs/adr", { json = false } = {}) {
+  const scan = listAdrFilesFromGitOrLocal(dir);
+  const openIssues =
+    (await apiRest("GET", `repos/${repo}/issues?state=open&per_page=100`, null, { paginate: true })) || [];
+  const computed = computeNextAdr({ fileNames: scan.files, issues: openIssues });
+  if (json) {
+    console.log(
+      JSON.stringify(
+        {
+          repo,
+          dir: scan.dir,
+          source: scan.source,
+          ...computed,
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+  console.log(computed.next);
+}
+
 async function main() {
   const { cmd, flags } = parseArgs(process.argv);
   if (!cmd || cmd === "--help" || cmd === "-h" || flags.help) {
@@ -1303,9 +1421,10 @@ async function main() {
         "  link-sub-issue   --parent <N> --child <M> [--repo owner/repo]",
         "  link-blocked-by  --child <M> --blocker <B1,B2> [--repo owner/repo]",
         "  assign-issue     --issue <N1,N2> [--assignee @me] [--repo owner/repo]",
-        "  set-status       --issue <N1,N2> --status <Backlog|Todo|In progress|In review|Done> [--repo owner/repo]",
+        "  set-status       --issue|--issues <N1,N2> --status <Backlog|Todo|In progress|In review|Done> [--repo owner/repo]",
         "  verify-issue     --issue <N> [--expect-status <Status>] [--draft] [--repo owner/repo]",
-        "  verify-spec      --spec <N> [--draft] [--repo owner/repo]",
+        "  verify-spec      --spec|--issue <N> [--draft] [--repo owner/repo]",
+        "  next-adr         [--dir docs/adr] [--repo owner/repo] [--json]",
       ].join("\n")
     );
     return;
@@ -1422,7 +1541,7 @@ async function main() {
       break;
     }
     case "set-status": {
-      const issues = parseNumberList(flags.issue, "issue");
+      const issues = parseNumberList(resolveIssueIdsFlag(flags), "issue");
       if (!flags.status) throw new Error("Missing required flag --status");
       await setStatus(repo, issues, String(flags.status));
       break;
@@ -1434,8 +1553,13 @@ async function main() {
       break;
     }
     case "verify-spec": {
-      const [specNum] = parseNumberList(flags.spec, "spec");
+      const [specNum] = parseNumberList(resolveSpecIdFlag(flags), "spec");
       await verifySpec(repo, specNum, { draft: Boolean(flags.draft) });
+      break;
+    }
+    case "next-adr": {
+      const dir = typeof flags.dir === "string" && flags.dir.trim() ? flags.dir.trim() : "docs/adr";
+      await nextAdrCommand(repo, dir, { json: Boolean(flags.json) });
       break;
     }
     default:

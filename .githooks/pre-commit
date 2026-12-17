@@ -14,21 +14,31 @@ root=$(git rev-parse --show-toplevel)
 cd "$root"
 
 # 定位 CLI：先找 PATH，再回落到安装目录。回落这一步是为了应付「装好 CLI 之前就打开的终端」——PATH 没刷新时不该被当成没装。
+cli=""
 if command -v pengj-templates-cli >/dev/null 2>&1; then
-    exec pengj-templates-cli gate hook pre-commit
+    cli="pengj-templates-cli"
+else
+    for candidate in \
+        "${PENGJ_INSTALL_DIR:+$PENGJ_INSTALL_DIR/bin/pengj-templates-cli.exe}" \
+        "${PENGJ_INSTALL_DIR:+$PENGJ_INSTALL_DIR/bin/pengj-templates-cli}" \
+        "${LOCALAPPDATA:+$LOCALAPPDATA/pengj-templates/bin/pengj-templates-cli.exe}" \
+        "${XDG_DATA_HOME:+$XDG_DATA_HOME/pengj-templates/bin/pengj-templates-cli}" \
+        "${HOME:+$HOME/.local/share/pengj-templates/bin/pengj-templates-cli}"
+    do
+        if [ -x "$candidate" ]; then
+            cli="$candidate"
+            break
+        fi
+    done
 fi
 
-for candidate in \
-    "${PENGJ_INSTALL_DIR:+$PENGJ_INSTALL_DIR/bin/pengj-templates-cli.exe}" \
-    "${PENGJ_INSTALL_DIR:+$PENGJ_INSTALL_DIR/bin/pengj-templates-cli}" \
-    "${LOCALAPPDATA:+$LOCALAPPDATA/pengj-templates/bin/pengj-templates-cli.exe}" \
-    "${XDG_DATA_HOME:+$XDG_DATA_HOME/pengj-templates/bin/pengj-templates-cli}" \
-    "${HOME:+$HOME/.local/share/pengj-templates/bin/pengj-templates-cli}"
-do
-    if [ -x "$candidate" ]; then
-        exec "$candidate" gate hook pre-commit
+if [ -n "$cli" ]; then
+    if [ "${PENGJ_CLOUD_SANDBOX:-0}" = "1" ]; then
+        echo "[gate] PENGJ_CLOUD_SANDBOX=1：本地 rustfmt 已延后至 devbox fmt-diff，改跑 pengj-templates-cli gate check。" >&2
+        exec "$cli" gate check
     fi
-done
+    exec "$cli" gate hook pre-commit
+fi
 
 echo "[gate] 提交被拦下：PATH 与安装目录里都找不到 pengj-templates-cli。" >&2
 echo "[gate] rustfmt 与代码语言守卫都在 CLI 里，本地没有另一套检查可回落。安装一次即可带上：" >&2
