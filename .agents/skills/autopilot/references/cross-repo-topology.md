@@ -8,8 +8,8 @@
 1. **级联前强制运行全拓扑扫描脚本**：发起下游级联前，必须运行内置零依赖跨平台脚本生成权威的全账号 **DAG 级联清账表**：
 
 ```bash
-# 生成 Markdown 格式 DAG 级联清账表（供检查点与结案核账）
-node .agents/skills/autopilot/scripts/discover-dependents.mjs --upstream <owner/repo> --markdown
+# 生成 Markdown 格式 DAG 级联清账表（上游存在迁移账本时附加 --check-migration <id>）
+node .agents/skills/autopilot/scripts/discover-dependents.mjs --upstream <owner/repo> --check-migration <id> --markdown
 
 # 输出结构化 JSON（供波次调度与子代理派单消费）
 node .agents/skills/autopilot/scripts/discover-dependents.mjs --upstream <owner/repo> --json
@@ -28,7 +28,7 @@ node .agents/skills/autopilot/scripts/discover-dependents.mjs --upstream <owner/
 - **上游先行、零下游兼容债**：上游先验绿合入默认分支（涉及公开 API/新系统变动须同步落盘分片 `docs/migrations/YYYY-MM-DD-<slug>.md`）；绝不在上游为了照顾下游而写临时兼容壳。
 - **跨仓流水线预热（Interface-Ready Pre-warm）**：当上游核心公开接口/Schema 已在集成分支稳定（例如上游仅剩独立 UI 尾单或远程收尾阶段）时，允许提前拉起下游仓库的隔离分支与只读适配调研准备；上游默认分支一推进，立即 bump submodule/依赖并直接运行适配实现与验收，消除纯粹的跨仓串行等待窗口。
 - **源码↔二进制互依环打破协议**：当源码依赖与发布二进制依赖形成有向环（如 B 仓源码依赖 A 仓，而 A 仓打包工作流锁定 B 仓的 Release 二进制）时，严格按拓扑序先升并发布源码消费方（B 仓），再升级 A 仓打包版本锁定，并在 A 仓纯打包 PR 中携带 `[skip-migration: <具体理由>]` 终结级联，杜绝无限循环。
-- **受影响 Crate 与迁移账本 DAG 预过滤（零空转槽位）**：派发 `Downstream Propagator` 子代理前，先按上游 diff 涉及的受影响 crate 与 `docs/migrations/*.md` 迁移账本条目过滤 `discover-dependents.mjs` 生成的 DAG——**仅向真正消费受影响 crate 或命中破坏性符号的活跃仓库派单**，对零影响的传递依赖仓直接在清账表中标明豁免理由，不白白消耗子代理槽位。
+- **受影响 Crate、迁移账本与派前祖先预检（零空转槽位）**：每当上游存在迁移账本条目时，Commander 必须向 `discover-dependents.mjs` 传入 `--check-migration <id>`，**仅向状态为 `PENDING` 的下游仓派发 `Downstream Propagator` 子代理**（跳过默认分支 `.pengj-templates/migrations.toml` 已吸收 `<id>` 的 `ALREADY_ABSORBED` 仓库）。对其余候选仓派单前，① 先执行派前祖先预检（`git merge-base --is-ancestor <target_sha> <downstream_pinned_sha>` 或 GitHub Compare API），跳过默认分支已包含 `<target_sha>` 的仓库；② 再按上游 diff 涉及的受影响 crate 与 `docs/migrations/*.md` 迁移账本条目过滤剩余 DAG——**仅向真正消费受影响 crate 或命中破坏性符号的活跃仓库派单**，对已吸收、已最新或零影响的传递依赖仓直接在清账表中标明豁免理由，不白白消耗子代理槽位。
 - **单仓独立有界子 Agent**：
   - 同一拓扑层的多个下游仓并行派发独立的 **下游传播子 Agent（Downstream Propagator）**（涉及 Dagu 本机节点时遵守串行排队）。
   - **模板级联（`pengj-templates` 变更）**：执行 `pengj-templates-cli update --sync-skills`（或等价同步），自动裁决 `needs_review` / `conflicted` 与破坏性模板变更，精准暂存（严禁 `git add .`），按目标仓 `manifest.json` 的 `commit_zh` 语言提交。

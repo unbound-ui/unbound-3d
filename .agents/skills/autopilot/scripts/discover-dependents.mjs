@@ -10,10 +10,19 @@
  * topologically ordered DAG cascade clearance table.
  */
 
-import { spawnSync } from "node:child_process";
-import { readFileSync, realpathSync } from "node:fs";
-import { resolve } from "node:path";
+import { execFile, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
+
+export const DEFAULT_CACHE_TTL_MS = 30 * 60 * 1000;
+export const DEFAULT_CACHE_DIR = join(homedir(), ".cache", "autopilot", "dependents-cache");
+export const DEFAULT_SCAN_CONCURRENCY = 6;
 
 // ---------------------------------------------------------------------------
 // URL & slug normalization helpers
@@ -213,6 +222,47 @@ export function parseMigrationsTomlRefs(content, sourcePath = ".pengj-templates/
   }
   if (inEntry) flush();
   return deps;
+}
+
+export function parseAppliedMigrationIds(content) {
+  if (typeof content !== "string" || !content.trim()) return [];
+  const ids = new Set();
+  const lines = content.replace(/\r\n/g, "\n").split("\n");
+  let collecting = false;
+  let buffer = "";
+
+  const extractQuoted = (raw) => {
+    const re = /"([^"]+)"|'([^']+)'/g;
+    let m;
+    while ((m = re.exec(raw)) !== null) {
+      const val = (m[1] || m[2] || "").trim();
+      if (val) ids.add(val);
+    }
+  };
+
+  for (const rawLine of lines) {
+    const line = stripTomlComment(rawLine).trim();
+    if (!line) continue;
+    if (!collecting) {
+      const m = /^applied_ids\s*=\s*(.*)$/.exec(line);
+      if (!m) continue;
+      const rhs = m[1].trim();
+      if (rhs.includes("[") && rhs.includes("]")) {
+        extractQuoted(rhs);
+      } else if (rhs.includes("[")) {
+        collecting = true;
+        buffer = rhs;
+      }
+    } else {
+      buffer += " " + line;
+      if (line.includes("]")) {
+        extractQuoted(buffer);
+        collecting = false;
+        buffer = "";
+      }
+    }
+  }
+  return Array.from(ids).sort();
 }
 
 export function parseCargoTomlGitDeps(content, sourcePath = "Cargo.toml") {
@@ -419,6 +469,10 @@ export function filterActiveRepos(
       archived: Boolean(r.archived),
       fork: Boolean(r.fork),
       files: r.files || {},
+      latest_release_tag:
+        typeof r.latest_release_tag === "string" && r.latest_release_tag.trim()
+          ? r.latest_release_tag.trim()
+          : null,
     });
   }
   out.sort((a, b) => a.full_name.localeCompare(b.full_name));
@@ -435,6 +489,10 @@ export function buildDependencyGraph(repos) {
         r.files && Object.prototype.hasOwnProperty.call(r.files, ".pengj-templates/migrations.toml")
       ),
       watermarks: {},
+      applied_ids: parseAppliedMigrationIds(
+        r.files?.[".pengj-templates/migrations.toml"] || ""
+      ),
+      latest_release_tag: r.latest_release_tag || null,
     });
   }
 
@@ -639,7 +697,7 @@ export function computeTopologicalWaves(nodeList, acyclicEdges) {
   return { waves, topoOrder };
 }
 
-export function buildCascadeClearance(repos, { upstreams = [] } = {}) {
+export function buildCascadeClearance(repos, { upstreams = [], latestReleases = {}, checkMigration = "" } = {}) {
   const { nodes, edges } = buildDependencyGraph(repos);
 
   // If upstream filter is specified, extract reachable downstream subgraph.
@@ -703,6 +761,7 @@ export function buildCascadeClearance(repos, { upstreams = [] } = {}) {
     });
   }
 
+  const migrationId = typeof checkMigration === "string" ? checkMigration.trim() : "";
   const filterSetLower = new Set(normalizedFilter.map((u) => u.toLowerCase()));
   const clearanceTable = topoOrder.map((repoName) => {
     const info = nodes.get(repoName.toLowerCase()) || {
@@ -710,11 +769,23 @@ export function buildCascadeClearance(repos, { upstreams = [] } = {}) {
       default_branch: "unknown",
       has_migrations_toml: false,
       watermarks: {},
+      applied_ids: [],
     };
     const deps = incomingByRepo.get(repoName) || [];
     const kinds = Array.from(new Set(deps.flatMap((d) => d.kinds))).sort();
     const isRootUpstream = filterSetLower.has(repoName.toLowerCase());
-    return {
+    const appliedSet = new Set(info.applied_ids || []);
+    const absorbed = Boolean(migrationId) && appliedSet.has(migrationId);
+    const migrationStatus = migrationId
+      ? isRootUpstream
+        ? "UPSTREAM"
+        : absorbed
+          ? "ALREADY_ABSORBED"
+          : info.has_migrations_toml
+            ? "PENDING"
+            : "NO_LEDGER"
+      : null;
+    const row = {
       wave: waveOf.get(repoName) ?? 0,
       repo: repoName,
       default_branch: info.default_branch,
@@ -724,14 +795,47 @@ export function buildCascadeClearance(repos, { upstreams = [] } = {}) {
       has_migrations_toml: info.has_migrations_toml,
       watermarks: info.watermarks,
       cycle_broken_inputs: deps.filter((d) => d.cycle_broken).map((d) => d.upstream),
-      status: isRootUpstream ? "UPSTREAM" : "PENDING",
+      status: isRootUpstream ? "UPSTREAM" : absorbed ? "ALREADY_ABSORBED" : "PENDING",
+    };
+    if (migrationId) {
+      row.migration_status = migrationStatus;
+    }
+    return row;
+  });
+
+  const normalizedLatest = new Map();
+  for (const [slug, tag] of Object.entries(latestReleases || {})) {
+    const norm = normalizeRepoSlug(slug).toLowerCase();
+    if (norm && typeof tag === "string" && tag.trim()) {
+      normalizedLatest.set(norm, tag.trim());
+    }
+  }
+  for (const [slugLower, info] of nodes.entries()) {
+    if (!normalizedLatest.has(slugLower) && info.latest_release_tag) {
+      normalizedLatest.set(slugLower, info.latest_release_tag);
+    }
+  }
+
+  const annotatedEdges = subEdges.map((e) => {
+    if (!e.kinds.includes("release-pin")) {
+      return e;
+    }
+    const latestTag = normalizedLatest.get(e.upstream.toLowerCase()) || null;
+    const pinnedRefs = (e.refs || []).filter((r) => typeof r === "string" && r.trim());
+    const matchesLatest =
+      latestTag !== null && pinnedRefs.length > 0 ? pinnedRefs.includes(latestTag) : null;
+    return {
+      ...e,
+      release_pin_latest_tag: latestTag,
+      release_pin_matches_latest: matchesLatest,
     };
   });
 
   return {
     upstream_filter: normalizedFilter,
+    check_migration: migrationId || null,
     scanned_repos: repos.length,
-    edges: subEdges,
+    edges: annotatedEdges,
     cycles,
     topo_order: topoOrder,
     waves,
@@ -745,6 +849,9 @@ export function formatClearanceMarkdown(result) {
   lines.push("");
   if (result.upstream_filter.length > 0) {
     lines.push(`- Upstream filter: ${result.upstream_filter.map((u) => `\`${u}\``).join(", ")}`);
+  }
+  if (result.check_migration) {
+    lines.push(`- Migration check: \`${result.check_migration}\``);
   }
   lines.push(
     `- Scanned active repos: ${result.scanned_repos} | Dependency edges: ${result.edges.length} | Detected cycles: ${result.cycles.length}`
@@ -764,15 +871,29 @@ export function formatClearanceMarkdown(result) {
     lines.push("");
   }
 
-  lines.push("| Wave | Repo | Default Branch | Depends On | Kind(s) | migrations.toml | Status |");
-  lines.push("| :--- | :--- | :--- | :--- | :--- | :--- | :--- |");
-  for (const row of result.clearance_table) {
-    const deps = row.depends_on.length > 0 ? row.depends_on.join(", ") : "-";
-    const kinds = row.kinds.length > 0 ? row.kinds.join(", ") : "-";
-    const mig = row.has_migrations_toml ? "yes" : "no";
-    lines.push(
-      `| Wave ${row.wave} | ${row.repo} | \`${row.default_branch}\` | ${deps} | ${kinds} | ${mig} | ${row.status} |`
-    );
+  if (result.check_migration) {
+    lines.push("| Wave | Repo | Default Branch | Depends On | Kind(s) | migrations.toml | Migration | Status |");
+    lines.push("| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |");
+    for (const row of result.clearance_table) {
+      const deps = row.depends_on.length > 0 ? row.depends_on.join(", ") : "-";
+      const kinds = row.kinds.length > 0 ? row.kinds.join(", ") : "-";
+      const mig = row.has_migrations_toml ? "yes" : "no";
+      const migStatus = row.migration_status || "-";
+      lines.push(
+        `| Wave ${row.wave} | ${row.repo} | \`${row.default_branch}\` | ${deps} | ${kinds} | ${mig} | ${migStatus} | ${row.status} |`
+      );
+    }
+  } else {
+    lines.push("| Wave | Repo | Default Branch | Depends On | Kind(s) | migrations.toml | Status |");
+    lines.push("| :--- | :--- | :--- | :--- | :--- | :--- | :--- |");
+    for (const row of result.clearance_table) {
+      const deps = row.depends_on.length > 0 ? row.depends_on.join(", ") : "-";
+      const kinds = row.kinds.length > 0 ? row.kinds.join(", ") : "-";
+      const mig = row.has_migrations_toml ? "yes" : "no";
+      lines.push(
+        `| Wave ${row.wave} | ${row.repo} | \`${row.default_branch}\` | ${deps} | ${kinds} | ${mig} | ${row.status} |`
+      );
+    }
   }
 
   return lines.join("\n") + "\n";
@@ -807,9 +928,121 @@ function runGhJson(args, { flattenPages = false } = {}) {
   return parseGhJsonOutput(res.stdout, { flattenPages });
 }
 
-function fetchFileAtBranch(repo, path, branch) {
+export function parseDurationMs(raw, fallbackMs = DEFAULT_CACHE_TTL_MS) {
+  if (raw === undefined || raw === null || raw === "") return fallbackMs;
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) && raw >= 0 ? raw : fallbackMs;
+  }
+  const s = String(raw).trim().toLowerCase();
+  if (!s) return fallbackMs;
+  if (s === "0" || s === "off" || s === "none" || s === "false") return 0;
+  const m = /^(\d+(?:\.\d+)?)(ms|s|m|h|d)?$/.exec(s);
+  if (!m) {
+    throw new Error(`Invalid duration "${raw}" (expected e.g. 30m, 1h, 90s, or 0)`);
+  }
+  const value = Number(m[1]);
+  const unit = m[2] || "s";
+  const mult =
+    unit === "ms"
+      ? 1
+      : unit === "s"
+        ? 1000
+        : unit === "m"
+          ? 60 * 1000
+          : unit === "h"
+            ? 60 * 60 * 1000
+            : 24 * 60 * 60 * 1000;
+  return Math.round(value * mult);
+}
+
+export async function mapWithConcurrency(items, limit, fn) {
+  const list = Array.from(items || []);
+  if (list.length === 0) return [];
+  const cap = Math.max(1, Math.min(Number(limit) || 1, list.length));
+  const results = new Array(list.length);
+  let nextIdx = 0;
+
+  async function worker() {
+    while (true) {
+      const idx = nextIdx++;
+      if (idx >= list.length) break;
+      results[idx] = await fn(list[idx], idx);
+    }
+  }
+
+  await Promise.all(Array.from({ length: cap }, () => worker()));
+  return results;
+}
+
+export function computeCacheKey({ allowlist = [], includeArchived = false } = {}) {
+  const normalizedAllow = Array.from(
+    new Set(allowlist.map((r) => normalizeRepoSlug(r).toLowerCase()).filter(Boolean))
+  ).sort();
+  const payload = JSON.stringify({
+    v: 1,
+    allowlist: normalizedAllow,
+    includeArchived: Boolean(includeArchived),
+  });
+  return createHash("sha256").update(payload).digest("hex").slice(0, 16);
+}
+
+export function readCachedDiscovery(cacheFile, ttlMs, nowMs = Date.now()) {
+  if (!cacheFile || !ttlMs || ttlMs <= 0 || !existsSync(cacheFile)) {
+    return null;
+  }
   try {
-    const obj = runGhJson([
+    const parsed = JSON.parse(readFileSync(cacheFile, "utf8"));
+    if (
+      !parsed ||
+      typeof parsed.cachedAt !== "number" ||
+      !Array.isArray(parsed.repos)
+    ) {
+      return null;
+    }
+    if (nowMs - parsed.cachedAt > ttlMs) {
+      return null;
+    }
+    return {
+      repos: parsed.repos,
+      latestReleases: parsed.latestReleases || {},
+      cachedAt: parsed.cachedAt,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function writeCachedDiscovery(cacheFile, { repos, latestReleases = {} }, nowMs = Date.now()) {
+  if (!cacheFile) return;
+  try {
+    const dir = resolve(cacheFile, "..");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      cacheFile,
+      JSON.stringify({ cachedAt: nowMs, repos, latestReleases }, null, 2),
+      "utf8"
+    );
+  } catch {
+    // Cache writes are best-effort; never break discovery.
+  }
+}
+
+async function runGhJsonAsync(args, { flattenPages = false } = {}) {
+  try {
+    const { stdout } = await execFileAsync("gh", args, {
+      encoding: "utf8",
+      maxBuffer: GH_MAX_BUFFER,
+    });
+    return parseGhJsonOutput(stdout, { flattenPages });
+  } catch (err) {
+    const detail = (err.stderr || err.message || "").toString().trim();
+    throw new Error(`gh ${args.join(" ")} failed: ${detail}`);
+  }
+}
+
+async function fetchFileAtBranchAsync(repo, path, branch) {
+  try {
+    const obj = await runGhJsonAsync([
       "api",
       `repos/${repo}/contents/${path}?ref=${encodeURIComponent(branch)}`,
     ]);
@@ -822,9 +1055,9 @@ function fetchFileAtBranch(repo, path, branch) {
   }
 }
 
-function listTreePaths(repo, branch) {
+async function listTreePathsAsync(repo, branch) {
   try {
-    const tree = runGhJson([
+    const tree = await runGhJsonAsync([
       "api",
       `repos/${repo}/git/trees/${encodeURIComponent(branch)}?recursive=1`,
     ]);
@@ -836,19 +1069,50 @@ function listTreePaths(repo, branch) {
   }
 }
 
-function discoverLiveRepos({ allowlist = [], includeArchived = false } = {}) {
+async function fetchLatestReleaseTagAsync(repo) {
+  try {
+    const rel = await runGhJsonAsync(["api", `repos/${repo}/releases/latest`]);
+    return typeof rel?.tag_name === "string" && rel.tag_name.trim()
+      ? rel.tag_name.trim()
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+async function discoverLiveRepos({
+  allowlist = [],
+  includeArchived = false,
+  cacheTtlMs = DEFAULT_CACHE_TTL_MS,
+  cacheDir = DEFAULT_CACHE_DIR,
+  concurrency = DEFAULT_SCAN_CONCURRENCY,
+} = {}) {
+  const cacheFile =
+    cacheTtlMs > 0
+      ? join(cacheDir, `${computeCacheKey({ allowlist, includeArchived })}.json`)
+      : null;
+
+  if (cacheFile) {
+    const hit = readCachedDiscovery(cacheFile, cacheTtlMs);
+    if (hit) {
+      return hit;
+    }
+  }
+
   let rawRepos = [];
   if (allowlist.length > 0) {
-    for (const slug of allowlist) {
+    const fetched = await mapWithConcurrency(allowlist, concurrency, async (slug) => {
       try {
-        const meta = runGhJson(["api", `repos/${slug}`]);
-        if (meta) rawRepos.push(meta);
+        return await runGhJsonAsync(["api", `repos/${slug}`]);
       } catch {
-        // Skip inaccessible repos.
+        return null;
       }
+    });
+    for (const meta of fetched) {
+      if (meta) rawRepos.push(meta);
     }
   } else {
-    const userRepos = runGhJson(
+    const userRepos = await runGhJsonAsync(
       [
         "api",
         "--paginate",
@@ -860,20 +1124,23 @@ function discoverLiveRepos({ allowlist = [], includeArchived = false } = {}) {
     if (Array.isArray(userRepos)) rawRepos.push(...userRepos);
 
     try {
-      const orgs = runGhJson(["api", "--paginate", "--slurp", "user/orgs?per_page=100"], {
-        flattenPages: true,
-      });
-      for (const org of orgs || []) {
-        if (!org?.login) continue;
+      const orgs = await runGhJsonAsync(
+        ["api", "--paginate", "--slurp", "user/orgs?per_page=100"],
+        { flattenPages: true }
+      );
+      const orgLogins = (orgs || []).map((o) => o?.login).filter(Boolean);
+      const orgLists = await mapWithConcurrency(orgLogins, concurrency, async (login) => {
         try {
-          const orgRepos = runGhJson(
-            ["api", "--paginate", "--slurp", `orgs/${org.login}/repos?per_page=100`],
+          return await runGhJsonAsync(
+            ["api", "--paginate", "--slurp", `orgs/${login}/repos?per_page=100`],
             { flattenPages: true }
           );
-          if (Array.isArray(orgRepos)) rawRepos.push(...orgRepos);
         } catch {
-          // Ignore orgs without repo read permission.
+          return [];
         }
+      });
+      for (const orgRepos of orgLists) {
+        if (Array.isArray(orgRepos)) rawRepos.push(...orgRepos);
       }
     } catch {
       // Ignore if org listing is unavailable.
@@ -884,8 +1151,9 @@ function discoverLiveRepos({ allowlist = [], includeArchived = false } = {}) {
     includeArchived,
     includeCiWorkers: allowlist.length > 0,
   });
-  for (const repo of active) {
-    const allPaths = listTreePaths(repo.full_name, repo.default_branch);
+
+  await mapWithConcurrency(active, concurrency, async (repo) => {
+    const allPaths = await listTreePathsAsync(repo.full_name, repo.default_branch);
     const probePaths = allPaths.filter(
       (p) =>
         p === ".pengj-templates/manifest.json" ||
@@ -897,14 +1165,46 @@ function discoverLiveRepos({ allowlist = [], includeArchived = false } = {}) {
         p.startsWith("packaging/") ||
         /^\.github\/workflows\/release[^/]*\.ya?ml$/i.test(p)
     );
+    const fileEntries = await mapWithConcurrency(probePaths, concurrency, async (path) => {
+      const content = await fetchFileAtBranchAsync(repo.full_name, path, repo.default_branch);
+      return content !== null ? [path, content] : null;
+    });
     const files = {};
-    for (const p of probePaths) {
-      const content = fetchFileAtBranch(repo.full_name, p, repo.default_branch);
-      if (content !== null) files[p] = content;
+    for (const entry of fileEntries) {
+      if (entry) files[entry[0]] = entry[1];
     }
     repo.files = files;
+  });
+
+  // Read-only latest release tag lookup for upstreams referenced via release-pin edges.
+  const { edges } = buildDependencyGraph(active);
+  const releasePinUpstreams = Array.from(
+    new Set(
+      edges
+        .filter((e) => e.kinds.includes("release-pin"))
+        .map((e) => e.upstream)
+    )
+  ).sort();
+  const latestReleases = {};
+  if (releasePinUpstreams.length > 0) {
+    const tagEntries = await mapWithConcurrency(
+      releasePinUpstreams,
+      concurrency,
+      async (upstream) => {
+        const tag = await fetchLatestReleaseTagAsync(upstream);
+        return tag ? [upstream, tag] : null;
+      }
+    );
+    for (const entry of tagEntries) {
+      if (entry) latestReleases[entry[0]] = entry[1];
+    }
   }
-  return active;
+
+  if (cacheFile) {
+    writeCachedDiscovery(cacheFile, { repos: active, latestReleases });
+  }
+
+  return { repos: active, latestReleases };
 }
 
 // ---------------------------------------------------------------------------
@@ -916,8 +1216,11 @@ export function parseCliArgs(argv) {
     upstreams: [],
     repos: [],
     fixtures: "",
+    checkMigration: "",
     format: "markdown",
     includeArchived: false,
+    cacheTtlMs: DEFAULT_CACHE_TTL_MS,
+    cacheDir: DEFAULT_CACHE_DIR,
     help: false,
   };
 
@@ -931,6 +1234,12 @@ export function parseCliArgs(argv) {
       args.format = "markdown";
     } else if (a === "--include-archived") {
       args.includeArchived = true;
+    } else if (a === "--no-cache") {
+      args.cacheTtlMs = 0;
+    } else if (a === "--cache-ttl" && argv[i + 1]) {
+      args.cacheTtlMs = parseDurationMs(argv[++i]);
+    } else if (a === "--cache-dir" && argv[i + 1]) {
+      args.cacheDir = resolve(argv[++i]);
     } else if (a === "--upstream" && argv[i + 1]) {
       args.upstreams.push(
         ...argv[++i]
@@ -947,6 +1256,8 @@ export function parseCliArgs(argv) {
       );
     } else if (a === "--fixtures" && argv[i + 1]) {
       args.fixtures = argv[++i];
+    } else if (a === "--check-migration" && argv[i + 1]) {
+      args.checkMigration = argv[++i].trim();
     }
   }
 
@@ -960,7 +1271,11 @@ Options:
   --upstream <owner/repo>   Filter downstream cascade subgraph for one or more upstreams (comma-separated or repeatable)
   --repos <owner/repo,...>  Restrict scan to an explicit comma-separated repository list
   --fixtures <json>         Load offline repository fixture JSON instead of calling GitHub API
+  --check-migration <id>    Check downstream default-branch migrations.toml applied_ids for <id> (ALREADY_ABSORBED vs PENDING/NO_LEDGER)
   --include-archived        Include archived repositories (excluded by default)
+  --cache-ttl <duration>    Local discovery cache TTL (default: 30m; set 0 to disable)
+  --no-cache                Disable local discovery cache
+  --cache-dir <path>        Override local cache directory (default: ~/.cache/autopilot/dependents-cache)
   --json                    Output structured JSON
   --markdown                Output Markdown DAG Cascade Clearance Table (default)
   -h, --help                Show this help message
@@ -975,9 +1290,13 @@ export async function main(argv = process.argv.slice(2)) {
   }
 
   let repos;
+  let latestReleases = {};
   if (args.fixtures) {
     const raw = JSON.parse(readFileSync(resolve(args.fixtures), "utf8"));
     const list = Array.isArray(raw) ? raw : raw.repos || [];
+    if (!Array.isArray(raw) && raw.latestReleases && typeof raw.latestReleases === "object") {
+      latestReleases = raw.latestReleases;
+    }
     repos = filterActiveRepos(list, {
       includeArchived: args.includeArchived,
       includeCiWorkers: args.repos.length > 0,
@@ -987,13 +1306,45 @@ export async function main(argv = process.argv.slice(2)) {
       repos = repos.filter((r) => allow.has(r.full_name.toLowerCase()));
     }
   } else {
-    repos = discoverLiveRepos({
+    const live = await discoverLiveRepos({
       allowlist: args.repos,
       includeArchived: args.includeArchived,
+      cacheTtlMs: args.cacheTtlMs,
+      cacheDir: args.cacheDir,
     });
+    repos = live.repos;
+    latestReleases = live.latestReleases || {};
+
+    // Refresh default-branch .pengj-templates/migrations.toml live when --check-migration is set.
+    if (args.checkMigration) {
+      const pre = buildCascadeClearance(repos, { upstreams: args.upstreams, latestReleases });
+      const downstreamSet = new Set(
+        pre.clearance_table
+          .filter((row) => row.role !== "upstream")
+          .map((row) => row.repo.toLowerCase())
+      );
+      const toProbe = repos.filter((r) => downstreamSet.has(r.full_name.toLowerCase()));
+      await mapWithConcurrency(toProbe, DEFAULT_SCAN_CONCURRENCY, async (repo) => {
+        const fresh = await fetchFileAtBranchAsync(
+          repo.full_name,
+          ".pengj-templates/migrations.toml",
+          repo.default_branch
+        );
+        if (!repo.files) repo.files = {};
+        if (fresh !== null) {
+          repo.files[".pengj-templates/migrations.toml"] = fresh;
+        } else {
+          delete repo.files[".pengj-templates/migrations.toml"];
+        }
+      });
+    }
   }
 
-  const result = buildCascadeClearance(repos, { upstreams: args.upstreams });
+  const result = buildCascadeClearance(repos, {
+    upstreams: args.upstreams,
+    latestReleases,
+    checkMigration: args.checkMigration,
+  });
   if (args.format === "json") {
     console.log(JSON.stringify(result, null, 2));
   } else {

@@ -76,9 +76,9 @@ disable-model-invocation: true
 
 ### 阶段 3：强制直合默认分支、合后终验与联邦下游级联
 - **主仓库硬性合入门禁**：
-  1. 命中 `.github/visual-manifest.toml` `ui_paths` 的 PR 须确认 `gate.yml` 视觉门禁绿灯；UI 父 `spec` 关单前发布 4 段式《视觉收口简报》并委派 `visual-boards` 更新画廊（压缩参数与简报模板见 [references/tier-workflows.md](references/tier-workflows.md) 第 3 节）。
+  1. 命中 `.github/visual-manifest.toml` `ui_paths` 的 PR 必须**待 UI 代码彻底冻结**（无在途 UI `Fixer` 改动）后再派发 `Visual Verifier`，确保视觉证据严格对应最终合入的 HEAD SHA；在非 Draft PR 上确认 `gate.yml` 视觉门禁绿灯；视觉收口时一律直接读取磁盘 `visual-evidence.md` 文件或原始 `visual-attach` CLI stdout 中的裸 `user-attachments` URL 作为唯一真源（严禁从子代理自然语言回执复制 URL，防止平台改写链接）；UI 父 `spec` 关单前发布 4 段式《视觉收口简报》并委派 `visual-boards` 更新画廊（压缩参数与简报模板见 [references/tier-workflows.md](references/tier-workflows.md) 第 3 节）。
   2. 凡 PR 执行了 `git rebase origin/<default_branch>` 且上游存在新提交，合并前必须在热机上重新验证受影响测试子集。确认通过后转为 Ready for Review 并按仓库线性策略（优先 `rebase`/`squash`）执行合并（多 PR 波次走带 `set -e` 的单次聚合脚本）。
-  3. **合后核验防呆**：必须先确认 `gh pr view <N> --json state,mergedAt -q '.state == "MERGED"'`（或 REST `.merged == true`），再关闭主 Issue 与切 `Done`，并确认 `verify-issue --issue <N> --expect-status Done`（或 `verify-spec --spec <N>`）通过。
+  3. **合后核验与分支清理防呆**：必须先确认 `gh pr view <N> --json state,mergedAt -q '.state == "MERGED"'`（或 REST `.merged == true`），再关闭主 Issue 与切 `Done`，顺手执行 `node .agents/skills/setup-matt-pocock-skills/scripts/gh-issue-ops.mjs cleanup-merged-branches --pr <N>` 清理已合并子工单远端分支，并确认 `verify-issue --issue <N> --expect-status Done`（或 `verify-spec --spec <N>`）通过。
 - **Q 档合后终验**：全部修复 PR 合并后执行合后终验，100% 绿灯后再推进 QA 水位线（`references/tier-workflows.md` 第 2 节）。
 - **联邦下游级联**：涉及 `pengj-templates` 或任意上游库/子仓时，先运行 `node .agents/skills/autopilot/scripts/discover-dependents.mjs --upstream <owner/repo> --markdown`，按拓扑序逐仓拉起 1 个全新子代理完成适配、验收与合并（`references/cross-repo-topology.md`），确认全部受影响活跃仓均已 `MERGED`。
 

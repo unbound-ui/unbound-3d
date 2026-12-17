@@ -2,7 +2,7 @@ name: 提交门禁
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, edited]
+    types: [opened, synchronize, reopened, edited, ready_for_review]
   merge_group:
   push:
     branches: [main, master]
@@ -216,7 +216,7 @@ jobs:
           exit "$status"
 
       - name: 校验视觉交付证据
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && github.event.pull_request.draft != true
         env:
           GATE_BASE: ${{ github.event.pull_request.base.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
