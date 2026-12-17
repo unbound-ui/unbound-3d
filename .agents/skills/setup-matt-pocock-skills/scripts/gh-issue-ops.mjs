@@ -1084,6 +1084,7 @@ export const ALLOWED_FLAGS_BY_COMMAND = {
   "verify-issue": new Set(["issue", "expect-status", "draft", "repo", "help"]),
   "verify-spec": new Set(["spec", "issue", "draft", "repo", "help"]),
   "next-adr": new Set(["dir", "repo", "json", "help"]),
+  "cleanup-merged-branches": new Set(["pr", "repo", "dry-run", "help"]),
 };
 
 function levenshteinDistance(a, b) {
@@ -1652,6 +1653,140 @@ function listAdrFilesFromGitOrLocal(dir) {
   }
 }
 
+export function extractClosingIssueNumbersFromPr(prBody, closingIssuesReferences = []) {
+  const nums = new Set();
+  for (const ref of closingIssuesReferences || []) {
+    const n = typeof ref === "number" ? ref : Number(ref?.number);
+    if (Number.isInteger(n) && n > 0) {
+      nums.add(n);
+    }
+  }
+  const body = String(prBody || "");
+  const keywordLineRe =
+    /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b[^\n]*/gi;
+  let lineMatch;
+  while ((lineMatch = keywordLineRe.exec(body)) !== null) {
+    const segment = lineMatch[0];
+    const numRe = /(?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?#(\d+)\b/g;
+    let m;
+    while ((m = numRe.exec(segment)) !== null) {
+      const n = Number(m[1]);
+      if (Number.isInteger(n) && n > 0) {
+        nums.add(n);
+      }
+    }
+  }
+  return Array.from(nums).sort((a, b) => a - b);
+}
+
+const PROTECTED_BRANCH_PREFIXES = ["prototype/", "research/", "archive/", "assets/"];
+
+export function matchBranchesForIssueNumbers(branches, issueNumbers, defaultBranch = "main") {
+  const targetSet = new Set(
+    (issueNumbers || []).filter((n) => Number.isInteger(n) && n > 0)
+  );
+  if (targetSet.size === 0) {
+    return [];
+  }
+  const defaultLower = String(defaultBranch || "main").toLowerCase();
+  const matched = [];
+  for (const raw of branches || []) {
+    const name = typeof raw === "string" ? raw : raw?.name || "";
+    if (!name) continue;
+    const lower = name.toLowerCase();
+    if (lower === defaultLower) continue;
+    if (PROTECTED_BRANCH_PREFIXES.some((prefix) => lower.startsWith(prefix))) {
+      continue;
+    }
+    const tokenRe = /(?:^|[\/_.-])(?:(?:dt|uui|dunting|issue|ticket)-)?(\d+)(?=$|[\/_.-])/gi;
+    let m;
+    let hit = false;
+    while ((m = tokenRe.exec(name)) !== null) {
+      const n = Number(m[1]);
+      if (targetSet.has(n)) {
+        hit = true;
+        break;
+      }
+    }
+    if (hit) {
+      matched.push(name);
+    }
+  }
+  return Array.from(new Set(matched)).sort();
+}
+
+async function cleanupMergedBranches(repo, prNum, { dryRun = false } = {}) {
+  const [owner, name] = repo.split("/");
+  const query = `query($owner:String!,$name:String!,$num:Int!){
+    repository(owner:$owner,name:$name){
+      defaultBranchRef{ name }
+      pullRequest(number:$num){
+        number
+        state
+        merged
+        body
+        headRefName
+        baseRefName
+        closingIssuesReferences(first:50){ nodes{ number } }
+      }
+    }
+  }`;
+  const resp = await apiGraphql(query, { owner, name, num: prNum });
+  const repoNode = resp?.data?.repository;
+  const pr = repoNode?.pullRequest;
+  if (!pr) {
+    throw new Error(`PR #${prNum} not found in ${repo}`);
+  }
+  if (!pr.merged && pr.state !== "MERGED") {
+    throw new Error(
+      `PR #${prNum} in ${repo} is not merged (state=${pr.state}); refusing to delete branches.`
+    );
+  }
+  const defaultBranch = repoNode?.defaultBranchRef?.name || pr.baseRefName || "main";
+  const issueNumbers = extractClosingIssueNumbersFromPr(
+    pr.body,
+    pr.closingIssuesReferences?.nodes || []
+  );
+  const remoteBranches =
+    (await apiRest("GET", `repos/${repo}/branches?per_page=100`, null, { paginate: true })) || [];
+  const branchNames = remoteBranches.map((b) => b?.name).filter(Boolean);
+  const matchedBranches = matchBranchesForIssueNumbers(branchNames, issueNumbers, defaultBranch);
+
+  const deletedBranches = [];
+  const failedBranches = [];
+  if (!dryRun) {
+    for (const branch of matchedBranches) {
+      try {
+        await apiRest("DELETE", `repos/${repo}/git/refs/heads/${encodeURIComponent(branch)}`);
+        deletedBranches.push(branch);
+      } catch (err) {
+        failedBranches.push({ branch, error: err.message });
+      }
+    }
+  }
+
+  console.log(
+    JSON.stringify(
+      {
+        ok: failedBranches.length === 0,
+        dryRun: Boolean(dryRun),
+        repo,
+        pr: prNum,
+        defaultBranch,
+        issueNumbers,
+        matchedBranches,
+        deletedBranches,
+        failedBranches,
+      },
+      null,
+      2
+    )
+  );
+  if (failedBranches.length > 0) {
+    process.exit(1);
+  }
+}
+
 async function nextAdrCommand(repo, dir = "docs/adr", { json = false } = {}) {
   const scan = listAdrFilesFromGitOrLocal(dir);
   const openIssues =
@@ -1694,6 +1829,7 @@ async function main() {
         "  verify-issue     --issue <N> [--expect-status <Status>] [--draft] [--repo owner/repo]",
         "  verify-spec      --spec|--issue <N> [--draft] [--repo owner/repo]",
         "  next-adr         [--dir docs/adr] [--repo owner/repo] [--json]",
+        "  cleanup-merged-branches --pr <N> [--repo owner/repo] [--dry-run]",
       ].join("\n")
     );
     return;
@@ -1875,6 +2011,11 @@ async function main() {
     case "next-adr": {
       const dir = typeof flags.dir === "string" && flags.dir.trim() ? flags.dir.trim() : "docs/adr";
       await nextAdrCommand(repo, dir, { json: Boolean(flags.json) });
+      break;
+    }
+    case "cleanup-merged-branches": {
+      const [prNum] = parseNumberList(flags.pr, "pr");
+      await cleanupMergedBranches(repo, prNum, { dryRun: Boolean(flags["dry-run"]) });
       break;
     }
     default:

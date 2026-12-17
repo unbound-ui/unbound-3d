@@ -14,7 +14,7 @@
     - `HANDOFF`：命中事中接力阈值，已按规范落盘交接文件至 `~/.cache/autopilot/<run-slug>/` 待换新接力；
     - `SPEC_INVALIDATED`：一手代码实证推翻 Spec 核心前提或并行契约，触发计划级硬回退；
     - `BLOCKED`：命中外部硬阻断或安全红线。
-  - **固定回执字段**：状态码（`OK | NEED_DECISION | HANDOFF | SPEC_INVALIDATED | BLOCKED`）、以**纯文本标识符**书写的 Commit/PR/Issue 指针（如 `owner/repo#2132`，严禁使用可能被平台链接改写器损坏为 `[invalid URL]` 的 Markdown 链接语法 `[#2132](...)`）、验证结果一句话、阻塞或需决策点（无则省略）、详细产物/交接落盘路径或纯文本 URL。向 GitHub 写入含反引号的 Markdown（PR/Issue 正文或评论）时，一律使用单引号 heredoc（`cat <<'EOF'`），防止反引号被 Shell 展开。
+  - **固定回执字段**：状态码（`OK | NEED_DECISION | HANDOFF | SPEC_INVALIDATED | BLOCKED`）、以**纯文本标识符**书写的 Commit/PR/Issue 指针（如 `owner/repo#2132`，严禁使用可能被平台链接改写器损坏为 `[invalid URL]` 的 Markdown 链接语法 `[#2132](...)`）、验证结果一句话、阻塞或需决策点（无则省略）、详细产物/交接落盘路径或纯文本 URL。向 GitHub 写入含反引号的 Markdown（PR/Issue 正文或评论）时，一律使用单引号 heredoc（`cat <<'EOF'`），防止反引号被 Shell 展开。视觉收口阶段涉及 `user-attachments` 媒体链接时，Commander 必须直接从磁盘 `visual-evidence.md` 文件或原始 `visual-attach` CLI stdout 读取裸 URL 作为唯一真源（严禁从子代理自然语言回执复制链接）。
 
 ## 2. 子 Agent 角色矩阵与反向请示协议
 
@@ -42,7 +42,7 @@
 严禁让单个子 Agent 硬撑到上下文臃肿失焦，严禁无节制新开子 Agent 触及会话上限，严禁跨技能混用上下文槽位污染判断，也严禁在串行杂务上浪费主代理步数。必须同时执行 **4 条步数压缩规则**、**跨技能槽位隔离纪律**、**二态检查点续跑**与**事中强制接力**：
 
 - **聚合脚本优先铁律（Batching-First）**：
-  - `Planner` 获批后批量建 Spec + N 张工单/挂链/切状态/`verify-spec`，以及主代理整波合并 PR + 核验 `MERGED` + 关单，必须写成**单次聚合脚本（带 `set -e`）一步完成**，严禁逐个串行调用 `gh`。
+  - `Planner` 获批后批量建 Spec + N 张工单/挂链/切状态/`verify-spec`，以及主代理整波合并 PR + 核验 `MERGED` + 关单，必须写成**单次聚合脚本（带 `set -e`）一步完成**，严禁逐个串行调用 `gh`。所有 `gh-issue-ops.mjs` 状态流转（`In progress` / `In review` / `Done`）统一由 Commander 批处理脚本负责，`Implementer` 仅专注代码与测试。
   - 派发整波子代理与 `conversations:read` 读取整波结果强制在**同一回合并发**发出。
 - **固定 4–5 槽位复用子代理池与跨技能槽位隔离**：
   - **跨技能槽位隔离铁律**：跨技能角色——尤其是 **`Griller` 与 `Planner`**——**严禁混用同一上下文槽位**。`Planner` 必须以全新上下文启动，防止前序对抗辩论上下文污染 Spec 与工单结构判断。
@@ -53,7 +53,7 @@
     - `Fixer`：**同 PR 多轮审查/CI 修复与轻量 `rebase`/补测默认经 `send_message` 复用**（直至本 PR 合并或命中强制接力触发线后退休）；
     - `QA Shard Inspector`：连续完成 **≤ 2 个轻量 QA 分片批次**后退休（若单批触发深度排错或大日志则 `1/1` 即退）；
     - 每波并发活跃槽位控制在 **4–5 个**（如 `Worker-1..4`），兼顾并发吞吐与低 Token 成本。
-    - **单回合子代理数软预警（8–9 个子代理）**：主代理持续计数本回合累计拉起的子代理总数；一旦达到 **8–9 个**，立即停止开启新波次，先干净收口当前波次、外置检查点并输出 `AUTOPILOT_CONTINUE:<step_fingerprint>`，避免撞上 10 个子代理硬上限。在 `<= 10` 子代理预算下，将跨仓只读侦察合并为 **1 个双仓 `Scout`**，并允许原 `Implementer` / `Downstream Propagator` 通过 `send_message` 直接承接本人 PR 的审查修复（把全新槽位优先留给 `Griller`、`Planner` 与 `Reviewer`）。
+    - **单回合子代理数软预警（8–9 个子代理）与下游波次边界规则**：主代理持续计数本回合累计拉起的子代理总数；一旦达到 **8–9 个**——或上游合入后本回合已派发 **>= 7 个子代理**且仍有 **>= 2 个下游仓库**待级联——立即停止开启新波次，先干净收口当前波次、外置检查点并输出 `AUTOPILOT_CONTINUE:<step_fingerprint>`，让下游波次在新回合干净执行，避免撞上 10 个子代理硬上限。在 `<= 10` 子代理预算下，将跨仓只读侦察合并为 **1 个双仓 `Scout`**，并允许原 `Implementer` / `Downstream Propagator` 通过 `send_message` 直接承接本人 PR 的审查修复（把全新槽位优先留给 `Griller`、`Planner` 与 `Reviewer`）。
     - **严禁跨任务/跨仓复用角色（每次全新上下文）**：`Scout`/`Researcher`、`Griller`、`Evaluator`、`Prototyper`、`Planner`、`Reviewer`、`Merger`（单波合并后即退），以及 **`Downstream Propagator`（严格 1 仓 1 全新上下文，杜绝公私仓上下文串台与隐私泄露）**。
   - QA 分片严格控制在 **3–5 批**，同 crate / 同 `giant_file_locks` / 同类配置文件的小改动按 `to-tickets` 合包为 1 张工单。
 - **推送前强制 `rebase` 与主干漂移冲突回派**：
