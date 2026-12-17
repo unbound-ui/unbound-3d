@@ -33,7 +33,6 @@ use unbound_3d_ui::{
     emit_viewport_3d_toolbar_with_shaper, light_pad_event_for_interaction,
     light_pad_event_for_part, mount_custom_3d_widget, mount_viewport_3d_with_overlay,
 };
-use unbound_app::WindowCommand;
 use unbound_app::prelude::{
     AlignX, AlignY, AppContext, AppEvent, AppKey, Application, ButtonDesc, Dim, DirtyFlags,
     EventOutcome, PointerButton, RawNodeDesc, Rect, TextCtx, Token, Vec2, ViewBuilder,
@@ -621,7 +620,7 @@ impl Application for ShowcaseApp {
                         self.updater.handle_primary_click(),
                         UpdateActionOutcome::RequestAppExit(_)
                     ) {
-                        ctx.push_window_command(WindowCommand::Close);
+                        ctx.exit_app();
                     }
                     state.update_ui = self.updater.ui_projection();
                     changed = true;
