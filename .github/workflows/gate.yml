@@ -2,6 +2,7 @@ name: 提交门禁
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited]
   merge_group:
   push:
     branches: [main, master]
@@ -282,20 +283,29 @@ jobs:
               print("No changed files matched ui_paths; skipping visual evidence gate.")
               sys.exit(0)
 
-          texts = [os.environ.get("PR_BODY") or ""]
           repo = os.environ["GITHUB_REPO"]
           pr_num = os.environ["PR_NUMBER"]
           token = os.environ["GH_TOKEN"]
+          api_headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+          }
+          pr_body = os.environ.get("PR_BODY") or ""
+          try:
+              issue_url = f"https://api.github.com/repos/{repo}/issues/{pr_num}"
+              issue_req = urllib.request.Request(issue_url, headers=api_headers)
+              with urllib.request.urlopen(issue_req, timeout=20) as resp:
+                  issue_data = json.loads(resp.read().decode("utf-8"))
+              live_body = issue_data.get("body")
+              if isinstance(live_body, str):
+                  pr_body = live_body
+          except Exception as exc:
+              print(f"Warning: failed to fetch live PR body via API ({exc}); falling back to PR_BODY.")
+          texts = [pr_body]
           page = 1
           while page <= 10:
               url = f"https://api.github.com/repos/{repo}/issues/{pr_num}/comments?per_page=100&page={page}"
-              req = urllib.request.Request(
-                  url,
-                  headers={
-                      "Authorization": f"Bearer {token}",
-                      "Accept": "application/vnd.github+json",
-                  },
-              )
+              req = urllib.request.Request(url, headers=api_headers)
               with urllib.request.urlopen(req, timeout=20) as resp:
                   items = json.loads(resp.read().decode("utf-8"))
               if not items:

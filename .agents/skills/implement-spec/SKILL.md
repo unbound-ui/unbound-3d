@@ -25,7 +25,7 @@ issue tracker 的配置应当已经提供给你；如果没有，请提示用户
 
 2. （可选）使用一个**探索 subagent** 完成工单所需的背景探索——相关代码文件或外部文档。确保探索 subagent 能够落盘文件：它应把 Markdown 笔记保存在仓库外、且所有后续 subagent 都能访问的目录中。这样**实现者 subagent**就能专注于实现，而不必重复探索。
 
-3. 创建集成分支。如果 issue tracker 是通过 PR 关闭工单的，或者用户明确要求开 PR，在第 5 步完成第一次合并后立即打开一个草稿 PR（还没有领先 main 的提交时无法创建 PR），并标记为关闭对应的 spec 与工单。
+3. 创建集成分支。如果 issue tracker 是通过 PR 关闭工单的，或者用户明确要求开 PR，在第 5 步完成第一次合并后立即打开一个草稿 PR（还没有领先 main 的提交时无法创建 PR），并标记为关闭对应的 spec 与工单。凡本次改动命中 `.github/visual-manifest.toml` 的 `ui_paths`，在创建初始 PR 正文时即同步附上原生 `user-attachments` 媒体链接或 `[skip-visual: <理由>]`（不要拖到阶段 3 合前再补）。
 
 4. 为每张前沿工单拉起一个全新的**实现者 subagent**，各自运行在独立的 worktree 与独立分支上：
    - **严格 WIP 状态（GitHub）**：仅在某张工单的**实现者 subagent 即将动工时**，调用 `gh-issue-ops.mjs set-status --issue <ticket> --status "In progress"` 将**该张工单**（以及首张开工时的父 spec）转为 `In progress`。严禁提前把尚在排队或被阻塞的工单批量标为 `In progress`。
