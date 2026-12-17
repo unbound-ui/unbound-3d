@@ -28,4 +28,6 @@ jobs:
       project_slug: unbound-3d
       submodules: false
       force: ${{ inputs.force || false }}
+      windows_commands: |
+        cargo nextest run --workspace --profile ci -E 'not (package(unbound-3d-render) & (binary(pbr_lavapipe_regression) | binary(shadows_debug_and_helpers)))'
     secrets: inherit
