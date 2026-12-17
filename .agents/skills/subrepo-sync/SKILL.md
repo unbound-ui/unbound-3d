@@ -66,6 +66,20 @@ pengj-templates-cli subrepo list --dir .
 [0. 读取登记表与水位线] ──► [1. 识别基线与目标] ──► [2. 安全签出与指针更新] ──► [3. 迁移账本消费 (dependency-migrate) / 提交聚类兜底] ──► [4. 宿主适配与水位线推进] ──► [5. 门禁验证与提交]
 ```
 
+### 步骤 0：0-API 新鲜度短路检查（启动时与开 PR 前强制执行）
+在同步、编译或创建 PR 之前，先对宿主默认分支执行确定性 **0-API 新鲜度短路检查**，避免并发级联场景下重复构建或提交已被覆盖的冗余 PR：
+
+```bash
+git fetch origin <default_branch>
+ORIGIN_SUBMOD_SHA=$(git rev-parse "origin/<default_branch>:<子仓库路径>")
+if git -C <子仓库路径> merge-base --is-ancestor <target_sha> "$ORIGIN_SUBMOD_SHA"; then
+  echo "目标提交已被 origin/<default_branch> ($ORIGIN_SUBMOD_SHA) 包含或超越，立即短路停步。"
+  exit 0
+fi
+```
+
+只要 `<target_sha>` 已经是 `<origin_default_submod_sha>` 的祖先，立即停止并汇报“目标提交已被默认分支包含/超越”。在推送或打开 PR 前须再复核一次该 0-API 检查。
+
 ### 步骤 1：识别基线与目标
 1. 读取当前子仓库锁定指针：`git -C <子仓库路径> rev-parse HEAD`。
 2. 探测目标更新源：
@@ -121,7 +135,7 @@ node .agents/skills/dependency-migrate/scripts/migration-ledger.mjs mark-applied
 1. 执行宿主技术栈的编译、类型检查与单元测试；
 2. 若该条目声明了 `expose_skills`，运行 `just doctor --fix` 刷新或自愈根仓 `.agents/skills/` 投影链接；
 3. 运行项目专属的卫生门禁、迁移水位线校验（`pengj-templates-cli migration check` / `gate check-migration`）与界面真实环境核验；
-4. 撰写规范提交信息（含已更新的 `.pengj-templates/migrations.toml`，如 `chore(deps): 更新 <subrepo> 至 <hash> 并适配组件规范`），提交后立即 push。
+4. 开 PR 前再次执行步骤 0 的 0-API 新鲜度检查（`git fetch origin <default_branch>` + `git merge-base --is-ancestor <target_sha> <origin_default_submod_sha>`），若已被并发级联包含/超越则直接收口不再开 PR；否则撰写规范提交信息（含已更新的 `.pengj-templates/migrations.toml`，如 `chore(deps): 更新 <subrepo> 至 <hash> 并适配组件规范`），提交后立即 push。
 
 ## 详细指南与实战案例（渐进式披露）
 

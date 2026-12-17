@@ -722,7 +722,7 @@ export function buildCreateTicketInput(flags, { readBodyFile = (p) => readFileSy
   }
 
   const body = assembleTicketBody({ what, body: rawBody, criteria, parent });
-  const labels = resolveTicketLabels(title, typeof flags.labels === "string" ? flags.labels : []);
+  const labels = resolveTicketLabels(title, resolveLabelsFlag(flags));
   const assignee =
     typeof flags.assignee === "string" && flags.assignee.trim() ? flags.assignee.trim() : "@me";
   const status =
@@ -1041,6 +1041,111 @@ export function parseArgs(argv) {
     }
   }
   return { cmd, flags };
+}
+
+export const ALLOWED_FLAGS_BY_COMMAND = {
+  "sync-labels": new Set(["repo", "prune-defaults", "lang", "help"]),
+  "ensure-labels": new Set(["issue", "labels", "label", "repo", "help"]),
+  "create-issue": new Set([
+    "title",
+    "body",
+    "body-file",
+    "labels",
+    "label",
+    "assignee",
+    "status",
+    "draft",
+    "sub-ticket",
+    "allow-private-ref",
+    "repo",
+    "help",
+  ]),
+  "create-ticket": new Set([
+    "title",
+    "what",
+    "body",
+    "body-file",
+    "criteria",
+    "parent",
+    "labels",
+    "label",
+    "assignee",
+    "status",
+    "sub-ticket",
+    "allow-private-ref",
+    "repo",
+    "help",
+  ]),
+  "close-issue": new Set(["issue", "issues", "status", "repo", "help"]),
+  "link-sub-issue": new Set(["parent", "child", "repo", "help"]),
+  "link-blocked-by": new Set(["child", "blocker", "repo", "help"]),
+  "assign-issue": new Set(["issue", "issues", "assignee", "repo", "help"]),
+  "set-status": new Set(["issue", "issues", "status", "repo", "help"]),
+  "verify-issue": new Set(["issue", "expect-status", "draft", "repo", "help"]),
+  "verify-spec": new Set(["spec", "issue", "draft", "repo", "help"]),
+  "next-adr": new Set(["dir", "repo", "json", "help"]),
+};
+
+function levenshteinDistance(a, b) {
+  const m = a.length;
+  const n = b.length;
+  const dp = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0));
+  for (let i = 0; i <= m; i++) dp[i][0] = i;
+  for (let j = 0; j <= n; j++) dp[0][j] = j;
+  for (let i = 1; i <= m; i++) {
+    for (let j = 1; j <= n; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost);
+    }
+  }
+  return dp[m][n];
+}
+
+function findNearestFlag(unknown, allowedSet) {
+  let best = null;
+  let bestDist = Infinity;
+  for (const candidate of allowedSet) {
+    if (candidate === "help") continue;
+    const dist = levenshteinDistance(unknown, candidate);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = candidate;
+    }
+  }
+  const maxDist = Math.max(2, Math.floor(unknown.length / 2));
+  return best && bestDist <= maxDist ? best : null;
+}
+
+export function validateCommandFlags(cmd, flags) {
+  const allowed = ALLOWED_FLAGS_BY_COMMAND[cmd];
+  if (!allowed) {
+    return;
+  }
+  const unknown = Object.keys(flags || {}).filter((k) => !allowed.has(k));
+  if (unknown.length === 0) {
+    return;
+  }
+  const validList = [...allowed]
+    .filter((k) => k !== "help")
+    .map((k) => `--${k}`)
+    .join(", ");
+  const details = unknown.map((k) => {
+    const nearest = findNearestFlag(k, allowed);
+    return nearest ? `--${k} (did you mean "--${nearest}"?)` : `--${k}`;
+  });
+  throw new Error(
+    `Unknown flag(s) for command "${cmd}": ${details.join(", ")}. Valid flags: ${validList}`
+  );
+}
+
+export function resolveLabelsFlag(flags) {
+  if (typeof flags?.labels === "string" && flags.labels.trim()) {
+    return flags.labels;
+  }
+  if (typeof flags?.label === "string" && flags.label.trim()) {
+    return flags.label;
+  }
+  return "";
 }
 
 export function resolveIssueIdsFlag(flags) {
@@ -1594,6 +1699,8 @@ async function main() {
     return;
   }
 
+  validateCommandFlags(cmd, flags);
+
   if (cmd === "create-issue") {
     const body =
       typeof flags["body-file"] === "string"
@@ -1601,13 +1708,13 @@ async function main() {
         : typeof flags.body === "string"
           ? flags.body
           : "";
-    const labels =
-      typeof flags.labels === "string"
-        ? flags.labels
-            .split(",")
-            .map((s) => s.trim())
-            .filter(Boolean)
-        : [];
+    const rawLabels = resolveLabelsFlag(flags);
+    const labels = rawLabels
+      ? rawLabels
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : [];
     const assignee =
       typeof flags.assignee === "string" && flags.assignee.trim() ? flags.assignee.trim() : null;
     const status = typeof flags.status === "string" && flags.status.trim() ? flags.status.trim() : null;
@@ -1715,7 +1822,7 @@ async function main() {
       break;
     case "ensure-labels": {
       const [issueNum] = parseNumberList(flags.issue, "issue");
-      const labels = String(flags.labels || "")
+      const labels = resolveLabelsFlag(flags)
         .split(",")
         .map((s) => s.trim())
         .filter(Boolean);
