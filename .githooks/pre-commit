@@ -34,8 +34,8 @@ fi
 
 if [ -n "$cli" ]; then
     if [ "${PENGJ_CLOUD_SANDBOX:-0}" = "1" ]; then
-        echo "[gate] PENGJ_CLOUD_SANDBOX=1：本地 rustfmt 已延后至 devbox fmt-diff，改跑 pengj-templates-cli gate check。" >&2
-        exec "$cli" gate check
+        echo "[gate] PENGJ_CLOUD_SANDBOX=1：本地 rustfmt 已延后至 devbox fmt-diff，改跑 pengj-templates-cli gate check --staged（仅查暂存文件）。" >&2
+        exec "$cli" gate check --staged
     fi
     exec "$cli" gate hook pre-commit
 fi

@@ -135,7 +135,7 @@ node .agents/skills/dependency-migrate/scripts/migration-ledger.mjs mark-applied
 1. 执行宿主技术栈的编译、类型检查与单元测试；
 2. 若该条目声明了 `expose_skills`，运行 `just doctor --fix` 刷新或自愈根仓 `.agents/skills/` 投影链接；
 3. 运行项目专属的卫生门禁、迁移水位线校验（`pengj-templates-cli migration check` / `gate check-migration`）与界面真实环境核验；
-4. 开 PR 前再次执行步骤 0 的 0-API 新鲜度检查（`git fetch origin <default_branch>` + `git merge-base --is-ancestor <target_sha> <origin_default_submod_sha>`），若已被并发级联包含/超越则直接收口不再开 PR；否则撰写规范提交信息（含已更新的 `.pengj-templates/migrations.toml`，如 `chore(deps): 更新 <subrepo> 至 <hash> 并适配组件规范`），提交后立即 push。
+4. **推前子模块指针与新鲜度双检**：提交并推送下游集成 PR 前，执行 `git fetch origin <default_branch>` 并同时检查：① 步骤 0 的 0-API 新鲜度短路（`git merge-base --is-ancestor <target_sha> <origin_default_submod_sha>`，若已被包含/超越则直接收口不开冗余 PR）；② 下游 `origin/<default_branch>:<子仓库路径>` 的子模块指针是否已领先本地基线指针（`git rev-parse <base_ref>:<子仓库路径>`）——若已领先，先将本地分支变基对齐至 `origin/<default_branch>` 再提交与推送，避免合入窗口反复 rebase。对齐后再撰写规范提交信息（含已更新的 `.pengj-templates/migrations.toml`，如 `chore(deps): 更新 <subrepo> 至 <hash> 并适配组件规范`）并立即 push。
 
 ## 详细指南与实战案例（渐进式披露）
 

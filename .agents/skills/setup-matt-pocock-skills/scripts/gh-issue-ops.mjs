@@ -1024,20 +1024,43 @@ function detectIsPublicRepo(repo, { allowNetwork = false } = {}) {
   return false;
 }
 
+const BOOLEAN_FLAGS = new Set([
+  "dry-run",
+  "json",
+  "draft",
+  "sub-ticket",
+  "prune-defaults",
+  "allow-private-ref",
+  "help",
+]);
+
 export function parseArgs(argv) {
-  const cmd = argv[2];
+  let cmd = undefined;
   const flags = {};
-  for (let i = 3; i < argv.length; i++) {
+  for (let i = 2; i < argv.length; i++) {
     const token = argv[i];
+    if (token === "-h" || token === "--help") {
+      flags.help = true;
+      continue;
+    }
     if (token.startsWith("--")) {
-      const key = token.slice(2);
-      const next = argv[i + 1];
-      if (!next || next.startsWith("--")) {
-        flags[key] = true;
+      const rawKey = token.slice(2);
+      const eqIdx = rawKey.indexOf("=");
+      if (eqIdx !== -1) {
+        const key = rawKey.slice(0, eqIdx);
+        flags[key] = rawKey.slice(eqIdx + 1);
       } else {
-        flags[key] = next;
-        i++;
+        const key = rawKey;
+        const next = argv[i + 1];
+        if (BOOLEAN_FLAGS.has(key) || !next || next.startsWith("--") || next === "-h") {
+          flags[key] = true;
+        } else {
+          flags[key] = next;
+          i++;
+        }
       }
+    } else if (!cmd) {
+      cmd = token;
     }
   }
   return { cmd, flags };
@@ -1115,6 +1138,33 @@ function findNearestFlag(unknown, allowedSet) {
   }
   const maxDist = Math.max(2, Math.floor(unknown.length / 2));
   return best && bestDist <= maxDist ? best : null;
+}
+
+export const COMMAND_TYPO_HINTS = {
+  "add-sub-issue": "link-sub-issue",
+  "add-subissue": "link-sub-issue",
+  "add-blocker": "link-blocked-by",
+  "add-blocked-by": "link-blocked-by",
+  "remove-sub-issue": "unlink-sub-issue",
+  "remove-blocker": "unlink-blocked-by",
+  create: "create-issue",
+  "new-issue": "create-issue",
+  close: "close-issue",
+  assign: "assign-issue",
+  status: "set-status",
+  verify: "verify-issue",
+};
+
+export function formatUnknownCommandError(cmd) {
+  const normalized = String(cmd || "").trim().toLowerCase();
+  if (Object.prototype.hasOwnProperty.call(COMMAND_TYPO_HINTS, normalized)) {
+    return `Unknown command: "${cmd}" (did you mean "${COMMAND_TYPO_HINTS[normalized]}"?)`;
+  }
+  const nearest = findNearestFlag(normalized, new Set(Object.keys(ALLOWED_FLAGS_BY_COMMAND)));
+  if (nearest) {
+    return `Unknown command: "${cmd}" (did you mean "${nearest}"?)`;
+  }
+  return `Unknown command: "${cmd}"`;
 }
 
 export function validateCommandFlags(cmd, flags) {
@@ -1835,6 +1885,9 @@ async function main() {
     return;
   }
 
+  if (!Object.prototype.hasOwnProperty.call(ALLOWED_FLAGS_BY_COMMAND, cmd)) {
+    throw new Error(formatUnknownCommandError(cmd));
+  }
   validateCommandFlags(cmd, flags);
 
   if (cmd === "create-issue") {
@@ -2019,7 +2072,7 @@ async function main() {
       break;
     }
     default:
-      throw new Error(`Unknown command: ${cmd}`);
+      throw new Error(formatUnknownCommandError(cmd));
   }
 }
 
