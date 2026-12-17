@@ -21,7 +21,7 @@ use unbound_theme::Token;
 use crate::viewport_3d::{VIEWPORT_3D_DEFAULT_Z, Viewport3DEvent};
 use unbound_widgets::CONTROL_LAYER;
 use unbound_widgets::primitive::{glyphs_with_opacity, instance, outlined, surface};
-use unbound_widgets::{ControlState, WidgetOutput};
+use unbound_widgets::{ControlState, SurfaceChrome, WidgetOutput};
 
 /// Default logical width of the camera inspector panel (matches 280px side docks).
 pub const CAMERA_INSPECTOR_DEFAULT_WIDTH: f32 = 280.0;
@@ -1215,8 +1215,10 @@ fn emit_inspector_button<F>(
 {
     let is_hovered = desc.hovered_part == Some(part);
     let is_active = desc.active_part == Some(part);
+    // 选中态采用 `Token::PRIMARY_SOFT` 柔底 + 2px 底部 `Token::PRIMARY` 激活指示条，
+    // 避免同一检视器内同时出现多个实心 Accent 主按钮。
     let (fill, border, text_tok) = if selected {
-        (Token::ACCENT, Token::ACCENT, Token::ON_ACCENT)
+        (Token::PRIMARY_SOFT, Token::PRIMARY, Token::TEXT_PRIMARY)
     } else if is_active {
         (Token::PRESSED, Token::OUTLINE_STRONG, Token::TEXT_PRIMARY)
     } else if is_hovered {
@@ -1227,6 +1229,18 @@ fn emit_inspector_button<F>(
     let mut bg = outlined(btn_rect, CONTROL_RADIUS, fill, border, 1.0, 0.0, ctrl_z);
     bg.z_and_opacity = GpuPrimitiveInstance::pack_z_opacity(ctrl_z, opacity);
     primitives.push(bg);
+    if selected {
+        let bar_w = (btn_rect.width() - 12.0).max(4.0);
+        let bar_rect = Rect::new(
+            btn_rect.origin.x + (btn_rect.width() - bar_w) * 0.5,
+            btn_rect.max().y - 2.0,
+            bar_w,
+            2.0,
+        );
+        let mut indicator = surface(bar_rect, 1.0, Token::PRIMARY, fg_z);
+        indicator.z_and_opacity = GpuPrimitiveInstance::pack_z_opacity(fg_z, opacity);
+        primitives.push(indicator);
+    }
 
     let text_origin = Vec2::new(
         btn_rect.origin.x + 6.0,
@@ -1296,18 +1310,12 @@ where
     let mut payloads: Vec<GpuPayload> = Vec::new();
     let mut sub_hits = Vec::with_capacity(39);
 
-    // Panel container surface.
-    let mut panel = outlined(
-        rect,
-        PANEL_RADIUS,
-        Token::SURFACE_RAISED,
-        Token::OUTLINE,
-        1.0,
-        0.0,
-        base_z,
-    );
-    panel.z_and_opacity = GpuPrimitiveInstance::pack_z_opacity(base_z, opacity);
-    primitives.push(panel);
+    // 检视器外框容器统一经 `SurfaceChrome::card` 解析，响应全局 `SurfaceStyle` 与高对比度降级。
+    let chrome = SurfaceChrome::card(rect, base_z)
+        .with_node(node)
+        .with_radius(PANEL_RADIUS)
+        .with_border_width(1.0)
+        .with_opacity(opacity);
 
     // Header text.
     let title_quads = shape(desc.labels.title, layout.header_rect.origin, 12.0);
@@ -1692,4 +1700,5 @@ where
         focusable: false,
         ..Default::default()
     }
+    .with_surface(chrome)
 }

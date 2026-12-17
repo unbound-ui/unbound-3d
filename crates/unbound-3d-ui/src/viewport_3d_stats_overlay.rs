@@ -16,8 +16,8 @@ use unbound_theme::Token;
 
 use crate::viewport_3d::{VIEWPORT_3D_DEFAULT_Z, Viewport3DHudAnchor, anchor_hud_rect};
 use unbound_widgets::CONTROL_LAYER;
-use unbound_widgets::primitive::{glyphs_with_opacity, instance, outlined};
-use unbound_widgets::{ControlState, WidgetOutput};
+use unbound_widgets::primitive::{glyphs_with_opacity, instance};
+use unbound_widgets::{ControlState, OverlayElevationTier, SurfaceChrome, WidgetOutput};
 
 /// Default viewport width threshold below which the stats overlay auto-collapses.
 pub const VIEWPORT_3D_STATS_DEFAULT_COLLAPSE_WIDTH: f32 = 420.0;
@@ -37,7 +37,7 @@ pub const VIEWPORT_3D_STATS_TOGGLE_SUB_OFFSET: u64 = 201;
 pub const VIEWPORT_3D_STATS_BG_SUB_OFFSET: u64 = 200;
 
 const CARD_RADIUS: f32 = 8.0;
-const BADGE_RADIUS: f32 = 6.0;
+const BADGE_RADIUS: f32 = 8.0;
 const CARD_WIDTH: f32 = 176.0;
 const BASE_ROW_COUNT: usize = 5;
 const CARD_HEADER_AND_PADDING: f32 = 33.0;
@@ -437,37 +437,33 @@ where
     let mut payloads: Vec<GpuPayload> = Vec::new();
     let mut sub_hits = Vec::with_capacity(2);
 
-    if expanded {
-        let mut card = outlined(
-            outer_rect,
-            CARD_RADIUS,
-            Token::SURFACE_RAISED,
-            Token::OUTLINE,
-            1.0,
-            3.0,
-            base_z,
-        );
-        card.z_and_opacity = GpuPrimitiveInstance::pack_z_opacity(base_z, opacity * 0.92);
-        primitives.push(card);
+    let outer_radius = if expanded { CARD_RADIUS } else { BADGE_RADIUS };
+    let mut chrome = SurfaceChrome::overlay(outer_rect, base_z)
+        .with_node(node)
+        .with_radius(outer_radius)
+        .with_elevation(OverlayElevationTier::Island)
+        .with_border_width(1.0)
+        .with_opacity(opacity);
+    if !expanded && desc.hovered_toggle {
+        chrome = chrome.with_border_token(Token::OUTLINE_STRONG);
+    }
 
-        let toggle_fill = if desc.hovered_toggle {
-            Token::HOVER
-        } else {
-            Token::SURFACE_SUNKEN
-        };
-        let mut header_btn = instance(
-            toggle_rect,
-            [4.0; 4],
-            toggle_fill,
-            Token::NONE,
-            0.0,
-            0.0,
-            PrimType::RoundedRect,
-            SubElement::Background,
-            ctrl_z,
-        );
-        header_btn.z_and_opacity = GpuPrimitiveInstance::pack_z_opacity(ctrl_z, opacity);
-        primitives.push(header_btn);
+    if expanded {
+        if desc.hovered_toggle {
+            let mut header_btn = instance(
+                toggle_rect,
+                [4.0; 4],
+                Token::HOVER,
+                Token::NONE,
+                0.0,
+                0.0,
+                PrimType::RoundedRect,
+                SubElement::Background,
+                ctrl_z,
+            );
+            header_btn.z_and_opacity = GpuPrimitiveInstance::pack_z_opacity(ctrl_z, opacity);
+            primitives.push(header_btn);
+        }
 
         let header_text = format!("{} -", desc.labels.badge);
         let header_quads = shape(
@@ -527,19 +523,21 @@ where
             );
         }
     } else {
-        let fill = if desc.hovered_toggle {
-            Token::HOVER
-        } else {
-            Token::SURFACE_RAISED
-        };
-        let border = if desc.hovered_toggle {
-            Token::OUTLINE_STRONG
-        } else {
-            Token::OUTLINE
-        };
-        let mut badge = outlined(outer_rect, BADGE_RADIUS, fill, border, 1.0, 2.0, ctrl_z);
-        badge.z_and_opacity = GpuPrimitiveInstance::pack_z_opacity(ctrl_z, opacity);
-        primitives.push(badge);
+        if desc.hovered_toggle {
+            let mut hover_wash = instance(
+                outer_rect,
+                [BADGE_RADIUS; 4],
+                Token::HOVER,
+                Token::NONE,
+                0.0,
+                0.0,
+                PrimType::RoundedRect,
+                SubElement::Background,
+                ctrl_z,
+            );
+            hover_wash.z_and_opacity = GpuPrimitiveInstance::pack_z_opacity(ctrl_z, opacity);
+            primitives.push(hover_wash);
+        }
 
         let badge_text = format!("{} +", desc.labels.badge);
         let badge_quads = shape(
@@ -595,4 +593,5 @@ where
         focusable: false,
         ..Default::default()
     }
+    .with_surface(chrome)
 }

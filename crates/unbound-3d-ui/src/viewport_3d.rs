@@ -997,6 +997,8 @@ fn merge_hud_output(
     primitives: &mut Vec<GpuPrimitiveInstance>,
     payloads: &mut Vec<GpuPayload>,
     sub_hits: &mut Vec<HitRegion>,
+    surfaces: &mut Vec<unbound_widgets::SurfaceChrome>,
+    overlays: &mut Vec<unbound_widgets::OverlaySurface>,
     hud_out: WidgetOutput,
 ) {
     let payload_offset = payloads.len() as u32;
@@ -1011,6 +1013,8 @@ fn merge_hud_output(
     }
     payloads.extend(hud_out.payloads);
     sub_hits.extend(hud_out.sub_hits);
+    surfaces.extend(hud_out.surfaces);
+    overlays.extend(hud_out.overlays);
 }
 
 /// Emits the 3D viewport container and any attached built-in HUD slots using `shape` for HUD text.
@@ -1133,6 +1137,8 @@ where
     });
 
     let mut sub_hits = Vec::new();
+    let mut surfaces = Vec::new();
+    let mut overlays = Vec::new();
     let min_hud_z = desc.z.saturating_add(10);
     if let Some(gizmo) = &desc.gizmo {
         let mut gizmo_desc = gizmo.clone();
@@ -1140,7 +1146,14 @@ where
             gizmo_desc.z = min_hud_z;
         }
         let gizmo_out = emit_orientation_gizmo_3d(node, rect, &gizmo_desc, state);
-        merge_hud_output(&mut primitives, &mut payloads, &mut sub_hits, gizmo_out);
+        merge_hud_output(
+            &mut primitives,
+            &mut payloads,
+            &mut sub_hits,
+            &mut surfaces,
+            &mut overlays,
+            gizmo_out,
+        );
     }
     if let Some(toolbar) = &desc.toolbar {
         let mut toolbar_desc = *toolbar;
@@ -1149,7 +1162,14 @@ where
         }
         let toolbar_out =
             emit_viewport_3d_toolbar_with_shaper(node, rect, &toolbar_desc, state, &mut shape);
-        merge_hud_output(&mut primitives, &mut payloads, &mut sub_hits, toolbar_out);
+        merge_hud_output(
+            &mut primitives,
+            &mut payloads,
+            &mut sub_hits,
+            &mut surfaces,
+            &mut overlays,
+            toolbar_out,
+        );
     }
     if let Some(stats) = &desc.stats_overlay {
         let mut stats_desc = *stats;
@@ -1158,7 +1178,14 @@ where
         }
         let stats_out =
             emit_viewport_3d_stats_overlay_with_shaper(node, rect, &stats_desc, state, &mut shape);
-        merge_hud_output(&mut primitives, &mut payloads, &mut sub_hits, stats_out);
+        merge_hud_output(
+            &mut primitives,
+            &mut payloads,
+            &mut sub_hits,
+            &mut surfaces,
+            &mut overlays,
+            stats_out,
+        );
     }
     if let Some(scale_bar) = &desc.scale_bar {
         let mut scale_desc = *scale_bar;
@@ -1167,7 +1194,14 @@ where
         }
         let scale_out =
             emit_viewport_3d_scale_bar_with_shaper(node, rect, &scale_desc, state, &mut shape);
-        merge_hud_output(&mut primitives, &mut payloads, &mut sub_hits, scale_out);
+        merge_hud_output(
+            &mut primitives,
+            &mut payloads,
+            &mut sub_hits,
+            &mut surfaces,
+            &mut overlays,
+            scale_out,
+        );
     }
 
     let mut a11y = A11yNode::new(Role::Image, desc.alt.to_owned(), rect).disabled(state.disabled);
@@ -1186,6 +1220,8 @@ where
         a11y: Some(a11y),
         focusable: desc.interactive && !state.disabled,
         focus_visual,
+        overlays: overlays.into(),
+        surfaces: surfaces.into(),
         ..Default::default()
     }
 }

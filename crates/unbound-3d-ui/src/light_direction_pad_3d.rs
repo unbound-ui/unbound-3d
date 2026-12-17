@@ -17,7 +17,7 @@ use unbound_widgets::CONTROL_LAYER;
 use unbound_widgets::primitive::{
     arc_stroke, glyphs_with_opacity, instance, outlined, polyline_stroke, surface, surface_colored,
 };
-use unbound_widgets::{ControlState, WidgetOutput};
+use unbound_widgets::{ControlState, SurfaceChrome, WidgetOutput};
 
 use crate::state::Viewport3DDisplaySettings;
 use crate::viewport_3d::{VIEWPORT_3D_DEFAULT_Z, Viewport3DEvent};
@@ -727,18 +727,12 @@ where
     let mut payloads: Vec<GpuPayload> = Vec::new();
     let mut sub_hits = Vec::with_capacity(13);
 
-    // Outer panel container.
-    let mut panel = outlined(
-        rect,
-        PANEL_RADIUS,
-        Token::SURFACE_RAISED,
-        Token::OUTLINE,
-        1.0,
-        0.0,
-        base_z,
-    );
-    panel.z_and_opacity = GpuPrimitiveInstance::pack_z_opacity(base_z, opacity);
-    primitives.push(panel);
+    // 灯光方向盘外框容器统一经 `SurfaceChrome::card` 解析，响应全局 `SurfaceStyle` 与高对比度降级。
+    let chrome = SurfaceChrome::card(rect, base_z)
+        .with_node(node)
+        .with_radius(PANEL_RADIUS)
+        .with_border_width(1.0)
+        .with_opacity(opacity);
 
     let title_quads = shape(desc.labels.title, layout.header_rect.origin, 12.0);
     glyphs_with_opacity(
@@ -1085,4 +1079,5 @@ where
         focusable: false,
         ..Default::default()
     }
+    .with_surface(chrome)
 }
