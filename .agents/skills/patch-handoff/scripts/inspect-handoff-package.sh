@@ -106,12 +106,9 @@ for patch in "${PATCHES[@]}"; do
   name="$(basename "$patch")"
   # mailinfo decodes RFC 2047 subjects and drops the [PATCH n/m] prefix.
   meta="$(git mailinfo /dev/null /dev/null < "$patch" 2>/dev/null || true)"
-  subject="$(printf '%s
-' "$meta" | sed -n 's/^Subject: //p' | head -1)"
-  a_name="$(printf '%s
-' "$meta" | sed -n 's/^Author: //p' | head -1)"
-  a_mail="$(printf '%s
-' "$meta" | sed -n 's/^Email: //p' | head -1)"
+  subject="$(printf '%s\n' "$meta" | sed -n 's/^Subject: //p' | head -1)"
+  a_name="$(printf '%s\n' "$meta" | sed -n 's/^Author: //p' | head -1)"
+  a_mail="$(printf '%s\n' "$meta" | sed -n 's/^Email: //p' | head -1)"
   if [ -n "$a_name" ]; then author="${a_name} <${a_mail}>"; else author='<none>'; fi
   echo "$author" >> "$AUTHORS_FILE"
   echo "--- $name"

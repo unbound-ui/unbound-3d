@@ -47,11 +47,13 @@
 - **固定 4–5 槽位复用子代理池与跨技能槽位隔离**：
   - **跨技能槽位隔离铁律**：跨技能角色——尤其是 **`Griller` 与 `Planner`**——**严禁混用同一上下文槽位**。`Planner` 必须以全新上下文启动，防止前序对抗辩论上下文污染 Spec 与工单结构判断。
   - **默认短生命周期全新子代理与职责拆薄（杜绝百步上下文滚雪球）**：严禁把「改代码 + 多轮热机 `sync-exec` 编译/排错 + 冲突 rebase + PR 合并」全塞进同一个 100+ 步重型子代理。将**编码（`Implementer`）**、**热机验证（`Verifier`）**与**PR 变基/合并（`Merger`）**彻底拆开，默认 **1 张工单 / 1 轮验证 / 1 轮修复 = 1 个全新上下文**：
-    - `Implementer`：**1 张工单 = 1 个全新上下文**（完成本单代码/PR 即退休；仅对本人当前 PR 做轻量 `rebase`/补测时允许经 `send_message` 复用）；
-    - `Verifier`（热机验证）：单个全新上下文硬上限 **≤ 3 轮 `sync-exec` 往返**；超限未收敛即落盘精简失败摘要至 `~/.cache/autopilot/<run-slug>/` 并换新上下文接力；
-    - `Fixer`：**1 轮集中修复 = 1 个全新上下文**（修完即退休；仅对本人当前 PR 做轻量 `rebase`/补测时允许经 `send_message` 复用）；
+    - **默认 `send_message` 槽位复用规则**：以下三类场景默认通过 `send_message` 复用同角色既有槽位：(a) 同 PR 多轮 `Fixer` 修复，(b) 同 PR 多轮 `Verifier` 验证（≤ 3 轮 `sync-exec`），(c) 同仓库线性依赖切片（`[1/2] -> [2/2]`）；
+    - `Implementer`：**1 张工单 = 1 个全新上下文**（完成本单代码/PR 即退休；同仓库线性依赖切片 `[1/2] -> [2/2]` 或对本人当前 PR 做轻量 `rebase`/补测时默认经 `send_message` 复用）；
+    - `Verifier`（热机验证）：**同 PR 多轮默认经 `send_message` 复用，单个全新上下文硬上限 ≤ 3 轮 `sync-exec` 往返**；超限未收敛即落盘精简失败摘要至 `~/.cache/autopilot/<run-slug>/` 并换新上下文接力；
+    - `Fixer`：**同 PR 多轮审查/CI 修复与轻量 `rebase`/补测默认经 `send_message` 复用**（直至本 PR 合并或命中强制接力触发线后退休）；
     - `QA Shard Inspector`：连续完成 **≤ 2 个轻量 QA 分片批次**后退休（若单批触发深度排错或大日志则 `1/1` 即退）；
     - 每波并发活跃槽位控制在 **4–5 个**（如 `Worker-1..4`），兼顾并发吞吐与低 Token 成本。
+    - **单回合子代理数软预警（8–9 个子代理）**：主代理持续计数本回合累计拉起的子代理总数；一旦达到 **8–9 个**，立即停止开启新波次，先干净收口当前波次、外置检查点并输出 `AUTOPILOT_CONTINUE:<step_fingerprint>`，避免撞上 10 个子代理硬上限。
     - **严禁跨任务/跨仓复用角色（每次全新上下文）**：`Scout`/`Researcher`、`Griller`、`Evaluator`、`Prototyper`、`Planner`、`Reviewer`、`Merger`（单波合并后即退），以及 **`Downstream Propagator`（严格 1 仓 1 全新上下文，杜绝公私仓上下文串台与隐私泄露）**。
   - QA 分片严格控制在 **3–5 批**，同 crate / 同 `giant_file_locks` / 同类配置文件的小改动按 `to-tickets` 合包为 1 张工单。
 - **推送前强制 `rebase` 与主干漂移冲突回派**：
@@ -64,7 +66,7 @@
   3. **阶段切换 / 日志饱和**：子 Agent 已阅读大量源码或失败日志，即将从“深度排查”转入“大规模改写”。
 - **工具经济性与编辑前预检（低 Token 高速执行）**：
   - **编辑前查准签名 + 本地零编译秒检前置**：新增测试或跨 crate 改动前，先做 1 次精准 `grep` 核对枚举/结构体/方法签名；提交热机编译前，纯编码 Worker 必须在本地跑完所有零编译秒级门禁（如 `dep-guard.py`、行数棘轮、静态脚本检查），0.5 秒内前置拦截。
-  - **远程复合命令、日志重定向与 `rustfmt` 一次回传**：把远程 clippy + 定向 nextest + smoke 合并为单条复合 `sync-exec` 命令；冗长日志重定向至远端 `/tmp/*.log`，stdout 仅回传失败摘要（配合 `--tail 80` 与 `cargo clippy --message-format=short`）。严禁 Agent 肉眼手改空格多轮重跑 `rustfmt`——在热机侧对变动文件直接跑 `rustfmt` 并一次回传 diff 应用（或用 `rustfmt --skip-children --check <file>` 校验）。
+  - **远程复合命令、日志重定向与 `rustfmt` 一次回传**：把远程 clippy + 定向 nextest + smoke 合并为单条复合 `sync-exec` 命令；冗长日志重定向至远端 `/tmp/*.log`，stdout 仅回传失败摘要（配合 `--tail 80` 与 `cargo clippy --message-format=short`）。严禁 Agent 肉眼手改空格多轮重跑 `rustfmt`——**Verifier `rustfmt` 失败规则**：只要 `cargo fmt --all -- --check` 或 `rustfmt --check` 失败，立即执行 `devbox --run-id <ID> fmt-diff` 拉取统一 diff（或保存至 `~/.cache/autopilot/<run-slug>/fmt.patch` 供 `Fixer` 直接 `git apply`），一次性消除格式差异。
   - **本地单一真值改码与 REST API 省配额**：严禁通过 `devbox exec` 注入 `python3 -c` / `sed` 在热机侧原地改仓库源码（易转义出错、造成本地/热机漂移，在 `github-relay` 降级通道下会成倍消耗 GitHub REST API 限额）；所有持久化改码必须在本地批量完成后走单次复合 `devbox sync-exec` 验证。
   - **严禁 LLM 亲自轮询编译**：严禁后台启动远程编译后再由模型发起多轮 `sleep` + 查日志回合；所有编译等待与心跳保活一律在客户端同步完成（如 `devbox sync-exec`），做到等待零模型回合、零额外 Token。
   - **轻实现 + 单次全量终检（禁逐单 `--workspace --all-targets`）**：子工单实现阶段只跑最小增量检查（`cargo check -p <受影响crate>` + 本工单新增精确单测名），严禁每个子工单都跑 `--workspace --all-targets`；全量 clippy/终检只在集成分支合拢后跑 **1 次**。
@@ -74,7 +76,7 @@
   - **粘性热机复用（透传 `run_id`）**：同一条集成 PR 的后续波次、`Fixer` 与变基复验，由 Commander 优先透传已有最新 `target/` 缓存的热机 `run_id` 接力（而非随机重新 `acquire`），将增量编译压至 1–3 分钟。
   - **冲突变基后走极速复验通道直合**：因 `main` 漂移触发的纯变基同步，只跑 `cargo check --lib --bins` + 本 Spec 专属回归测试，推完立刻 `gh pr merge`，把二次撞车窗口压到最低。
   - **静态门禁与重型 `--test integration` 严格分离执行**：终检必须将零编译/轻量静态门禁（`fmt` / `gate-check` / Python 门禁）与重型 `--test integration` 分开独立执行；常规路径优先 `--lib` + 精确单测，仅改动触及集成测试覆盖面时才编译运行 `--test integration`，杜绝复合命令 600s 超时连带跳过静态门禁。
-  - **高并发主干 `git merge-tree` 毫秒级冲突预判闭环**：触发终检或执行合并前，先运行 `git fetch origin <base> && git merge-tree --write-tree origin/<base> HEAD` 做毫秒级冲突预判；若检出主干漂移冲突，先变基对齐再跑唯一一次极速复验并立即合并，避免白跑重型终检。
+  - **高并发主干 `git merge-tree` 毫秒级冲突预判闭环**：触发终检或执行合并前，先运行 `git fetch origin <base> && git merge-tree --write-tree origin/<base> HEAD` 并检查输出是否包含 `CONFLICT`（**严禁**把任意非零退出码直接误判为合并冲突）做毫秒级冲突预判；若输出含 `CONFLICT`，先变基对齐再跑唯一一次极速复验并立即合并，避免白跑重型终检。
   - **纯指针派单**：只传 Issue 号、文件路径与行号范围，严禁在子代理提示词里内联整篇 Spec 或大段源码。
 - **计划级硬伤硬回退（`SPEC_INVALIDATED`）与波次挂起流程**：
   1. 当一手代码实证推翻 Spec 核心前提、外部 API/类型不变量或并行工单文件/接口边界（二分边界见 `references/decision-and-evidence.md` 第 4 节）时，`Implementer` 必须立即停手（严禁就地魔改或静默绕过 Spec），将代码实证与失效前提落盘 `~/.cache/autopilot/<run-slug>/`，并回传 `≤ 15` 行 `SPEC_INVALIDATED` 精炼回执。

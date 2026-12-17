@@ -58,7 +58,8 @@ issue tracker 的配置应当已经提供给你；如果没有，请提示用户
 
 针对 Rust 改动，同步对照 `clippy::all` / `clippy::pedantic` 惯用法、官方 Rust API Guidelines、Microsoft Pragmatic Rust Guidelines 与 Google Rust Style Guide 评审（重点留意多余 `.clone()`、glob import、库代码无理由 `unwrap`/`expect`、可用 `#[expect]` 替代的 `#[allow]` 及缺失 `// SAFETY:` 注释；与项目本地约定如中文编程冲突时以项目为准，且跳过工具链已自动拦截的项）。
 
-- **迁移账本与水位线核对（硬规范）**：凡改动触及公开 API、引入新子系统或命中 `.pengj-templates/gate.toml` 中 `[migration].watch_paths`，必须核查是否同步提交了合规的 `docs/migrations/YYYY-MM-DD-<slug>.md` 迁移条目（含完整 `id`/`kind`/`crates`/`adrs`/`summary`/`verification` Frontmatter），或是否存在真实合理的 `[skip-migration: <具体理由>]` 豁免；凡改动推进了 `.pengj-templates/migrations.toml` 中已登记的依赖指针，必须核查对应 `last_migrated_ref` 已推进且完成了 `dependency-migrate` 适配。
+- **迁移账本与水位线核对（硬规范）**：凡改动触及公开 API、引入新子系统或命中 `.pengj-templates/gate.toml` 中 `[migration].watch_paths`，必须核查是否同步提交了合规的 `docs/migrations/YYYY-MM-DD-<slug>.md` 迁移条目（含完整 `id`/`kind`/`crates`/`adrs`/`summary`/`verification` Frontmatter），或是否存在真实合理的 `[skip-migration: <具体理由>]` 豁免；凡改动推进了 `.pengj-templates/migrations.toml` 中已登记的依赖指针，必须核查对应 `last_migrated_ref` 已推进且完成了 `dependency-migrate` 适配。凡 `docs/migrations/*.md` 包含公开 Rust 函数调用示例，必须确定性核对示例中的参数顺序与参数数量与本次 diff 中的真实函数签名完全一致。
+- **免编译沙盒静态符号核验（硬规范）**：在免编译沙盒（`PENGJ_CLOUD_SANDBOX=1` 或无法本地运行 `cargo check` 的环境）下评审时，签字放行前必须用 `rg` 逐一核对本次新增的全部结构体字面量字段名，以及新增方法调用的接收者类型与仓库中的真实定义一致。
 
 ### 4. 并行拉起两个 sub-agent
 
