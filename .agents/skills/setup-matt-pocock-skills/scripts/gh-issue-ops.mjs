@@ -580,6 +580,169 @@ export function validateSpecBundle(spec, subIssues = [], options = {}) {
   };
 }
 
+const TICKET_TITLE_PREFIX_TO_LABEL = {
+  feat: "ticket:feat",
+  fix: "ticket:fix",
+  refactor: "ticket:refactor",
+  perf: "ticket:perf",
+  test: "ticket:test",
+  docs: "ticket:docs",
+  chore: "ticket:chore",
+  bug: "bug",
+};
+
+export function resolveTicketLabels(title, rawLabels = []) {
+  const parsed = Array.isArray(rawLabels)
+    ? rawLabels.map((s) => String(s || "").trim()).filter(Boolean)
+    : typeof rawLabels === "string"
+      ? rawLabels
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : [];
+
+  const seen = new Set();
+  const deduped = [];
+  for (const label of parsed) {
+    const key = label.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      deduped.push(label);
+    }
+  }
+
+  const hasTicketOrBug = deduped.some((l) => {
+    const lower = l.toLowerCase();
+    return lower === "bug" || (lower.startsWith("ticket:") && PRIMARY_MANAGED_LABELS.has(lower));
+  });
+  if (hasTicketOrBug) {
+    return deduped;
+  }
+
+  const titleStr = String(title || "").trim();
+  const prefixMatch = titleStr.match(/^([a-z]+)\(/i);
+  const inferred =
+    (prefixMatch && TICKET_TITLE_PREFIX_TO_LABEL[prefixMatch[1].toLowerCase()]) || "ticket:feat";
+  return [inferred, ...deduped];
+}
+
+export function formatAcceptanceCriteria(rawCriteria) {
+  const trimmed = String(rawCriteria || "").trim();
+  if (!trimmed) {
+    return "";
+  }
+  if (CHECKLIST_ITEM_RE.test(trimmed)) {
+    return trimmed;
+  }
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  return lines
+    .map((line) => {
+      if (/^[-*]\s+\[[ xX]\]\s+/.test(line)) {
+        return line;
+      }
+      const cleaned = line.replace(/^[-*]\s+/, "");
+      return `- [ ] ${cleaned}`;
+    })
+    .join("\n");
+}
+
+export function assembleTicketBody({ what = "", body = "", criteria = "", parent = null } = {}) {
+  const whatStr = String(what || "").trim();
+  const bodyStr = String(body || "").trim();
+  const criteriaStr = formatAcceptanceCriteria(criteria);
+
+  let parentNum = null;
+  if (parent !== null && parent !== undefined && String(parent).trim() !== "") {
+    const parsedParent = Number(String(parent).trim().replace(/^#/, ""));
+    if (!Number.isInteger(parsedParent) || parsedParent <= 0) {
+      throw new Error(`Invalid --parent issue number: ${parent}`);
+    }
+    parentNum = parsedParent;
+  }
+
+  const baseText = bodyStr;
+  const parsedBase = baseText ? parseMarkdownSections(baseText) : { preamble: [], sections: [] };
+  const hasParentSec = parsedBase.sections.some((s) => matchesBilingualHeading(s.heading, { en: "Parent" }));
+  const hasWhatSec = parsedBase.sections.some((s) => matchesBilingualHeading(s.heading, { en: "What to build" }));
+  const hasCriteriaSec = parsedBase.sections.some((s) =>
+    matchesBilingualHeading(s.heading, { en: "Acceptance criteria" })
+  );
+
+  const parts = [];
+  if (parentNum !== null && !hasParentSec) {
+    parts.push(`## Parent\n\n#${parentNum}`);
+  }
+
+  if (whatStr) {
+    parts.push(`## What to build\n\n${whatStr}`);
+    if (baseText) {
+      parts.push(baseText);
+    }
+  } else if (baseText) {
+    if (hasWhatSec) {
+      parts.push(baseText);
+    } else {
+      parts.push(`## What to build\n\n${baseText}`);
+    }
+  }
+
+  if (criteriaStr) {
+    if (!hasCriteriaSec) {
+      parts.push(`## Acceptance criteria\n\n${criteriaStr}`);
+    } else {
+      parts.push(criteriaStr);
+    }
+  }
+
+  return parts.join("\n\n").trim();
+}
+
+export function buildCreateTicketInput(flags, { readBodyFile = (p) => readFileSync(p, "utf8") } = {}) {
+  const title = typeof flags.title === "string" ? flags.title.trim() : "";
+  if (!title) {
+    throw new Error("Missing required flag --title");
+  }
+
+  const what = typeof flags.what === "string" ? flags.what : "";
+  const rawBody =
+    typeof flags["body-file"] === "string"
+      ? readBodyFile(flags["body-file"])
+      : typeof flags.body === "string"
+        ? flags.body
+        : "";
+  const criteria = typeof flags.criteria === "string" ? flags.criteria : "";
+  const parent =
+    typeof flags.parent === "string" || typeof flags.parent === "number" ? flags.parent : null;
+
+  if (!what.trim() && !rawBody.trim()) {
+    throw new Error("Missing required flag --what (or --body / --body-file)");
+  }
+
+  const body = assembleTicketBody({ what, body: rawBody, criteria, parent });
+  const labels = resolveTicketLabels(title, typeof flags.labels === "string" ? flags.labels : []);
+  const assignee =
+    typeof flags.assignee === "string" && flags.assignee.trim() ? flags.assignee.trim() : "@me";
+  const status =
+    typeof flags.status === "string" && flags.status.trim() ? flags.status.trim() : "In progress";
+  const subTicket = Boolean(flags["sub-ticket"]);
+  const allowPrivateRef = Boolean(flags["allow-private-ref"]);
+  const repo = typeof flags.repo === "string" && flags.repo.trim() ? flags.repo.trim() : null;
+
+  return {
+    title,
+    body,
+    labels,
+    assignee,
+    status,
+    subTicket,
+    allowPrivateRef,
+    repo,
+  };
+}
+
 export function preflightCreateIssue({
   title,
   body,
@@ -1417,6 +1580,7 @@ async function main() {
         "  sync-labels      [--repo owner/repo] [--prune-defaults] [--lang zh|en]",
         "  ensure-labels    --issue <N> --labels <a,b> [--repo owner/repo]",
         "  create-issue     --title <title> (--body <body> | --body-file <path>) [--labels <a,b>] [--assignee <@me|user>] [--status <Status>] [--draft] [--sub-ticket] [--allow-private-ref] [--repo owner/repo]",
+        "  create-ticket    --title <title> (--what <text> | --body <body> | --body-file <path>) --criteria <text> [--parent <N>] [--labels <a,b>] [--assignee <@me|user>] [--status <Status>] [--sub-ticket] [--allow-private-ref] [--repo owner/repo]",
         "  close-issue      --issue <N1,N2> [--status Done] [--repo owner/repo]",
         "  link-sub-issue   --parent <N> --child <M> [--repo owner/repo]",
         "  link-blocked-by  --child <M> --blocker <B1,B2> [--repo owner/repo]",
@@ -1496,6 +1660,50 @@ async function main() {
       draft,
       subTicket,
       allowPrivateRef,
+    });
+    return;
+  }
+
+  if (cmd === "create-ticket") {
+    const input = buildCreateTicketInput(flags);
+
+    // Fail-fast zero-network preflight before resolving repo or calling any GitHub API.
+    const preflight = preflightCreateIssue({
+      title: input.title,
+      body: input.body,
+      labels: input.labels,
+      assignee: input.assignee,
+      status: input.status,
+      draft: false,
+      subTicket: input.subTicket,
+      repo: input.repo,
+      allowPrivateRef: input.allowPrivateRef,
+    });
+    if (!preflight.ok) {
+      console.log(
+        JSON.stringify(
+          {
+            ok: false,
+            preflight: true,
+            violations: preflight.violations,
+          },
+          null,
+          2
+        )
+      );
+      process.exit(1);
+    }
+
+    const repo = resolveRepo(input.repo);
+    await createIssue(repo, {
+      title: input.title,
+      body: input.body,
+      labels: input.labels,
+      assignee: input.assignee,
+      status: input.status,
+      draft: false,
+      subTicket: input.subTicket,
+      allowPrivateRef: input.allowPrivateRef,
     });
     return;
   }

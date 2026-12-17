@@ -52,6 +52,7 @@ description: >-
   - **排错 / 迭代档**：迭代期先跑 `jobs=gate` 或受影响分区（`ci-ctl.py dispatch --private --jobs <gate|分区>`，可配 `--test-filter '<nextest_expr>'`，自动跳过全量矩阵且独立并发组不互相取消），避免每轮修改都等待全量 `suite=all`。
   - **合并前全量档**：定向验证全绿后，**先同步 `origin/main` 再跑一次 `suite=all`**（`ci-ctl.py dispatch --private --suite all` 或 `repository_dispatch` `run-ci`），获取全套 `ci/*` Commit Status 通行证。
 - 轮询 Commit Status **单次不超过 `240s`**（`ci-ctl.py wait --mode status --timeout 240`）；无原生分支保护的私有仓合并前执行 `ci-ctl.py check-status <sha>` 核验 `ci/*` 全绿，失败时用 `ci-ctl.py fail-log <job_id> --repo <org>/<worker>` 抽取报错摘要。
+- **禁用 GitHub Actions 的私有仓（`statusCheckRollup=[]`）**：关闭了 GitHub Actions 的私有仓库查询 PR 状态恒返回 `statusCheckRollup=[]`。严禁在此类仓库上盲等轮询 `check-runs`，一律以 `ci-worker` 热机验证（及 Commit Status）与静态门禁为准。
 
 ### C. 轻量 Ad-hoc / Prototype 临时运行
 - 实验性原型代码建议放在 `prototypes/` 目录下，常规 `ci.yml`（`paths-ignore`）与 `gate.yml`（`code_changed`）会自动豁免，避免无意义地触发全量工作区编译与门禁检查。
@@ -77,7 +78,7 @@ description: >-
 - **生命周期与缓存保鲜**：默认 **20 分钟智能空闲自动关机**（命令执行期间暂停计时，任意控制请求重置计时，支持 `set-idle-timeout` 动态调整）；单机运行至 **330 分钟（5.5 小时）软上限**自动切入 `draining` 等当前命令完成后优雅退场（回执含 `max_duration_reached: true` 供接力）；退出阶段（`if: always()`）仅按 `Cargo.lock` 哈希回写第三方依赖缓存，严禁将工作区 `incremental` 目录写入平台缓存。
 
 ### E. Agent 三拍验证节奏（PR 快测门禁 + 30 分钟定时全量巡检）
-- **第一拍 · 内循环（5～15 秒）**：改码调错期间在热机内只跑定向单测 `cargo nextest run --profile fast -p <crate> -E 'test(<module>)'`，不跑无关用例。
+- **第一拍 · 内循环（5～15 秒）**：改码调错期间在热机内只跑定向单测 `cargo nextest run --no-tests=fail --profile fast -p <crate> -E 'test(<module>)'`，不跑无关用例（定向过滤一律携带 `--no-tests=fail`，杜绝过滤器拼写错误时以 `0 tests run` 静默假绿）。
   - **单工单破坏性符号/常量核验规则**：凡单张工单删除或重命名公开枚举变体，或修改全局计数常量，离开内循环前必须运行 `cargo check -p <crate> --tests` 并配合 `rg` 做全仓零残留引用核验。
 - **第二拍 · PR 快测门禁（30～90 秒）**：合并前运行 `just test-pr`（精确受影响 crate 与可选 `[[module_filter]]`、`[profile.pr]` 跳过 `slow_`/`gui_`/`e2e_`，同时自动以 `default` 档显式放行本次 PR 新增/修改的测试）+ `just clippy-affected` + `cargo fmt --all -- --check` + `just gate-check`。归还热机前可顺手执行 `pengj-templates-cli target prune --auto --dir .`，清掉陈旧增量会话并保住热依赖缓存。
 - **第三拍 · 后台主干定时全量（每 30 分钟，零等待）**：`scheduled-full-sweep.yml` 先比对 `CI_FULL_GREEN_SHA`（无新提交 5 秒退出），有新提交时并行拉满多台热机跑完全量无头 + GUI + E2E 测试；变红时自动维护唯一 `ci:main-red` 追踪 Issue 供后续 Agent 感知。
