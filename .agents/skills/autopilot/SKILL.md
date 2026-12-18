@@ -2,8 +2,10 @@
 name: autopilot
 description: >-
   全自动端到端工程托管编排器：只需抛出痛点、目标或 `/qa-accept` 指令，自动完成实证调研、串行分片 QA 巡检（Q 档）、对抗式双代理 Grill（Griller ↔ Commander）、不停步 Wayfinder 寻路接力（C 档）、原型/基准验证、长期最优架构拍板、由 Planner 子代理自读技能并发起单次合批反向请示的 `to-spec`/`to-tickets` 规划、带步数压缩与二态检查点续跑协议的有界上下文子 Agent 并发实现、既有与非目标问题直接根治、独立审查、远程 CI 验收、强制直合默认分支、全账号关联仓库级联同步适配，以及 `wait-what` 风格极简交付总结。
+
 disable-model-invocation: true
 ---
+
 
 # Autopilot（全自动端到端工程托管编排器）
 
@@ -14,7 +16,7 @@ disable-model-invocation: true
 1. **实证先行（无调研无发言权）**：任何论断、性能猜测与方案取舍都必须由一手源码、官方文档或可运行原型/基准数据支撑。
 2. **长期最优架构（零兼容层）**：绝不因改动量大而妥协选次优方案；新功能暴露架构缺陷时直接根治重构。除持久化数据迁移外不留废弃兼容层，直接做干净的破坏性变更并级联更新下游。
 3. **联邦仓库整体观**：把当前凭证可访问的个人及组织关联仓库视为一个整体；上游绿灯合入默认分支后，自动发现并级联更新/适配全部受影响下游仓并直合默认分支。
-4. **极薄指挥官 + 有界上下文接力**：主 Agent（Commander）仅维护精简状态面板与指针，将重型阅读、规划建单、编码、验证、审查、冲突变基与下游仓委派给有界上下文子 Agent（派单**只传目标 `SKILL.md` 路径与上下文指针**）。子代理将完整日志/报告/交接落盘至 `~/.cache/autopilot/<run-slug>/`，仅回传 **≤ 15 行固定 5 态回执**（仅豁免 `Planner` 单次合批反向请示与 `Griller` 对抗轮次）；事中接力、老化上限与 `SPEC_INVALIDATED` 硬回退细则见 `references/subagent-relay.md`。
+4. **极薄指挥官 + 有界上下文接力**：主 Agent（Commander）仅维护精简状态面板与指针，将重型阅读、规划建单、编码、验证、审查、冲突变基与下游仓委派给有界上下文子 Agent（派单**只传目标 `SKILL.md` 路径与上下文指针**）。子代理将完整日志/报告与内部 `subagent-relay` 接力笔记落盘至 `~/.cache/autopilot/<run-slug>/`，仅回传 **≤ 15 行固定 5 态回执**（仅豁免 `Planner` 单次合批反向请示与 `Griller` 对抗轮次）；内部事中接力、老化上限与 `SPEC_INVALIDATED` 硬回退细则见 `references/subagent-relay.md`（与用户主动跨会话交接 `handoff` 严格隔离）。
 5. **自主拍板与持续推进**：日常技术选型、架构重构、QA 修复、重试自愈与 `S3` 取舍一律依据既有设计 Token、ADR 与实证自主拍板。波次边界仍有未竟工作时，外置检查点并按下方《二态检查点自动续跑协议》输出 `AUTOPILOT_CONTINUE:<step_fingerprint>`。
 6. **全链路唯一出单与写前预检门禁**：除极小单行 typo/笔误外，**全部需求与 QA 缺陷一律走 `to-spec` → `to-tickets` → `implement-spec`**（由全新上下文 **Planner** 执笔，禁止直出零散裸 Issue）。
    - **强制 Issue 规范化与本地预检**：动工建分支前，**一律**通过 `gh-issue-ops.mjs create-issue` 创建主 Issue（严禁裸调 `gh issue create`；零网络本地 Fail-Fast 预检；子单传 `--sub-ticket`，未定稿 QA 草稿才传 `--draft`）并紧接着运行 `gh-issue-ops.mjs verify-spec --spec <N>`（独立单则跑 `verify-issue --issue <N> --expect-status "In progress"`），或对既有裸 Issue **原地规范化**——约定式标题、结构化正文（文末 `## 原始想法` 原样保留原话，除原型代码块与 `## 补充说明`/`## 原始想法` 外禁含具体源码路径）、主受管标签（`ticket:<type>` / `bug` / `spec`）、`--assignee @me` 与状态 `In progress`。所有 `ticket:*` 工单正文须包含 `## What to build` 与 `## Acceptance criteria`（子单另需 `## Parent`），推荐直接使用 `gh-issue-ops.mjs create-ticket`（`--title`、`--what`、`--criteria`、可选 `--parent`）一步组装合规正文、过本地预检、指派 `@me` 并设置 Project Status。
@@ -40,7 +42,8 @@ disable-model-invocation: true
 2. **严格二态哨兵（唯一权威规则）**：每次 Autopilot 回合结束时，必须且只能将以下二态之一作为**回复的最后一行独占输出**（前后无标点、列表符、加粗、引号或代码块）：
    - `AUTOPILOT_CONTINUE:<step_fingerprint>` — 当前波次已干净收口并外置检查点；只要仍有未合并 PR、待修缺陷或待推进波次即必须输出（如 `AUTOPILOT_CONTINUE:spec=305,wave=2,done=1270+1271,next=wave3`）。
    - `AUTOPILOT_DONE` — **仅当**全部 PR 已验绿并实际 `MERGED` 进默认分支、全部已发现缺陷已根治合并、全部归属主代理的后续建议已评估闭环、全部 Issue 已 `CLOSED` + `Done`、且合后终验与下游级联 100% 完成时输出。
-   - **唯一硬红线**：**严禁**输出 `AUTOPILOT_BLOCKED_HUMAN`（或任何带 `HUMAN` 的停机标记），**严禁**漏发末行哨兵，**严禁**以“如需继续推进……”等客套询问句结束回合。配套看门狗在检测到 `AUTOPILOT_CONTINUE` 时自动发送 `"继续"`，检测到 `AUTOPILOT_DONE` 时立刻停止续跑。
+   - **唯一硬红线**：**严禁**输出 `AUTOPILOT_BLOCKED_HUMAN`（或任何带 `HUMAN` 的停机标记），**严禁**漏发末行哨兵（下方第 3 条豁免除外），**严禁**以“如需继续推进……”等客套询问句结束回合。配套看门狗在检测到 `AUTOPILOT_CONTINUE` 时自动发送 `"继续"`，检测到 `AUTOPILOT_DONE` 时立刻停止续跑。
+3. **用户主动跨会话交接高优先级中断（哨兵豁免）**：一旦用户在运行中途主动要求跨会话交接（如说“交接 / 开始交接 / handoff / 让下一个 agent 接手”），一律视为**高优先级中断入口**：立即停止派发新波次，首步实读并严格执行 `.agents/skills/handoff/SKILL.md`（PR 优先交接：停子代理、归还 devbox 热机、提交推送未落盘改动并开 Draft PR、将结构化交接评论发至 PR/主 Issue、输出 3–5 行纯文本接棒提示词），且完成后**严禁输出 `AUTOPILOT_CONTINUE:<step_fingerprint>`**（防止看门狗误续跑），亦不得伪造 `AUTOPILOT_DONE`。内部子代理有界上下文接力（`subagent-relay`，落盘 `~/.cache/autopilot/<run-slug>/`）与用户主动跨会话交接（`handoff`）严格隔离，绝不混用。
 
 ## 渐进式参考文档（按需读取）
 
@@ -88,3 +91,4 @@ disable-model-invocation: true
 2. **只说重点与自评闭环**：交代核心结果（含 QA 巡检/下游级联）；凡经 `Evaluator` 评估过后续建议或 ADR，简明列出 **① 评估项、② 裁决（采纳/驳回/留给人）、③ 实际改动与合入 PR**；不写 diff 与排错过程，面向人类仅保留真正大规模/颠覆核心定位的重大建议。
 3. **必填主 PR 与主 Issue**：明确列出合并的主 PR 与关闭的主 Issue（附编号/链接），不列子项。
 4. **二态哨兵收口**：核对全部完工条件，按上方《二态检查点自动续跑协议》在最后一行独占输出唯一裸哨兵（`AUTOPILOT_DONE` 或 `AUTOPILOT_CONTINUE:<step_fingerprint>`）。
+
