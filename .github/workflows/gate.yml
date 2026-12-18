@@ -195,6 +195,24 @@ jobs:
           fi
           exit "$status"
 
+      - name: 校验 CI 工作流语言
+        run: |
+          set +e
+          output=$(pengj-templates-cli gate check-ci-lang 2>&1)
+          status=$?
+          set -e
+          printf '%s\n' "$output"
+          if [ "$status" -ne 0 ]; then
+            {
+              echo "## CI 工作流语言门禁未通过"
+              echo ""
+              echo '```'
+              printf '%s\n' "$output"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
+
       - name: 校验文案语言
         run: |
           set +e

@@ -52,6 +52,7 @@
 # PENGJ_TEMPLATE_END
 
 mode = "english"
+repo_lang = "zh"
 lang.max_ratio = 0.01
 lang.max_ident_ratio = 0.0
 commit.subject_lang = "zh"
