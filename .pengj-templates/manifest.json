@@ -16,9 +16,8 @@
     "channel": "nightly",
     "chinese_programming": false,
     "commit_and_push": false,
-    "commit_zh": true,
     "edition": "2024",
-    "skill_lang": "zh",
+    "repo_lang": "zh",
     "skills": [
       "ask-matt",
       "autopilot",
