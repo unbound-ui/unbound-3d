@@ -54,7 +54,7 @@
     - `Fixer`：**同 PR 多轮审查/CI 修复与轻量 `rebase`/补测默认经 `send_message` 复用**（直至本 PR 合并或命中强制接力触发线后退休）；
     - `QA Shard Inspector`：连续完成 **≤ 2 个轻量 QA 分片批次**后退休（若单批触发深度排错或大日志则 `1/1` 即退）；
     - 每波并发活跃槽位控制在 **4–5 个**（如 `Worker-1..4`），兼顾并发吞吐与低 Token 成本。
-    - **单回合子代理数软预警（8–9 个子代理）与下游波次边界规则**：主代理持续计数本回合累计拉起的子代理总数；一旦达到 **8–9 个**——或上游合入后本回合已派发 **>= 7 个子代理**且仍有 **>= 2 个下游仓库**待级联——立即停止开启新波次，先干净收口当前波次、外置检查点并输出 `AUTOPILOT_CONTINUE:<step_fingerprint>`，让下游波次在新回合干净执行，避免撞上 10 个子代理硬上限。在 `<= 10` 子代理预算下，将跨仓只读侦察合并为 **1 个双仓 `Scout`**，并允许原 `Implementer` / `Downstream Propagator` 通过 `send_message` 直接承接本人 PR 的审查修复（把全新槽位优先留给 `Griller`、`Planner` 与 `Reviewer`）。
+    - **单回合子代理数软预警（8–9 个子代理）与下游波次边界规则**：主代理持续计数本回合累计拉起的子代理总数；一旦达到 **8–9 个**——或上游合入后本回合已派发 **>= 7 个子代理**且仍有 **>= 2 个下游仓库**待级联——立即停止开启新波次，先干净收口当前波次、外置检查点并输出 `【自动续跑：<步骤指纹>】`，让下游波次在新回合干净执行，避免撞上 10 个子代理硬上限。在 `<= 10` 子代理预算下，将跨仓只读侦察合并为 **1 个双仓 `Scout`**，并允许原 `Implementer` / `Downstream Propagator` 通过 `send_message` 直接承接本人 PR 的审查修复（把全新槽位优先留给 `Griller`、`Planner` 与 `Reviewer`）。
     - **严禁跨任务/跨仓复用角色（每次全新上下文）**：`Scout`/`Researcher`、`Griller`、`Evaluator`、`Prototyper`、`Planner`、`Reviewer`、`Merger`（单波合并后即退），以及 **`Downstream Propagator`（严格 1 仓 1 全新上下文，杜绝公私仓上下文串台与隐私泄露）**。
   - QA 分片严格控制在 **3–5 批**，同 crate / 同 `giant_file_locks` / 同类配置文件的小改动按 `to-tickets` 合包为 1 张工单。
 - **推送前强制 `rebase` 与主干漂移冲突回派**：
@@ -90,16 +90,16 @@
 
 ## 4. 外置检查点字段清单（波次边界续跑）
 
-软预算触发线、零活跃子代理边界、末行二态哨兵（`AUTOPILOT_CONTINUE:<step_fingerprint>` / `AUTOPILOT_DONE`）及看门狗契约见 `autopilot/SKILL.md`。外置检查点写入主 Spec Issue 评论或 `~/.cache/autopilot/<run-slug>/checkpoint.md`，必须包含以下字段：
+软预算触发线、零活跃子代理边界、末行二态哨兵（`【自动续跑：<步骤指纹>】` / `【自动托管完成】`）及看门狗契约见 `autopilot/SKILL.md`。外置检查点写入主 Spec Issue 评论或 `~/.cache/autopilot/<run-slug>/checkpoint.md`，必须包含以下字段：
 - 主 Spec 编号、已合并 PR 与已关工单列表
 - 下一波待派工单及阻塞关系
-- `spec_invalidated_count: <0|1|2>`（随 `AUTOPILOT_CONTINUE` 跨回合持久化，强制落实 2 次防抖动上限）
+- `spec_invalidated_count: <0|1|2>`（随 `【自动续跑：...】` 跨回合持久化，强制落实 2 次防抖动上限）
 - 仅记录尚需对本 PR 做轻量变基/补测或在额度内的 `QA Shard Inspector` 槽位 ID（例如 `Worker-1 (QA Shard, 1/2)`；已退休的单工单槽位及禁复用角色严禁列为可复用）
 - 恢复后首步精确动作
 
 ## 5. 标准化内部子代理接力载体（`subagent-relay`，零仓库污染）
 
-> **严格边界**：本节**仅适用于** Commander ↔ 内部子代理之间的有界上下文接力（`subagent-relay`）。每当**用户主动要求跨会话交接**（如“交接 / 开始交接 / handoff / 让下一个 agent 接手”）时，**严禁**走本地 `~/.cache/autopilot/` 落盘——必须立即中断并执行 `.agents/skills/handoff/SKILL.md`（PR 优先 + PR/Issue 评论 + 3–5 行接棒提示词），且完成后**禁止**输出 `AUTOPILOT_CONTINUE`。
+> **严格边界**：本节**仅适用于** Commander ↔ 内部子代理之间的有界上下文接力（`subagent-relay`）。每当**用户主动要求跨会话交接**（如“交接 / 开始交接 / handoff / 让下一个 agent 接手”）时，**严禁**走本地 `~/.cache/autopilot/` 落盘——必须立即中断并执行 `.agents/skills/handoff/SKILL.md`（PR 优先 + PR/Issue 评论 + 3–5 行接棒提示词），且完成后**禁止**输出 `【自动续跑：...】`。
 
 需要跨子代理消费的内部 `subagent-relay` 接力笔记、审查清单与调研报告，优先写入共享持久化、仓库工作区外的统一临时目录（如 `~/workspace/.agent-tmp/<spec>/` 或 `~/.cache/autopilot/<run-slug>/`；Windows 为 `%LOCALAPPDATA%\autopilot\<run-slug>\`，零仓库污染），或直接作为 Draft PR / Issue 评论发布并传递 URL，确保独立容器/沙箱内的继任者稳定可读（避免独立容器 `/tmp/*.md` 跨沙箱断链），并严格脱敏（零 Token/密钥）：
 
