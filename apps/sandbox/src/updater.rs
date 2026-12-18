@@ -68,6 +68,7 @@ impl ShowcaseUpdater {
             env!("CARGO_PKG_VERSION"),
             SHOWCASE_3D_EXTERNAL_UPDATER_BIN,
         )
+        .with_auto_download(false)
     }
 
     /// 使用默认生产后端构造实时更新控制器（默认禁用启动自动检查以保护无头测试）。
@@ -395,6 +396,7 @@ mod tests {
         assert_eq!(cfg.repo, SHOWCASE_3D_RELEASE_REPO);
         assert_eq!(cfg.app_name, SHOWCASE_3D_APP_NAME);
         assert_eq!(cfg.external_updater_name, SHOWCASE_3D_EXTERNAL_UPDATER_BIN);
+        assert!(!cfg.auto_download);
         assert!(releases_page_url().contains("unbound-ui/unbound-3d"));
     }
 
