@@ -68,6 +68,7 @@ impl ShowcaseUpdater {
             env!("CARGO_PKG_VERSION"),
             SHOWCASE_3D_EXTERNAL_UPDATER_BIN,
         )
+        .with_ed25519_public_key_hex(option_env!("UNBOUND_RELEASE_ED25519_PUBLIC_KEY_HEX"))
         .with_auto_download(false)
     }
 
@@ -82,7 +83,8 @@ impl ShowcaseUpdater {
                 SHOWCASE_3D_APP_NAME,
                 env!("CARGO_PKG_VERSION"),
                 SHOWCASE_3D_EXTERNAL_UPDATER_BIN,
-            );
+            )
+            .with_ed25519_public_key_hex(option_env!("UNBOUND_RELEASE_ED25519_PUBLIC_KEY_HEX"));
             AppUpdaterRuntime::new(fallback).expect("fallback AppUpdaterRuntime must initialize")
         });
         Self {
