@@ -1,12 +1,17 @@
-name: 3D Showcase 手动发版流水线
+name: 3D Showcase 自动与手动发版流水线
 
-# 纯手动触发的双平台桌面发版工作流（发布 apps/sandbox：unbound-3d-showcase + unbound-3d-showcase-updater）。
+# 双模式跨平台桌面发版工作流（发布 apps/sandbox：unbound-3d-showcase + unbound-3d-showcase-updater）：
+#   - 自动模式（schedule 每 2 小时错峰 15 分）：先由 5 秒变更哨兵比对 HEAD 与最新稳定 SemVer Tag，
+#     无新提交或仅含文档/技能元数据变更时零开销退出；检测到代码/依赖/打包变更时自动递增补丁版本并发布。
+#   - 手动模式（workflow_dispatch）：随时支持指定版本、draft 或 dry_run 试运行。
 # 委托 pengjiaxusz/pengj-templates/.github/workflows/release-manual-reusable.yml@main 执行：
 #   - Windows x64：Fluent Setup .exe（预编译 unbound-installer v0.3.0 + SHA-256 校验）+ Portable .zip + Delta 清单；
 #   - Linux x64：Portable .tar.gz（含桌面集成脚本）+ FHS .deb + Delta 清单；
 #   - 统一汇总 SHA256SUMS.txt，支持 draft 与 dry_run（不污染正式 Release Tag）。
 
 on:
+  schedule:
+    - cron: "15 */2 * * *"
   workflow_dispatch:
     inputs:
       tag_name:
@@ -35,25 +40,36 @@ on:
         type: boolean
         default: false
 
+# 禁止并发抢占同一版本号；保留正在执行的发版流水线不被新触发中断。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: write
 
 jobs:
   release:
     uses: pengjiaxusz/pengj-templates/.github/workflows/release-manual-reusable.yml@main
-    secrets: inherit
+    secrets:
+      RELEASE_ED25519_PRIVATE_KEY_HEX: ${{ secrets.RELEASE_ED25519_PRIVATE_KEY_HEX }}
     with:
-      tag_name: ${{ inputs.tag_name }}
-      target_ref: ${{ inputs.target_ref }}
-      prerelease: ${{ inputs.prerelease }}
-      draft: ${{ inputs.draft }}
-      dry_run: ${{ inputs.dry_run }}
+      tag_name: ${{ inputs.tag_name || 'auto' }}
+      target_ref: ${{ inputs.target_ref || '' }}
+      prerelease: ${{ inputs.prerelease || false }}
+      draft: ${{ inputs.draft || false }}
+      dry_run: ${{ inputs.dry_run || false }}
+      only_if_changed: ${{ github.event_name == 'schedule' }}
       package_name: unbound-3d-sandbox
       binary_name: unbound-3d-showcase
       archive_prefix: unbound-3d-showcase
       stage_dir_name: unbound-3d-showcase
       skip_default_archive: true
       upload_installers: false
+      cargo_profile_release_lto: "off"
+      cargo_profile_release_codegen_units: "32"
+      cargo_profile_release_debug: "0"
+      cargo_profile_release_strip: "true"
       delta_enabled: true
       delta_window: 3
       delta_patch_threshold: "0.70"
