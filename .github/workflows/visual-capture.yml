@@ -51,7 +51,8 @@ jobs:
       platforms: ${{ inputs.platforms || '' }}
       release_tag: ${{ github.event_name == 'release' && github.event.release.tag_name || (inputs.release_tag || 'latest') }}
       force_full: ${{ inputs.force_full || false }}
-      install_mode: "auto"
+      asset_patterns_json: '{"windows":"unbound-3d-showcase-windows-x64.zip","linux":"unbound-3d-showcase-linux-x64.tar.gz"}'
+      install_mode: "archive"
       enable_lavapipe: true
       enable_vdd: true
       submodules: "false"

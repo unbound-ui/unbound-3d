@@ -356,7 +356,8 @@ function probeBinaryCandidates(platform, appDir, binName) {
       let penalty = 0;
       if (b.includes("unins") || b.includes("uninstall")) penalty += 1000;
       if (b.includes("updater")) penalty += 500;
-      if (b.includes("crash") || b.includes("helper") || b.includes("daemon")) penalty += 400;
+      if (b.includes("crash") || b.includes("helper") || b.includes("daemon") || b.includes("attacher") || b.includes("injector")) penalty += 400;
+      if (/(?:-gui|-ui|-desktop|-showcase)(?:\.exe)?$/.test(b)) penalty -= 100;
       if (b.includes("setup")) penalty += 300;
       if (b.endsWith("-cli") || b.endsWith("-cli.exe")) penalty += 200;
       if (b.includes("installer")) penalty += 50;
