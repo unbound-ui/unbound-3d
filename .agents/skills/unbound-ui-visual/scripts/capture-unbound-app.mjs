@@ -279,7 +279,8 @@ async function main() {
     opts.mcpBin,
   );
   const scenario = loadScenario(opts);
-  const settleMs = Number(scenario.settle_ms || opts.settleMs || 1500);
+  const defaultSettle = opts.platform === "linux" ? 3000 : 1500;
+  const settleMs = Number(scenario.settle_ms || opts.settleMs || defaultSettle);
   const launchArgs = [
     ...(Array.isArray(scenario.launch_args) ? scenario.launch_args : []),
     ...opts.launchArgs,
@@ -300,22 +301,19 @@ async function main() {
       issues.push("missing-app-bin");
     } else {
       const spawnEnv = { ...process.env };
+      if (!spawnEnv.RUST_BACKTRACE) spawnEnv.RUST_BACKTRACE = "1";
+      if (!spawnEnv.RUST_LOG) spawnEnv.RUST_LOG = "info";
       if (opts.platform === "linux" && !spawnEnv.DISPLAY) {
         spawnEnv.DISPLAY = ":99";
       }
-      const appLogStream = fs.createWriteStream(
-        path.join(opts.outputDir, "app-output.log"),
-        { flags: "a" },
-      );
+      const appLogFd = fs.openSync(path.join(opts.outputDir, "app-output.log"), "a");
       appProc = spawn(opts.appBin, launchArgs, {
         cwd: path.dirname(opts.appBin),
         env: spawnEnv,
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: ["ignore", appLogFd, appLogFd],
       });
-      if (appProc.stdout) appProc.stdout.pipe(appLogStream);
-      if (appProc.stderr) appProc.stderr.pipe(appLogStream);
       appProc.on("exit", (code) => {
-        appLogStream.end();
+        try { fs.closeSync(appLogFd); } catch {}
         if (code !== null && code !== 0) {
           issues.push(`app-exited-nonzero:${code}`);
         }
