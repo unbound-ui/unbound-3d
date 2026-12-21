@@ -26,7 +26,7 @@ use unbound_gpu::{
     CustomViewportPass, GpuError, RenderTargetMode, ViewportColorSpace, ViewportDeviceContext,
     ViewportId, ViewportPassContext, ViewportPrePassContext, ViewportRenderPassDesc,
 };
-use unbound_ui::ViewportPassRegistrar;
+use unbound_ui::desktop::ViewportPassRegistrar;
 
 /// 宿主 3D 视口场景共享句柄别名（等价于 [`Viewport3DHostController`]）。
 pub type Scene3DHandle = Viewport3DHostController;

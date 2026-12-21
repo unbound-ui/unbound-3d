@@ -19,8 +19,9 @@ use unbound_3d_host::Viewport3DHostController;
 use unbound_3d_render::TextureRgba8;
 use unbound_app::testing::{OffscreenInitError, OffscreenTestHarness};
 use unbound_gpu::{Camera, PassLayer, SceneUpload, ViewportId, ViewportRenderPassDesc};
-use unbound_ui::{
-    AppConfig, AppContext, FacadeAppAdapter, UiCanvas, UnboundApp, ViewportPassRegistrar,
+use unbound_ui::canvas::UiCanvas;
+use unbound_ui::desktop::{
+    AppConfig, AppContext, FacadeAppAdapter, UnboundApp, ViewportPassRegistrar,
 };
 
 struct HostBridgeTestApp {
