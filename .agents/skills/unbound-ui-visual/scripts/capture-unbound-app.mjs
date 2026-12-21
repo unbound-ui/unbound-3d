@@ -355,7 +355,7 @@ async function main() {
           captureScreenshot(opts.ffmpegBin, opts.platform, outFile);
           let stat = fs.statSync(outFile);
           if (opts.platform === "linux") {
-            for (let retry = 0; retry < 4 && stat.size < 15000; retry += 1) {
+            for (let retry = 0; retry < 10 && stat.size < 15000; retry += 1) {
               if (appProc && appProc.exitCode !== null) break;
               await sleep(3000);
               captureScreenshot(opts.ffmpegBin, opts.platform, outFile);
