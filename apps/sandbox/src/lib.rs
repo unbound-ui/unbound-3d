@@ -35,7 +35,8 @@ use unbound_3d_ui::{
 };
 use unbound_app::prelude::{
     AlignX, AlignY, AppContext, AppEvent, AppKey, Application, ButtonDesc, Dim, DirtyFlags,
-    EventOutcome, PointerButton, RawNodeDesc, Rect, TextCtx, Token, Vec2, ViewBuilder,
+    EventOutcome, PointerButton, RawNodeDesc, Rect, ScrollViewConfig, TextCtx, Token, Vec2,
+    ViewBuilder,
 };
 use unbound_gpu::ViewportId;
 use unbound_text::GlyphQuad;
@@ -852,214 +853,266 @@ impl Application for ShowcaseApp {
                 .height(Dim::percent(100.0))
                 .fill(Token::SURFACE_RAISED.raw());
             ui.container(NODE_SIDEBAR, sidebar_desc, |sb| {
-                sb.scroll_view(NODE_SIDEBAR_SCROLL, true, |scroll| {
-                    let body_desc = RawNodeDesc::container()
-                        .column()
-                        .width(Dim::percent(100.0))
-                        .gap(8.0);
-                    scroll.container(NODE_SIDEBAR_BODY, body_desc, |col| {
-                        col.text_primary(NODE_TITLE, "Unbound 3D Official Showcase", 15.0, 600);
+                sb.scroll_view(
+                    NODE_SIDEBAR_SCROLL,
+                    ScrollViewConfig::vertical(),
+                    |scroll| {
+                        let body_desc = RawNodeDesc::container()
+                            .column()
+                            .width(Dim::percent(100.0))
+                            .gap(8.0);
+                        scroll.container(NODE_SIDEBAR_BODY, body_desc, |col| {
+                            col.text_primary(NODE_TITLE, "Unbound 3D Official Showcase", 15.0, 600);
 
-                        let diag = self.host.diagnostics();
-                        col.text_muted(
-                            NODE_DIAG_LINE_1,
-                            format!(
-                                "Mode: {} | Tier: {:?} | Shadow: {}px",
-                                state.shading_label(),
-                                state.quality_tier,
-                                diag.last_shadow_resolution
-                            ),
-                            11.5,
-                        );
-                        col.text_muted(
-                            NODE_DIAG_LINE_2,
-                            format!(
-                                "VRAM: {} KB | Frames: {} | Up: {:?}",
-                                diag.last_vram_bytes / 1024,
-                                diag.rendered_frames,
-                                state.viewport.up_axis()
-                            ),
-                            11.5,
-                        );
-
-                        // 自更新状态与一键检查/下载/重启交接入口。
-                        col.text_muted(
-                            NODE_UPDATE_STATUS,
-                            state.update_ui.status_line.clone(),
-                            11.5,
-                        );
-                        col.row_wrap(NODE_UPDATE_ROW, 6.0, |row| {
-                            row.button(
-                                BTN_UPDATE_PRIMARY,
-                                ButtonDesc::new(Rect::ZERO, state.update_ui.primary_label.clone()),
+                            let diag = self.host.diagnostics();
+                            col.text_muted(
+                                NODE_DIAG_LINE_1,
+                                format!(
+                                    "Mode: {} | Tier: {:?} | Shadow: {}px",
+                                    state.shading_label(),
+                                    state.quality_tier,
+                                    diag.last_shadow_resolution
+                                ),
+                                11.5,
                             );
-                            if let Some(secondary) = &state.update_ui.secondary_label {
+                            col.text_muted(
+                                NODE_DIAG_LINE_2,
+                                format!(
+                                    "VRAM: {} KB | Frames: {} | Up: {:?}",
+                                    diag.last_vram_bytes / 1024,
+                                    diag.rendered_frames,
+                                    state.viewport.up_axis()
+                                ),
+                                11.5,
+                            );
+
+                            // 自更新状态与一键检查/下载/重启交接入口。
+                            col.text_muted(
+                                NODE_UPDATE_STATUS,
+                                state.update_ui.status_line.clone(),
+                                11.5,
+                            );
+                            col.row_wrap(NODE_UPDATE_ROW, 6.0, |row| {
                                 row.button(
-                                    BTN_UPDATE_SECONDARY,
-                                    ButtonDesc::new(Rect::ZERO, secondary.clone()),
+                                    BTN_UPDATE_PRIMARY,
+                                    ButtonDesc::new(
+                                        Rect::ZERO,
+                                        state.update_ui.primary_label.clone(),
+                                    ),
+                                );
+                                if let Some(secondary) = &state.update_ui.secondary_label {
+                                    row.button(
+                                        BTN_UPDATE_SECONDARY,
+                                        ButtonDesc::new(Rect::ZERO, secondary.clone()),
+                                    );
+                                }
+                            });
+
+                            // 几何体预设切换（TorusKnot / UV Sphere / BeveledCube）。
+                            col.row_wrap(NODE_PRESET_ROW, 6.0, |row| {
+                                row.button(
+                                    BTN_PRESET_TORUS,
+                                    ButtonDesc::toggle_button(
+                                        GeometryPreset::TorusKnot.label(),
+                                        state.preset == GeometryPreset::TorusKnot,
+                                    ),
+                                );
+                                row.button(
+                                    BTN_PRESET_SPHERE,
+                                    ButtonDesc::toggle_button(
+                                        GeometryPreset::UvSphere.label(),
+                                        state.preset == GeometryPreset::UvSphere,
+                                    ),
+                                );
+                                row.button(
+                                    BTN_PRESET_CUBE,
+                                    ButtonDesc::toggle_button(
+                                        GeometryPreset::BeveledCube.label(),
+                                        state.preset == GeometryPreset::BeveledCube,
+                                    ),
+                                );
+                            });
+
+                            // 12 种调试着色模式切换与 MatCap 切换。
+                            col.row_wrap(NODE_SHADING_ROW, 6.0, |row| {
+                                row.button(
+                                    BTN_SHADING_PREV,
+                                    ButtonDesc::new(Rect::ZERO, "Prev Mode"),
+                                );
+                                row.button(
+                                    BTN_SHADING_NEXT,
+                                    ButtonDesc::new(
+                                        Rect::ZERO,
+                                        format!("Next: {}", state.shading_label()),
+                                    ),
+                                );
+                                row.button(
+                                    BTN_TOGGLE_MATCAP,
+                                    ButtonDesc::toggle_button(
+                                        "MatCap Tex",
+                                        state.custom_matcap_enabled,
+                                    ),
+                                );
+                            });
+
+                            // 3 档画质与主光阴影。
+                            col.row_wrap(NODE_QUALITY_ROW, 6.0, |row| {
+                                row.button(
+                                    BTN_QUALITY_PREVIEW,
+                                    ButtonDesc::toggle_button(
+                                        "Preview",
+                                        state.quality_tier == RenderQualityTier::Preview,
+                                    ),
+                                );
+                                row.button(
+                                    BTN_QUALITY_STUDIO,
+                                    ButtonDesc::toggle_button(
+                                        "Studio",
+                                        state.quality_tier == RenderQualityTier::Studio,
+                                    ),
+                                );
+                                row.button(
+                                    BTN_QUALITY_ULTRA,
+                                    ButtonDesc::toggle_button(
+                                        "Ultra",
+                                        state.quality_tier == RenderQualityTier::Ultra,
+                                    ),
+                                );
+                                row.button(
+                                    BTN_TOGGLE_SHADOWS,
+                                    ButtonDesc::toggle_button("Shadows", state.shadows_enabled),
+                                );
+                            });
+
+                            // 动态光栅化状态（CullMode / FrontFace）与 YUp/ZUp。
+                            col.row_wrap(NODE_RASTER_ROW, 6.0, |row| {
+                                row.button(
+                                    BTN_CYCLE_CULL,
+                                    ButtonDesc::new(
+                                        Rect::ZERO,
+                                        format!("Cull: {:?}", state.cull_mode),
+                                    ),
+                                );
+                                row.button(
+                                    BTN_TOGGLE_FRONT_FACE,
+                                    ButtonDesc::new(
+                                        Rect::ZERO,
+                                        if state.front_face == FrontFace::CounterClockwise {
+                                            "Front: CCW"
+                                        } else {
+                                            "Front: CW"
+                                        },
+                                    ),
+                                );
+                                row.button(
+                                    BTN_TOGGLE_UP_AXIS,
+                                    ButtonDesc::toggle_button(
+                                        match state.viewport.up_axis() {
+                                            UpAxis::YUp => "Axis: Y-Up",
+                                            UpAxis::ZUp => "Axis: Z-Up",
+                                        },
+                                        state.viewport.up_axis() == UpAxis::ZUp,
+                                    ),
+                                );
+                            });
+
+                            // DCC 导航预设切换（Standard / Blender / Maya）。
+                            col.row_wrap(NODE_AXIS_NAV_ROW, 6.0, |row| {
+                                let preset = state.viewport.navigation.preset;
+                                row.button(
+                                    BTN_NAV_STANDARD,
+                                    ButtonDesc::toggle_button(
+                                        "Standard",
+                                        preset == Viewport3DNavigationPreset::Standard,
+                                    ),
+                                );
+                                row.button(
+                                    BTN_NAV_BLENDER,
+                                    ButtonDesc::toggle_button(
+                                        "Blender",
+                                        preset == Viewport3DNavigationPreset::Blender,
+                                    ),
+                                );
+                                row.button(
+                                    BTN_NAV_MAYA,
+                                    ButtonDesc::toggle_button(
+                                        "Maya",
+                                        preset == Viewport3DNavigationPreset::Maya,
+                                    ),
+                                );
+                            });
+
+                            // 顶点动画与自动旋转（Turntable）开关（均由 Tick 驱动，关闭时严格 0-FPS 休眠）。
+                            col.row_wrap(NODE_ANIM_ROW, 6.0, |row| {
+                                row.button(
+                                    BTN_TOGGLE_ANIM,
+                                    ButtonDesc::toggle_button(
+                                        "Vertex Anim",
+                                        state.animate_vertices,
+                                    ),
+                                );
+                                row.button(
+                                    BTN_TOGGLE_TURNTABLE,
+                                    ButtonDesc::toggle_button(
+                                        "Turntable",
+                                        state.viewport.turntable_enabled,
+                                    ),
+                                );
+                            });
+
+                            // 独立侧边控件 1/2: 折叠式 Viewport3DCameraInspector（由工具栏第 8 项按需展开）。
+                            if state.viewport.camera_inspector_open {
+                                let cam_snapshot = state.viewport.camera;
+                                let cam_rect_cell = Rc::clone(&state.last_camera_inspector_rect);
+                                let cam_node_desc =
+                                    RawNodeDesc::container().width(Dim::percent(100.0)).height(
+                                        Dim::px(Viewport3DCameraInspectorDesc::preferred_height()),
+                                    );
+                                mount_custom_3d_widget(
+                                    col,
+                                    NODE_CAMERA_INSPECTOR,
+                                    cam_node_desc,
+                                    move |emit_ctx, text_ctx| {
+                                        cam_rect_cell.set(emit_ctx.rect);
+                                        let desc = Viewport3DCameraInspectorDesc::new(cam_snapshot)
+                                            .with_z(emit_ctx.z_base);
+                                        emit_viewport_3d_camera_inspector_with_shaper(
+                                            emit_ctx.key,
+                                            emit_ctx.rect,
+                                            &desc,
+                                            emit_ctx.state,
+                                            |text, origin, size| {
+                                                shape_with_text_ctx(text_ctx, text, origin, size)
+                                            },
+                                        )
+                                    },
                                 );
                             }
-                        });
 
-                        // 几何体预设切换（TorusKnot / UV Sphere / BeveledCube）。
-                        col.row_wrap(NODE_PRESET_ROW, 6.0, |row| {
-                            row.button(
-                                BTN_PRESET_TORUS,
-                                ButtonDesc::toggle_button(
-                                    GeometryPreset::TorusKnot.label(),
-                                    state.preset == GeometryPreset::TorusKnot,
-                                ),
-                            );
-                            row.button(
-                                BTN_PRESET_SPHERE,
-                                ButtonDesc::toggle_button(
-                                    GeometryPreset::UvSphere.label(),
-                                    state.preset == GeometryPreset::UvSphere,
-                                ),
-                            );
-                            row.button(
-                                BTN_PRESET_CUBE,
-                                ButtonDesc::toggle_button(
-                                    GeometryPreset::BeveledCube.label(),
-                                    state.preset == GeometryPreset::BeveledCube,
-                                ),
-                            );
-                        });
-
-                        // 12 种调试着色模式切换与 MatCap 切换。
-                        col.row_wrap(NODE_SHADING_ROW, 6.0, |row| {
-                            row.button(BTN_SHADING_PREV, ButtonDesc::new(Rect::ZERO, "Prev Mode"));
-                            row.button(
-                                BTN_SHADING_NEXT,
-                                ButtonDesc::new(
-                                    Rect::ZERO,
-                                    format!("Next: {}", state.shading_label()),
-                                ),
-                            );
-                            row.button(
-                                BTN_TOGGLE_MATCAP,
-                                ButtonDesc::toggle_button(
-                                    "MatCap Tex",
-                                    state.custom_matcap_enabled,
-                                ),
-                            );
-                        });
-
-                        // 3 档画质与主光阴影。
-                        col.row_wrap(NODE_QUALITY_ROW, 6.0, |row| {
-                            row.button(
-                                BTN_QUALITY_PREVIEW,
-                                ButtonDesc::toggle_button(
-                                    "Preview",
-                                    state.quality_tier == RenderQualityTier::Preview,
-                                ),
-                            );
-                            row.button(
-                                BTN_QUALITY_STUDIO,
-                                ButtonDesc::toggle_button(
-                                    "Studio",
-                                    state.quality_tier == RenderQualityTier::Studio,
-                                ),
-                            );
-                            row.button(
-                                BTN_QUALITY_ULTRA,
-                                ButtonDesc::toggle_button(
-                                    "Ultra",
-                                    state.quality_tier == RenderQualityTier::Ultra,
-                                ),
-                            );
-                            row.button(
-                                BTN_TOGGLE_SHADOWS,
-                                ButtonDesc::toggle_button("Shadows", state.shadows_enabled),
-                            );
-                        });
-
-                        // 动态光栅化状态（CullMode / FrontFace）与 YUp/ZUp。
-                        col.row_wrap(NODE_RASTER_ROW, 6.0, |row| {
-                            row.button(
-                                BTN_CYCLE_CULL,
-                                ButtonDesc::new(Rect::ZERO, format!("Cull: {:?}", state.cull_mode)),
-                            );
-                            row.button(
-                                BTN_TOGGLE_FRONT_FACE,
-                                ButtonDesc::new(
-                                    Rect::ZERO,
-                                    if state.front_face == FrontFace::CounterClockwise {
-                                        "Front: CCW"
-                                    } else {
-                                        "Front: CW"
-                                    },
-                                ),
-                            );
-                            row.button(
-                                BTN_TOGGLE_UP_AXIS,
-                                ButtonDesc::toggle_button(
-                                    match state.viewport.up_axis() {
-                                        UpAxis::YUp => "Axis: Y-Up",
-                                        UpAxis::ZUp => "Axis: Z-Up",
-                                    },
-                                    state.viewport.up_axis() == UpAxis::ZUp,
-                                ),
-                            );
-                        });
-
-                        // DCC 导航预设切换（Standard / Blender / Maya）。
-                        col.row_wrap(NODE_AXIS_NAV_ROW, 6.0, |row| {
-                            let preset = state.viewport.navigation.preset;
-                            row.button(
-                                BTN_NAV_STANDARD,
-                                ButtonDesc::toggle_button(
-                                    "Standard",
-                                    preset == Viewport3DNavigationPreset::Standard,
-                                ),
-                            );
-                            row.button(
-                                BTN_NAV_BLENDER,
-                                ButtonDesc::toggle_button(
-                                    "Blender",
-                                    preset == Viewport3DNavigationPreset::Blender,
-                                ),
-                            );
-                            row.button(
-                                BTN_NAV_MAYA,
-                                ButtonDesc::toggle_button(
-                                    "Maya",
-                                    preset == Viewport3DNavigationPreset::Maya,
-                                ),
-                            );
-                        });
-
-                        // 顶点动画与自动旋转（Turntable）开关（均由 Tick 驱动，关闭时严格 0-FPS 休眠）。
-                        col.row_wrap(NODE_ANIM_ROW, 6.0, |row| {
-                            row.button(
-                                BTN_TOGGLE_ANIM,
-                                ButtonDesc::toggle_button("Vertex Anim", state.animate_vertices),
-                            );
-                            row.button(
-                                BTN_TOGGLE_TURNTABLE,
-                                ButtonDesc::toggle_button(
-                                    "Turntable",
-                                    state.viewport.turntable_enabled,
-                                ),
-                            );
-                        });
-
-                        // 独立侧边控件 1/2: 折叠式 Viewport3DCameraInspector（由工具栏第 8 项按需展开）。
-                        if state.viewport.camera_inspector_open {
-                            let cam_snapshot = state.viewport.camera;
-                            let cam_rect_cell = Rc::clone(&state.last_camera_inspector_rect);
-                            let cam_node_desc = RawNodeDesc::container()
+                            // 独立侧边控件 2/2: LightDirectionPad3D（主光方向 + 曝光 + IBL 旋转/强度）。
+                            let lighting_snapshot = state.viewport.lighting;
+                            let display_snapshot = state.viewport.display;
+                            let pad_height = LightDirectionPad3DDesc::from_lighting(
+                                &lighting_snapshot,
+                                &display_snapshot,
+                            )
+                            .preferred_height();
+                            let pad_rect_cell = Rc::clone(&state.last_light_pad_rect);
+                            let pad_node_desc = RawNodeDesc::container()
                                 .width(Dim::percent(100.0))
-                                .height(Dim::px(Viewport3DCameraInspectorDesc::preferred_height()));
+                                .height(Dim::px(pad_height));
                             mount_custom_3d_widget(
                                 col,
-                                NODE_CAMERA_INSPECTOR,
-                                cam_node_desc,
+                                NODE_LIGHT_PAD,
+                                pad_node_desc,
                                 move |emit_ctx, text_ctx| {
-                                    cam_rect_cell.set(emit_ctx.rect);
-                                    let desc = Viewport3DCameraInspectorDesc::new(cam_snapshot)
-                                        .with_z(emit_ctx.z_base);
-                                    emit_viewport_3d_camera_inspector_with_shaper(
+                                    pad_rect_cell.set(emit_ctx.rect);
+                                    let desc = LightDirectionPad3DDesc::from_lighting(
+                                        &lighting_snapshot,
+                                        &display_snapshot,
+                                    )
+                                    .with_z(emit_ctx.z_base);
+                                    emit_light_direction_pad_3d_with_shaper(
                                         emit_ctx.key,
                                         emit_ctx.rect,
                                         &desc,
@@ -1070,44 +1123,9 @@ impl Application for ShowcaseApp {
                                     )
                                 },
                             );
-                        }
-
-                        // 独立侧边控件 2/2: LightDirectionPad3D（主光方向 + 曝光 + IBL 旋转/强度）。
-                        let lighting_snapshot = state.viewport.lighting;
-                        let display_snapshot = state.viewport.display;
-                        let pad_height = LightDirectionPad3DDesc::from_lighting(
-                            &lighting_snapshot,
-                            &display_snapshot,
-                        )
-                        .preferred_height();
-                        let pad_rect_cell = Rc::clone(&state.last_light_pad_rect);
-                        let pad_node_desc = RawNodeDesc::container()
-                            .width(Dim::percent(100.0))
-                            .height(Dim::px(pad_height));
-                        mount_custom_3d_widget(
-                            col,
-                            NODE_LIGHT_PAD,
-                            pad_node_desc,
-                            move |emit_ctx, text_ctx| {
-                                pad_rect_cell.set(emit_ctx.rect);
-                                let desc = LightDirectionPad3DDesc::from_lighting(
-                                    &lighting_snapshot,
-                                    &display_snapshot,
-                                )
-                                .with_z(emit_ctx.z_base);
-                                emit_light_direction_pad_3d_with_shaper(
-                                    emit_ctx.key,
-                                    emit_ctx.rect,
-                                    &desc,
-                                    emit_ctx.state,
-                                    |text, origin, size| {
-                                        shape_with_text_ctx(text_ctx, text, origin, size)
-                                    },
-                                )
-                            },
-                        );
-                    });
-                });
+                        });
+                    },
+                );
             });
         });
     }
