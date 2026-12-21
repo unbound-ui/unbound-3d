@@ -14,7 +14,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 
-const ASSET_URL_PATTERN = "https:\\/\\/github\\.com\\/user-attachments\\/assets\\/[0-9a-f-]+";
+const ASSET_URL_PATTERN = "(?:https:\\/\\/github\\.com\\/user-attachments\\/assets\\/[0-9a-f-]+|https:\\/\\/github\\.com\\/[^\\s/]+\\/[^\\s/]+\\/releases\\/download\\/visual-gallery-media\\/[^\\s)'\">]+)";
 const IMAGE_SOFT_LIMIT_BYTES = 300 * 1024;
 const IMAGE_HARD_LIMIT_BYTES = 1024 * 1024;
 const VIDEO_SOFT_LIMIT_BYTES = 1536 * 1024;
