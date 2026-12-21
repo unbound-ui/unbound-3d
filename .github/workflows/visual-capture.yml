@@ -1,0 +1,57 @@
+name: 实况视觉采集与画廊同步
+
+# 免编译实况视觉采集薄调用壳（ADR 0016）：
+# - 永不从零编译：直接消费 Release 预编译安装包/便携包与 SHA256SUMS.txt；
+# - 三轨触发：release（正式/预发布全量）、manual（手动全量或单模块重采）、
+#   schedule（水位线 SHA 比对零开销早退）。
+# - 委托 pengjiaxusz/pengj-templates/.github/workflows/visual-capture-reusable.yml@main 执行。
+
+on:
+  release:
+    types:
+      - published
+      - prereleased
+  schedule:
+    - cron: "45 */4 * * *"
+  workflow_dispatch:
+    inputs:
+      target_boards:
+        description: "目标模块画廊 ID（逗号分隔，all 或留空表示全量）"
+        required: false
+        type: string
+        default: ""
+      platforms:
+        description: "可选平台列表覆盖（逗号分隔，如 windows,linux；留空从清单读取）"
+        required: false
+        type: string
+        default: ""
+      release_tag:
+        description: "目标 Release 标签（默认 latest）"
+        required: false
+        type: string
+        default: "latest"
+      force_full:
+        description: "是否强制跳过水位线早退与增量过滤，执行全量矩阵"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  issues: write
+  actions: read
+
+jobs:
+  visual-capture:
+    uses: pengjiaxusz/pengj-templates/.github/workflows/visual-capture-reusable.yml@main
+    with:
+      manifest_path: ".github/visual-manifest.toml"
+      trigger_mode: ${{ github.event_name == 'release' && 'release' || (github.event_name == 'schedule' && 'watermark' || 'manual') }}
+      target_boards: ${{ inputs.target_boards || '' }}
+      platforms: ${{ inputs.platforms || '' }}
+      release_tag: ${{ github.event_name == 'release' && github.event.release.tag_name || (inputs.release_tag || 'latest') }}
+      force_full: ${{ inputs.force_full || false }}
+      install_mode: "auto"
+      enable_lavapipe: true
+      enable_vdd: true
+      submodules: "false"
