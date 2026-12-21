@@ -299,10 +299,23 @@ async function main() {
     if (!opts.appBin) {
       issues.push("missing-app-bin");
     } else {
+      const spawnEnv = { ...process.env };
+      if (opts.platform === "linux" && !spawnEnv.DISPLAY) {
+        spawnEnv.DISPLAY = ":99";
+      }
+      const appLogStream = fs.createWriteStream(
+        path.join(opts.outputDir, "app-output.log"),
+        { flags: "a" },
+      );
       appProc = spawn(opts.appBin, launchArgs, {
+        cwd: path.dirname(opts.appBin),
+        env: spawnEnv,
         stdio: ["ignore", "pipe", "pipe"],
       });
+      if (appProc.stdout) appProc.stdout.pipe(appLogStream);
+      if (appProc.stderr) appProc.stderr.pipe(appLogStream);
       appProc.on("exit", (code) => {
+        appLogStream.end();
         if (code !== null && code !== 0) {
           issues.push(`app-exited-nonzero:${code}`);
         }
