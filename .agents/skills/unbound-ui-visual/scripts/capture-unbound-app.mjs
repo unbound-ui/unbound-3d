@@ -353,7 +353,15 @@ async function main() {
           await sleep(Number(step.settle_ms || settleMs));
           const outFile = path.join(opts.outputDir, `${name}.png`);
           captureScreenshot(opts.ffmpegBin, opts.platform, outFile);
-          const stat = fs.statSync(outFile);
+          let stat = fs.statSync(outFile);
+          if (opts.platform === "linux") {
+            for (let retry = 0; retry < 4 && stat.size < 15000; retry += 1) {
+              if (appProc && appProc.exitCode !== null) break;
+              await sleep(3000);
+              captureScreenshot(opts.ffmpegBin, opts.platform, outFile);
+              stat = fs.statSync(outFile);
+            }
+          }
           media.push({
             kind: "image",
             name,
