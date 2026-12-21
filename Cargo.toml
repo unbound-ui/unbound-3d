@@ -17,7 +17,7 @@ license = "MIT OR Apache-2.0"
 accesskit = { version = "0.25", features = ["serde"] }
 ash = "0.38"
 bytemuck = { version = "1.25", features = ["derive"] }
-unbound-updater-core = { git = "https://github.com/unbound-ui/unbound-updater.git", rev = "b5c5639e0585ad58395a61799aeb75b2c6acc4da" }
+unbound-updater-core = { git = "https://github.com/unbound-ui/unbound-updater.git", rev = "5d4e3f7ccefb7f1b9bcbb88d5552126d0fa6c550" }
 unbound-a11y = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "8f5c7599b1fb70e2590ceccc01353eb39226ec53" }
 unbound-app = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "8f5c7599b1fb70e2590ceccc01353eb39226ec53" }
 unbound-gpu = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "8f5c7599b1fb70e2590ceccc01353eb39226ec53" }
