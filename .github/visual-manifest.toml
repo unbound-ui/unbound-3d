@@ -1,0 +1,161 @@
+# PENGJ_TEMPLATE_START
+# .github/visual-manifest.toml —— 声明式视觉交付契约（v2）
+#
+# 本文件是以下三条链路的单一事实源：
+# 1. 服务端视觉门禁（`gate.yml` / `gate check-visual`）：硬拦截任何空壳脚本条目，
+#    按需运行 `[capture].coverage_check_cmd` 界面覆盖对账钩子，并在 PR 改动命中
+#    `ui_paths` 时校验原生 `user-attachments` 证据（或 `[skip-visual: <理由>]` /
+#    `[visual-scenes-unchanged: <理由>]` 显式声明）。
+# 2. 免编译实况视觉采集 CI（`visual-capture-reusable.yml`）：永不从零编译，按显式
+#    `platforms` 列表与模块组成 `platform × board` 二维矩阵消费预编译产物并实拍上墙。
+# 3. 主干实况视觉画廊（`visual-boards`）：采用三级声明结构 `[[visual_boards]]` →
+#    `[[surfaces]]` → `states` / `flows`；模块画廊 Issue 通过正文顶部隐藏锚点
+#    `<!-- visual-board-id: <board_id> -->` 与 `visual-board` 标签幂等自发现或自动建单
+#    （绝不反向写回仓库文件）；异常画面如实覆盖上墙并原地标记告警，汇总至总览目录与
+#    仓库唯一「视觉回归追踪 Issue」。
+#
+# 省流量媒体红线：
+# - 统一通过 `gh >= v2.107.0 --attach` 直传目标仓原生 `user-attachments`（私有仓严禁上传至公开代理仓）。
+# - 静态图：统一 WebP（`q=82–85`，单张目标 `< 300 KB`、硬上限 `1 MiB`）；画廊预检 `--check-file`
+#   硬拦截 PNG。
+# - 短视频：统一高压缩 H.264 MP4（`libx264` + `yuv420p` + `CRF 28` + `15–20fps` + `-movflags +faststart`，
+#   无声加 `-an`，`<= 20s`、目标 `< 1.5 MiB`、硬上限 `4 MiB`），裸链接独占一行（严禁进 Markdown 表格；
+#   画廊预检硬拦截 WebM 与 GIF）。
+# - 自适应多平台排版：1 平台单图、2–3 平台并排对比表、4+ 平台与短视频纵向堆叠。
+#
+# 完整 Schema 说明见 pengj-templates 的 `docs/spec/visual-delivery-manifest.md`。
+# 顶部受管说明块随 `pengj-templates-cli update` 刷新；下方配置值归本项目所有（已列入 update_ignore）。
+# PENGJ_TEMPLATE_END
+
+schema_version = 2
+
+# 显式目标平台列表（不写死双平台，可按需扩展 macos、android、web 等）。
+platforms = ["windows", "linux"]
+
+# 触发服务端 PR 视觉证据门禁的路径模式（POSIX glob，支持 `**` 跨目录匹配）。
+ui_paths = [
+  "apps/sandbox/src/**",
+  "crates/unbound-3d-ui/src/**",
+  "crates/unbound-3d-render/shaders/**",
+  "assets/**",
+]
+
+[capture]
+# 免编译实况采集 CI 消费的预编译产物来源（"release" 或 "workflow-artifact"）。
+artifact_source = "release"
+# 可选产物文件名匹配模式（按 [release.asset_patterns] 分平台匹配）。
+artifact_pattern = ""
+# 采图驱动入口脚本（复用 unbound-ui-visual 技能的通用语义树与桌面采图驱动）。
+driver = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs"
+# 界面覆盖对账钩子（由 gate check-visual 执行，校验 3D UI 控件与示例预设均已登记到画廊）。
+coverage_check_cmd = "python3 scripts/check_visual_coverage.py"
+# 软光栅首帧/重绘收敛等待上限（毫秒）。
+settle_timeout_ms = 8000
+
+[capture.commands]
+windows = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs --platform windows"
+linux = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs --platform linux"
+
+[release.asset_patterns]
+windows = "unbound-3d-showcase-windows-x64.zip *windows*.exe *setup*.exe"
+linux = "unbound-3d-showcase-linux-x64.tar.gz *.deb"
+
+[defaults]
+viewport = "1280x800"
+# 本地/热机交互验收启动命令（免编译 CI 采集直接消费预编译 Release 安装包）。
+launch_cmd = "cargo run --bin unbound-3d-showcase"
+settle_timeout_ms = 8000
+
+[overlay]
+# 热机侧 Pillow 通用叠加：自动绘制鼠标点击点、拖拽轨迹与视口标尺（零应用侵入）。
+bridge_input_trace = true
+# 可选应用侧调试环境变量。
+app_debug_env = ""
+
+[visual_status]
+# 仓库置顶视觉总览 Issue 标题前缀。
+issue_title = "[Visual Status]"
+# 留空由隐藏锚点与 visual-board 标签幂等自发现或自动建单（绝不反向写回仓库文件）。
+# issue_number = 0
+mode = "hub-and-boards"
+label = "visual-board"
+regression_issue_title = "[Visual Regression]"
+# regression_issue_number = 0
+regression_label = "visual-regression"
+
+# 第一级：模块画廊声明（issue_number 留空，由 <!-- visual-board-id: <id> --> 锚点自发现建单）。
+[[visual_boards]]
+id = "showcase-stage"
+name = "3D 主视口与 HUD 叠层"
+watch_paths = [
+  "apps/sandbox/src/**",
+  "crates/unbound-3d-ui/src/viewport_3d.rs",
+  "crates/unbound-3d-ui/src/viewport_3d_toolbar.rs",
+  "crates/unbound-3d-ui/src/viewport_3d_stats_overlay.rs",
+  "crates/unbound-3d-ui/src/viewport_3d_scale_bar.rs",
+  "crates/unbound-3d-ui/src/orientation_gizmo_3d.rs",
+  "crates/unbound-3d-render/shaders/**",
+]
+
+[[visual_boards]]
+id = "showcase-inspector"
+name = "侧边检视器与光照面板"
+watch_paths = [
+  "crates/unbound-3d-ui/src/viewport_3d_camera_inspector.rs",
+  "crates/unbound-3d-ui/src/light_direction_pad_3d.rs",
+  "apps/sandbox/src/lib.rs",
+]
+
+# 第二/三级：界面 -> 多状态 WebP 截图（`states`）与交互 H.264 MP4 录屏（`flows`）。
+[[surfaces]]
+id = "main-viewport"
+board = "showcase-stage"
+name = "3D 主视口与几何预设"
+description = "viewport_3d 主舞台渲染与 TorusKnot、UvSphere、BeveledCube 三类程序化几何预设"
+viewport = "1280x800"
+overlay = false
+states = [
+  { id = "default-torus-knot", description = "默认启动视图（TorusKnot + SolidLit PBR 主光阴影）", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs --board-id showcase-stage" },
+  { id = "preset-uv-sphere", description = "UvSphere 预设与材质反射高光", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs --board-id showcase-stage" },
+  { id = "preset-beveled-cube", description = "BeveledCube 预设与硬边阴影投射", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs --board-id showcase-stage" },
+]
+flows = [
+  { id = "orbit-interaction", description = "主视口轨道旋转与视角平滑过渡录屏", media = "mp4", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs --board-id showcase-stage --record-seconds 5" },
+]
+
+[[surfaces]]
+id = "hud-overlays"
+board = "showcase-stage"
+name = "视口内嵌 HUD 控件"
+description = "主视口四角内嵌 HUD：orientation_gizmo_3d、viewport_3d_toolbar、viewport_3d_stats_overlay、viewport_3d_scale_bar"
+viewport = "1280x800"
+overlay = true
+states = [
+  { id = "gizmo-and-toolbar", description = "右上角 orientation_gizmo_3d 方向球与左上角 viewport_3d_toolbar 工具栏", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs --board-id showcase-stage" },
+  { id = "stats-and-scale-bar", description = "左下角 viewport_3d_stats_overlay 统计叠层与右下角 viewport_3d_scale_bar 比例尺", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs --board-id showcase-stage" },
+]
+flows = []
+
+[[surfaces]]
+id = "camera-inspector"
+board = "showcase-inspector"
+name = "相机检视器面板"
+description = "侧边栏独立 viewport_3d_camera_inspector 相机参数与裁剪面控制面板"
+viewport = "1280x800"
+overlay = false
+states = [
+  { id = "default", description = "viewport_3d_camera_inspector 默认展开态", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs --board-id showcase-inspector" },
+]
+flows = []
+
+[[surfaces]]
+id = "light-direction-pad"
+board = "showcase-inspector"
+name = "光照方向与 IBL 面板"
+description = "侧边栏独立 light_direction_pad_3d 半球主光方向、曝光与 IBL 强度调节面板"
+viewport = "1280x800"
+overlay = false
+states = [
+  { id = "default", description = "light_direction_pad_3d 默认主光与环境光配置态", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs --board-id showcase-inspector" },
+]
+flows = []
