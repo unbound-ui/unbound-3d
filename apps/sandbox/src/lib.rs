@@ -9,12 +9,14 @@
 //! - 严格遵守 0-FPS 休眠契约：绝不在 `view()` 中自增动画状态，顶点热更新、Turntable 与相机平滑过渡
 //!   统一由 `AppEvent::Tick { dt }` 调度，静止态返回 `DirtyFlags::NONE`。
 
+pub mod i18n;
 pub mod scenes;
 pub mod updater;
 
 use std::cell::Cell;
 use std::rc::Rc;
 
+use crate::i18n::SandboxStrings;
 use crate::updater::{ShowcaseUpdater, UpdateActionOutcome, UpdateUiProjection};
 use unbound_3d_core::{
     CullMode, DebugShadingMode, FrameVertexUpdate, FrontFace, LightingConfig, OrbitCamera,
@@ -716,6 +718,8 @@ impl Application for ShowcaseApp {
 
     fn view(&mut self, state: &Self::State, view: &mut ViewBuilder<'_>) {
         // 严守 0-FPS 休眠契约：view() 严格只读，绝不推进任何动画状态。
+        let locale = unbound_i18n::global_locale();
+        let strings = SandboxStrings::for_locale(locale);
         let root_desc = RawNodeDesc::container()
             .row()
             .width(Dim::percent(100.0))
@@ -730,8 +734,8 @@ impl Application for ShowcaseApp {
                 .fill(Token::SURFACE.raw());
             ui.container(NODE_STAGE, stage_desc, |stage_ui| {
                 // 宿主离屏目标恒定保持 1.0x 原生分辨率，由内部 HDR 单一路径承担 render_scale 缩放。
-                let vp_desc = Viewport3DDesc::new(SHOWCASE_VIEWPORT_ID)
-                    .with_alt("Unbound 3D Official Showcase Viewport");
+                let vp_desc =
+                    Viewport3DDesc::new(SHOWCASE_VIEWPORT_ID).with_alt(strings.viewport_alt);
                 let vp_node_desc = RawNodeDesc::container()
                     .width(Dim::percent(100.0))
                     .height(Dim::percent(100.0));
@@ -862,26 +866,24 @@ impl Application for ShowcaseApp {
                             .width(Dim::percent(100.0))
                             .gap(8.0);
                         scroll.container(NODE_SIDEBAR_BODY, body_desc, |col| {
-                            col.text_primary(NODE_TITLE, "Unbound 3D Official Showcase", 15.0, 600);
+                            col.text_primary(NODE_TITLE, strings.app_title, 15.0, 600);
 
                             let diag = self.host.diagnostics();
                             col.text_muted(
                                 NODE_DIAG_LINE_1,
-                                format!(
-                                    "Mode: {} | Tier: {:?} | Shadow: {}px",
+                                strings.fmt_diag_line_1(
                                     state.shading_label(),
-                                    state.quality_tier,
-                                    diag.last_shadow_resolution
+                                    diag.last_shadow_resolution,
+                                    format!("{:?}", state.quality_tier),
                                 ),
                                 11.5,
                             );
                             col.text_muted(
                                 NODE_DIAG_LINE_2,
-                                format!(
-                                    "VRAM: {} KB | Frames: {} | Up: {:?}",
-                                    diag.last_vram_bytes / 1024,
+                                strings.fmt_diag_line_2(
                                     diag.rendered_frames,
-                                    state.viewport.up_axis()
+                                    format!("{:?}", state.viewport.up_axis()),
+                                    diag.last_vram_bytes / 1024,
                                 ),
                                 11.5,
                             );
@@ -913,21 +915,21 @@ impl Application for ShowcaseApp {
                                 row.button(
                                     BTN_PRESET_TORUS,
                                     ButtonDesc::toggle_button(
-                                        GeometryPreset::TorusKnot.label(),
+                                        GeometryPreset::TorusKnot.label_for_locale(locale),
                                         state.preset == GeometryPreset::TorusKnot,
                                     ),
                                 );
                                 row.button(
                                     BTN_PRESET_SPHERE,
                                     ButtonDesc::toggle_button(
-                                        GeometryPreset::UvSphere.label(),
+                                        GeometryPreset::UvSphere.label_for_locale(locale),
                                         state.preset == GeometryPreset::UvSphere,
                                     ),
                                 );
                                 row.button(
                                     BTN_PRESET_CUBE,
                                     ButtonDesc::toggle_button(
-                                        GeometryPreset::BeveledCube.label(),
+                                        GeometryPreset::BeveledCube.label_for_locale(locale),
                                         state.preset == GeometryPreset::BeveledCube,
                                     ),
                                 );
@@ -937,19 +939,19 @@ impl Application for ShowcaseApp {
                             col.row_wrap(NODE_SHADING_ROW, 6.0, |row| {
                                 row.button(
                                     BTN_SHADING_PREV,
-                                    ButtonDesc::new(Rect::ZERO, "Prev Mode"),
+                                    ButtonDesc::new(Rect::ZERO, strings.btn_prev_mode),
                                 );
                                 row.button(
                                     BTN_SHADING_NEXT,
                                     ButtonDesc::new(
                                         Rect::ZERO,
-                                        format!("Next: {}", state.shading_label()),
+                                        strings.fmt_btn_next_mode(state.shading_label()),
                                     ),
                                 );
                                 row.button(
                                     BTN_TOGGLE_MATCAP,
                                     ButtonDesc::toggle_button(
-                                        "MatCap Tex",
+                                        strings.btn_matcap_tex,
                                         state.custom_matcap_enabled,
                                     ),
                                 );
@@ -960,27 +962,30 @@ impl Application for ShowcaseApp {
                                 row.button(
                                     BTN_QUALITY_PREVIEW,
                                     ButtonDesc::toggle_button(
-                                        "Preview",
+                                        strings.quality_preview,
                                         state.quality_tier == RenderQualityTier::Preview,
                                     ),
                                 );
                                 row.button(
                                     BTN_QUALITY_STUDIO,
                                     ButtonDesc::toggle_button(
-                                        "Studio",
+                                        strings.quality_studio,
                                         state.quality_tier == RenderQualityTier::Studio,
                                     ),
                                 );
                                 row.button(
                                     BTN_QUALITY_ULTRA,
                                     ButtonDesc::toggle_button(
-                                        "Ultra",
+                                        strings.quality_ultra,
                                         state.quality_tier == RenderQualityTier::Ultra,
                                     ),
                                 );
                                 row.button(
                                     BTN_TOGGLE_SHADOWS,
-                                    ButtonDesc::toggle_button("Shadows", state.shadows_enabled),
+                                    ButtonDesc::toggle_button(
+                                        strings.btn_shadows,
+                                        state.shadows_enabled,
+                                    ),
                                 );
                             });
 
@@ -990,7 +995,7 @@ impl Application for ShowcaseApp {
                                     BTN_CYCLE_CULL,
                                     ButtonDesc::new(
                                         Rect::ZERO,
-                                        format!("Cull: {:?}", state.cull_mode),
+                                        strings.fmt_btn_cull_mode(format!("{:?}", state.cull_mode)),
                                     ),
                                 );
                                 row.button(
@@ -998,9 +1003,9 @@ impl Application for ShowcaseApp {
                                     ButtonDesc::new(
                                         Rect::ZERO,
                                         if state.front_face == FrontFace::CounterClockwise {
-                                            "Front: CCW"
+                                            strings.btn_front_ccw
                                         } else {
-                                            "Front: CW"
+                                            strings.btn_front_cw
                                         },
                                     ),
                                 );
@@ -1008,8 +1013,8 @@ impl Application for ShowcaseApp {
                                     BTN_TOGGLE_UP_AXIS,
                                     ButtonDesc::toggle_button(
                                         match state.viewport.up_axis() {
-                                            UpAxis::YUp => "Axis: Y-Up",
-                                            UpAxis::ZUp => "Axis: Z-Up",
+                                            UpAxis::YUp => strings.btn_axis_y_up,
+                                            UpAxis::ZUp => strings.btn_axis_z_up,
                                         },
                                         state.viewport.up_axis() == UpAxis::ZUp,
                                     ),
@@ -1022,7 +1027,7 @@ impl Application for ShowcaseApp {
                                 row.button(
                                     BTN_NAV_STANDARD,
                                     ButtonDesc::toggle_button(
-                                        "Standard",
+                                        strings.nav_standard,
                                         preset == Viewport3DNavigationPreset::Standard,
                                     ),
                                 );
@@ -1047,14 +1052,14 @@ impl Application for ShowcaseApp {
                                 row.button(
                                     BTN_TOGGLE_ANIM,
                                     ButtonDesc::toggle_button(
-                                        "Vertex Anim",
+                                        strings.btn_vertex_anim,
                                         state.animate_vertices,
                                     ),
                                 );
                                 row.button(
                                     BTN_TOGGLE_TURNTABLE,
                                     ButtonDesc::toggle_button(
-                                        "Turntable",
+                                        strings.btn_turntable,
                                         state.viewport.turntable_enabled,
                                     ),
                                 );

@@ -1,0 +1,59 @@
+# unbound-3d-sandbox 词典（zh-CN）。
+
+app_title = "Unbound 3D 官方演示"
+viewport_alt = "Unbound 3D 官方演示视口"
+
+diag_line_1 = "模式：{mode} | 画质：{tier} | 阴影：{shadow}px"
+diag_line_2 = "显存：{vram} KB | 帧数：{frames} | 上轴：{up_axis}"
+
+preset_torus_knot = "环面结"
+preset_uv_sphere = "UV 球体"
+preset_beveled_cube = "倒角立方体"
+
+btn_prev_mode = "上一模式"
+btn_next_mode = "下一模式：{mode}"
+btn_matcap_tex = "MatCap 贴图"
+
+quality_preview = "预览"
+quality_studio = "工作室"
+quality_ultra = "极致"
+btn_shadows = "阴影"
+
+btn_cull_mode = "剔除：{mode}"
+btn_front_ccw = "正面：逆时针"
+btn_front_cw = "正面：顺时针"
+btn_axis_y_up = "轴向：Y 向上"
+btn_axis_z_up = "轴向：Z 向上"
+
+nav_standard = "标准"
+btn_vertex_anim = "顶点动画"
+btn_turntable = "自动旋转"
+
+updater_btn_check_updates = "检查更新"
+updater_btn_cancel = "取消"
+updater_btn_open_releases = "打开发布页"
+updater_btn_download = "下载 {tag}"
+updater_btn_resume = "继续"
+updater_btn_pause = "暂停"
+updater_btn_restart_and_update = "重启并更新"
+updater_btn_resume_update = "继续更新"
+updater_btn_retry_check = "重试检查"
+updater_btn_releases = "发布页"
+updater_btn_recheck = "重新检查"
+
+updater_size_kind_delta = "增量"
+updater_size_kind_full = "完整"
+
+updater_status_with_version = "v{version} | {detail}"
+updater_status_checking = "v{version} | 正在检查更新..."
+updater_status_up_to_date = "v{version} | 已是最新"
+updater_status_available_managed = "发现新版本 {tag}（受管安装）"
+updater_status_available = "发现新版本 {tag}"
+updater_status_available_with_size = "发现新版本 {tag}（{kind} {size}）"
+updater_status_downloading_percent = "{percent}%（{detail}）"
+updater_status_downloading_paused = "已暂停 {tag}：{detail}"
+updater_status_downloading_active = "正在更新 {tag}：{detail}"
+updater_status_ready_to_install = "已就绪，可安装 {tag}"
+updater_status_ready_to_install_admin = "已就绪，可安装 {tag}（管理员）"
+updater_status_failed = "更新失败：{summary}"
+updater_error_handoff_failed = "重启交接失败：{error}"

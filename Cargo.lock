@@ -2760,6 +2760,8 @@ dependencies = [
  "unbound-3d-ui",
  "unbound-app",
  "unbound-gpu",
+ "unbound-i18n",
+ "unbound-i18n-codegen",
  "unbound-input",
  "unbound-math",
  "unbound-text",

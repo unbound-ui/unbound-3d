@@ -1,0 +1,59 @@
+# unbound-3d-sandbox 词典（fr-FR）。
+
+app_title = "Démonstration officielle Unbound 3D"
+viewport_alt = "Vue de la démonstration officielle Unbound 3D"
+
+diag_line_1 = "Mode : {mode} | Niveau : {tier} | Ombres : {shadow}px"
+diag_line_2 = "VRAM : {vram} Ko | Images : {frames} | Haut : {up_axis}"
+
+preset_torus_knot = "Nœud torique"
+preset_uv_sphere = "Sphère UV"
+preset_beveled_cube = "Cube biseauté"
+
+btn_prev_mode = "Mode préc."
+btn_next_mode = "Suivant : {mode}"
+btn_matcap_tex = "Texture MatCap"
+
+quality_preview = "Aperçu"
+quality_studio = "Studio"
+quality_ultra = "Ultra"
+btn_shadows = "Ombres"
+
+btn_cull_mode = "Masquage : {mode}"
+btn_front_ccw = "Face : anti-horaire"
+btn_front_cw = "Face : horaire"
+btn_axis_y_up = "Axe : Y haut"
+btn_axis_z_up = "Axe : Z haut"
+
+nav_standard = "Standard"
+btn_vertex_anim = "Anim. sommets"
+btn_turntable = "Plateau tournant"
+
+updater_btn_check_updates = "Rechercher des mises à jour"
+updater_btn_cancel = "Annuler"
+updater_btn_open_releases = "Ouvrir les versions"
+updater_btn_download = "Télécharger {tag}"
+updater_btn_resume = "Reprendre"
+updater_btn_pause = "Pause"
+updater_btn_restart_and_update = "Redémarrer et mettre à jour"
+updater_btn_resume_update = "Reprendre la mise à jour"
+updater_btn_retry_check = "Réessayer"
+updater_btn_releases = "Versions"
+updater_btn_recheck = "Revérifier"
+
+updater_size_kind_delta = "delta"
+updater_size_kind_full = "complète"
+
+updater_status_with_version = "v{version} | {detail}"
+updater_status_checking = "v{version} | Recherche de mises à jour..."
+updater_status_up_to_date = "v{version} | À jour"
+updater_status_available_managed = "Mise à jour {tag} disponible (installation gérée)"
+updater_status_available = "Mise à jour {tag} disponible"
+updater_status_available_with_size = "Mise à jour {tag} disponible ({kind} {size})"
+updater_status_downloading_percent = "{percent}% ({detail})"
+updater_status_downloading_paused = "En pause {tag} : {detail}"
+updater_status_downloading_active = "Mise à jour de {tag} : {detail}"
+updater_status_ready_to_install = "Prêt à installer {tag}"
+updater_status_ready_to_install_admin = "Prêt à installer {tag} (Admin)"
+updater_status_failed = "Échec de la mise à jour : {summary}"
+updater_error_handoff_failed = "Échec du transfert au redémarrage : {error}"

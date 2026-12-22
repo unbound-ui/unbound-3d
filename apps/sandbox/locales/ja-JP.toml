@@ -1,0 +1,59 @@
+# unbound-3d-sandbox 词典（ja-JP）。
+
+app_title = "Unbound 3D 公式ショーケース"
+viewport_alt = "Unbound 3D 公式ショーケース ビューポート"
+
+diag_line_1 = "モード: {mode} | 品質: {tier} | シャドウ: {shadow}px"
+diag_line_2 = "VRAM: {vram} KB | フレーム: {frames} | 上軸: {up_axis}"
+
+preset_torus_knot = "トーラスノット"
+preset_uv_sphere = "UV 球"
+preset_beveled_cube = "面取り立方体"
+
+btn_prev_mode = "前のモード"
+btn_next_mode = "次へ: {mode}"
+btn_matcap_tex = "MatCap テクスチャ"
+
+quality_preview = "プレビュー"
+quality_studio = "スタジオ"
+quality_ultra = "ウルトラ"
+btn_shadows = "シャドウ"
+
+btn_cull_mode = "カリング: {mode}"
+btn_front_ccw = "表面: 反時計回り"
+btn_front_cw = "表面: 時計回り"
+btn_axis_y_up = "軸: Y アップ"
+btn_axis_z_up = "軸: Z アップ"
+
+nav_standard = "標準"
+btn_vertex_anim = "頂点アニメ"
+btn_turntable = "ターンテーブル"
+
+updater_btn_check_updates = "更新を確認"
+updater_btn_cancel = "キャンセル"
+updater_btn_open_releases = "リリースを開く"
+updater_btn_download = "{tag} をダウンロード"
+updater_btn_resume = "再開"
+updater_btn_pause = "一時停止"
+updater_btn_restart_and_update = "再起動して更新"
+updater_btn_resume_update = "更新を再開"
+updater_btn_retry_check = "再試行"
+updater_btn_releases = "リリース"
+updater_btn_recheck = "再確認"
+
+updater_size_kind_delta = "差分"
+updater_size_kind_full = "フル"
+
+updater_status_with_version = "v{version} | {detail}"
+updater_status_checking = "v{version} | 更新を確認中..."
+updater_status_up_to_date = "v{version} | 最新です"
+updater_status_available_managed = "更新 {tag} が利用可能です（管理対象インストール）"
+updater_status_available = "更新 {tag} が利用可能です"
+updater_status_available_with_size = "更新 {tag} が利用可能です（{kind} {size}）"
+updater_status_downloading_percent = "{percent}% ({detail})"
+updater_status_downloading_paused = "一時停止 {tag}: {detail}"
+updater_status_downloading_active = "更新中 {tag}: {detail}"
+updater_status_ready_to_install = "{tag} のインストール準備完了"
+updater_status_ready_to_install_admin = "{tag} のインストール準備完了（管理者）"
+updater_status_failed = "更新に失敗しました: {summary}"
+updater_error_handoff_failed = "再起動の引き継ぎに失敗しました: {error}"
