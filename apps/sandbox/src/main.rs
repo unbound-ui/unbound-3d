@@ -10,10 +10,12 @@ use unbound_3d_sandbox::ShowcaseApp;
 use unbound_app::prelude::{WindowConfig, run_windowed};
 
 fn main() {
+    let strings =
+        unbound_3d_sandbox::i18n::SandboxStrings::for_locale(unbound_i18n::global_locale());
     let app = ShowcaseApp::new().with_startup_auto_check(true);
     let updater = app.updater_handle();
     let config = WindowConfig {
-        title: "Unbound 3D Official Showcase".to_owned(),
+        title: strings.app_title.to_owned(),
         width: 1280,
         height: 800,
         ..WindowConfig::default()

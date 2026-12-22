@@ -1,0 +1,59 @@
+# unbound-3d-sandbox 词典（ko-KR）。
+
+app_title = "Unbound 3D 공식 쇼케이스"
+viewport_alt = "Unbound 3D 공식 쇼케이스 뷰포트"
+
+diag_line_1 = "모드: {mode} | 등급: {tier} | 그림자: {shadow}px"
+diag_line_2 = "VRAM: {vram} KB | 프레임: {frames} | 상단 축: {up_axis}"
+
+preset_torus_knot = "토러스 매듭"
+preset_uv_sphere = "UV 구체"
+preset_beveled_cube = "모깎기 큐브"
+
+btn_prev_mode = "이전 모드"
+btn_next_mode = "다음: {mode}"
+btn_matcap_tex = "MatCap 텍스처"
+
+quality_preview = "미리보기"
+quality_studio = "스튜디오"
+quality_ultra = "울트라"
+btn_shadows = "그림자"
+
+btn_cull_mode = "컬링: {mode}"
+btn_front_ccw = "전면: 반시계"
+btn_front_cw = "전면: 시계"
+btn_axis_y_up = "축: Y 위"
+btn_axis_z_up = "축: Z 위"
+
+nav_standard = "표준"
+btn_vertex_anim = "정점 애니메이션"
+btn_turntable = "턴테이블"
+
+updater_btn_check_updates = "업데이트 확인"
+updater_btn_cancel = "취소"
+updater_btn_open_releases = "릴리스 열기"
+updater_btn_download = "{tag} 다운로드"
+updater_btn_resume = "재개"
+updater_btn_pause = "일시중지"
+updater_btn_restart_and_update = "재시작 및 업데이트"
+updater_btn_resume_update = "업데이트 재개"
+updater_btn_retry_check = "다시 확인"
+updater_btn_releases = "릴리스"
+updater_btn_recheck = "재확인"
+
+updater_size_kind_delta = "차분"
+updater_size_kind_full = "전체"
+
+updater_status_with_version = "v{version} | {detail}"
+updater_status_checking = "v{version} | 업데이트 확인 중..."
+updater_status_up_to_date = "v{version} | 최신 버전입니다"
+updater_status_available_managed = "업데이트 {tag} 사용 가능(관리형 설치)"
+updater_status_available = "업데이트 {tag} 사용 가능"
+updater_status_available_with_size = "업데이트 {tag} 사용 가능({kind} {size})"
+updater_status_downloading_percent = "{percent}% ({detail})"
+updater_status_downloading_paused = "일시중지됨 {tag}: {detail}"
+updater_status_downloading_active = "업데이트 중 {tag}: {detail}"
+updater_status_ready_to_install = "{tag} 설치 준비 완료"
+updater_status_ready_to_install_admin = "{tag} 설치 준비 완료(관리자)"
+updater_status_failed = "업데이트 실패: {summary}"
+updater_error_handoff_failed = "재시작 인계 실패: {error}"

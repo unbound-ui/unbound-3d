@@ -26,12 +26,16 @@ unbound-3d-render = { path = "../../crates/unbound-3d-render" }
 unbound-3d-ui = { path = "../../crates/unbound-3d-ui", features = ["host-bridge"] }
 unbound-app.workspace = true
 unbound-gpu.workspace = true
+unbound-i18n.workspace = true
 unbound-input.workspace = true
 unbound-math.workspace = true
 unbound-text.workspace = true
 unbound-theme.workspace = true
 unbound-updater-ui.workspace = true
 unbound-widgets.workspace = true
+
+[build-dependencies]
+unbound-i18n-codegen.workspace = true
 
 [dev-dependencies]
 unbound-app = { workspace = true, features = ["offscreen"] }

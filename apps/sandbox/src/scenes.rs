@@ -51,6 +51,17 @@ impl GeometryPreset {
         }
     }
 
+    /// 返回指定语种的预设显示标签。
+    #[must_use]
+    pub fn label_for_locale(self, locale: unbound_i18n::Locale) -> &'static str {
+        let strings = crate::i18n::SandboxStrings::for_locale(locale);
+        match self {
+            Self::TorusKnot => strings.preset_torus_knot,
+            Self::UvSphere => strings.preset_uv_sphere,
+            Self::BeveledCube => strings.preset_beveled_cube,
+        }
+    }
+
     /// 循环切换至下一个几何体预设。
     #[must_use]
     pub const fn next(self) -> Self {

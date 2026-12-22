@@ -1,0 +1,59 @@
+# unbound-3d-sandbox 词典（de-DE）。
+
+app_title = "Unbound 3D Offizielle Vorschau"
+viewport_alt = "Unbound 3D Offizielle Vorschau-Ansicht"
+
+diag_line_1 = "Modus: {mode} | Stufe: {tier} | Schatten: {shadow}px"
+diag_line_2 = "VRAM: {vram} KB | Bilder: {frames} | Oben: {up_axis}"
+
+preset_torus_knot = "Torusknoten"
+preset_uv_sphere = "UV-Kugel"
+preset_beveled_cube = "Abgef. Würfel"
+
+btn_prev_mode = "Vorh. Modus"
+btn_next_mode = "Weiter: {mode}"
+btn_matcap_tex = "MatCap-Textur"
+
+quality_preview = "Vorschau"
+quality_studio = "Studio"
+quality_ultra = "Ultra"
+btn_shadows = "Schatten"
+
+btn_cull_mode = "Culling: {mode}"
+btn_front_ccw = "Front: CCW"
+btn_front_cw = "Front: CW"
+btn_axis_y_up = "Achse: Y-oben"
+btn_axis_z_up = "Achse: Z-oben"
+
+nav_standard = "Standard"
+btn_vertex_anim = "Vertex-Anim."
+btn_turntable = "Drehteller"
+
+updater_btn_check_updates = "Nach Updates suchen"
+updater_btn_cancel = "Abbrechen"
+updater_btn_open_releases = "Releases öffnen"
+updater_btn_download = "{tag} herunterladen"
+updater_btn_resume = "Fortsetzen"
+updater_btn_pause = "Pausieren"
+updater_btn_restart_and_update = "Neu starten & aktualisieren"
+updater_btn_resume_update = "Update fortsetzen"
+updater_btn_retry_check = "Erneut prüfen"
+updater_btn_releases = "Releases"
+updater_btn_recheck = "Neu prüfen"
+
+updater_size_kind_delta = "Delta"
+updater_size_kind_full = "Voll"
+
+updater_status_with_version = "v{version} | {detail}"
+updater_status_checking = "v{version} | Suche nach Updates..."
+updater_status_up_to_date = "v{version} | Aktuell"
+updater_status_available_managed = "Update {tag} verfügbar (verwaltete Installation)"
+updater_status_available = "Update {tag} verfügbar"
+updater_status_available_with_size = "Update {tag} verfügbar ({kind} {size})"
+updater_status_downloading_percent = "{percent}% ({detail})"
+updater_status_downloading_paused = "Pausiert {tag}: {detail}"
+updater_status_downloading_active = "Aktualisiere {tag}: {detail}"
+updater_status_ready_to_install = "Bereit zur Installation von {tag}"
+updater_status_ready_to_install_admin = "Bereit zur Installation von {tag} (Admin)"
+updater_status_failed = "Update fehlgeschlagen: {summary}"
+updater_error_handoff_failed = "Neustart-Übergabe fehlgeschlagen: {error}"

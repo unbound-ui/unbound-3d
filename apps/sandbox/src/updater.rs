@@ -11,6 +11,8 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::i18n::SandboxStrings;
+use unbound_i18n::{Locale, global_locale};
 use unbound_updater_ui::{
     AppUpdaterConfig, AppUpdaterRuntime, ExternalUpdaterLaunchPlan, UpdateBannerSnapshot,
     UpdaterBackend, UpdaterResult,
@@ -143,111 +145,23 @@ impl ShowcaseUpdater {
         self.runtime.banner_snapshot()
     }
 
-    /// 生成面向侧边栏更新区的只读文案与按钮投影。
+    /// 生成面向侧边栏更新区的只读文案与按钮投影（使用当前全局语种）。
     #[must_use]
     pub fn ui_projection(&self) -> UpdateUiProjection {
-        let version = env!("CARGO_PKG_VERSION");
-        if let Some(note) = &self.last_error_note {
-            return UpdateUiProjection {
-                status_line: format!("v{version} | {note}"),
-                primary_label: String::from("Check Updates"),
-                secondary_label: Some(String::from("Releases")),
-            };
-        }
+        self.ui_projection_for_locale(global_locale())
+    }
 
+    /// 生成面向侧边栏更新区的指定语种只读文案与按钮投影。
+    #[must_use]
+    pub fn ui_projection_for_locale(&self, locale: Locale) -> UpdateUiProjection {
         let snapshot = self.runtime.banner_snapshot();
-        match snapshot {
-            UpdateBannerSnapshot::Hidden => {
-                if self.is_busy() {
-                    UpdateUiProjection {
-                        status_line: format!("v{version} | Checking for updates..."),
-                        primary_label: String::from("Cancel"),
-                        secondary_label: None,
-                    }
-                } else {
-                    UpdateUiProjection {
-                        status_line: format!("v{version} | Up to date"),
-                        primary_label: String::from("Check Updates"),
-                        secondary_label: Some(String::from("Releases")),
-                    }
-                }
-            }
-            UpdateBannerSnapshot::Available {
-                target_version,
-                download_bytes,
-                is_incremental,
-                managed_readonly,
-                ..
-            } => {
-                let tag = format_version_tag(&target_version);
-                if managed_readonly {
-                    UpdateUiProjection {
-                        status_line: format!("Update {tag} available (managed install)"),
-                        primary_label: String::from("Open Releases"),
-                        secondary_label: Some(String::from("Recheck")),
-                    }
-                } else {
-                    let size_hint = if download_bytes > 0 {
-                        let kind = if is_incremental { "delta" } else { "full" };
-                        format!(" ({kind} {})", format_compact_bytes(download_bytes))
-                    } else {
-                        String::new()
-                    };
-                    UpdateUiProjection {
-                        status_line: format!("Update {tag} available{size_hint}"),
-                        primary_label: format!("Download {tag}"),
-                        secondary_label: Some(String::from("Releases")),
-                    }
-                }
-            }
-            UpdateBannerSnapshot::Downloading {
-                target_version,
-                progress_percent,
-                paused,
-                stage_detail,
-            } => {
-                let tag = format_version_tag(&target_version);
-                let pct = progress_percent.map_or_else(
-                    || stage_detail.clone(),
-                    |p| format!("{p}% ({stage_detail})"),
-                );
-                let prefix = if paused { "Paused" } else { "Updating" };
-                UpdateUiProjection {
-                    status_line: format!("{prefix} {tag}: {pct}"),
-                    primary_label: if paused {
-                        String::from("Resume")
-                    } else {
-                        String::from("Pause")
-                    },
-                    secondary_label: Some(String::from("Cancel")),
-                }
-            }
-            UpdateBannerSnapshot::ReadyToRestart {
-                target_version,
-                requires_elevation,
-            } => {
-                let tag = format_version_tag(&target_version);
-                let suffix = if requires_elevation { " (Admin)" } else { "" };
-                UpdateUiProjection {
-                    status_line: format!("Ready to install {tag}{suffix}"),
-                    primary_label: String::from("Restart & Update"),
-                    secondary_label: None,
-                }
-            }
-            UpdateBannerSnapshot::Failed {
-                summary,
-                can_resume,
-                ..
-            } => UpdateUiProjection {
-                status_line: format!("Update failed: {summary}"),
-                primary_label: if can_resume {
-                    String::from("Resume Update")
-                } else {
-                    String::from("Retry Check")
-                },
-                secondary_label: Some(String::from("Releases")),
-            },
-        }
+        project_banner_snapshot(
+            &snapshot,
+            self.is_busy(),
+            env!("CARGO_PKG_VERSION"),
+            self.last_error_note.as_deref(),
+            locale,
+        )
     }
 
     /// 响应侧边栏更新区主按钮点击。
@@ -288,7 +202,8 @@ impl ShowcaseUpdater {
                 match self.runtime.commit_and_restart() {
                     Ok(plan) => UpdateActionOutcome::RequestAppExit(plan),
                     Err(err) => {
-                        self.last_error_note = Some(format!("Restart handoff failed: {err}"));
+                        let strings = SandboxStrings::for_locale(global_locale());
+                        self.last_error_note = Some(strings.fmt_updater_error_handoff_failed(err));
                         UpdateActionOutcome::Dispatched
                     }
                 }
@@ -388,6 +303,129 @@ fn format_compact_bytes(bytes: u64) -> String {
     }
 }
 
+fn project_banner_snapshot(
+    snapshot: &UpdateBannerSnapshot,
+    is_busy: bool,
+    version: &str,
+    last_error_note: Option<&str>,
+    locale: Locale,
+) -> UpdateUiProjection {
+    let strings = SandboxStrings::for_locale(locale);
+    if let Some(note) = last_error_note {
+        return UpdateUiProjection {
+            status_line: strings.fmt_updater_status_with_version(note, version),
+            primary_label: String::from(strings.updater_btn_check_updates),
+            secondary_label: Some(String::from(strings.updater_btn_releases)),
+        };
+    }
+
+    match snapshot {
+        UpdateBannerSnapshot::Hidden => {
+            if is_busy {
+                UpdateUiProjection {
+                    status_line: strings.fmt_updater_status_checking(version),
+                    primary_label: String::from(strings.updater_btn_cancel),
+                    secondary_label: None,
+                }
+            } else {
+                UpdateUiProjection {
+                    status_line: strings.fmt_updater_status_up_to_date(version),
+                    primary_label: String::from(strings.updater_btn_check_updates),
+                    secondary_label: Some(String::from(strings.updater_btn_releases)),
+                }
+            }
+        }
+        UpdateBannerSnapshot::Available {
+            target_version,
+            download_bytes,
+            is_incremental,
+            managed_readonly,
+            ..
+        } => {
+            let tag = format_version_tag(target_version);
+            if *managed_readonly {
+                UpdateUiProjection {
+                    status_line: strings.fmt_updater_status_available_managed(&tag),
+                    primary_label: String::from(strings.updater_btn_open_releases),
+                    secondary_label: Some(String::from(strings.updater_btn_recheck)),
+                }
+            } else {
+                let status_line = if *download_bytes > 0 {
+                    let kind = if *is_incremental {
+                        strings.updater_size_kind_delta
+                    } else {
+                        strings.updater_size_kind_full
+                    };
+                    let size = format_compact_bytes(*download_bytes);
+                    strings.fmt_updater_status_available_with_size(kind, size, &tag)
+                } else {
+                    strings.fmt_updater_status_available(&tag)
+                };
+                UpdateUiProjection {
+                    status_line,
+                    primary_label: strings.fmt_updater_btn_download(&tag),
+                    secondary_label: Some(String::from(strings.updater_btn_releases)),
+                }
+            }
+        }
+        UpdateBannerSnapshot::Downloading {
+            target_version,
+            progress_percent,
+            paused,
+            stage_detail,
+        } => {
+            let tag = format_version_tag(target_version);
+            let detail = progress_percent.map_or_else(
+                || stage_detail.clone(),
+                |p| strings.fmt_updater_status_downloading_percent(stage_detail, p),
+            );
+            let status_line = if *paused {
+                strings.fmt_updater_status_downloading_paused(&detail, &tag)
+            } else {
+                strings.fmt_updater_status_downloading_active(&detail, &tag)
+            };
+            UpdateUiProjection {
+                status_line,
+                primary_label: String::from(if *paused {
+                    strings.updater_btn_resume
+                } else {
+                    strings.updater_btn_pause
+                }),
+                secondary_label: Some(String::from(strings.updater_btn_cancel)),
+            }
+        }
+        UpdateBannerSnapshot::ReadyToRestart {
+            target_version,
+            requires_elevation,
+        } => {
+            let tag = format_version_tag(target_version);
+            let status_line = if *requires_elevation {
+                strings.fmt_updater_status_ready_to_install_admin(&tag)
+            } else {
+                strings.fmt_updater_status_ready_to_install(&tag)
+            };
+            UpdateUiProjection {
+                status_line,
+                primary_label: String::from(strings.updater_btn_restart_and_update),
+                secondary_label: None,
+            }
+        }
+        UpdateBannerSnapshot::Failed {
+            summary,
+            can_resume,
+            ..
+        } => UpdateUiProjection {
+            status_line: strings.fmt_updater_status_failed(summary),
+            primary_label: String::from(if *can_resume {
+                strings.updater_btn_resume_update
+            } else {
+                strings.updater_btn_retry_check
+            }),
+            secondary_label: Some(String::from(strings.updater_btn_releases)),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,9 +445,101 @@ mod tests {
         let updater = ShowcaseUpdater::new_default();
         assert!(!updater.on_startup());
         assert!(!updater.is_busy());
-        let ui = updater.ui_projection();
+        let ui = updater.ui_projection_for_locale(Locale::EnUs);
         assert!(ui.status_line.contains("Up to date"));
         assert_eq!(ui.primary_label, "Check Updates");
         assert_eq!(ui.secondary_label.as_deref(), Some("Releases"));
+    }
+
+    #[test]
+    fn all_seven_locales_projection_covers_all_banner_states() {
+        let cases = [
+            (UpdateBannerSnapshot::Hidden, false),
+            (UpdateBannerSnapshot::Hidden, true),
+            (
+                UpdateBannerSnapshot::Available {
+                    target_version: String::from("0.2.0"),
+                    download_bytes: 2 * 1024 * 1024,
+                    full_package_bytes: 8 * 1024 * 1024,
+                    is_incremental: true,
+                    managed_readonly: false,
+                },
+                false,
+            ),
+            (
+                UpdateBannerSnapshot::Available {
+                    target_version: String::from("0.2.0"),
+                    download_bytes: 0,
+                    full_package_bytes: 0,
+                    is_incremental: false,
+                    managed_readonly: true,
+                },
+                false,
+            ),
+            (
+                UpdateBannerSnapshot::Downloading {
+                    target_version: String::from("0.2.0"),
+                    progress_percent: Some(42),
+                    paused: false,
+                    stage_detail: String::from("1.0 / 2.4 MiB"),
+                },
+                true,
+            ),
+            (
+                UpdateBannerSnapshot::Downloading {
+                    target_version: String::from("0.2.0"),
+                    progress_percent: None,
+                    paused: true,
+                    stage_detail: String::from("paused"),
+                },
+                false,
+            ),
+            (
+                UpdateBannerSnapshot::ReadyToRestart {
+                    target_version: String::from("0.2.0"),
+                    requires_elevation: true,
+                },
+                false,
+            ),
+            (
+                UpdateBannerSnapshot::Failed {
+                    summary: String::from("HTTP 502"),
+                    can_resume: true,
+                    is_network_related: true,
+                },
+                false,
+            ),
+        ];
+
+        for (snapshot, is_busy) in &cases {
+            let en = project_banner_snapshot(snapshot, *is_busy, "0.1.0", None, Locale::EnUs);
+            let zh_cn = project_banner_snapshot(snapshot, *is_busy, "0.1.0", None, Locale::ZhCn);
+            let zh_tw = project_banner_snapshot(snapshot, *is_busy, "0.1.0", None, Locale::ZhTw);
+
+            let is_downloading_active = matches!(
+                snapshot,
+                UpdateBannerSnapshot::Downloading { paused: false, .. }
+            );
+            if !is_downloading_active {
+                assert_ne!(
+                    zh_tw.status_line, zh_cn.status_line,
+                    "zh-TW status_line must differ from zh-CN for {snapshot:?}"
+                );
+            }
+            for locale in Locale::ALL {
+                let ui = project_banner_snapshot(snapshot, *is_busy, "0.1.0", None, locale);
+                assert!(!ui.status_line.is_empty());
+                assert!(!ui.primary_label.is_empty());
+                if matches!(
+                    locale,
+                    Locale::JaJp | Locale::KoKr | Locale::DeDe | Locale::FrFr
+                ) {
+                    assert_ne!(
+                        ui.status_line, en.status_line,
+                        "{locale:?} status_line fell back to en-US for {snapshot:?}"
+                    );
+                }
+            }
+        }
     }
 }

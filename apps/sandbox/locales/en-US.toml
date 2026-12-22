@@ -1,0 +1,60 @@
+# unbound-3d-sandbox 词典（en-US，基准语言）。
+# 键名与占位符集合在全部 7 语种间严格对齐（由 unbound-i18n-codegen 编译期校验）。
+
+app_title = "Unbound 3D Official Showcase"
+viewport_alt = "Unbound 3D Official Showcase Viewport"
+
+diag_line_1 = "Mode: {mode} | Tier: {tier} | Shadow: {shadow}px"
+diag_line_2 = "VRAM: {vram} KB | Frames: {frames} | Up: {up_axis}"
+
+preset_torus_knot = "TorusKnot"
+preset_uv_sphere = "UV Sphere"
+preset_beveled_cube = "BeveledCube"
+
+btn_prev_mode = "Prev Mode"
+btn_next_mode = "Next: {mode}"
+btn_matcap_tex = "MatCap Tex"
+
+quality_preview = "Preview"
+quality_studio = "Studio"
+quality_ultra = "Ultra"
+btn_shadows = "Shadows"
+
+btn_cull_mode = "Cull: {mode}"
+btn_front_ccw = "Front: CCW"
+btn_front_cw = "Front: CW"
+btn_axis_y_up = "Axis: Y-Up"
+btn_axis_z_up = "Axis: Z-Up"
+
+nav_standard = "Standard"
+btn_vertex_anim = "Vertex Anim"
+btn_turntable = "Turntable"
+
+updater_btn_check_updates = "Check Updates"
+updater_btn_cancel = "Cancel"
+updater_btn_open_releases = "Open Releases"
+updater_btn_download = "Download {tag}"
+updater_btn_resume = "Resume"
+updater_btn_pause = "Pause"
+updater_btn_restart_and_update = "Restart & Update"
+updater_btn_resume_update = "Resume Update"
+updater_btn_retry_check = "Retry Check"
+updater_btn_releases = "Releases"
+updater_btn_recheck = "Recheck"
+
+updater_size_kind_delta = "delta"
+updater_size_kind_full = "full"
+
+updater_status_with_version = "v{version} | {detail}"
+updater_status_checking = "v{version} | Checking for updates..."
+updater_status_up_to_date = "v{version} | Up to date"
+updater_status_available_managed = "Update {tag} available (managed install)"
+updater_status_available = "Update {tag} available"
+updater_status_available_with_size = "Update {tag} available ({kind} {size})"
+updater_status_downloading_percent = "{percent}% ({detail})"
+updater_status_downloading_paused = "Paused {tag}: {detail}"
+updater_status_downloading_active = "Updating {tag}: {detail}"
+updater_status_ready_to_install = "Ready to install {tag}"
+updater_status_ready_to_install_admin = "Ready to install {tag} (Admin)"
+updater_status_failed = "Update failed: {summary}"
+updater_error_handoff_failed = "Restart handoff failed: {error}"
