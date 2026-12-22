@@ -1,7 +1,7 @@
 #Requires -Version 7.0
 <#
 .SYNOPSIS
-    使用预编译 unbound-installer（锁定 v0.4.0 + SHA-256 强校验，保留源码构建回退）
+    使用预编译 unbound-installer（锁定 v0.5.2 + SHA-256 强校验，保留源码构建回退）
     构建 Unbound 3D Showcase Windows x64 Fluent Setup 安装程序（.exe）。
 #>
 [CmdletBinding()]
@@ -13,7 +13,7 @@ param(
 
     [string]$OutDir = "dist",
 
-    [string]$InstallerVersion = "v0.4.0",
+    [string]$InstallerVersion = "v0.5.2",
 
     [string]$InstallerRepo = "unbound-ui/unbound-installer",
 
@@ -26,6 +26,11 @@ $ErrorActionPreference = 'Stop'
 
 # 锁定版本的内置 SHA-256 锚点（与上游 SHA256SUMS.txt 双重校验）
 $PinnedChecksums = @{
+    "v0.5.2" = @{
+        "unbound-installer-cli.exe"         = "eeb1e5f9d3eef5f3e3c2b94614fe5aaddccd06f76099972c39bf34f8fe73e2e8"
+        "unbound-installer.exe"             = "5b421332f7adfabb47eddecf16e4d7d340a413a998c8f604155ee0b96f324a23"
+        "unbound-installer-windows-x64.zip" = "9a612db9c23ae2f5b4611fa298d93f15e3b626f112a4007d186a76104aba3cba"
+    }
     "v0.4.0" = @{
         "unbound-installer-cli.exe"         = "442bcbec1f42b6f2fc025624b39f2fc8c09f5edc1282270bf6673c6e00ee698f"
         "unbound-installer.exe"             = "8b37821ec1890b2c550616115dc859e881bab4dd2f5db8daf169695e042dee2a"
