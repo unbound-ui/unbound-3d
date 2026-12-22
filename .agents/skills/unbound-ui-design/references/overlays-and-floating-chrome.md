@@ -161,6 +161,7 @@
 | **把页内 `InfoBar` 当浮层弹窗，或手拼已物理移除的历史 `Popup` / `ToastHost`** | 语义错位且脱离现代材质与托管宿主治理 | 页内横幅用 `InfoBar`（`AlertDesc`）/ `BannerDesc`；弹层用 `Flyout`；顶层通知用 `NoticeHost` / `Toast` |
 | **高危确认框无条件 `Enter` 确认或布尔 `Esc` 穿透** | 焦点在取消按钮或连发按键时误删数据；强模态按 `Esc` 穿透关掉底层弹层 | 显式声明 `DefaultActionPolicy::CancelSafe` 与 `EscapePolicy::StrongModal` |
 | **浮层内滥用实心 `Token::PRIMARY` 或大药丸筛选按钮（历史 `ButtonDesc::pill_filter` 已物理移除）** | 多组开关/单选列表满铺刺眼亮色块，淹没主 CTA 层级并撕裂桌面几何一致性 | 每浮层/区块最多 1 个主 CTA；开关/分段走柔底 + 2px 指示条；单选走 `ButtonDesc::list_item` |
+| **弹窗表单排版失序（说明挤在输入框右侧 / 长括号撞徽标 / 批量粘贴默认展开）** | 说明被挤压换行、标题与计数徽标碰撞、首屏被低频导入区淹没 | 弹窗表单采用结构化标签-控件布局；帮助说明放控件正下方；区块标题精简禁塞长括号撞上计数徽标；批量粘贴区默认折叠 |
 
 ---
 

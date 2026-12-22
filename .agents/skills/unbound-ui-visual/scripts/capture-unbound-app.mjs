@@ -11,6 +11,10 @@ function parseArgs(argv) {
     boardName: process.env.VISUAL_BOARD_NAME || "",
     platform: (process.env.VISUAL_PLATFORM || detectPlatform()).toLowerCase(),
     manifest: process.env.VISUAL_MANIFEST || ".github/visual-manifest.toml",
+    themes: (process.env.VISUAL_THEMES || "")
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean),
     controlMode: (process.env.UNBOUND_CONTROL_MODE || "auto").toLowerCase(),
     agentBin: process.env.UNBOUND_AGENT_BIN || "unbound-agent",
     mcpBin: process.env.UNBOUND_MCP_BIN || "unbound-mcp",
@@ -38,6 +42,11 @@ function parseArgs(argv) {
       opts.platform = (argv[++i] || opts.platform).toLowerCase();
     } else if (arg === "--manifest") {
       opts.manifest = argv[++i] || opts.manifest;
+    } else if (arg === "--themes") {
+      opts.themes = (argv[++i] || "")
+        .split(",")
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean);
     } else if (arg === "--control-mode") {
       opts.controlMode = (argv[++i] || "auto").toLowerCase();
     } else if (arg === "--agent-bin") {
@@ -78,6 +87,7 @@ function printHelp() {
       "  --board-id <id>         Visual board ID (env: VISUAL_BOARD_ID)",
       "  --platform <name>       Target platform: windows | linux | macos",
       "  --manifest <path>       Path to .github/visual-manifest.toml",
+      "  --themes <csv>          Optional themes list, e.g. light,dark (env: VISUAL_THEMES)",
       "  --control-mode <mode>   auto | unbound-agent | unbound-mcp | none",
       "  --agent-bin <cmd>       unbound-agent binary (env: UNBOUND_AGENT_BIN)",
       "  --mcp-bin <cmd>         unbound-mcp binary (env: UNBOUND_MCP_BIN)",

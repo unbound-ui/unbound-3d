@@ -38,9 +38,9 @@
 
 1. **单一反馈源（One Action, One Feedback）**：一次用户动作最多触发 **1 种**通知形态。严禁同一次操作同时写入页内 `InfoBar`、`CompactPill` 与 `StandardCard`（哪怕文案略有差异也不允许）。
 2. **同源原地替换（`dedup_key` 必填）**：凡由开关、状态切换、重试或同一功能源触发的 `NoticeEntry`，必须设置稳定的逻辑 `dedup_key`（如 `"settings.integration.win_e"`）并选用 `DedupPolicy::ReplaceInPlace`。短时间内连续触发（开 → 关 → 开）必须原地更新旧条目，杜绝上下堆叠「已关闭」与「已启用」两条通知。
-3. **同屏上限与风暴节流**：单槽位默认最多同时可见 `<= 3` 条（`DEFAULT_NOTICE_MAX_VISIBLE`），超出自动收敛进 `NotificationHistoryStore`；批量/循环操作必须先在业务侧聚合为单条汇总（如「已处理 50 项」），并为高频事件源配置 `source_key` + `NoticeStormPolicy`。
+3. **同屏上限与风暴节流**：单锚点同时可见通知与 `TaskHud` 合计 `<= 2` 条（框架硬上限 `DEFAULT_NOTICE_MAX_VISIBLE = 3`），超出自动收敛进 `NotificationHistoryStore`；按来源去重原地替换；批量/循环操作必须先在业务侧聚合为单条汇总（如「已处理 50 项」），并为高频事件源配置 `source_key` + `NoticeStormPolicy`。
 4. **单一发声层（Single Dispatch Layer）**：每条交互链路只允许一个权威层（通常是顶层 Command / Action 协调层）负责派发通知。底层 Service、系统集成执行器与纯展示组件只返回结构化结果，严禁在各自层级私自发送 Toast 或写页内 Banner。
-5. **不遮挡核心操作区**：底部胶囊与右下角通知卡必须遵循安全边距与 `AvoidanceSession`，避免压住设置页底部操作按钮或状态栏。
+5. **共享避让与零裁切**：通知与 `TaskHud` 共享安全边距与 `AvoidanceSession`，严禁遮挡右下角主 CTA、行内删除按钮或状态栏，并严禁硬裁切通知尾部文案。
 
 ## 3. 进度条、实时速率与多阶段双层进度规范
 
