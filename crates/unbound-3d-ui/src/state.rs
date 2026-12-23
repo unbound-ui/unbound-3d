@@ -40,6 +40,39 @@ const INERTIA_STOP_EPSILON_SQ: f32 = 1e-6;
 /// 包围球半径最小安全尺度地板。
 const MIN_BOUNDS_RADIUS_FLOOR: f32 = 1e-6;
 
+/// 默认撤销/重做历史栈上限条目数。
+pub const DEFAULT_UNDO_HISTORY_LIMIT: usize = 64;
+
+/// 可逆视口状态快照，供有界 Undo/Redo 历史栈与连续编辑 `Esc` 回滚复用。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Viewport3DSnapshot {
+    /// 快照时刻的轨道相机状态。
+    pub camera: OrbitCamera,
+    /// 快照时刻的调试着色模式。
+    pub shading_mode: DebugShadingMode,
+    /// 快照时刻的光照与环境配置。
+    pub lighting: LightingConfig,
+    /// 快照时刻的显示与材质/线框覆盖设置。
+    pub display: Viewport3DDisplaySettings,
+    /// 快照时刻的导航配置。
+    pub navigation: Viewport3DNavigationConfig,
+    /// 快照时刻的自动转台开关。
+    pub turntable_enabled: bool,
+    /// 快照时刻的基准渲染缩放倍率。
+    pub base_render_scale: f32,
+}
+
+/// 按严格三级优先级处理 `Esc` 键的结果（BG-03）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EscapeOutcome {
+    /// 第 1 优先级：取消当前连续拖曳/编辑并无损回滚至操作前快照（不污染撤销栈）。
+    RolledBackEdit,
+    /// 第 2 优先级：无活动编辑态，但存在栈顶弹窗/抽屉/瞬态浮层，交由上层关闭并归还焦点。
+    DismissOverlay,
+    /// 第 3 优先级：无活动编辑态且无已打开浮层，保持无害空操作。
+    NoOp,
+}
+
 /// 计算有限包围盒 `(min, max)` 的包围球半径；非有限或退化时返回 `None`。
 #[inline]
 fn bounds_radius(min: [f32; 3], max: [f32; 3]) -> Option<f32> {
@@ -137,6 +170,14 @@ pub struct Viewport3DState {
     drs_recover_streak: u32,
     /// 自上次 DRS 变档以来的确定性冷却累计时长（秒，基于 `frame_ms` 累加，零 `Instant` 依赖）。
     drs_cooldown_elapsed_secs: f64,
+    /// 有界撤销历史栈（仅记录已提交的可逆变更快照）。
+    undo_stack: Vec<Viewport3DSnapshot>,
+    /// 重做历史栈（新变更提交时清空）。
+    redo_stack: Vec<Viewport3DSnapshot>,
+    /// 历史栈最大容量上限。
+    undo_limit: usize,
+    /// 连续拖曳/编辑手势开始前捕获的基线快照（供 `Esc` 回滚与手势合并入栈）。
+    active_edit_snapshot: Option<Viewport3DSnapshot>,
 }
 
 impl Viewport3DState {
@@ -166,6 +207,10 @@ impl Viewport3DState {
             drs_degrade_streak: 0,
             drs_recover_streak: 0,
             drs_cooldown_elapsed_secs: 0.0,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            undo_limit: DEFAULT_UNDO_HISTORY_LIMIT,
+            active_edit_snapshot: None,
         }
     }
 
@@ -454,11 +499,243 @@ impl Viewport3DState {
         false
     }
 
+    /// 生成当前可逆视口状态的轻量快照。
+    #[must_use]
+    pub fn snapshot(&self) -> Viewport3DSnapshot {
+        Viewport3DSnapshot {
+            camera: self.camera,
+            shading_mode: self.shading_mode,
+            lighting: self.lighting.clone(),
+            display: self.display,
+            navigation: self.navigation,
+            turntable_enabled: self.turntable_enabled,
+            base_render_scale: self.base_render_scale,
+        }
+    }
+
+    /// 将状态无损恢复至指定快照，并清理过渡动画与惯性角速度。
+    pub fn restore_snapshot(&mut self, snapshot: &Viewport3DSnapshot) {
+        self.camera = snapshot.camera;
+        self.shading_mode = snapshot.shading_mode;
+        self.lighting = snapshot.lighting.clone();
+        self.display = snapshot.display;
+        self.navigation = snapshot.navigation;
+        self.turntable_enabled = snapshot.turntable_enabled;
+        self.transition = None;
+        self.angular_velocity = [0.0, 0.0];
+        let _ = self.set_base_render_scale(snapshot.base_render_scale);
+        let _ = self.restore_scale_if_idle();
+    }
+
+    /// 配置有界 Undo/Redo 历史栈最大容量（至少保留 `1` 条）。
+    pub fn set_undo_limit(&mut self, limit: usize) {
+        let clamped = limit.max(1);
+        self.undo_limit = clamped;
+        if self.undo_stack.len() > clamped {
+            let drain = self.undo_stack.len() - clamped;
+            self.undo_stack.drain(0..drain);
+        }
+        if self.redo_stack.len() > clamped {
+            let drain = self.redo_stack.len() - clamped;
+            self.redo_stack.drain(0..drain);
+        }
+    }
+
+    /// 开始一次连续拖曳/编辑手势，捕获回滚基线快照（重复调用保持首个基线）。
+    pub fn begin_edit_gesture(&mut self) {
+        if self.active_edit_snapshot.is_none() {
+            self.active_edit_snapshot = Some(self.snapshot());
+        }
+    }
+
+    /// 提交当前连续编辑手势；若状态与基线快照不同则合并为单条 Undo 记录并清空 Redo 栈。
+    pub fn commit_edit_gesture(&mut self) -> bool {
+        let Some(before) = self.active_edit_snapshot.take() else {
+            return false;
+        };
+        if before != self.snapshot() {
+            self.push_undo_snapshot(before);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 取消当前连续编辑手势并回滚至操作前快照，且不污染 Undo/Redo 历史栈。
+    pub fn cancel_edit_gesture(&mut self) -> bool {
+        let Some(before) = self.active_edit_snapshot.take() else {
+            if self.is_interacting {
+                self.is_interacting = false;
+                self.angular_velocity = [0.0, 0.0];
+                let _ = self.restore_scale_if_idle();
+                return true;
+            }
+            return false;
+        };
+        self.is_interacting = false;
+        self.restore_snapshot(&before);
+        true
+    }
+
+    /// 返回当前是否处于连续拖曳或未提交的编辑手势中。
+    #[must_use]
+    pub const fn is_editing(&self) -> bool {
+        self.is_interacting || self.active_edit_snapshot.is_some()
+    }
+
+    /// 将指定快照压入有界 Undo 栈并清空 Redo 栈。
+    pub fn push_undo_snapshot(&mut self, snapshot: Viewport3DSnapshot) {
+        if self.undo_limit == 0 {
+            return;
+        }
+        if self.undo_stack.len() >= self.undo_limit {
+            let drain = self.undo_stack.len() - self.undo_limit + 1;
+            self.undo_stack.drain(0..drain);
+        }
+        self.undo_stack.push(snapshot);
+        self.redo_stack.clear();
+    }
+
+    /// 执行一次撤销，将当前状态压入 Redo 栈；若无可撤销记录返回 `false`。
+    pub fn undo(&mut self) -> bool {
+        let Some(prev) = self.undo_stack.pop() else {
+            return false;
+        };
+        self.active_edit_snapshot = None;
+        self.is_interacting = false;
+        let current = self.snapshot();
+        if self.redo_stack.len() >= self.undo_limit {
+            let drain = self.redo_stack.len() - self.undo_limit + 1;
+            self.redo_stack.drain(0..drain);
+        }
+        self.redo_stack.push(current);
+        self.restore_snapshot(&prev);
+        true
+    }
+
+    /// 执行一次重做，将当前状态压回 Undo 栈；若无可重做记录返回 `false`。
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        self.active_edit_snapshot = None;
+        self.is_interacting = false;
+        let current = self.snapshot();
+        if self.undo_stack.len() >= self.undo_limit {
+            let drain = self.undo_stack.len() - self.undo_limit + 1;
+            self.undo_stack.drain(0..drain);
+        }
+        self.undo_stack.push(current);
+        self.restore_snapshot(&next);
+        true
+    }
+
+    /// 返回当前是否存在可撤销记录。
+    #[must_use]
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    /// 返回当前是否存在可重做记录。
+    #[must_use]
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    /// 返回当前 Undo 栈条目数。
+    #[must_use]
+    pub fn undo_len(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    /// 返回当前 Redo 栈条目数。
+    #[must_use]
+    pub fn redo_len(&self) -> usize {
+        self.redo_stack.len()
+    }
+
+    /// 清空 Undo/Redo 历史栈与暂存编辑快照。
+    pub fn clear_history(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.active_edit_snapshot = None;
+    }
+
+    /// 严格按三级优先级处理 `Esc` 键（1: 取消活动编辑并回滚；2: 关闭栈顶浮层；3: 无害空操作）。
+    pub fn handle_escape(&mut self, has_open_overlay: bool) -> EscapeOutcome {
+        if self.is_editing() {
+            let _ = self.cancel_edit_gesture();
+            EscapeOutcome::RolledBackEdit
+        } else if has_open_overlay {
+            EscapeOutcome::DismissOverlay
+        } else {
+            EscapeOutcome::NoOp
+        }
+    }
+
+    /// 判断事件是否属于非手势期间应自动入栈的可逆状态变更。
+    const fn is_undoable_event(event: &Viewport3DEvent) -> bool {
+        matches!(
+            event,
+            Viewport3DEvent::FocusBounds
+                | Viewport3DEvent::ResetCamera
+                | Viewport3DEvent::ToggleProjection
+                | Viewport3DEvent::SetProjection(_)
+                | Viewport3DEvent::SnapPreset(_)
+                | Viewport3DEvent::SetShadingMode(_)
+                | Viewport3DEvent::ToggleGrid
+                | Viewport3DEvent::SetShowGrid(_)
+                | Viewport3DEvent::ToggleAabb
+                | Viewport3DEvent::SetShowAabb(_)
+                | Viewport3DEvent::SetUpAxis(_)
+                | Viewport3DEvent::SetCameraPose { .. }
+                | Viewport3DEvent::SetKeyLightDir(_)
+                | Viewport3DEvent::SetKeyLightIntensity(_)
+                | Viewport3DEvent::SetKeyLightColor(_)
+                | Viewport3DEvent::SetExposure(_)
+                | Viewport3DEvent::SetEnvironmentIntensity(_)
+                | Viewport3DEvent::SetEnvironmentRotation(_)
+                | Viewport3DEvent::SetRoughness(_)
+                | Viewport3DEvent::SetMetallic(_)
+                | Viewport3DEvent::SetWireframeColor(_)
+                | Viewport3DEvent::SetWireframeOpacity(_)
+                | Viewport3DEvent::SetClipMode(_)
+                | Viewport3DEvent::SetBaseRenderScale(_)
+                | Viewport3DEvent::SetNavigationConfig(_)
+                | Viewport3DEvent::ClearRoughnessOverride
+                | Viewport3DEvent::ClearMetallicOverride
+                | Viewport3DEvent::ResetLighting
+                | Viewport3DEvent::ResetMaterialOverrides
+        )
+    }
+
     /// 将单条 [`Viewport3DEvent`] 应用到状态机；若状态发生实际变化返回 `true`。
     pub fn apply_event(&mut self, event: &Viewport3DEvent) -> bool {
+        // 离散可逆变更在无活动编辑手势时自动记录 Undo 快照。
+        let pending_undo = if self.active_edit_snapshot.is_none() && Self::is_undoable_event(event)
+        {
+            Some(self.snapshot())
+        } else {
+            None
+        };
+        let changed = self.apply_event_inner(event);
+        if changed
+            && let Some(before) = pending_undo
+            && before != self.snapshot()
+        {
+            self.push_undo_snapshot(before);
+        }
+        changed
+    }
+
+    fn apply_event_inner(&mut self, event: &Viewport3DEvent) -> bool {
         match event {
+            Viewport3DEvent::Undo => self.undo(),
+            Viewport3DEvent::Redo => self.redo(),
+            Viewport3DEvent::CancelActiveEdit => self.cancel_edit_gesture(),
             Viewport3DEvent::Gesture(gesture) => self.apply_gesture(*gesture),
             Viewport3DEvent::DragStart { .. } => {
+                self.begin_edit_gesture();
                 self.is_interacting = true;
                 self.transition = None;
                 self.turntable_enabled = false;
@@ -468,6 +745,7 @@ impl Viewport3DState {
             Viewport3DEvent::DragEnd => {
                 let was_interacting = self.is_interacting;
                 self.is_interacting = false;
+                let _ = self.commit_edit_gesture();
                 if !self.navigation.inertia_enabled
                     || !self
                         .motion_policy
@@ -735,6 +1013,44 @@ impl Viewport3DState {
                         clamp_render_scale(self.navigation.adaptive_resolution.min_scale).min(base);
                     self.active_render_scale = self.active_render_scale.clamp(min_scale, base);
                 }
+                true
+            }
+            Viewport3DEvent::ClearRoughnessOverride => {
+                if self.display.roughness_override.is_none() {
+                    return false;
+                }
+                self.display.roughness_override = None;
+                true
+            }
+            Viewport3DEvent::ClearMetallicOverride => {
+                if self.display.metallic_override.is_none() {
+                    return false;
+                }
+                self.display.metallic_override = None;
+                true
+            }
+            Viewport3DEvent::ResetLighting => {
+                let default_lighting = LightingConfig::default();
+                if self.lighting == default_lighting {
+                    return false;
+                }
+                self.lighting = default_lighting;
+                true
+            }
+            Viewport3DEvent::ResetMaterialOverrides => {
+                let default_display = Viewport3DDisplaySettings::default();
+                let changed = self.display.roughness_override.is_some()
+                    || self.display.metallic_override.is_some()
+                    || self.display.wireframe_color != default_display.wireframe_color
+                    || (self.display.wireframe_opacity - default_display.wireframe_opacity).abs()
+                        > f32::EPSILON;
+                if !changed {
+                    return false;
+                }
+                self.display.roughness_override = None;
+                self.display.metallic_override = None;
+                self.display.wireframe_color = default_display.wireframe_color;
+                self.display.wireframe_opacity = default_display.wireframe_opacity;
                 true
             }
         }

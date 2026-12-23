@@ -24,27 +24,32 @@ pub mod viewport_3d_stats_overlay;
 pub mod viewport_3d_toolbar;
 
 pub use controller::{
-    Viewport3DController, Viewport3DNodeBindings, mount_custom_3d_widget,
-    mount_viewport_3d_with_overlay, translate_viewport_shortcut,
+    ShortcutScope, Viewport3DController, Viewport3DNodeBindings, mount_custom_3d_widget,
+    mount_viewport_3d_with_overlay, shortcut_scope, translate_viewport_shortcut,
+    translate_viewport_shortcut_with_scope, translate_viewport_shortcut_with_state,
 };
 #[cfg(feature = "host-bridge")]
 pub use host_bridge::{Viewport3DStateHostExt, sync_state_to_host_controller};
 pub use light_direction_pad_3d::{
-    LIGHT_PAD_3D_DEFAULT_PAD_SIZE, LIGHT_PAD_3D_DEFAULT_WIDTH, LIGHT_PAD_3D_DEFAULT_Z,
-    LIGHT_PAD_MAX_ENV_INTENSITY, LIGHT_PAD_MAX_EXPOSURE, LIGHT_PAD_MAX_ROUGHNESS,
-    LIGHT_PAD_MIN_EXPOSURE, LIGHT_PAD_MIN_ROUGHNESS, LIGHT_PAD_MIN_Z_COMPONENT,
+    KEY_LIGHT_COLOR_SWATCHES, LIGHT_PAD_3D_DEFAULT_PAD_SIZE, LIGHT_PAD_3D_DEFAULT_WIDTH,
+    LIGHT_PAD_3D_DEFAULT_Z, LIGHT_PAD_MAX_ENV_INTENSITY, LIGHT_PAD_MAX_EXPOSURE,
+    LIGHT_PAD_MAX_KEY_LIGHT_INTENSITY, LIGHT_PAD_MAX_ROUGHNESS, LIGHT_PAD_MIN_EXPOSURE,
+    LIGHT_PAD_MIN_KEY_LIGHT_INTENSITY, LIGHT_PAD_MIN_ROUGHNESS, LIGHT_PAD_MIN_Z_COMPONENT,
     LightDirectionPad3DDesc, LightDirectionPad3DLabels, LightDirectionPadLayout,
-    LightDirectionPadPart, WIREFRAME_COLOR_SWATCHES, compute_light_pad_layout,
-    emit_light_direction_pad_3d, emit_light_direction_pad_3d_with_shaper,
-    hemisphere_point_to_light_dir, light_dir_to_hemisphere_point, light_pad_event_for_interaction,
-    light_pad_event_for_part,
+    LightDirectionPadPart, WIREFRAME_COLOR_SWATCHES, azimuth_elevation_deg_to_light_dir,
+    compute_light_pad_layout, emit_light_direction_pad_3d, emit_light_direction_pad_3d_with_shaper,
+    hemisphere_point_to_light_dir, light_dir_to_azimuth_elevation_deg,
+    light_dir_to_hemisphere_point, light_pad_event_for_interaction, light_pad_event_for_part,
 };
 pub use orientation_gizmo_3d::{
     GizmoAxis, GizmoCorner, ORIENTATION_GIZMO_DEFAULT_MARGIN, ORIENTATION_GIZMO_DEFAULT_SIZE,
     ORIENTATION_GIZMO_DEFAULT_Z, OrientationGizmo3DDesc, ProjectedGizmoAxis,
     emit_orientation_gizmo_3d, hit_test_gizmo_axis, project_gizmo_axes,
 };
-pub use state::{DEFAULT_TURNTABLE_SPEED_RAD_PER_SEC, Viewport3DDisplaySettings, Viewport3DState};
+pub use state::{
+    DEFAULT_TURNTABLE_SPEED_RAD_PER_SEC, DEFAULT_UNDO_HISTORY_LIMIT, EscapeOutcome,
+    Viewport3DDisplaySettings, Viewport3DSnapshot, Viewport3DState,
+};
 pub use unbound_3d_core::{
     CameraConstraints, CameraPresetTransition, ClipPlaneMode, DebugShadingMode, EnvironmentSource,
     LightingConfig, OrbitCamera, ProjectionMode, UpAxis, ViewPreset,
@@ -52,20 +57,24 @@ pub use unbound_3d_core::{
 pub use unbound_app::{CategoryMotionPolicy, MotionCategory, MotionPolicy};
 pub use viewport_3d::{
     ADAPTIVE_DEGRADE_BUDGET_RATIO, ADAPTIVE_RECOVER_BUDGET_RATIO, ADAPTIVE_RESOLUTION_STEPS,
-    AdaptiveResolutionConfig, CustomViewportDesc, VIEWPORT_3D_DEFAULT_Z, VIEWPORT_3D_RADIUS,
-    Viewport3DDesc, Viewport3DDragMode, Viewport3DEvent, Viewport3DGesture, Viewport3DGestureEvent,
-    Viewport3DHudAnchor, Viewport3DHudConfig, Viewport3DNavigationConfig,
-    Viewport3DNavigationPreset, Viewport3DPointerTracker, ViewportId, clamp_render_scale,
-    compute_viewport_physical_extent, emit_viewport_3d, emit_viewport_3d_with_shaper,
+    AdaptiveResolutionConfig, CustomViewportDesc, ShadowToggleAvailability,
+    VIEWPORT_3D_DEFAULT_Z, VIEWPORT_3D_RADIUS, Viewport3DDesc, Viewport3DDragMode, Viewport3DEvent,
+    Viewport3DGesture, Viewport3DGestureEvent, Viewport3DHudAnchor, Viewport3DHudConfig,
+    Viewport3DNavigationConfig, Viewport3DNavigationLabels, Viewport3DNavigationPreset,
+    Viewport3DPointerTracker, ViewportId, clamp_render_scale, compute_viewport_physical_extent,
+    emit_viewport_3d, emit_viewport_3d_with_shaper, shading_mode_uses_shadows,
+    shadow_toggle_availability, shadow_toggle_availability_with_reason,
 };
 pub use viewport_3d_camera_inspector::{
     CAMERA_INSPECTOR_DEFAULT_TARGET_RANGE, CAMERA_INSPECTOR_DEFAULT_WIDTH,
     CAMERA_INSPECTOR_DEFAULT_Z, CAMERA_INSPECTOR_MAX_FOV_DEG, CAMERA_INSPECTOR_MIN_FOV_DEG,
     CameraInspectorLayout, CameraInspectorParamRowLayout, CameraInspectorPart,
-    Viewport3DCameraInspectorDesc, Viewport3DCameraInspectorLabels, camera_inspector_drag_event,
+    ClipPlaneClampInfo, ClipPlaneClampReason, Viewport3DCameraInspectorDesc,
+    Viewport3DCameraInspectorLabels, camera_inspector_drag_event,
     camera_inspector_drag_event_with_target_range, camera_inspector_event_for_hit,
     clip_plane_slider_bounds, compute_camera_inspector_layout, emit_viewport_3d_camera_inspector,
-    emit_viewport_3d_camera_inspector_with_shaper, format_camera_metric,
+    emit_viewport_3d_camera_inspector_with_shaper, evaluate_clip_plane_manual,
+    format_camera_metric, make_manual_far_checked, make_manual_near_checked,
 };
 pub use viewport_3d_scale_bar::{
     VIEWPORT_3D_SCALE_BAR_BG_SUB_OFFSET, VIEWPORT_3D_SCALE_BAR_DEFAULT_MARGIN,
@@ -84,8 +93,9 @@ pub use viewport_3d_stats_overlay::{
 pub use viewport_3d_toolbar::{
     VIEWPORT_3D_TOOLBAR_BG_SUB_OFFSET, VIEWPORT_3D_TOOLBAR_DEFAULT_MARGIN,
     VIEWPORT_3D_TOOLBAR_DEFAULT_Z, Viewport3DToolbarAction, Viewport3DToolbarDesc,
-    Viewport3DToolbarLabels, cycle_shading_mode, emit_viewport_3d_toolbar,
-    emit_viewport_3d_toolbar_with_shaper, toolbar_action_to_event,
+    Viewport3DToolbarLabels, cycle_shading_mode, cycle_shading_mode_prev,
+    emit_viewport_3d_toolbar, emit_viewport_3d_toolbar_with_shaper, shading_select_event,
+    toolbar_action_to_event,
 };
 
 #[cfg(test)]
@@ -564,20 +574,21 @@ mod tests {
         let layout = compute_camera_inspector_layout(rect);
         let base = 4000_u64;
 
-        // 校验默认文案与 39 个交互子命中区。
+        // 校验默认文案与 40 个交互子命中区（含 ResetCamera 偏移 40）。
         let labels = Viewport3DCameraInspectorLabels::default();
         assert_eq!(labels.clip_mode, "Clip");
         assert_eq!(labels.clip_auto, "Auto");
         assert_eq!(labels.clip_manual, "Manual");
         assert_eq!(labels.near, "Near");
         assert_eq!(labels.far, "Far");
+        assert_eq!(labels.reset_camera, "Reset");
         let out = emit_viewport_3d_camera_inspector(
             base,
             rect,
             &Viewport3DCameraInspectorDesc::new(cam),
             ControlState::default(),
         );
-        assert_eq!(out.sub_hits.len(), 39);
+        assert_eq!(out.sub_hits.len(), 40);
 
         let (eff_near, eff_far) = cam.effective_clip_planes();
 
@@ -783,5 +794,275 @@ mod tests {
         let delta_fast = spin_state.camera.orbit_yaw - yaw_before;
         let expected_fast = crate::DEFAULT_TURNTABLE_SPEED_RAD_PER_SEC * 0.2;
         assert!((delta_fast - expected_fast).abs() < 1e-4);
+    }
+
+    #[test]
+    fn bg02_clear_material_overrides_and_reset_actions() {
+        let mut state = Viewport3DState::new(ViewportId::new(901));
+        assert!(state.apply_event(&Viewport3DEvent::SetRoughness(0.2)));
+        assert!(state.apply_event(&Viewport3DEvent::SetMetallic(0.9)));
+        assert_eq!(state.display.roughness_override, Some(0.2));
+        assert_eq!(state.display.metallic_override, Some(0.9));
+
+        assert!(state.apply_event(&Viewport3DEvent::ClearRoughnessOverride));
+        assert_eq!(state.display.roughness_override, None);
+        assert_eq!(state.display.metallic_override, Some(0.9));
+
+        assert!(state.apply_event(&Viewport3DEvent::ClearMetallicOverride));
+        assert_eq!(state.display.metallic_override, None);
+
+        // 重置全部材质覆盖与光照默认。
+        assert!(state.apply_event(&Viewport3DEvent::SetRoughness(0.5)));
+        assert!(state.apply_event(&Viewport3DEvent::SetMetallic(0.6)));
+        assert!(state.apply_event(&Viewport3DEvent::SetExposure(2.5)));
+        assert!(state.apply_event(&Viewport3DEvent::ResetMaterialOverrides));
+        assert_eq!(state.display.roughness_override, None);
+        assert_eq!(state.display.metallic_override, None);
+
+        let default_exposure = LightingConfig::default().exposure;
+        assert!(state.apply_event(&Viewport3DEvent::ResetLighting));
+        assert!((state.lighting.exposure - default_exposure).abs() < 1e-6);
+
+        // 相机检视器 ResetCamera 命中路由。
+        let cam = OrbitCamera::default();
+        let rect = Rect::new(
+            0.0,
+            0.0,
+            CAMERA_INSPECTOR_DEFAULT_WIDTH,
+            Viewport3DCameraInspectorDesc::preferred_height(),
+        );
+        let base = 5000_u64;
+        let ev = camera_inspector_event_for_hit(
+            base,
+            CameraInspectorPart::ResetCamera.hit_node(base),
+            Vec2::ZERO,
+            rect,
+            &cam,
+        );
+        assert_eq!(ev, Some(Viewport3DEvent::ResetCamera));
+    }
+
+    #[test]
+    fn bg03_bounded_undo_redo_and_three_level_escape_rollback() {
+        let mut state = Viewport3DState::new(ViewportId::new(902));
+        state.set_undo_limit(2);
+        assert!(!state.can_undo());
+        assert!(!state.can_redo());
+
+        // 连续 3 次离散修改应受 limit=2 约束。
+        assert!(state.apply_event(&Viewport3DEvent::SetExposure(1.5)));
+        assert!(state.apply_event(&Viewport3DEvent::SetExposure(2.0)));
+        assert!(state.apply_event(&Viewport3DEvent::SetExposure(2.5)));
+        assert_eq!(state.undo_len(), 2);
+        assert!(state.can_undo());
+
+        assert!(state.apply_event(&Viewport3DEvent::Undo));
+        assert!((state.lighting.exposure - 2.0).abs() < 1e-6);
+        assert!(state.can_redo());
+
+        assert!(state.apply_event(&Viewport3DEvent::Redo));
+        assert!((state.lighting.exposure - 2.5).abs() < 1e-6);
+
+        // 连续编辑中途按 Esc：回滚到编辑前且不污染 Undo 栈。
+        let undo_before = state.undo_len();
+        state.begin_edit_gesture();
+        assert!(state.is_editing());
+        assert!(state.apply_event(&Viewport3DEvent::SetExposure(3.5)));
+        assert_eq!(
+            state.handle_escape(true),
+            crate::EscapeOutcome::CancelledActiveEdit
+        );
+        assert!(!state.is_editing());
+        assert!((state.lighting.exposure - 2.5).abs() < 1e-6);
+        assert_eq!(state.undo_len(), undo_before);
+
+        // 无活动编辑时按 Esc：优先关闭顶层浮层，其次 NoOp。
+        assert_eq!(
+            state.handle_escape(true),
+            crate::EscapeOutcome::DismissedOverlay
+        );
+        assert_eq!(state.handle_escape(false), crate::EscapeOutcome::NoOp);
+    }
+
+    #[test]
+    fn bg05_toolbar_shading_direct_select_and_honest_selected_state() {
+        let mut mode = DebugShadingMode::SolidLit;
+        for _ in 0..DebugShadingMode::ALL.len() {
+            mode = crate::cycle_shading_mode_prev(mode);
+        }
+        assert_eq!(mode, DebugShadingMode::SolidLit);
+
+        let desc = Viewport3DToolbarDesc::new().with_shading_mode(DebugShadingMode::Normals);
+        let options = desc.shading_options();
+        assert_eq!(options.len(), DebugShadingMode::ALL.len());
+        let selected_count = options.iter().filter(|(_, _, sel)| *sel).count();
+        assert_eq!(selected_count, 1);
+
+        // 非 SolidLit 模式下未展开选择器时，主按钮不应误显示为高亮选中态。
+        assert!(!desc.action_selected(Viewport3DToolbarAction::CycleShading));
+        let open_desc = desc.with_shading_picker_open(true);
+        assert!(open_desc.action_selected(Viewport3DToolbarAction::CycleShading));
+        assert_eq!(
+            crate::shading_select_event(DebugShadingMode::UvChecker),
+            Viewport3DEvent::SetShadingMode(DebugShadingMode::UvChecker)
+        );
+    }
+
+    #[test]
+    fn bg09_shortcut_scope_suppresses_keys_when_text_input_focused() {
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            crate::translate_viewport_shortcut_with_scope(
+                crate::ShortcutScope::Viewport,
+                AppKey::Character('r'),
+                Modifiers::default(),
+                DebugShadingMode::SolidLit,
+            ),
+            Some(Viewport3DEvent::ResetCamera)
+        );
+        assert_eq!(
+            crate::translate_viewport_shortcut_with_scope(
+                crate::ShortcutScope::TextInputFocused,
+                AppKey::Character('r'),
+                Modifiers::default(),
+                DebugShadingMode::SolidLit,
+            ),
+            None
+        );
+        assert_eq!(
+            crate::translate_viewport_shortcut_with_scope(
+                crate::ShortcutScope::TextInputFocused,
+                AppKey::Character('z'),
+                ctrl,
+                DebugShadingMode::SolidLit,
+            ),
+            None
+        );
+        assert_eq!(
+            crate::translate_viewport_shortcut_with_scope(
+                crate::ShortcutScope::Viewport,
+                AppKey::Character('z'),
+                ctrl,
+                DebugShadingMode::SolidLit,
+            ),
+            Some(Viewport3DEvent::Undo)
+        );
+        assert_eq!(
+            crate::translate_viewport_shortcut_with_scope(
+                crate::ShortcutScope::Viewport,
+                AppKey::Character('y'),
+                ctrl,
+                DebugShadingMode::SolidLit,
+            ),
+            Some(Viewport3DEvent::Redo)
+        );
+    }
+
+    #[test]
+    fn bg10_clip_clamp_inline_warning_and_shadow_availability() {
+        let cam = OrbitCamera::default();
+        let (_, eff_far) = cam.effective_clip_planes();
+        let (_, near_info) = crate::make_manual_near_checked(&cam, eff_far * 2.0);
+        assert!(near_info.was_clamped());
+        assert_eq!(
+            near_info.reason,
+            crate::ClipPlaneClampReason::NearClampedBelowFar
+        );
+        let desc =
+            Viewport3DCameraInspectorDesc::new(cam).with_clip_clamp_info(Some(near_info));
+        assert_eq!(
+            desc.clip_warning_text(),
+            Some(Viewport3DCameraInspectorLabels::default().clip_clamp_near_warning)
+        );
+
+        let inv_eval = crate::evaluate_clip_plane_manual(&cam, 10.0, 5.0);
+        assert!(inv_eval.was_clamped());
+        assert!(inv_eval.far > inv_eval.near);
+
+        assert!(crate::shading_mode_uses_shadows(DebugShadingMode::SolidLit));
+        assert!(!crate::shading_mode_uses_shadows(DebugShadingMode::Normals));
+        let avail_lit = crate::shadow_toggle_availability(DebugShadingMode::SolidLit);
+        assert!(avail_lit.enabled);
+        assert!(avail_lit.disabled_reason.is_none());
+        let avail_unlit = crate::shadow_toggle_availability(DebugShadingMode::Normals);
+        assert!(!avail_unlit.enabled);
+        assert!(avail_unlit.disabled_reason.is_some());
+    }
+
+    #[test]
+    fn bg07_bg04_and_r2_light_pad_sub_a11y_and_fallback_sliders() {
+        let mut lighting = LightingConfig::default();
+        lighting.key_light_intensity = 4.2;
+        lighting.key_light_color = crate::KEY_LIGHT_COLOR_SWATCHES[4];
+        let mut display = Viewport3DDisplaySettings::default();
+        display.roughness_override = Some(0.3);
+
+        let desc = LightDirectionPad3DDesc::from_lighting(&lighting, &display);
+        assert!((desc.key_light_intensity - 4.2).abs() < 1e-5);
+        assert!(desc.roughness_overridden);
+        assert!(!desc.metallic_overridden);
+
+        // 保留 1..=13 偏移并校验新增 14..=25 偏移双向映射。
+        let base = 6000_u64;
+        assert_eq!(LightDirectionPadPart::HemispherePad.sub_id_offset(), 1);
+        assert_eq!(LightDirectionPadPart::WireframeSwatch(5).sub_id_offset(), 13);
+        for part in [
+            LightDirectionPadPart::ClearRoughness,
+            LightDirectionPadPart::ClearMetallic,
+            LightDirectionPadPart::ResetLighting,
+            LightDirectionPadPart::ResetMaterial,
+            LightDirectionPadPart::AzimuthTrack,
+            LightDirectionPadPart::ElevationTrack,
+            LightDirectionPadPart::KeyLightIntensityTrack,
+            LightDirectionPadPart::KeyLightColorSwatch(0),
+            LightDirectionPadPart::KeyLightColorSwatch(4),
+        ] {
+            assert_eq!(
+                LightDirectionPadPart::from_hit_node(base, part.hit_node(base)),
+                Some(part)
+            );
+        }
+
+        // Azimuth/Elevation 双滑块降级往返。
+        let dir = crate::azimuth_elevation_deg_to_light_dir(45.0, 60.0);
+        let (az, el) = crate::light_dir_to_azimuth_elevation_deg(dir);
+        assert!((az - 45.0).abs() < 1e-3);
+        assert!((el - 60.0).abs() < 1e-3);
+
+        let rect = Rect::new(0.0, 0.0, 280.0, desc.preferred_height());
+        let layout = compute_light_pad_layout(rect, &desc);
+        assert!(desc
+            .slider_desc_for_part(LightDirectionPadPart::AzimuthTrack, layout.azimuth_track)
+            .is_some());
+        assert!(desc
+            .color_swatch_desc_for_part(
+                LightDirectionPadPart::KeyLightColorSwatch(4),
+                layout.key_light_color_swatches[4],
+            )
+            .is_some());
+
+        // sub_a11y 必须覆盖半球板、滑条、色板与按钮。
+        let out = emit_light_direction_pad_3d(base, rect, &desc, ControlState::default());
+        assert!(out.sub_a11y.len() >= 20);
+        assert!(
+            out.sub_a11y
+                .iter()
+                .any(|(id, _)| *id == LightDirectionPadPart::HemispherePad.hit_node(base))
+        );
+
+        // 本地化标签结构体与导航偏好保留。
+        let nav_default = Viewport3DNavigationConfig::default();
+        let nav_custom = Viewport3DNavigationConfig {
+            invert_y: true,
+            orbit_sensitivity: 0.015,
+            ..nav_default
+        };
+        let preserved = nav_custom.with_preset_preserving_preferences(Viewport3DNavigationPreset::Cad);
+        assert!(preserved.invert_y);
+        assert!((preserved.orbit_sensitivity - 0.015).abs() < 1e-6);
+        assert!(!crate::Viewport3DNavigationLabels::default().invert_y.is_empty());
     }
 }

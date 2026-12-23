@@ -117,6 +117,16 @@ pub struct Viewport3DCameraInspectorLabels<'a> {
     pub near: &'a str,
     /// 远裁剪面滑条行标签。
     pub far: &'a str,
+    /// 重置相机按钮标签。
+    pub reset_camera: &'a str,
+    /// 近裁剪面防倒挂夹紧内联告警文案。
+    pub clip_clamp_near_warning: &'a str,
+    /// 远裁剪面防倒挂夹紧内联告警文案。
+    pub clip_clamp_far_warning: &'a str,
+    /// 角度单位后缀。
+    pub unit_deg: &'a str,
+    /// 无效/缺失数值占位符。
+    pub not_available: &'a str,
 }
 
 impl Default for Viewport3DCameraInspectorLabels<'static> {
@@ -148,6 +158,11 @@ impl Default for Viewport3DCameraInspectorLabels<'static> {
             clip_manual: "Manual",
             near: "Near",
             far: "Far",
+            reset_camera: "Reset",
+            clip_clamp_near_warning: "Near plane clamped below far plane.",
+            clip_clamp_far_warning: "Far plane clamped above near plane.",
+            unit_deg: "deg",
+            not_available: "--",
         }
     }
 }
@@ -233,6 +248,8 @@ pub enum CameraInspectorPart {
     ClipFarTrack,
     /// 增大远裁剪面按钮。
     ClipFarInc,
+    /// 面板内重置相机按钮（偏移 40，保持既有 1..=39 偏移不变）。
+    ResetCamera,
 }
 
 impl CameraInspectorPart {
@@ -289,6 +306,7 @@ impl CameraInspectorPart {
             Self::ClipFarDec => 37,
             Self::ClipFarTrack => 38,
             Self::ClipFarInc => 39,
+            Self::ResetCamera => 40,
         }
     }
 
@@ -341,6 +359,7 @@ impl CameraInspectorPart {
             37 => Some(Self::ClipFarDec),
             38 => Some(Self::ClipFarTrack),
             39 => Some(Self::ClipFarInc),
+            40 => Some(Self::ResetCamera),
             _ => None,
         }
     }
@@ -395,6 +414,10 @@ pub struct CameraInspectorLayout {
     pub clip_mode_rects: [Rect; 2],
     /// 数值参数行：`[Yaw, Pitch, Distance, TargetX, TargetY, TargetZ, FOV, Near, Far]`。
     pub param_rows: [CameraInspectorParamRowLayout; 9],
+    /// 标题栏右侧重置相机按钮矩形。
+    pub reset_button_rect: Rect,
+    /// 裁剪面防倒挂内联告警文本矩形。
+    pub clip_warning_rect: Rect,
 }
 
 impl CameraInspectorLayout {
@@ -441,6 +464,7 @@ impl CameraInspectorLayout {
             CameraInspectorPart::ClipFarDec => self.param_rows[8].dec_rect,
             CameraInspectorPart::ClipFarTrack => self.param_rows[8].track_rect,
             CameraInspectorPart::ClipFarInc => self.param_rows[8].inc_rect,
+            CameraInspectorPart::ResetCamera => self.reset_button_rect,
         }
     }
 }
@@ -452,7 +476,14 @@ pub fn compute_camera_inspector_layout(rect: Rect) -> CameraInspectorLayout {
     let inner_w = (rect.size.x - PANEL_PADDING * 2.0).max(60.0);
     let mut y = rect.origin.y + PANEL_PADDING;
 
-    let header_rect = Rect::new(inner_x, y, inner_w, HEADER_HEIGHT);
+    let reset_w = 52.0_f32.min((inner_w * 0.35).max(32.0));
+    let header_rect = Rect::new(inner_x, y, (inner_w - reset_w - ITEM_GAP).max(24.0), HEADER_HEIGHT);
+    let reset_button_rect = Rect::new(
+        inner_x + inner_w - reset_w,
+        y - 2.0,
+        reset_w,
+        HEADER_HEIGHT + 4.0,
+    );
     y += HEADER_HEIGHT + SECTION_GAP;
 
     // 3x2 view preset grid.
@@ -528,6 +559,8 @@ pub fn compute_camera_inspector_layout(rect: Rect) -> CameraInspectorLayout {
         y += PARAM_ROW_HEIGHT + ITEM_GAP;
     }
 
+    let clip_warning_rect = Rect::new(inner_x, y, inner_w, CLIP_HEADER_HEIGHT);
+
     CameraInspectorLayout {
         panel_rect: rect,
         header_rect,
@@ -537,6 +570,8 @@ pub fn compute_camera_inspector_layout(rect: Rect) -> CameraInspectorLayout {
         clip_header_rect,
         clip_mode_rects,
         param_rows,
+        reset_button_rect,
+        clip_warning_rect,
     }
 }
 
@@ -561,6 +596,10 @@ pub struct Viewport3DCameraInspectorDesc<'a> {
     pub alt: &'a str,
     /// Base draw-order key.
     pub z: u16,
+    /// 外部显式传入的裁剪面内联告警文案（优先于 `clip_clamp_info` 自动文案）。
+    pub clip_warning: Option<&'a str>,
+    /// 最近一次手动裁剪面防倒挂校验结果，用于就近内联告警渲染。
+    pub clip_clamp_info: Option<ClipPlaneClampInfo>,
 }
 
 impl Default for Viewport3DCameraInspectorDesc<'static> {
@@ -583,6 +622,8 @@ impl<'a> Viewport3DCameraInspectorDesc<'a> {
             target_range: CAMERA_INSPECTOR_DEFAULT_TARGET_RANGE,
             alt: "3D Camera Inspector",
             z: CAMERA_INSPECTOR_DEFAULT_Z,
+            clip_warning: None,
+            clip_clamp_info: None,
         }
     }
 
@@ -650,6 +691,40 @@ impl<'a> Viewport3DCameraInspectorDesc<'a> {
         self
     }
 
+    /// 设置裁剪面内联告警文案。
+    #[must_use]
+    pub const fn with_clip_warning(mut self, warning: Option<&'a str>) -> Self {
+        self.clip_warning = warning;
+        self
+    }
+
+    /// 设置最近一次裁剪面防倒挂校验信息。
+    #[must_use]
+    pub const fn with_clip_clamp_info(mut self, info: Option<ClipPlaneClampInfo>) -> Self {
+        self.clip_clamp_info = info;
+        self
+    }
+
+    /// 解析当前应就近内联显示的裁剪面告警文案（不触发重复 Toast）。
+    #[must_use]
+    pub const fn clip_warning_text(&self) -> Option<&'a str> {
+        if self.clip_warning.is_some() {
+            return self.clip_warning;
+        }
+        match self.clip_clamp_info {
+            Some(info) => match info.reason {
+                ClipPlaneClampReason::None => None,
+                ClipPlaneClampReason::NearClampedBelowFar => {
+                    Some(self.labels.clip_clamp_near_warning)
+                }
+                ClipPlaneClampReason::FarClampedAboveNear => {
+                    Some(self.labels.clip_clamp_far_warning)
+                }
+            },
+            None => None,
+        }
+    }
+
     /// Returns the preferred logical height required to display all sections without clipping.
     #[must_use]
     pub const fn preferred_height() -> f32 {
@@ -671,6 +746,8 @@ impl<'a> Viewport3DCameraInspectorDesc<'a> {
             + BUTTON_HEIGHT
             + ITEM_GAP
             + PARAM_ROW_HEIGHT * 2.0
+            + ITEM_GAP
+            + CLIP_HEADER_HEIGHT
             + ITEM_GAP
     }
 }
@@ -768,8 +845,76 @@ fn log_fraction_to_value(fraction: f32, min_val: f32, max_val: f32) -> f32 {
     (log_lo + t * (log_hi - log_lo)).exp() as f32
 }
 
-#[inline]
-fn make_manual_near_event(camera: &OrbitCamera, raw_near: f32) -> Viewport3DEvent {
+/// 手动裁剪面防倒挂夹紧原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ClipPlaneClampReason {
+    /// 未发生倒挂夹紧。
+    None,
+    /// 请求的 `near` 大于等于 `far`（或过近于 `far`），已被夹紧至 `far` 下方。
+    NearClampedBelowFar,
+    /// 请求的 `far` 小于等于 `near`（或过近于 `near`），已被夹紧至 `near` 上方。
+    FarClampedAboveNear,
+}
+
+/// 手动裁剪面防倒挂校验与实际生效值。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClipPlaneClampInfo {
+    /// 最终生效的近裁剪面距离。
+    pub near: f32,
+    /// 最终生效的远裁剪面距离。
+    pub far: f32,
+    /// 夹紧原因（未发生夹紧时为 [`ClipPlaneClampReason::None`]）。
+    pub reason: ClipPlaneClampReason,
+}
+
+impl ClipPlaneClampInfo {
+    /// 是否发生了防倒挂夹紧。
+    #[must_use]
+    pub const fn was_clamped(self) -> bool {
+        !matches!(self.reason, ClipPlaneClampReason::None)
+    }
+}
+
+/// 校验手动输入/拖曳的 `(raw_near, raw_far)`，返回防倒挂后的生效值与原因，避免静默吞值。
+#[must_use]
+pub fn evaluate_clip_plane_manual(
+    camera: &OrbitCamera,
+    raw_near: f32,
+    raw_far: f32,
+) -> ClipPlaneClampInfo {
+    let (_, max_clip) = clip_plane_slider_bounds(camera);
+    let near_safe = if raw_near.is_finite() {
+        raw_near.max(MIN_SCALE_FLOOR)
+    } else {
+        MIN_SCALE_FLOOR
+    };
+    let far_safe = if raw_far.is_finite() {
+        raw_far.max(MIN_SCALE_FLOOR * CLIP_ANTI_INVERSION_RATIO + MIN_SCALE_FLOOR)
+    } else {
+        max_clip
+    };
+    let min_far = near_safe * CLIP_ANTI_INVERSION_RATIO + MIN_SCALE_FLOOR;
+    if far_safe < min_far {
+        let clamped_far = min_far.max(near_safe + MIN_SCALE_FLOOR);
+        return ClipPlaneClampInfo {
+            near: near_safe,
+            far: clamped_far,
+            reason: ClipPlaneClampReason::FarClampedAboveNear,
+        };
+    }
+    ClipPlaneClampInfo {
+        near: near_safe,
+        far: far_safe,
+        reason: ClipPlaneClampReason::None,
+    }
+}
+
+/// 生成手动调整近裁剪面的事件及防倒挂夹紧状态。
+#[must_use]
+pub fn make_manual_near_checked(
+    camera: &OrbitCamera,
+    raw_near: f32,
+) -> (Viewport3DEvent, ClipPlaneClampInfo) {
     let (_, eff_far) = camera.effective_clip_planes();
     let safe_far = if eff_far.is_finite() {
         eff_far.max(MIN_SCALE_FLOOR * CLIP_ANTI_INVERSION_RATIO + MIN_SCALE_FLOOR)
@@ -777,17 +922,30 @@ fn make_manual_near_event(camera: &OrbitCamera, raw_near: f32) -> Viewport3DEven
         CLIP_SLIDER_MIN_MAX
     };
     let max_near = ((safe_far - MIN_SCALE_FLOOR) / CLIP_ANTI_INVERSION_RATIO).max(MIN_SCALE_FLOOR);
+    let mut reason = ClipPlaneClampReason::None;
     let near = if raw_near.is_finite() {
+        if raw_near > max_near {
+            reason = ClipPlaneClampReason::NearClampedBelowFar;
+        }
         raw_near.clamp(MIN_SCALE_FLOOR, max_near)
     } else {
+        reason = ClipPlaneClampReason::NearClampedBelowFar;
         MIN_SCALE_FLOOR
     };
     let far = safe_far.max(near * CLIP_ANTI_INVERSION_RATIO + MIN_SCALE_FLOOR);
-    Viewport3DEvent::SetClipMode(ClipPlaneMode::Manual { near, far })
+    let info = ClipPlaneClampInfo { near, far, reason };
+    (
+        Viewport3DEvent::SetClipMode(ClipPlaneMode::Manual { near, far }),
+        info,
+    )
 }
 
-#[inline]
-fn make_manual_far_event(camera: &OrbitCamera, raw_far: f32) -> Viewport3DEvent {
+/// 生成手动调整远裁剪面的事件及防倒挂夹紧状态。
+#[must_use]
+pub fn make_manual_far_checked(
+    camera: &OrbitCamera,
+    raw_far: f32,
+) -> (Viewport3DEvent, ClipPlaneClampInfo) {
     let (eff_near, _) = camera.effective_clip_planes();
     let (_, max_clip) = clip_plane_slider_bounds(camera);
     let safe_near = if eff_near.is_finite() {
@@ -797,15 +955,38 @@ fn make_manual_far_event(camera: &OrbitCamera, raw_far: f32) -> Viewport3DEvent 
     };
     let min_far = safe_near * CLIP_ANTI_INVERSION_RATIO + MIN_SCALE_FLOOR;
     let upper_far = max_clip.max(min_far);
+    let mut reason = ClipPlaneClampReason::None;
     let far = if raw_far.is_finite() {
+        if raw_far < min_far {
+            reason = ClipPlaneClampReason::FarClampedAboveNear;
+        }
         raw_far.clamp(min_far, upper_far)
     } else {
+        reason = ClipPlaneClampReason::FarClampedAboveNear;
         upper_far
     };
-    Viewport3DEvent::SetClipMode(ClipPlaneMode::Manual {
+    let info = ClipPlaneClampInfo {
         near: safe_near,
         far,
-    })
+        reason,
+    };
+    (
+        Viewport3DEvent::SetClipMode(ClipPlaneMode::Manual {
+            near: safe_near,
+            far,
+        }),
+        info,
+    )
+}
+
+#[inline]
+fn make_manual_near_event(camera: &OrbitCamera, raw_near: f32) -> Viewport3DEvent {
+    make_manual_near_checked(camera, raw_near).0
+}
+
+#[inline]
+fn make_manual_far_event(camera: &OrbitCamera, raw_far: f32) -> Viewport3DEvent {
+    make_manual_far_checked(camera, raw_far).0
 }
 
 #[inline]
@@ -1190,6 +1371,7 @@ pub fn camera_inspector_event_for_hit(
             let (_, eff_far) = camera.effective_clip_planes();
             Some(make_manual_far_event(camera, eff_far * CLIP_STEP_FACTOR))
         }
+        CameraInspectorPart::ResetCamera => Some(Viewport3DEvent::ResetCamera),
         _ => None,
     }
 }
@@ -1308,7 +1490,7 @@ where
 
     let mut primitives = Vec::with_capacity(80);
     let mut payloads: Vec<GpuPayload> = Vec::new();
-    let mut sub_hits = Vec::with_capacity(39);
+    let mut sub_hits = Vec::with_capacity(40);
 
     // 检视器外框容器统一经 `SurfaceChrome::card` 解析，响应全局 `SurfaceStyle` 与高对比度降级。
     let chrome = SurfaceChrome::card(rect, base_z)
@@ -1329,6 +1511,24 @@ where
     );
 
     let active_interactive = desc.interactive && !state.disabled;
+
+    // 标题栏右侧重置相机按钮。
+    emit_inspector_button(
+        node,
+        desc,
+        CameraInspectorPart::ResetCamera,
+        layout.reset_button_rect,
+        desc.labels.reset_camera,
+        false,
+        opacity,
+        ctrl_z,
+        fg_z,
+        active_interactive,
+        &mut primitives,
+        &mut payloads,
+        &mut sub_hits,
+        &mut shape,
+    );
 
     // 1. 6 view preset buttons.
     let preset_labels = [
@@ -1496,7 +1696,7 @@ where
     ); 9] = [
         (
             desc.labels.yaw,
-            format!("{yaw_deg:.1} deg"),
+            format!("{yaw_deg:.1} {}", desc.labels.unit_deg),
             ((yaw_deg + 180.0) / 360.0).clamp(0.0, 1.0),
             CameraInspectorPart::YawDec,
             CameraInspectorPart::YawTrack,
@@ -1504,7 +1704,7 @@ where
         ),
         (
             desc.labels.pitch,
-            format!("{pitch_deg:.1} deg"),
+            format!("{pitch_deg:.1} {}", desc.labels.unit_deg),
             ((pitch_deg - min_p) / (max_p - min_p)).clamp(0.0, 1.0),
             CameraInspectorPart::PitchDec,
             CameraInspectorPart::PitchTrack,
@@ -1544,7 +1744,7 @@ where
         ),
         (
             desc.labels.fov,
-            format!("{fov_deg:.1} deg"),
+            format!("{fov_deg:.1} {}", desc.labels.unit_deg),
             ((fov_deg - CAMERA_INSPECTOR_MIN_FOV_DEG)
                 / (CAMERA_INSPECTOR_MAX_FOV_DEG - CAMERA_INSPECTOR_MIN_FOV_DEG))
                 .clamp(0.0, 1.0),
@@ -1687,6 +1887,19 @@ where
                 .with_cursor(CursorKind::Pointer),
             );
         }
+    }
+
+    // 6. 裁剪面防倒挂夹紧就近内联告警（不重复触发 Toast）。
+    if let Some(warning_text) = desc.clip_warning_text() {
+        let warn_quads = shape(warning_text, layout.clip_warning_rect.origin, 10.5);
+        glyphs_with_opacity(
+            &warn_quads,
+            Token::WARNING,
+            opacity,
+            fg_z,
+            &mut primitives,
+            &mut payloads,
+        );
     }
 
     let a11y = A11yNode::new(Role::Group, desc.alt.to_owned(), rect).disabled(state.disabled);
