@@ -1060,7 +1060,8 @@ mod tests {
             orbit_sensitivity: 0.015,
             ..nav_default
         };
-        let preserved = nav_custom.with_preset_preserving_preferences(Viewport3DNavigationPreset::Cad);
+        let preserved =
+            nav_custom.with_preset_preserving_preferences(Viewport3DNavigationPreset::Blender);
         assert!(preserved.invert_y);
         assert!((preserved.orbit_sensitivity - 0.015).abs() < 1e-6);
         assert!(!crate::Viewport3DNavigationLabels::default().invert_y.is_empty());

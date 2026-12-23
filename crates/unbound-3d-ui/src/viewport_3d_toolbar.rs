@@ -544,7 +544,7 @@ impl<'a> Viewport3DToolbarDesc<'a> {
     }
 
     #[must_use]
-    const fn action_selected(&self, action: Viewport3DToolbarAction) -> bool {
+    pub(crate) const fn action_selected(&self, action: Viewport3DToolbarAction) -> bool {
         match action {
             // 仅当直选弹层打开时高亮着色入口，避免非默认着色模式被误读为二元开关态（BG-05）。
             Viewport3DToolbarAction::CycleShading => self.shading_picker_open,

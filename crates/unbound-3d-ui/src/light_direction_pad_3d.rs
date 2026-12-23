@@ -1435,13 +1435,13 @@ where
                 &mut payloads,
             );
             let part_node = part.hit_node(node);
-            sub_a11y.push((
-                part_node,
-                A11yNode::new(Role::Button, label.to_owned(), btn_rect)
-                    .clickable(btn_enabled)
-                    .with_focusable(btn_enabled)
-                    .disabled(!btn_enabled),
-            ));
+            let mut btn_a11y = A11yNode::new(Role::Button, label.to_owned(), btn_rect)
+                .with_focusable(btn_enabled)
+                .disabled(!btn_enabled);
+            if btn_enabled {
+                btn_a11y = btn_a11y.clickable();
+            }
+            sub_a11y.push((part_node, btn_a11y));
             if btn_enabled {
                 sub_hits.push(
                     HitRegion::new(part_node, CONTROL_LAYER, u32::from(fg_z), btn_rect)
@@ -1548,19 +1548,19 @@ where
             primitives.push(border);
 
             let part_node = part.hit_node(node);
-            sub_a11y.push((
-                part_node,
-                A11yNode::new(
-                    Role::RadioButton,
-                    format!("{} {}", desc.labels.key_light_color, idx + 1),
-                    sw_rect,
-                )
-                .selected(selected)
-                .with_position_in_set(idx, KEY_LIGHT_COLOR_SWATCHES.len())
-                .clickable(active_interactive)
-                .with_focusable(active_interactive)
-                .disabled(state.disabled),
-            ));
+            let mut sw_a11y = A11yNode::new(
+                Role::RadioButton,
+                format!("{} {}", desc.labels.key_light_color, idx + 1),
+                sw_rect,
+            )
+            .selected(selected)
+            .with_position_in_set(idx, KEY_LIGHT_COLOR_SWATCHES.len())
+            .with_focusable(active_interactive)
+            .disabled(state.disabled);
+            if active_interactive {
+                sw_a11y = sw_a11y.clickable();
+            }
+            sub_a11y.push((part_node, sw_a11y));
             if active_interactive {
                 sub_hits.push(
                     HitRegion::new(part_node, CONTROL_LAYER, u32::from(fg_z), sw_rect)
@@ -1723,19 +1723,19 @@ where
             primitives.push(border);
 
             let part_node = part.hit_node(node);
-            sub_a11y.push((
-                part_node,
-                A11yNode::new(
-                    Role::RadioButton,
-                    format!("{} {}", desc.labels.wireframe_color, idx + 1),
-                    sw_rect,
-                )
-                .selected(selected)
-                .with_position_in_set(idx, WIREFRAME_COLOR_SWATCHES.len())
-                .clickable(active_interactive)
-                .with_focusable(active_interactive)
-                .disabled(state.disabled),
-            ));
+            let mut sw_a11y = A11yNode::new(
+                Role::RadioButton,
+                format!("{} {}", desc.labels.wireframe_color, idx + 1),
+                sw_rect,
+            )
+            .selected(selected)
+            .with_position_in_set(idx, WIREFRAME_COLOR_SWATCHES.len())
+            .with_focusable(active_interactive)
+            .disabled(state.disabled);
+            if active_interactive {
+                sw_a11y = sw_a11y.clickable();
+            }
+            sub_a11y.push((part_node, sw_a11y));
             if active_interactive {
                 sub_hits.push(
                     HitRegion::new(part_node, CONTROL_LAYER, u32::from(fg_z), sw_rect)
