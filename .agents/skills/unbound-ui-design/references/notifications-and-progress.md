@@ -36,7 +36,7 @@
 
 ## 2. 防滥用与去重硬约束（Anti-Abuse）
 
-1. **单一反馈源（One Action, One Feedback）**：一次用户动作最多触发 **1 种**通知形态。严禁同一次操作同时写入页内 `InfoBar`、`CompactPill` 与 `StandardCard`（哪怕文案略有差异也不允许）。
+1. **单一反馈源（One Action, One Feedback）**：一次用户动作或校验/边界纠正事件最多触发 **1 种**通知形态。严禁同一次操作同时写入就近内联告警、页内 `InfoBar`、`CompactPill` 与 `StandardCard`（哪怕文案略有差异也不允许）。
 2. **同源原地替换（`dedup_key` 必填）**：凡由开关、状态切换、重试或同一功能源触发的 `NoticeEntry`，必须设置稳定的逻辑 `dedup_key`（如 `"settings.integration.win_e"`）并选用 `DedupPolicy::ReplaceInPlace`。短时间内连续触发（开 → 关 → 开）必须原地更新旧条目，杜绝上下堆叠「已关闭」与「已启用」两条通知。
 3. **同屏上限与风暴节流**：单锚点同时可见通知与 `TaskHud` 合计 `<= 2` 条（框架硬上限 `DEFAULT_NOTICE_MAX_VISIBLE = 3`），超出自动收敛进 `NotificationHistoryStore`；按来源去重原地替换；批量/循环操作必须先在业务侧聚合为单条汇总（如「已处理 50 项」），并为高频事件源配置 `source_key` + `NoticeStormPolicy`。
 4. **单一发声层（Single Dispatch Layer）**：每条交互链路只允许一个权威层（通常是顶层 Command / Action 协调层）负责派发通知。底层 Service、系统集成执行器与纯展示组件只返回结构化结果，严禁在各自层级私自发送 Toast 或写页内 Banner。
@@ -80,6 +80,7 @@
 - **结论前置，技术细节折叠**：默认主文案只陈述面向用户的结论与实际影响（遵守 UI 文案防泄露红线）；底层注册表路径、WAL 校验、协议码或错误堆栈必须折叠到可展开详情区（`details`）并提供一键复制，绝不直接塞进主标题或单行 Toast。
 - **错误通知三段式**：所有错误通知必须包含 **发生了什么（人话）+ 原因或影响范围 + 可执行解决动作（重试 / 打开日志 / 还原默认）**。
 - **停留时长与悬停冻结**：`CompactPill` 2.5–3s、`StandardCard` 成功 4s / 警告 6s、**错误永不自动关闭**；指针悬停、文本选中或窗口失焦期间必须冻结自动关闭倒计时（由 `NoticeManager` 原生保证）。
+- **动态多语态一致性**：运行态切换界面语言（i18n）时，活跃的 Toast / 暂态提示必须同步重译（推荐存消息键而非预渲染字符串）或立即清理，严禁残留旧语言文案。
 
 ## 5. 合前审计 Checklist（逐项核验）
 
