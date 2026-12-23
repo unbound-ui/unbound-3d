@@ -1570,7 +1570,7 @@ where
         });
     }
 
-    // 5. Companion surface material & key light parameter controls.
+    // 5. 伴生表面材质与主方向光参数控件。
     if desc.show_material_controls {
         let key_int_frac = (desc.key_light_intensity - LIGHT_PAD_MIN_KEY_LIGHT_INTENSITY)
             / (LIGHT_PAD_MAX_KEY_LIGHT_INTENSITY - LIGHT_PAD_MIN_KEY_LIGHT_INTENSITY);

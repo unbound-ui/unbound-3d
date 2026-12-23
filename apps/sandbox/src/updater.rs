@@ -523,8 +523,8 @@ fn project_banner_snapshot(
                 status_line,
                 primary_label: String::from(primary_label),
                 primary_action,
-                secondary_label: Some(String::from(strings.updater_btn_cancel)),
-                secondary_action: Some(UpdateActionKind::CancelDownload),
+                secondary_label: None,
+                secondary_action: None,
                 cancel_label: Some(String::from(strings.updater_btn_cancel)),
                 cancel_action: Some(UpdateActionKind::CancelDownload),
                 progress_percent: *progress_percent,
@@ -689,10 +689,7 @@ mod tests {
         );
         assert_eq!(downloading.phase, UpdateUiPhase::Downloading);
         assert_eq!(downloading.primary_action, UpdateActionKind::Pause);
-        assert_eq!(
-            downloading.secondary_action,
-            Some(UpdateActionKind::CancelDownload)
-        );
+        assert_eq!(downloading.secondary_action, None);
         assert_eq!(
             downloading.cancel_action,
             Some(UpdateActionKind::CancelDownload)

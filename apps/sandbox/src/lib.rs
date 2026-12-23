@@ -983,12 +983,14 @@ impl ShowcaseApp {
                     );
                 }
                 col.row_wrap(NODE_UPDATE_ROW, 6.0, |row| {
-                    row.button(
-                        BTN_UPDATE_PRIMARY,
-                        ButtonDesc::new(Rect::ZERO, state.update_ui.primary_label.clone())
-                            .compact()
-                            .with_variant(ButtonVariant::Primary),
-                    );
+                    if state.update_ui.phase != UpdateUiPhase::Checking {
+                        row.button(
+                            BTN_UPDATE_PRIMARY,
+                            ButtonDesc::new(Rect::ZERO, state.update_ui.primary_label.clone())
+                                .compact()
+                                .with_variant(ButtonVariant::Primary),
+                        );
+                    }
                     if let Some(secondary) = &state.update_ui.secondary_label {
                         row.button(
                             BTN_UPDATE_SECONDARY,
@@ -1544,11 +1546,6 @@ impl Application for ShowcaseApp {
                                 self.set_quality_tier(state, next);
                                 changed = true;
                             }
-                            AppKey::Character(ch) if ch.eq_ignore_ascii_case(&'p') => {
-                                let next = state.preset.next();
-                                state.load_preset(next, &self.host);
-                                changed = true;
-                            }
                             AppKey::Character(ch) if ch.eq_ignore_ascii_case(&'u') => {
                                 let next = match state.viewport.up_axis() {
                                     UpAxis::YUp => UpAxis::ZUp,
@@ -1573,10 +1570,12 @@ impl Application for ShowcaseApp {
             _ => {}
         }
 
-        // 3. 将通用事件委派给 Viewport3DController（处理视口轨道/平移/缩放、Gizmo、Toolbar、Stats）。
-        if state
-            .controller
-            .handle_app_event(&event, &mut state.viewport, ctx)
+        // 3. 将非键盘通用事件委派给 Viewport3DController（处理视口轨道/平移/缩放、Gizmo、Toolbar、Stats）。
+        // 键盘事件已在上方统一路由（含 Esc 三级回滚与 text_input_paused 守卫），避免重复分发导致双触发。
+        if !matches!(event, AppEvent::Key { .. })
+            && state
+                .controller
+                .handle_app_event(&event, &mut state.viewport, ctx)
         {
             changed = true;
         }
@@ -2183,5 +2182,56 @@ mod tests {
             state.active_notice.active(),
             Some(&NoticeDescriptor::ShadowsUnlitDisabled)
         );
+    }
+
+    #[test]
+    fn showcase_shortcuts_fire_once_without_double_dispatch() {
+        let mut app = ShowcaseApp::new();
+        let mut ctx = AppContext::new(Vec2::new(1280.0, 800.0));
+        let mut state = app.init(&mut ctx);
+
+        // 按一次 G 应仅翻转一次地面网格显隐。
+        let grid_before = state.viewport.display.show_grid;
+        let _ = app.reduce(
+            &mut state,
+            AppEvent::Key {
+                key: AppKey::Character('g'),
+                pressed: true,
+                modifiers: Modifiers::default(),
+            },
+            &mut ctx,
+        );
+        assert_eq!(state.viewport.display.show_grid, !grid_before);
+
+        // 按一次 P 应仅切换一次投影模式（无双触发，且不再冲突死代码）。
+        let proj_before = state.viewport.camera.projection;
+        let _ = app.reduce(
+            &mut state,
+            AppEvent::Key {
+                key: AppKey::Character('p'),
+                pressed: true,
+                modifiers: Modifiers::default(),
+            },
+            &mut ctx,
+        );
+        assert_ne!(state.viewport.camera.projection, proj_before);
+
+        // 连续两次修改着色模式后，按一次 Ctrl+Z 应仅回退一步。
+        app.set_debug_mode(&mut state, DebugShadingMode::Normals);
+        app.set_debug_mode(&mut state, DebugShadingMode::Wireframe);
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let _ = app.reduce(
+            &mut state,
+            AppEvent::Key {
+                key: AppKey::Character('z'),
+                pressed: true,
+                modifiers: ctrl,
+            },
+            &mut ctx,
+        );
+        assert_eq!(state.viewport.shading_mode, DebugShadingMode::Normals);
     }
 }
