@@ -18,7 +18,9 @@ use crate::orientation_gizmo_3d::GizmoAxis;
 use crate::state::Viewport3DState;
 use crate::viewport_3d::{Viewport3DDesc, Viewport3DEvent, Viewport3DPointerTracker};
 use crate::viewport_3d_stats_overlay::VIEWPORT_3D_STATS_TOGGLE_SUB_OFFSET;
-use crate::viewport_3d_toolbar::{Viewport3DToolbarAction, toolbar_action_to_event};
+use crate::viewport_3d_toolbar::{
+    Viewport3DToolbarAction, cycle_shading_mode, cycle_shading_mode_prev, toolbar_action_to_event,
+};
 
 /// 单个 3D 视口及其内置 HUD 子控件在场景树中的节点键绑定表。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -367,8 +369,22 @@ impl Viewport3DController {
                 pressed: true,
                 modifiers: key_mods,
             } => {
-                if ctx.focused_raw() == Some(self.bindings.viewport_node)
-                    && let Some(ev) = translate_viewport_shortcut(*key, *key_mods)
+                // Esc 第 1 优先级：拖曳/连续编辑中途按下时立即释放捕获并无损回滚。
+                if *key == AppKey::Escape && (self.drag_started || state.is_editing()) {
+                    if self.tracker.active_viewport() == Some(self.viewport_id) {
+                        self.tracker.on_capture_lost();
+                        ctx.release_capture();
+                    }
+                    self.drag_started = false;
+                    self.press_pos = None;
+                    out.push(Viewport3DEvent::CancelActiveEdit);
+                } else if !ctx.is_text_input_active()
+                    && let Some(ev) = translate_viewport_shortcut_with_state(
+                        *key,
+                        *key_mods,
+                        false,
+                        state.shading_mode,
+                    )
                 {
                     out.push(ev);
                 }
@@ -456,6 +472,25 @@ impl Viewport3DController {
     }
 }
 
+/// 当前视口快捷键作用域状态（BG-09）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShortcutScope {
+    /// 非输入聚焦态：视口与全局单键快捷键正常生效。
+    Active,
+    /// 输入框或 IME 激活态：单键视口快捷键与全局撤销/重做自动暂停。
+    SuspendedInputFocused,
+}
+
+/// 根据 [`AppContext`] 焦点文本输入状态推导当前快捷键作用域。
+#[must_use]
+pub fn shortcut_scope(ctx: &AppContext) -> ShortcutScope {
+    if ctx.is_text_input_active() {
+        ShortcutScope::SuspendedInputFocused
+    } else {
+        ShortcutScope::Active
+    }
+}
+
 /// 将聚焦视口时的标准 3D 快捷键（`F`/`R`/`5`/`1`/`3`/`7` 与 `Ctrl+1/3/7`）映射为 [`Viewport3DEvent`]。
 #[must_use]
 pub fn translate_viewport_shortcut(key: AppKey, modifiers: Modifiers) -> Option<Viewport3DEvent> {
@@ -484,6 +519,74 @@ pub fn translate_viewport_shortcut(key: AppKey, modifiers: Modifiers) -> Option<
             })),
             _ => None,
         },
+        _ => None,
+    }
+}
+
+/// 带输入聚焦守卫的统一视口快捷键翻译（不依赖当前着色模式）。
+#[must_use]
+pub fn translate_viewport_shortcut_with_scope(
+    key: AppKey,
+    modifiers: Modifiers,
+    text_input_focused: bool,
+) -> Option<Viewport3DEvent> {
+    translate_viewport_shortcut_with_state(
+        key,
+        modifiers,
+        text_input_focused,
+        unbound_3d_core::DebugShadingMode::SolidLit,
+    )
+}
+
+/// 带输入聚焦守卫的完整分层快捷键翻译（支持 `Ctrl+Z`/`Ctrl+Y`/`[`/`]`/`G`/`B`/`T`/`P` 与正交预设）。
+#[must_use]
+pub fn translate_viewport_shortcut_with_state(
+    key: AppKey,
+    modifiers: Modifiers,
+    text_input_focused: bool,
+    current_shading: unbound_3d_core::DebugShadingMode,
+) -> Option<Viewport3DEvent> {
+    if text_input_focused || modifiers.alt || modifiers.meta {
+        return None;
+    }
+    match key {
+        AppKey::Undo => Some(Viewport3DEvent::Undo),
+        AppKey::Redo => Some(Viewport3DEvent::Redo),
+        AppKey::Character(ch) => {
+            let lower = ch.to_ascii_lowercase();
+            if modifiers.ctrl {
+                return match lower {
+                    'z' if modifiers.shift => Some(Viewport3DEvent::Redo),
+                    'z' => Some(Viewport3DEvent::Undo),
+                    'y' => Some(Viewport3DEvent::Redo),
+                    '1' => Some(Viewport3DEvent::SnapPreset(ViewPreset::Back)),
+                    '3' => Some(Viewport3DEvent::SnapPreset(ViewPreset::Left)),
+                    '7' => Some(Viewport3DEvent::SnapPreset(ViewPreset::Bottom)),
+                    _ => None,
+                };
+            }
+            match lower {
+                'f' => Some(Viewport3DEvent::FocusBounds),
+                'r' => Some(Viewport3DEvent::ResetCamera),
+                '5' | 'p' => Some(Viewport3DEvent::ToggleProjection),
+                'g' => Some(Viewport3DEvent::ToggleGrid),
+                'b' => Some(Viewport3DEvent::ToggleAabb),
+                't' => Some(Viewport3DEvent::ToggleTurntable),
+                '[' => Some(Viewport3DEvent::SetShadingMode(cycle_shading_mode_prev(
+                    current_shading,
+                ))),
+                ']' => Some(Viewport3DEvent::SetShadingMode(cycle_shading_mode(
+                    current_shading,
+                ))),
+                '1' => Some(Viewport3DEvent::SnapPreset(ViewPreset::Front)),
+                '2' => Some(Viewport3DEvent::SnapPreset(ViewPreset::Back)),
+                '3' => Some(Viewport3DEvent::SnapPreset(ViewPreset::Right)),
+                '4' => Some(Viewport3DEvent::SnapPreset(ViewPreset::Left)),
+                '6' => Some(Viewport3DEvent::SnapPreset(ViewPreset::Bottom)),
+                '7' => Some(Viewport3DEvent::SnapPreset(ViewPreset::Top)),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }

@@ -495,3 +495,105 @@ fn host_bridge_single_source_render_scale_avoids_double_downsampling() {
         "internal HDR extent must scale once by 0.5 without double downsampling"
     );
 }
+
+#[test]
+fn host_bridge_syncs_material_and_wireframe_overrides_and_clear() {
+    let id = ViewportId::new(105);
+    let controller = Viewport3DHostController::new(id);
+    controller.set_clear_color([0.0, 0.0, 0.0, 1.0]);
+    controller.set_quality_tier(RenderQualityTier::Studio);
+    controller.set_shadows_enabled(false);
+    controller.set_mesh(build_uv_sphere(1.0, 16, 24, None));
+    controller.set_debug_mode(DebugShadingMode::SolidLit);
+    controller.set_camera(Some(CameraState {
+        position: [0.0, 0.0, 3.0],
+        target: [0.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        near: 0.1,
+        far: 100.0,
+        projection: CameraProjection::Perspective {
+            fov_y_rad: 45.0_f32.to_radians(),
+        },
+    }));
+
+    let app = HostBridgeTestApp {
+        controller: controller.clone(),
+    };
+    let mut adapter = FacadeAppAdapter::new(AppConfig::default(), app);
+    let factories = adapter.collect_viewport_pass_factories();
+
+    let mut harness = match OffscreenTestHarness::try_new(adapter, 160, 120) {
+        Ok(h) => h,
+        Err(OffscreenInitError::NoVulkanDevice(_)) => return,
+        Err(err) => panic!("unexpected offscreen init error: {err}"),
+    };
+    harness
+        .register_boxed_viewport_pass_factories(factories)
+        .expect("register host pass factory");
+
+    let mut render_frame = |generation: u64| {
+        let (_, renderer) = harness.runtime_and_renderer_mut();
+        let renderer = renderer.expect("renderer");
+        renderer
+            .sync_viewport_target(id, ViewportRenderPassDesc::new(id), Some((128, 96)))
+            .expect("sync viewport target");
+        renderer
+            .render(&empty_scene(generation))
+            .expect("render host frame");
+        renderer
+            .readback_viewport_rgba8(id)
+            .expect("readback host frame")
+            .rgba8
+    };
+
+    // 1. 原生材质基线。
+    let native_img = render_frame(1);
+
+    // 2. 粗糙度覆盖与清除回退。
+    controller.set_roughness_override(Some(0.95));
+    let rough_img = render_frame(2);
+    assert!(
+        mean_abs_pixel_diff(&native_img, &rough_img) > 0.5,
+        "roughness override must visibly change host-rendered pixels"
+    );
+    controller.set_roughness_override(None);
+    let cleared_rough_img = render_frame(3);
+    assert_eq!(
+        cleared_rough_img, native_img,
+        "clearing roughness override must restore native pixels"
+    );
+
+    // 3. 金属度覆盖与清除回退。
+    controller.set_metallic_override(Some(1.0));
+    let metal_img = render_frame(4);
+    assert!(
+        mean_abs_pixel_diff(&native_img, &metal_img) > 0.5,
+        "metallic override must visibly change host-rendered pixels"
+    );
+    controller.set_metallic_override(None);
+    let cleared_metal_img = render_frame(5);
+    assert_eq!(
+        cleared_metal_img, native_img,
+        "clearing metallic override must restore native pixels"
+    );
+
+    // 4. 线框颜色与不透明度同步。
+    controller.set_debug_mode(DebugShadingMode::Wireframe);
+    controller.set_wireframe_color([1.0, 0.15, 0.1, 1.0]);
+    controller.set_wireframe_opacity(1.0);
+    let wire_red = render_frame(6);
+
+    controller.set_wireframe_color([0.1, 0.9, 0.25, 1.0]);
+    let wire_green = render_frame(7);
+    assert!(
+        mean_abs_pixel_diff(&wire_red, &wire_green) > 0.25,
+        "wireframe color change must visibly change host-rendered pixels"
+    );
+
+    controller.set_wireframe_opacity(0.25);
+    let wire_green_dim = render_frame(8);
+    assert!(
+        mean_abs_pixel_diff(&wire_green, &wire_green_dim) > 0.15,
+        "wireframe opacity change must visibly change host-rendered pixels"
+    );
+}

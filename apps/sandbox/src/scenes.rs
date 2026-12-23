@@ -559,3 +559,205 @@ fn build_matcap_texture(size: u32) -> TextureRgba8 {
     }
     TextureRgba8::new(size, size, pixels).expect("valid matcap texture")
 }
+
+/// 导航预设切换结果（供壳层在不静默覆盖自定义偏好的前提下更新状态与通知）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct NavPresetSwitchOutcome {
+    /// 切换前的完整导航配置（供撤销栈记录）。
+    pub previous: unbound_3d_ui::Viewport3DNavigationConfig,
+    /// 切换后的完整导航配置（仅替换 `preset` 字段，保留全部自定义参数）。
+    pub next: unbound_3d_ui::Viewport3DNavigationConfig,
+    /// 是否检测到并保留了用户自定义导航参数。
+    pub preserved_custom: bool,
+    /// 预设枚举本身是否发生变化。
+    pub changed_preset: bool,
+    /// 建议向 `NoticeHost` 派发的可实时重译通知描述符。
+    pub notice: Option<crate::i18n::NoticeDescriptor>,
+}
+
+/// 检测给定导航配置是否偏离默认的高级参数（忽略 `preset` 字段本身）。
+#[must_use]
+pub fn has_custom_nav_params(config: &unbound_3d_ui::Viewport3DNavigationConfig) -> bool {
+    let baseline = unbound_3d_ui::Viewport3DNavigationConfig::default();
+    let drs_diff = config.adaptive_resolution != baseline.adaptive_resolution;
+    (config.orbit_sensitivity - baseline.orbit_sensitivity).abs() > f32::EPSILON
+        || (config.pan_sensitivity - baseline.pan_sensitivity).abs() > f32::EPSILON
+        || (config.zoom_sensitivity - baseline.zoom_sensitivity).abs() > f32::EPSILON
+        || config.invert_y != baseline.invert_y
+        || config.inertia_enabled != baseline.inertia_enabled
+        || (config.inertia_damping - baseline.inertia_damping).abs() > f32::EPSILON
+        || drs_diff
+}
+
+/// 非破坏性切换导航预设：仅替换键鼠映射字段 `preset`，完整保留全部自定义参数。
+#[must_use]
+pub fn switch_nav_preset_preserving_custom(
+    current: unbound_3d_ui::Viewport3DNavigationConfig,
+    target: unbound_3d_ui::Viewport3DNavigationPreset,
+) -> NavPresetSwitchOutcome {
+    let changed_preset = current.preset != target;
+    let preserved_custom = has_custom_nav_params(&current);
+    let next = current.with_preset(target);
+    let notice = if changed_preset && preserved_custom {
+        Some(crate::i18n::NoticeDescriptor::NavPresetKeptCustom { preset: target })
+    } else {
+        None
+    };
+    NavPresetSwitchOutcome {
+        previous: current,
+        next,
+        preserved_custom,
+        changed_preset,
+        notice,
+    }
+}
+
+/// 显式构造指定导航预设的默认参数配置（仅在用户确认恢复默认时调用）。
+#[must_use]
+pub fn restore_nav_preset_defaults(
+    target: unbound_3d_ui::Viewport3DNavigationPreset,
+) -> unbound_3d_ui::Viewport3DNavigationConfig {
+    unbound_3d_ui::Viewport3DNavigationConfig::default().with_preset(target)
+}
+
+/// 恢复导航预设默认值的二次确认状态模型。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NavPresetConfirmModel {
+    pending_preset: Option<unbound_3d_ui::Viewport3DNavigationPreset>,
+}
+
+impl NavPresetConfirmModel {
+    /// 构造空闲确认模型。
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            pending_preset: None,
+        }
+    }
+
+    /// 是否存在待确认的恢复默认请求。
+    #[must_use]
+    pub const fn is_open(&self) -> bool {
+        self.pending_preset.is_some()
+    }
+
+    /// 返回当前待确认的目标预设。
+    #[must_use]
+    pub const fn pending_preset(&self) -> Option<unbound_3d_ui::Viewport3DNavigationPreset> {
+        self.pending_preset
+    }
+
+    /// 发起恢复默认确认请求。
+    pub fn request_restore(&mut self, preset: unbound_3d_ui::Viewport3DNavigationPreset) {
+        self.pending_preset = Some(preset);
+    }
+
+    /// 取消确认请求并保持当前自定义参数不变。
+    pub fn cancel(&mut self) {
+        self.pending_preset = None;
+    }
+
+    /// 确认恢复默认，返回目标默认配置与可重译通知描述符。
+    pub fn confirm(
+        &mut self,
+    ) -> Option<(
+        unbound_3d_ui::Viewport3DNavigationConfig,
+        crate::i18n::NoticeDescriptor,
+    )> {
+        let preset = self.pending_preset.take()?;
+        Some((
+            restore_nav_preset_defaults(preset),
+            crate::i18n::NoticeDescriptor::NavPresetRestoredDefaults { preset },
+        ))
+    }
+}
+
+#[cfg(test)]
+mod nav_preset_tests {
+    use super::{
+        NavPresetConfirmModel, has_custom_nav_params, restore_nav_preset_defaults,
+        switch_nav_preset_preserving_custom,
+    };
+    use crate::i18n::NoticeDescriptor;
+    use unbound_3d_ui::{
+        AdaptiveResolutionConfig, Viewport3DNavigationConfig, Viewport3DNavigationPreset,
+    };
+
+    #[test]
+    fn default_config_is_not_custom_and_switches_without_notice() {
+        let cfg = Viewport3DNavigationConfig::default();
+        assert!(!has_custom_nav_params(&cfg));
+
+        let outcome = switch_nav_preset_preserving_custom(cfg, Viewport3DNavigationPreset::Blender);
+        assert!(outcome.changed_preset);
+        assert!(!outcome.preserved_custom);
+        assert_eq!(outcome.next.preset, Viewport3DNavigationPreset::Blender);
+        assert!(outcome.notice.is_none());
+    }
+
+    #[test]
+    fn switching_preset_preserves_all_custom_navigation_fields() {
+        let custom_drs = AdaptiveResolutionConfig::default()
+            .with_enabled(false)
+            .with_min_scale(0.75);
+        let cfg = Viewport3DNavigationConfig::default()
+            .with_preset(Viewport3DNavigationPreset::Standard)
+            .with_orbit_sensitivity(1.8)
+            .with_pan_sensitivity(0.6)
+            .with_zoom_sensitivity(1.4)
+            .with_invert_y(true)
+            .with_inertia_enabled(false)
+            .with_inertia_damping(12.0)
+            .with_adaptive_resolution(custom_drs);
+
+        assert!(has_custom_nav_params(&cfg));
+
+        let outcome = switch_nav_preset_preserving_custom(cfg, Viewport3DNavigationPreset::Maya);
+        assert!(outcome.changed_preset);
+        assert!(outcome.preserved_custom);
+        assert_eq!(outcome.next.preset, Viewport3DNavigationPreset::Maya);
+        assert!((outcome.next.orbit_sensitivity - 1.8).abs() < f32::EPSILON);
+        assert!((outcome.next.pan_sensitivity - 0.6).abs() < f32::EPSILON);
+        assert!((outcome.next.zoom_sensitivity - 1.4).abs() < f32::EPSILON);
+        assert!(outcome.next.invert_y);
+        assert!(!outcome.next.inertia_enabled);
+        assert!((outcome.next.inertia_damping - 12.0).abs() < f32::EPSILON);
+        assert_eq!(outcome.next.adaptive_resolution, custom_drs);
+        assert_eq!(
+            outcome.notice,
+            Some(NoticeDescriptor::NavPresetKeptCustom {
+                preset: Viewport3DNavigationPreset::Maya,
+            })
+        );
+    }
+
+    #[test]
+    fn confirm_model_restores_defaults_only_after_confirmation() {
+        let mut model = NavPresetConfirmModel::new();
+        assert!(!model.is_open());
+
+        model.request_restore(Viewport3DNavigationPreset::Blender);
+        assert!(model.is_open());
+        model.cancel();
+        assert!(!model.is_open());
+        assert!(model.confirm().is_none());
+
+        model.request_restore(Viewport3DNavigationPreset::Blender);
+        let result = model.confirm();
+        assert!(!model.is_open());
+        assert!(result.is_some());
+        if let Some((cfg, notice)) = result {
+            assert_eq!(
+                cfg,
+                restore_nav_preset_defaults(Viewport3DNavigationPreset::Blender)
+            );
+            assert!(!has_custom_nav_params(&cfg));
+            assert_eq!(
+                notice,
+                NoticeDescriptor::NavPresetRestoredDefaults {
+                    preset: Viewport3DNavigationPreset::Blender,
+                }
+            );
+        }
+    }
+}

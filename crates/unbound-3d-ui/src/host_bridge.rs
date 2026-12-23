@@ -9,7 +9,7 @@ use unbound_3d_host::Viewport3DHostController;
 use crate::state::Viewport3DState;
 
 /// 将 [`Viewport3DState`] 的全部权威状态（轨道相机、上轴、12 种调试着色模式、
-/// 完整光照/曝光/IBL 环境配置、地面网格、AABB、MatCap、清屏色与动态渲染缩放）
+/// 完整光照/曝光/IBL 环境配置、地面网格、AABB、MatCap、清屏色、线框与材质覆盖、动态渲染缩放）
 /// 无损同步至 [`Viewport3DHostController`]。
 pub fn sync_state_to_host_controller(state: &Viewport3DState, host: &Viewport3DHostController) {
     host.set_orbit_camera(&state.camera);
@@ -23,6 +23,10 @@ pub fn sync_state_to_host_controller(state: &Viewport3DState, host: &Viewport3DH
     host.set_aabb_bounds(state.display.show_aabb);
     host.set_clear_color(state.display.clear_color);
     host.set_matcap_texture_id(state.display.matcap_texture_id);
+    host.set_wireframe_color(state.display.wireframe_color);
+    host.set_wireframe_opacity(state.display.wireframe_opacity);
+    host.set_roughness_override(state.display.roughness_override);
+    host.set_metallic_override(state.display.metallic_override);
     host.set_render_scale(Some(state.active_render_scale));
 }
 

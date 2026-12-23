@@ -76,6 +76,10 @@ struct HostSceneState {
     camera_override: Option<CameraState>,
     render_scale_override: Option<f32>,
     requested_msaa_override: Option<u32>,
+    wireframe_color: [f32; 4],
+    wireframe_opacity: f32,
+    roughness_override: Option<f32>,
+    metallic_override: Option<f32>,
     diagnostics: HostDiagnosticsSnapshot,
 }
 
@@ -103,6 +107,10 @@ impl Default for HostSceneState {
             camera_override: None,
             render_scale_override: None,
             requested_msaa_override: None,
+            wireframe_color: [0.10, 0.85, 0.95, 1.0],
+            wireframe_opacity: 0.75,
+            roughness_override: None,
+            metallic_override: None,
             diagnostics: HostDiagnosticsSnapshot::default(),
         }
     }
@@ -281,6 +289,56 @@ impl Viewport3DHostController {
     pub fn set_requested_msaa(&self, samples: Option<u32>) {
         let mut state = self.state.lock().expect("host scene lock poisoned");
         state.requested_msaa_override = samples;
+    }
+
+    /// 设置线框高亮颜色（线性 RGBA，同步至 `Wireframe` 与 `SolidWithWireframe` 管线）。
+    pub fn set_wireframe_color(&self, color: [f32; 4]) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.wireframe_color = color.map(|c| {
+            if c.is_finite() {
+                c.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        });
+    }
+
+    /// 设置线框叠加不透明度（自动钳制至 `0.0..=1.0`）。
+    pub fn set_wireframe_opacity(&self, opacity: f32) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.wireframe_opacity = if opacity.is_finite() {
+            opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+    }
+
+    /// 设置或清除全局 PBR 粗糙度调试覆盖（`None` 回退网格原生材质，`Some(r)` 钳制至 `0.04..=1.0`）。
+    pub fn set_roughness_override(&self, roughness: Option<f32>) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.roughness_override = roughness
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.04, 1.0));
+    }
+
+    /// 设置或清除全局 PBR 金属度调试覆盖（`None` 回退网格原生材质，`Some(m)` 钳制至 `0.0..=1.0`）。
+    pub fn set_metallic_override(&self, metallic: Option<f32>) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.metallic_override = metallic
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.0));
     }
 
     /// 构造一个绑定当前控制器的 [`Unbound3DViewportPass`] 实例。
@@ -519,6 +577,10 @@ impl CustomViewportPass for Unbound3DViewportPass {
                 target_height: ctx.extent.1,
                 render_scale,
                 requested_msaa,
+                roughness_override: state.roughness_override,
+                metallic_override: state.metallic_override,
+                wireframe_color: state.wireframe_color,
+                wireframe_opacity: state.wireframe_opacity,
             };
             (
                 textures,

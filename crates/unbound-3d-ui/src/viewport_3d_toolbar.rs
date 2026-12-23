@@ -153,6 +153,31 @@ pub const fn cycle_shading_mode(current: DebugShadingMode) -> DebugShadingMode {
     }
 }
 
+/// 按工具栏顺序反向切换至上一种 [`DebugShadingMode`]。
+#[must_use]
+pub const fn cycle_shading_mode_prev(current: DebugShadingMode) -> DebugShadingMode {
+    match current {
+        DebugShadingMode::SolidLit => DebugShadingMode::MatCap,
+        DebugShadingMode::SolidWithWireframe => DebugShadingMode::SolidLit,
+        DebugShadingMode::Wireframe => DebugShadingMode::SolidWithWireframe,
+        DebugShadingMode::Normals => DebugShadingMode::Wireframe,
+        DebugShadingMode::PointCloud => DebugShadingMode::Normals,
+        DebugShadingMode::Faceted => DebugShadingMode::PointCloud,
+        DebugShadingMode::UvChecker => DebugShadingMode::Faceted,
+        DebugShadingMode::Tangent => DebugShadingMode::UvChecker,
+        DebugShadingMode::VertexColor => DebugShadingMode::Tangent,
+        DebugShadingMode::Depth => DebugShadingMode::VertexColor,
+        DebugShadingMode::Overdraw => DebugShadingMode::Depth,
+        DebugShadingMode::MatCap => DebugShadingMode::Overdraw,
+    }
+}
+
+/// 生成直选指定调试着色模式的 [`Viewport3DEvent`]。
+#[must_use]
+pub const fn shading_select_event(mode: DebugShadingMode) -> Viewport3DEvent {
+    Viewport3DEvent::SetShadingMode(mode)
+}
+
 /// Maps a [`Viewport3DToolbarAction`] and current shading mode to a [`Viewport3DEvent`].
 #[must_use]
 pub const fn toolbar_action_to_event(
@@ -200,6 +225,12 @@ pub struct Viewport3DToolbarLabels<'a> {
     pub shading_overdraw: &'a str,
     /// `MatCap` 模式标签。
     pub shading_matcap: &'a str,
+    /// 着色模式选择入口无障碍提示。
+    pub shading_picker_label: &'a str,
+    /// 上一种着色模式步进按钮标签。
+    pub shading_prev: &'a str,
+    /// 下一种着色模式步进按钮标签。
+    pub shading_next: &'a str,
     /// `Perspective` 投影标签。
     pub projection_perspective: &'a str,
     /// `Orthographic` 投影标签。
@@ -233,6 +264,9 @@ impl Default for Viewport3DToolbarLabels<'static> {
             shading_depth: "Depth",
             shading_overdraw: "Overdraw",
             shading_matcap: "MatCap",
+            shading_picker_label: "Shading Mode",
+            shading_prev: "Previous Shading",
+            shading_next: "Next Shading",
             projection_perspective: "Persp",
             projection_orthographic: "Ortho",
             grid: "Grid",
@@ -289,6 +323,8 @@ pub struct Viewport3DToolbarDesc<'a> {
     pub turntable_enabled: bool,
     /// 相机检视器面板当前是否展开（用于反映第 8 项工具栏按钮的选中态）。
     pub camera_inspector_open: bool,
+    /// 着色模式直选弹层当前是否展开（仅弹层展开时着色入口呈现激活态，避免 BG-05 误导高亮）。
+    pub shading_picker_open: bool,
     /// Anchor position inside the host viewport rectangle (default `TopLeft`).
     pub anchor: Viewport3DHudAnchor,
     /// Inset margin from host edges in logical pixels (default `12.0`).
@@ -324,6 +360,7 @@ impl<'a> Viewport3DToolbarDesc<'a> {
             show_aabb: false,
             turntable_enabled: false,
             camera_inspector_open: false,
+            shading_picker_open: false,
             anchor: Viewport3DHudAnchor::TopLeft,
             margin: VIEWPORT_3D_TOOLBAR_DEFAULT_MARGIN,
             z: VIEWPORT_3D_TOOLBAR_DEFAULT_Z,
@@ -375,6 +412,27 @@ impl<'a> Viewport3DToolbarDesc<'a> {
     pub const fn with_camera_inspector_open(mut self, open: bool) -> Self {
         self.camera_inspector_open = open;
         self
+    }
+
+    /// 设置着色模式直选弹层的展开状态（仅展开时高亮着色入口）。
+    #[must_use]
+    pub const fn with_shading_picker_open(mut self, open: bool) -> Self {
+        self.shading_picker_open = open;
+        self
+    }
+
+    /// 返回全部 12 种调试着色模式的 `(模式, 本地化标签, 是否当前选中)` 列表，供 `Select` / `MenuFlyout` 直选使用。
+    #[must_use]
+    pub fn shading_options(&self) -> [(DebugShadingMode, &'a str, bool); 12] {
+        let mut out = [(DebugShadingMode::SolidLit, "", false); 12];
+        for (idx, mode) in DebugShadingMode::ALL.iter().enumerate() {
+            out[idx] = (
+                *mode,
+                self.labels.shading_label(*mode),
+                *mode == self.shading_mode,
+            );
+        }
+        out
     }
 
     /// Sets the anchor position inside the host viewport.
@@ -486,11 +544,10 @@ impl<'a> Viewport3DToolbarDesc<'a> {
     }
 
     #[must_use]
-    const fn action_selected(&self, action: Viewport3DToolbarAction) -> bool {
+    pub(crate) const fn action_selected(&self, action: Viewport3DToolbarAction) -> bool {
         match action {
-            Viewport3DToolbarAction::CycleShading => {
-                !matches!(self.shading_mode, DebugShadingMode::SolidLit)
-            }
+            // 仅当直选弹层打开时高亮着色入口，避免非默认着色模式被误读为二元开关态（BG-05）。
+            Viewport3DToolbarAction::CycleShading => self.shading_picker_open,
             Viewport3DToolbarAction::ToggleProjection => {
                 matches!(self.projection, ProjectionMode::Orthographic)
             }
