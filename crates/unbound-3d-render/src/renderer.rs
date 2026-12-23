@@ -71,6 +71,14 @@ pub struct RenderPassInput {
     pub render_scale: f32,
     /// 期望的 MSAA 采样数（`1` 或 `4`，不支持 4x 时自动回退 `1`）。
     pub requested_msaa: u32,
+    /// 可选全局 PBR 粗糙度调试覆盖（`None` 保留网格原生材质；`Some(r)` 钳制至 `[0.04, 1.0]`）。
+    pub roughness_override: Option<f32>,
+    /// 可选全局 PBR 金属度调试覆盖（`None` 保留网格原生材质；`Some(m)` 钳制至 `[0.0, 1.0]`）。
+    pub metallic_override: Option<f32>,
+    /// 线框着色颜色（线性 RGBA，用于 `Wireframe` 与 `SolidWithWireframe` 模式）。
+    pub wireframe_color: [f32; 4],
+    /// 线框叠加不透明度（`0.0..=1.0`，与 `wireframe_color[3]` 相乘生效）。
+    pub wireframe_opacity: f32,
 }
 
 impl RenderPassInput {
@@ -95,6 +103,10 @@ impl RenderPassInput {
             target_height,
             render_scale: 1.0,
             requested_msaa: 4,
+            roughness_override: None,
+            metallic_override: None,
+            wireframe_color: [0.10, 0.85, 0.95, 1.0],
+            wireframe_opacity: 0.75,
         }
     }
 }
@@ -111,6 +123,8 @@ struct FrameUniform {
     env_params: [f32; 4],
     shadow_params: [f32; 4],
     debug_params: [f32; 4],
+    wireframe_color_opacity: [f32; 4],
+    material_override_params: [f32; 4],
 }
 
 #[repr(C)]
@@ -340,7 +354,7 @@ impl PbrPipelineSet {
                 depth_test: true,
                 depth_write: false,
                 depth_bias: true,
-                blend_mode: BlendMode::Opaque,
+                blend_mode: BlendMode::Alpha,
             },
         )?;
         let point_cloud = build_pbr_pipeline(
@@ -1007,6 +1021,30 @@ impl PbrRenderer {
             0.0
         };
 
+        let sanitize_unit = |v: f32, fallback: f32| {
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                fallback
+            }
+        };
+        let wire_opacity = sanitize_unit(input.wireframe_opacity, 1.0);
+        let wire_alpha = sanitize_unit(input.wireframe_color[3], 1.0) * wire_opacity;
+        let wireframe_color_opacity = [
+            sanitize_unit(input.wireframe_color[0], 0.10),
+            sanitize_unit(input.wireframe_color[1], 0.85),
+            sanitize_unit(input.wireframe_color[2], 0.95),
+            wire_alpha,
+        ];
+        let roughness_override = input
+            .roughness_override
+            .filter(|v| v.is_finite())
+            .map_or(-1.0, |v| v.clamp(0.04, 1.0));
+        let metallic_override = input
+            .metallic_override
+            .filter(|v| v.is_finite())
+            .map_or(-1.0, |v| v.clamp(0.0, 1.0));
+
         let frame_ubo_data = FrameUniform {
             view_proj,
             view,
@@ -1042,6 +1080,8 @@ impl PbrRenderer {
                 normal_bias,
             ],
             debug_params: [point_size, 0.0, if is_ortho { 1.0 } else { 0.0 }, 0.0],
+            wireframe_color_opacity,
+            material_override_params: [roughness_override, metallic_override, 0.0, 0.0],
         };
         self.frame_ubo
             .write_bytes(&self.ctx.device, bytemuck::bytes_of(&frame_ubo_data))?;
