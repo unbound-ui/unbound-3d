@@ -5,7 +5,7 @@ name: 3D Showcase 自动与手动发版流水线
 #     无新提交或仅含文档/技能元数据变更时零开销退出；检测到代码/依赖/打包变更时自动递增补丁版本并发布。
 #   - 手动模式（workflow_dispatch）：随时支持指定版本、draft 或 dry_run 试运行。
 # 委托 pengjiaxusz/pengj-templates/.github/workflows/release-manual-reusable.yml@main 执行：
-#   - Windows x64：Fluent Setup .exe（预编译 unbound-installer v0.5.2 + SHA-256 校验）+ Portable .zip + Delta 清单；
+#   - Windows x64：Fluent Setup .exe（预编译 unbound-installer v0.6.0 + SHA-256 校验）+ Portable .zip + Delta 清单；
 #   - Linux x64：Portable .tar.gz（含桌面集成脚本）+ FHS .deb + Delta 清单；
 #   - 统一汇总 SHA256SUMS.txt，支持 draft 与 dry_run（不污染正式 Release Tag）。
 
