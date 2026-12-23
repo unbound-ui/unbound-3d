@@ -972,14 +972,14 @@ impl ShowcaseApp {
                     col.text_wrap_colored(
                         NODE_UPDATE_STATUS,
                         state.update_ui.status_line.clone(),
-                        status_style,
+                        status_style.clone(),
                         Token::ERROR,
                     );
                 } else {
                     col.text_muted_wrap(
                         NODE_UPDATE_STATUS,
                         state.update_ui.status_line.clone(),
-                        status_style,
+                        status_style.clone(),
                     );
                 }
                 col.row_wrap(NODE_UPDATE_ROW, 6.0, |row| {
