@@ -994,11 +994,15 @@ mod tests {
 
     #[test]
     fn bg07_bg04_and_r2_light_pad_sub_a11y_and_fallback_sliders() {
-        let mut lighting = LightingConfig::default();
-        lighting.key_light_intensity = 4.2;
-        lighting.key_light_color = crate::KEY_LIGHT_COLOR_SWATCHES[4];
-        let mut display = Viewport3DDisplaySettings::default();
-        display.roughness_override = Some(0.3);
+        let lighting = LightingConfig {
+            key_light_intensity: 4.2,
+            key_light_color: crate::KEY_LIGHT_COLOR_SWATCHES[4],
+            ..LightingConfig::default()
+        };
+        let display = Viewport3DDisplaySettings {
+            roughness_override: Some(0.3),
+            ..Viewport3DDisplaySettings::default()
+        };
 
         let desc = LightDirectionPad3DDesc::from_lighting(&lighting, &display);
         assert!((desc.key_light_intensity - 4.2).abs() < 1e-5);

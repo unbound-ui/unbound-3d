@@ -505,7 +505,7 @@ impl Viewport3DState {
         Viewport3DSnapshot {
             camera: self.camera,
             shading_mode: self.shading_mode,
-            lighting: self.lighting.clone(),
+            lighting: self.lighting,
             display: self.display,
             navigation: self.navigation,
             turntable_enabled: self.turntable_enabled,
@@ -517,7 +517,7 @@ impl Viewport3DState {
     pub fn restore_snapshot(&mut self, snapshot: &Viewport3DSnapshot) {
         self.camera = snapshot.camera;
         self.shading_mode = snapshot.shading_mode;
-        self.lighting = snapshot.lighting.clone();
+        self.lighting = snapshot.lighting;
         self.display = snapshot.display;
         self.navigation = snapshot.navigation;
         self.turntable_enabled = snapshot.turntable_enabled;
