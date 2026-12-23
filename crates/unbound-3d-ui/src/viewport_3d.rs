@@ -204,6 +204,16 @@ impl Viewport3DNavigationConfig {
         self
     }
 
+    /// 切换键鼠导航预设但显式保留用户自定义灵敏度、反转 Y、惯性与动态分辨率参数（避免 BG-06 静默覆盖）。
+    #[must_use]
+    pub const fn with_preset_preserving_preferences(
+        mut self,
+        preset: Viewport3DNavigationPreset,
+    ) -> Self {
+        self.preset = preset;
+        self
+    }
+
     /// Sets the orbit sensitivity multiplier (non-positive or non-finite values fall back to `1.0`).
     #[must_use]
     pub fn with_orbit_sensitivity(mut self, sensitivity: f32) -> Self {
@@ -376,6 +386,121 @@ pub enum Viewport3DEvent {
     SetBaseRenderScale(f32),
     /// Replace the viewport navigation configuration.
     SetNavigationConfig(Viewport3DNavigationConfig),
+    /// 清除粗糙度调试覆盖，回退至资产原生粗糙度属性。
+    ClearRoughnessOverride,
+    /// 清除金属度调试覆盖，回退至资产原生金属度属性。
+    ClearMetallicOverride,
+    /// 将主光方向、光强、光色、曝光与环境光参数重置为默认值。
+    ResetLighting,
+    /// 将粗糙度/金属度覆盖与线框颜色/透明度重置为默认值。
+    ResetMaterialOverrides,
+    /// 撤销最近一次可逆视口状态变更。
+    Undo,
+    /// 重做最近一次被撤销的视口状态变更。
+    Redo,
+    /// 取消当前正在进行的连续拖曳/编辑手势并回滚至操作前快照（不污染撤销栈）。
+    CancelActiveEdit,
+}
+
+/// 导航与高级视口参数的可本地化标签集合（默认英文，供上层 7 语言词条注入）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Viewport3DNavigationLabels<'a> {
+    /// `Standard` 导航预设名称。
+    pub preset_standard: &'a str,
+    /// `Blender` 导航预设名称。
+    pub preset_blender: &'a str,
+    /// `Maya` 导航预设名称。
+    pub preset_maya: &'a str,
+    /// 轨道旋转灵敏度标签。
+    pub orbit_sensitivity: &'a str,
+    /// 平移灵敏度标签。
+    pub pan_sensitivity: &'a str,
+    /// 缩放灵敏度标签。
+    pub zoom_sensitivity: &'a str,
+    /// 反转 Y 轴开关标签。
+    pub invert_y: &'a str,
+    /// 惯性开关标签。
+    pub inertia_enabled: &'a str,
+    /// 惯性阻尼系数标签。
+    pub inertia_damping: &'a str,
+    /// 动态分辨率缩放开关标签。
+    pub drs_enabled: &'a str,
+    /// 动态分辨率下限标签。
+    pub drs_min_scale: &'a str,
+    /// 基准渲染缩放标签。
+    pub base_render_scale: &'a str,
+    /// 非受光着色模式下阴影开关禁用原因提示。
+    pub shadow_disabled_reason: &'a str,
+    /// 输入聚焦时快捷键暂停提示文案。
+    pub shortcuts_paused_hint: &'a str,
+}
+
+impl Default for Viewport3DNavigationLabels<'static> {
+    fn default() -> Self {
+        Self {
+            preset_standard: "Standard",
+            preset_blender: "Blender",
+            preset_maya: "Maya",
+            orbit_sensitivity: "Orbit Sensitivity",
+            pan_sensitivity: "Pan Sensitivity",
+            zoom_sensitivity: "Zoom Sensitivity",
+            invert_y: "Invert Y",
+            inertia_enabled: "Inertia",
+            inertia_damping: "Damping",
+            drs_enabled: "Dynamic Resolution",
+            drs_min_scale: "Min Scale",
+            base_render_scale: "Render Scale",
+            shadow_disabled_reason: "Shadows only take effect in lit shading modes.",
+            shortcuts_paused_hint: "Input focused - shortcuts paused",
+        }
+    }
+}
+
+/// 阴影开关在当前调试着色模式下的可用性及禁用原因契约。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShadowToggleAvailability<'a> {
+    /// 当前着色模式下阴影开关是否应保持可交互。
+    pub enabled: bool,
+    /// 禁用态的说明文案（仅在 `enabled == false` 时为 `Some`）。
+    pub disabled_reason: Option<&'a str>,
+}
+
+/// 返回指定 [`DebugShadingMode`] 是否参与实时光照与阴影计算。
+#[must_use]
+pub const fn shading_mode_uses_shadows(mode: DebugShadingMode) -> bool {
+    matches!(
+        mode,
+        DebugShadingMode::SolidLit
+            | DebugShadingMode::SolidWithWireframe
+            | DebugShadingMode::Faceted
+    )
+}
+
+/// 使用默认英文原因文案计算阴影开关在当前着色模式下的可用性。
+#[must_use]
+pub const fn shadow_toggle_availability(
+    mode: DebugShadingMode,
+) -> ShadowToggleAvailability<'static> {
+    shadow_toggle_availability_with_reason(mode, "Shadows only take effect in lit shading modes.")
+}
+
+/// 使用可本地化原因文案计算阴影开关在当前着色模式下的可用性。
+#[must_use]
+pub const fn shadow_toggle_availability_with_reason(
+    mode: DebugShadingMode,
+    reason: &str,
+) -> ShadowToggleAvailability<'_> {
+    if shading_mode_uses_shadows(mode) {
+        ShadowToggleAvailability {
+            enabled: true,
+            disabled_reason: None,
+        }
+    } else {
+        ShadowToggleAvailability {
+            enabled: false,
+            disabled_reason: Some(reason),
+        }
+    }
 }
 
 /// Active pointer drag capture state.
