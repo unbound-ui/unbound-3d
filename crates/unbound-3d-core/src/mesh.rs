@@ -187,13 +187,26 @@ impl MeshData {
         }
     }
 
-    /// 计算子网格的绘制顺序索引列表：`Opaque` → `Mask` → `Blend`（`Blend` 按距相机从远到近排序）。
+    /// 返回是否存在任意 `AlphaMode::Blend` 透明子网格。
     #[must_use]
-    pub fn sorted_submesh_indices(&self, camera_position: [f32; 3]) -> Vec<usize> {
-        let mut order: Vec<usize> = (0..self.submeshes.len()).collect();
+    pub fn has_blend_submeshes(&self) -> bool {
+        self.submeshes.iter().any(|sub| {
+            matches!(
+                self.materials
+                    .get(sub.material_index)
+                    .map_or(AlphaMode::Opaque, |m| m.alpha_mode),
+                AlphaMode::Blend
+            )
+        })
+    }
+
+    /// 将子网格绘制顺序写入可复用的 `out` 缓冲，避免逐帧堆分配：`Opaque` → `Mask` → `Blend`（`Blend` 按距相机从远到近排序）。
+    pub fn sort_submesh_indices_into(&self, camera_position: [f32; 3], out: &mut Vec<usize>) {
+        out.clear();
+        out.extend(0..self.submeshes.len());
         let fallback_center = self.bounds.map_or([0.0, 0.0, 0.0], |b| b.center());
 
-        order.sort_by(|&a, &b| {
+        out.sort_by(|&a, &b| {
             let sub_a = &self.submeshes[a];
             let sub_b = &self.submeshes[b];
             let mode_a = self
@@ -221,7 +234,13 @@ impl MeshData {
 
             a.cmp(&b)
         });
+    }
 
+    /// 计算子网格的绘制顺序索引列表：`Opaque` → `Mask` → `Blend`（`Blend` 按距相机从远到近排序）。
+    #[must_use]
+    pub fn sorted_submesh_indices(&self, camera_position: [f32; 3]) -> Vec<usize> {
+        let mut order = Vec::with_capacity(self.submeshes.len());
+        self.sort_submesh_indices_into(camera_position, &mut order);
         order
     }
 }

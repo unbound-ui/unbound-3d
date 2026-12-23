@@ -1,0 +1,527 @@
+//! Vulkan 1.3 图形管线构建与多 MSAA 采样档位管线集合管理。
+//!
+//! 统一封装 PBR 主管线、阴影深度管线、辅助线框管线与全屏 Tonemap 管线的创建逻辑，
+//! 并通过共享 `vk::PipelineCache` 加速管线构建与跨档位复用。
+
+use ash::vk;
+
+use crate::error::{RenderError, RenderResult};
+use crate::helpers::LineVertex;
+use crate::mesh_gpu::GpuMesh;
+use crate::vk_helpers::{DeviceContext, create_shader_module};
+
+const SHADOW_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shadow.vert.spv"));
+
+pub(crate) type TonemapPipelineKey = (vk::Format, vk::Format, vk::SampleCountFlags);
+
+#[derive(Clone, Copy)]
+pub(crate) enum BlendMode {
+    Opaque,
+    Alpha,
+    Additive,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PbrPipelineSpec {
+    pub(crate) samples: vk::SampleCountFlags,
+    pub(crate) topology: vk::PrimitiveTopology,
+    pub(crate) polygon_mode: vk::PolygonMode,
+    pub(crate) depth_test: bool,
+    pub(crate) depth_write: bool,
+    pub(crate) depth_bias: bool,
+    pub(crate) blend_mode: BlendMode,
+}
+
+pub(crate) struct PbrPipelineSet {
+    pub(crate) samples: vk::SampleCountFlags,
+    pub(crate) opaque_fill: vk::Pipeline,
+    pub(crate) blend_fill: vk::Pipeline,
+    pub(crate) wireframe: vk::Pipeline,
+    pub(crate) point_cloud: vk::Pipeline,
+    pub(crate) overdraw: vk::Pipeline,
+    pub(crate) line_overlay: vk::Pipeline,
+}
+
+impl PbrPipelineSet {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create(
+        ctx: &DeviceContext,
+        pipeline_cache: vk::PipelineCache,
+        pbr_layout: vk::PipelineLayout,
+        line_layout: vk::PipelineLayout,
+        pbr_vert: vk::ShaderModule,
+        pbr_frag: vk::ShaderModule,
+        line_vert: vk::ShaderModule,
+        line_frag: vk::ShaderModule,
+        samples: vk::SampleCountFlags,
+    ) -> RenderResult<Self> {
+        let device = &ctx.device;
+        let wire_mode = if ctx.device_features.fill_mode_non_solid == vk::TRUE {
+            vk::PolygonMode::LINE
+        } else {
+            vk::PolygonMode::FILL
+        };
+
+        let opaque_fill = build_pbr_pipeline(
+            device,
+            pipeline_cache,
+            pbr_layout,
+            pbr_vert,
+            pbr_frag,
+            PbrPipelineSpec {
+                samples,
+                topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+                polygon_mode: vk::PolygonMode::FILL,
+                depth_test: true,
+                depth_write: true,
+                depth_bias: false,
+                blend_mode: BlendMode::Opaque,
+            },
+        )?;
+        let blend_fill = build_pbr_pipeline(
+            device,
+            pipeline_cache,
+            pbr_layout,
+            pbr_vert,
+            pbr_frag,
+            PbrPipelineSpec {
+                samples,
+                topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+                polygon_mode: vk::PolygonMode::FILL,
+                depth_test: true,
+                depth_write: false,
+                depth_bias: false,
+                blend_mode: BlendMode::Alpha,
+            },
+        )?;
+        let wireframe = build_pbr_pipeline(
+            device,
+            pipeline_cache,
+            pbr_layout,
+            pbr_vert,
+            pbr_frag,
+            PbrPipelineSpec {
+                samples,
+                topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+                polygon_mode: wire_mode,
+                depth_test: true,
+                depth_write: false,
+                depth_bias: true,
+                blend_mode: BlendMode::Alpha,
+            },
+        )?;
+        let point_cloud = build_pbr_pipeline(
+            device,
+            pipeline_cache,
+            pbr_layout,
+            pbr_vert,
+            pbr_frag,
+            PbrPipelineSpec {
+                samples,
+                topology: vk::PrimitiveTopology::POINT_LIST,
+                polygon_mode: vk::PolygonMode::FILL,
+                depth_test: true,
+                depth_write: true,
+                depth_bias: false,
+                blend_mode: BlendMode::Opaque,
+            },
+        )?;
+        let overdraw = build_pbr_pipeline(
+            device,
+            pipeline_cache,
+            pbr_layout,
+            pbr_vert,
+            pbr_frag,
+            PbrPipelineSpec {
+                samples,
+                topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+                polygon_mode: vk::PolygonMode::FILL,
+                depth_test: false,
+                depth_write: false,
+                depth_bias: false,
+                blend_mode: BlendMode::Additive,
+            },
+        )?;
+        let line_overlay = build_line_pipeline(
+            device,
+            pipeline_cache,
+            line_layout,
+            line_vert,
+            line_frag,
+            samples,
+        )?;
+
+        Ok(Self {
+            samples,
+            opaque_fill,
+            blend_fill,
+            wireframe,
+            point_cloud,
+            overdraw,
+            line_overlay,
+        })
+    }
+
+    pub(crate) fn destroy(&mut self, device: &ash::Device) {
+        unsafe {
+            for p in [
+                &mut self.opaque_fill,
+                &mut self.blend_fill,
+                &mut self.wireframe,
+                &mut self.point_cloud,
+                &mut self.overdraw,
+                &mut self.line_overlay,
+            ] {
+                if *p != vk::Pipeline::null() {
+                    device.destroy_pipeline(*p, None);
+                    *p = vk::Pipeline::null();
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn build_pbr_pipeline(
+    device: &ash::Device,
+    pipeline_cache: vk::PipelineCache,
+    layout: vk::PipelineLayout,
+    vert: vk::ShaderModule,
+    frag: vk::ShaderModule,
+    spec: PbrPipelineSpec,
+) -> RenderResult<vk::Pipeline> {
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(vert)
+            .name(c"main"),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(frag)
+            .name(c"main"),
+    ];
+
+    let (binding, attrs) = GpuMesh::vertex_input_descriptions();
+    let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+        .vertex_binding_descriptions(std::slice::from_ref(&binding))
+        .vertex_attribute_descriptions(&attrs);
+
+    let input_assembly =
+        vk::PipelineInputAssemblyStateCreateInfo::default().topology(spec.topology);
+
+    let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+
+    let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(spec.polygon_mode)
+        .cull_mode(vk::CullModeFlags::BACK)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+        .depth_bias_enable(spec.depth_bias)
+        .depth_bias_constant_factor(if spec.depth_bias { 1.5 } else { 0.0 })
+        .depth_bias_slope_factor(if spec.depth_bias { 1.5 } else { 0.0 })
+        .line_width(1.0);
+
+    let multisampling =
+        vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(spec.samples);
+
+    let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(spec.depth_test)
+        .depth_write_enable(spec.depth_write)
+        .depth_compare_op(vk::CompareOp::GREATER_OR_EQUAL);
+
+    let color_blend_attachment = match spec.blend_mode {
+        BlendMode::Opaque => vk::PipelineColorBlendAttachmentState::default()
+            .color_write_mask(vk::ColorComponentFlags::RGBA)
+            .blend_enable(false),
+        BlendMode::Alpha => vk::PipelineColorBlendAttachmentState::default()
+            .color_write_mask(vk::ColorComponentFlags::RGBA)
+            .blend_enable(true)
+            .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .color_blend_op(vk::BlendOp::ADD)
+            .src_alpha_blend_factor(vk::BlendFactor::ONE)
+            .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .alpha_blend_op(vk::BlendOp::ADD),
+        BlendMode::Additive => vk::PipelineColorBlendAttachmentState::default()
+            .color_write_mask(vk::ColorComponentFlags::RGBA)
+            .blend_enable(true)
+            .src_color_blend_factor(vk::BlendFactor::ONE)
+            .dst_color_blend_factor(vk::BlendFactor::ONE)
+            .color_blend_op(vk::BlendOp::ADD)
+            .src_alpha_blend_factor(vk::BlendFactor::ONE)
+            .dst_alpha_blend_factor(vk::BlendFactor::ONE)
+            .alpha_blend_op(vk::BlendOp::ADD),
+    };
+    let color_blending = vk::PipelineColorBlendStateCreateInfo::default()
+        .attachments(std::slice::from_ref(&color_blend_attachment));
+
+    let dynamic_states = [
+        vk::DynamicState::VIEWPORT,
+        vk::DynamicState::SCISSOR,
+        vk::DynamicState::CULL_MODE,
+        vk::DynamicState::FRONT_FACE,
+    ];
+    let dynamic_state =
+        vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+
+    let color_formats = [vk::Format::R16G16B16A16_SFLOAT];
+    let mut rendering_info = vk::PipelineRenderingCreateInfo::default()
+        .color_attachment_formats(&color_formats)
+        .depth_attachment_format(vk::Format::D32_SFLOAT);
+
+    let pipeline_info = vk::GraphicsPipelineCreateInfo::default()
+        .push_next(&mut rendering_info)
+        .stages(&stages)
+        .vertex_input_state(&vertex_input)
+        .input_assembly_state(&input_assembly)
+        .viewport_state(&viewport_state)
+        .rasterization_state(&rasterizer)
+        .multisample_state(&multisampling)
+        .depth_stencil_state(&depth_stencil)
+        .color_blend_state(&color_blending)
+        .dynamic_state(&dynamic_state)
+        .layout(layout);
+
+    let pipelines = unsafe {
+        device
+            .create_graphics_pipelines(pipeline_cache, &[pipeline_info], None)
+            .map_err(|(_, err)| RenderError::Vulkan(err))?
+    };
+    Ok(pipelines[0])
+}
+
+pub(crate) fn build_shadow_pipeline(
+    device: &ash::Device,
+    pipeline_cache: vk::PipelineCache,
+    layout: vk::PipelineLayout,
+) -> RenderResult<vk::Pipeline> {
+    let vert = create_shader_module(device, SHADOW_VERT_SPV)?;
+    let stage = vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::VERTEX)
+        .module(vert)
+        .name(c"main");
+
+    let (binding, attrs) = GpuMesh::vertex_input_descriptions();
+    let pos_attr = [attrs[0]];
+    let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+        .vertex_binding_descriptions(std::slice::from_ref(&binding))
+        .vertex_attribute_descriptions(&pos_attr);
+
+    let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+    let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::NONE)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+        .depth_bias_enable(true)
+        .depth_bias_constant_factor(1.25)
+        .depth_bias_slope_factor(1.75)
+        .line_width(1.0);
+    let multisampling = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(true)
+        .depth_write_enable(true)
+        .depth_compare_op(vk::CompareOp::LESS_OR_EQUAL);
+    let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    let dynamic_state =
+        vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+
+    let mut rendering_info =
+        vk::PipelineRenderingCreateInfo::default().depth_attachment_format(vk::Format::D32_SFLOAT);
+
+    let pipeline_info = vk::GraphicsPipelineCreateInfo::default()
+        .push_next(&mut rendering_info)
+        .stages(std::slice::from_ref(&stage))
+        .vertex_input_state(&vertex_input)
+        .input_assembly_state(&input_assembly)
+        .viewport_state(&viewport_state)
+        .rasterization_state(&rasterizer)
+        .multisample_state(&multisampling)
+        .depth_stencil_state(&depth_stencil)
+        .dynamic_state(&dynamic_state)
+        .layout(layout);
+
+    let res = unsafe {
+        device
+            .create_graphics_pipelines(pipeline_cache, &[pipeline_info], None)
+            .map_err(|(_, err)| RenderError::Vulkan(err))
+    };
+    unsafe { device.destroy_shader_module(vert, None) };
+    Ok(res?[0])
+}
+
+pub(crate) fn build_line_pipeline(
+    device: &ash::Device,
+    pipeline_cache: vk::PipelineCache,
+    layout: vk::PipelineLayout,
+    vert: vk::ShaderModule,
+    frag: vk::ShaderModule,
+    samples: vk::SampleCountFlags,
+) -> RenderResult<vk::Pipeline> {
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(vert)
+            .name(c"main"),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(frag)
+            .name(c"main"),
+    ];
+
+    let binding = vk::VertexInputBindingDescription::default()
+        .binding(0)
+        .stride(core::mem::size_of::<LineVertex>() as u32)
+        .input_rate(vk::VertexInputRate::VERTEX);
+    let attrs = [
+        vk::VertexInputAttributeDescription::default()
+            .binding(0)
+            .location(0)
+            .format(vk::Format::R32G32B32_SFLOAT)
+            .offset(core::mem::offset_of!(LineVertex, position) as u32),
+        vk::VertexInputAttributeDescription::default()
+            .binding(0)
+            .location(1)
+            .format(vk::Format::R32G32B32A32_SFLOAT)
+            .offset(core::mem::offset_of!(LineVertex, color) as u32),
+    ];
+    let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+        .vertex_binding_descriptions(std::slice::from_ref(&binding))
+        .vertex_attribute_descriptions(&attrs);
+
+    let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::LINE_LIST);
+    let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+    let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::NONE)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+        .line_width(1.0);
+    let multisampling =
+        vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(samples);
+    let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(true)
+        .depth_write_enable(false)
+        .depth_compare_op(vk::CompareOp::GREATER_OR_EQUAL);
+    let color_blend_attachment = vk::PipelineColorBlendAttachmentState::default()
+        .color_write_mask(vk::ColorComponentFlags::RGBA)
+        .blend_enable(true)
+        .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+        .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+        .color_blend_op(vk::BlendOp::ADD)
+        .src_alpha_blend_factor(vk::BlendFactor::ONE)
+        .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+        .alpha_blend_op(vk::BlendOp::ADD);
+    let color_blending = vk::PipelineColorBlendStateCreateInfo::default()
+        .attachments(std::slice::from_ref(&color_blend_attachment));
+    let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    let dynamic_state =
+        vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+
+    let color_formats = [vk::Format::R16G16B16A16_SFLOAT];
+    let mut rendering_info = vk::PipelineRenderingCreateInfo::default()
+        .color_attachment_formats(&color_formats)
+        .depth_attachment_format(vk::Format::D32_SFLOAT);
+
+    let pipeline_info = vk::GraphicsPipelineCreateInfo::default()
+        .push_next(&mut rendering_info)
+        .stages(&stages)
+        .vertex_input_state(&vertex_input)
+        .input_assembly_state(&input_assembly)
+        .viewport_state(&viewport_state)
+        .rasterization_state(&rasterizer)
+        .multisample_state(&multisampling)
+        .depth_stencil_state(&depth_stencil)
+        .color_blend_state(&color_blending)
+        .dynamic_state(&dynamic_state)
+        .layout(layout);
+
+    let pipelines = unsafe {
+        device
+            .create_graphics_pipelines(pipeline_cache, &[pipeline_info], None)
+            .map_err(|(_, err)| RenderError::Vulkan(err))?
+    };
+    Ok(pipelines[0])
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_tonemap_pipeline(
+    device: &ash::Device,
+    pipeline_cache: vk::PipelineCache,
+    layout: vk::PipelineLayout,
+    vert: vk::ShaderModule,
+    frag: vk::ShaderModule,
+    output_format: vk::Format,
+    depth_format: vk::Format,
+    samples: vk::SampleCountFlags,
+) -> RenderResult<vk::Pipeline> {
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(vert)
+            .name(c"main"),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(frag)
+            .name(c"main"),
+    ];
+
+    let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+    let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+    let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::NONE)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+        .line_width(1.0);
+    let multisampling =
+        vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(samples);
+    let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(false)
+        .depth_write_enable(false)
+        .depth_compare_op(vk::CompareOp::ALWAYS);
+    let color_blend_attachment = vk::PipelineColorBlendAttachmentState::default()
+        .color_write_mask(vk::ColorComponentFlags::RGBA)
+        .blend_enable(false);
+    let color_blending = vk::PipelineColorBlendStateCreateInfo::default()
+        .attachments(std::slice::from_ref(&color_blend_attachment));
+    let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    let dynamic_state =
+        vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+
+    let color_formats = [output_format];
+    let mut rendering_info =
+        vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&color_formats);
+    if depth_format != vk::Format::UNDEFINED {
+        rendering_info = rendering_info.depth_attachment_format(depth_format);
+    }
+
+    let pipeline_info = vk::GraphicsPipelineCreateInfo::default()
+        .push_next(&mut rendering_info)
+        .stages(&stages)
+        .vertex_input_state(&vertex_input)
+        .input_assembly_state(&input_assembly)
+        .viewport_state(&viewport_state)
+        .rasterization_state(&rasterizer)
+        .multisample_state(&multisampling)
+        .depth_stencil_state(&depth_stencil)
+        .color_blend_state(&color_blending)
+        .dynamic_state(&dynamic_state)
+        .layout(layout);
+
+    let pipelines = unsafe {
+        device
+            .create_graphics_pipelines(pipeline_cache, &[pipeline_info], None)
+            .map_err(|(_, err)| RenderError::Vulkan(err))?
+    };
+    Ok(pipelines[0])
+}

@@ -560,3 +560,57 @@ fn material_and_wireframe_overrides_affect_pixels_and_clear_restores_native() {
         "changing wireframe_opacity must alter alpha-blended wireframe output pixels"
     );
 }
+
+#[test]
+fn helper_lines_and_msaa_pipelines_are_cached_across_steady_frames() {
+    let mut renderer = HeadlessRenderer::new().expect("headless renderer");
+
+    let (verts, indices) = quad_verts(-0.8, -0.8, 0.8, 0.8, 0.0, [0.0, 0.0, 1.0], [1.0, 1.0, 1.0]);
+    let mat = PbrMaterial::default().with_base_color([0.75, 0.65, 0.55, 1.0]);
+    let mesh = MeshData::new(verts, indices, vec![Submesh::new(0, 6, 0)], vec![mat]);
+    renderer.upload_mesh(mesh).expect("upload mesh");
+
+    let mut input = RenderPassInput::new(64, 64);
+    input.camera = ortho_camera(1.5);
+    input.show_ground_grid = true;
+    input.show_aabb_bounds = true;
+    input.up_axis = UpAxis::YUp;
+    input.ground_elevation = -1.0;
+    input.requested_msaa = 1;
+
+    // 首帧渲染：触发一次辅助线框上传并缓存 1x MSAA 管线集。
+    let frame1 = renderer.render_rgba8(&input).expect("render frame 1");
+    assert_eq!(renderer.renderer().helper_lines_upload_count(), 1);
+    assert_eq!(renderer.renderer().cached_pbr_pipeline_set_count(), 1);
+
+    // 稳态重复渲染（仅相机移动，辅助线框配置与包围盒未变）：不重复上传 line_vbo。
+    input.camera.position = [0.25, 0.15, 3.5];
+    let _frame2 = renderer.render_rgba8(&input).expect("render frame 2");
+    assert_eq!(
+        renderer.renderer().helper_lines_upload_count(),
+        1,
+        "steady-state frames must reuse cached helper line VBO without re-uploading"
+    );
+
+    // 修改地面网格高程：缓存失效并触发一次新的辅助线框上传。
+    input.ground_elevation = -0.5;
+    let _frame3 = renderer.render_rgba8(&input).expect("render frame 3");
+    assert_eq!(renderer.renderer().helper_lines_upload_count(), 2);
+
+    // 在 4x 与 1x MSAA 之间往返切换：管线集合缓存上限 <= 2 且像素输出保持一致。
+    input.requested_msaa = 4;
+    let _frame4 = renderer.render_rgba8(&input).expect("render 4x");
+    let cached_after_4x = renderer.renderer().cached_pbr_pipeline_set_count();
+    assert!((1..=2).contains(&cached_after_4x));
+
+    input.requested_msaa = 1;
+    input.camera.position = [0.0, 0.0, 3.5];
+    input.ground_elevation = -1.0;
+    let frame_restored = renderer.render_rgba8(&input).expect("render 1x restored");
+    assert_eq!(
+        renderer.renderer().cached_pbr_pipeline_set_count(),
+        cached_after_4x,
+        "switching back to cached MSAA sample count must not allocate new pipeline sets"
+    );
+    assert_eq!(frame_restored, frame1);
+}
