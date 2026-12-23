@@ -449,3 +449,101 @@ fn ground_grid_and_aabb_wireframe_render_with_depth_occlusion_and_up_axis() {
         "AABB wireframe overlay must be visible around mesh bounds, got {aabb_yellow_pixels}"
     );
 }
+
+#[test]
+fn material_and_wireframe_overrides_affect_pixels_and_clear_restores_native() {
+    let mut renderer = HeadlessRenderer::new().expect("headless Vulkan 1.3 renderer");
+    let (verts, indices) =
+        quad_verts(-0.95, -0.95, 0.95, 0.95, 0.0, [0.0, 0.0, 1.0], [1.0, 1.0, 1.0]);
+    let native_mat = PbrMaterial::default()
+        .with_base_color([0.8, 0.6, 0.35, 1.0])
+        .with_metallic(0.0)
+        .with_roughness(0.85);
+    let mesh = MeshData::new(verts, indices, vec![Submesh::new(0, 6, 0)], vec![native_mat]);
+    renderer.upload_mesh(mesh).expect("upload override test quad");
+
+    let mut input = RenderPassInput::new(64, 64);
+    input.camera = ortho_camera(1.0);
+    input.clear_color = [0.0, 0.0, 0.0, 1.0];
+    input.quality_tier = RenderQualityTier::Preview;
+    input.shadows_enabled = false;
+    input.lighting = LightingConfig {
+        key_light_direction: [0.0, 0.0, 1.0],
+        key_light_color: [1.0, 1.0, 1.0],
+        key_light_intensity: 2.2,
+        environment: EnvironmentSource::ProceduralStudio {
+            intensity: 0.25,
+            rotation_rad: 0.0,
+        },
+        exposure: 1.0,
+    };
+
+    // 1. 粗糙度覆盖生效，且清除回 None 后像素与原生材质严格一致。
+    let native_img = renderer.render_rgba8(&input).expect("render native");
+    let native_px = pixel_at(&native_img, 64, 32, 32);
+
+    input.roughness_override = Some(0.12);
+    let smooth_ovr_img = renderer
+        .render_rgba8(&input)
+        .expect("render roughness override");
+    let smooth_ovr_px = pixel_at(&smooth_ovr_img, 64, 32, 32);
+    assert!(
+        luma(smooth_ovr_px) > luma(native_px) + 15.0,
+        "roughness_override=0.12 must brighten GGX peak: native={native_px:?} override={smooth_ovr_px:?}"
+    );
+
+    input.roughness_override = None;
+    let restored_after_rough = renderer
+        .render_rgba8(&input)
+        .expect("render after clearing roughness override");
+    assert_eq!(
+        restored_after_rough, native_img,
+        "clearing roughness_override must restore native material pixels"
+    );
+
+    // 2. 金属度覆盖生效，且清除回 None 后像素与原生材质严格一致。
+    input.metallic_override = Some(1.0);
+    let metal_ovr_img = renderer
+        .render_rgba8(&input)
+        .expect("render metallic override");
+    assert!(
+        mean_abs_diff(&metal_ovr_img, &native_img) > 4.0,
+        "metallic_override=1.0 must visibly alter rendered pixels"
+    );
+
+    input.metallic_override = None;
+    let restored_after_metal = renderer
+        .render_rgba8(&input)
+        .expect("render after clearing metallic override");
+    assert_eq!(
+        restored_after_metal, native_img,
+        "clearing metallic_override must restore native material pixels"
+    );
+
+    // 3. 线框颜色与不透明度覆盖在 Wireframe 模式下真实改变输出像素。
+    input.debug_mode = DebugShadingMode::Wireframe;
+    input.wireframe_color = [1.0, 0.1, 0.1, 1.0];
+    input.wireframe_opacity = 1.0;
+    let wire_red_opaque = renderer
+        .render_rgba8(&input)
+        .expect("render opaque red wireframe");
+
+    input.wireframe_color = [0.1, 0.9, 0.2, 1.0];
+    let wire_green_opaque = renderer
+        .render_rgba8(&input)
+        .expect("render opaque green wireframe");
+    assert!(
+        mean_abs_diff(&wire_red_opaque, &wire_green_opaque) > 0.25,
+        "changing wireframe_color must alter wireframe output pixels"
+    );
+
+    input.wireframe_opacity = 0.25;
+    let wire_green_translucent = renderer
+        .render_rgba8(&input)
+        .expect("render translucent green wireframe");
+    assert!(
+        mean_abs_diff(&wire_green_opaque, &wire_green_translucent) > 0.15,
+        "changing wireframe_opacity must alter alpha-blended wireframe output pixels"
+    );
+}
+

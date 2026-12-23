@@ -16,6 +16,8 @@ layout(set = 0, binding = 0, std140) uniform FrameUniform {
     vec4 env_params;
     vec4 shadow_params;
     vec4 debug_params;
+    vec4 wireframe_color_opacity;
+    vec4 material_override_params;
 } frame_ubo;
 
 layout(set = 0, binding = 1) uniform sampler2D u_brdf_lut;
@@ -121,9 +123,11 @@ void main() {
         return;
     }
 
-    // 1: Wireframe 线框着色。
+    // 1: Wireframe 线框着色（消费宿主同步的线框颜色与不透明度）。
     if (pc.debug_mode == 1u) {
-        out_hdr_color = vec4(0.15, 0.85, 1.0, 1.0);
+        float wire_alpha = clamp(frame_ubo.wireframe_color_opacity.a, 0.0, 1.0);
+        vec3 wire_rgb = max(frame_ubo.wireframe_color_opacity.rgb, vec3(0.0));
+        out_hdr_color = vec4(wire_rgb, wire_alpha);
         return;
     }
 
@@ -251,6 +255,12 @@ void main() {
         ao = mix(1.0, orm.r, occlusion_strength);
         roughness = clamp(roughness * orm.g, 0.04, 1.0);
         metallic = clamp(metallic * orm.b, 0.0, 1.0);
+    }
+    if (frame_ubo.material_override_params.x >= 0.0) {
+        roughness = clamp(frame_ubo.material_override_params.x, 0.04, 1.0);
+    }
+    if (frame_ubo.material_override_params.y >= 0.0) {
+        metallic = clamp(frame_ubo.material_override_params.y, 0.0, 1.0);
     }
 
     vec3 v = safe_normalize(frame_ubo.camera_pos_exposure.xyz - v_world_pos, vec3(0.0, 0.0, 1.0));
