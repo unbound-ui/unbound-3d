@@ -1116,6 +1116,200 @@ fn color_matches_rgb(a: [f32; 3], b: [f32; 3]) -> bool {
     (a[0] - b[0]).abs() < 0.03 && (a[1] - b[1]).abs() < 0.03 && (a[2] - b[2]).abs() < 0.03
 }
 
+struct PadSliderSpec<'a> {
+    part: LightDirectionPadPart,
+    track_rect: Rect,
+    label: &'a str,
+    value_text: &'a str,
+    frac: f32,
+    val: f32,
+    min_val: f32,
+    max_val: f32,
+    step: f64,
+}
+
+/// 灯光方向盘子控件绘制上下文，避免多个闭包同时可变捕获输出容器。
+struct PadDrawCtx<'a, 'b, F> {
+    node: u64,
+    desc: &'a LightDirectionPad3DDesc<'b>,
+    opacity: f32,
+    ctrl_z: u16,
+    reticle_z: u16,
+    fg_z: u16,
+    active_interactive: bool,
+    disabled: bool,
+    primitives: &'a mut Vec<GpuPrimitiveInstance>,
+    payloads: &'a mut Vec<GpuPayload>,
+    sub_hits: &'a mut Vec<HitRegion>,
+    sub_a11y: &'a mut Vec<(u64, A11yNode)>,
+    shape: &'a mut F,
+}
+
+impl<F> PadDrawCtx<'_, '_, F>
+where
+    F: FnMut(&str, Vec2, f32) -> Vec<GlyphQuad>,
+{
+    fn emit_slider(&mut self, spec: PadSliderSpec<'_>) {
+        let label_origin = Vec2::new(spec.track_rect.origin.x, spec.track_rect.origin.y - 16.0);
+        let label_quads = (self.shape)(spec.label, label_origin, 11.0);
+        glyphs_with_opacity(
+            &label_quads,
+            Token::TEXT_SECONDARY,
+            self.opacity,
+            self.fg_z,
+            self.primitives,
+            self.payloads,
+        );
+        let value_origin = Vec2::new(
+            spec.track_rect.origin.x + spec.track_rect.size.x - 44.0,
+            spec.track_rect.origin.y - 16.0,
+        );
+        let value_quads = (self.shape)(spec.value_text, value_origin, 11.0);
+        glyphs_with_opacity(
+            &value_quads,
+            Token::TEXT_PRIMARY,
+            self.opacity,
+            self.fg_z,
+            self.primitives,
+            self.payloads,
+        );
+
+        let clamped = spec.frac.clamp(0.0, 1.0);
+        let bar_y = spec.track_rect.origin.y + (spec.track_rect.size.y - TRACK_HEIGHT) * 0.5;
+        let bar_rect = Rect::new(
+            spec.track_rect.origin.x,
+            bar_y,
+            spec.track_rect.size.x,
+            TRACK_HEIGHT,
+        );
+        let mut bg = surface(bar_rect, TRACK_HEIGHT * 0.5, Token::CONTROL_TRACK, self.ctrl_z);
+        bg.z_and_opacity = GpuPrimitiveInstance::pack_z_opacity(self.ctrl_z, self.opacity);
+        self.primitives.push(bg);
+
+        let fill_w = spec.track_rect.size.x * clamped;
+        if fill_w > 0.5 {
+            let fill_rect = Rect::new(spec.track_rect.origin.x, bar_y, fill_w, TRACK_HEIGHT);
+            let mut fill = surface(fill_rect, TRACK_HEIGHT * 0.5, Token::ACCENT, self.reticle_z);
+            fill.z_and_opacity = GpuPrimitiveInstance::pack_z_opacity(self.reticle_z, self.opacity);
+            self.primitives.push(fill);
+        }
+
+        let hot = self.desc.hovered_part == Some(spec.part)
+            || self.desc.active_part == Some(spec.part);
+        let thumb_r = if hot {
+            THUMB_DIAMETER * 0.5 + 1.0
+        } else {
+            THUMB_DIAMETER * 0.5
+        };
+        let thumb_cx = spec.track_rect.origin.x + spec.track_rect.size.x * clamped;
+        let thumb_cy = spec.track_rect.origin.y + spec.track_rect.size.y * 0.5;
+        let thumb_rect = Rect::new(
+            thumb_cx - thumb_r,
+            thumb_cy - thumb_r,
+            thumb_r * 2.0,
+            thumb_r * 2.0,
+        );
+        let mut thumb = instance(
+            thumb_rect,
+            [thumb_r; 4],
+            Token::CONTROL_THUMB,
+            Token::ACCENT,
+            1.5,
+            0.0,
+            PrimType::RoundedRect,
+            SubElement::Content,
+            self.fg_z,
+        );
+        thumb.z_and_opacity = GpuPrimitiveInstance::pack_z_opacity(self.fg_z, self.opacity);
+        self.primitives.push(thumb);
+
+        let part_node = spec.part.hit_node(self.node);
+        self.sub_a11y.push((
+            part_node,
+            A11yNode::new(Role::Slider, spec.label.to_owned(), spec.track_rect)
+                .with_value(spec.value_text.to_owned())
+                .with_numeric_value(f64::from(spec.val))
+                .with_numeric_range(
+                    f64::from(spec.min_val),
+                    f64::from(spec.max_val),
+                    Some(spec.step),
+                )
+                .with_focusable(self.active_interactive)
+                .disabled(self.disabled),
+        ));
+        if self.active_interactive {
+            self.sub_hits.push(
+                HitRegion::new(
+                    part_node,
+                    CONTROL_LAYER,
+                    u32::from(self.fg_z),
+                    spec.track_rect,
+                )
+                .with_shape(Shape::Rect)
+                .with_cursor(CursorKind::Pointer),
+            );
+        }
+    }
+
+    fn emit_action_button(
+        &mut self,
+        part: LightDirectionPadPart,
+        btn_rect: Rect,
+        label: &str,
+        enabled: bool,
+    ) {
+        let btn_enabled = self.active_interactive && enabled;
+        let btn_opacity = if enabled {
+            self.opacity
+        } else {
+            self.opacity * 0.45
+        };
+        let hot = self.desc.hovered_part == Some(part);
+        let active = self.desc.active_part == Some(part);
+        let (fill, border) = if active && btn_enabled {
+            (Token::PRESSED, Token::OUTLINE_STRONG)
+        } else if hot && btn_enabled {
+            (Token::HOVER, Token::OUTLINE_STRONG)
+        } else {
+            (Token::SURFACE_SUNKEN, Token::OUTLINE)
+        };
+        let mut bg = outlined(btn_rect, CONTROL_RADIUS, fill, border, 1.0, 0.0, self.ctrl_z);
+        bg.z_and_opacity = GpuPrimitiveInstance::pack_z_opacity(self.ctrl_z, btn_opacity);
+        self.primitives.push(bg);
+        let text_origin = Vec2::new(
+            btn_rect.origin.x + 6.0,
+            btn_rect.origin.y + (btn_rect.size.y - 10.5) * 0.5,
+        );
+        let quads = (self.shape)(label, text_origin, 10.5);
+        glyphs_with_opacity(
+            &quads,
+            Token::TEXT_PRIMARY,
+            btn_opacity,
+            self.fg_z,
+            self.primitives,
+            self.payloads,
+        );
+        let part_node = part.hit_node(self.node);
+        let mut btn_a11y = A11yNode::new(Role::Button, label.to_owned(), btn_rect)
+            .with_focusable(btn_enabled)
+            .disabled(!btn_enabled);
+        if btn_enabled {
+            btn_a11y = btn_a11y.clickable();
+        }
+        self.sub_a11y.push((part_node, btn_a11y));
+        if btn_enabled {
+            self.sub_hits.push(
+                HitRegion::new(part_node, CONTROL_LAYER, u32::from(self.fg_z), btn_rect)
+                    .with_shape(Shape::Rounded {
+                        radii: [CONTROL_RADIUS; 4],
+                        corner_n: 2.0,
+                    })
+                    .with_cursor(CursorKind::Pointer),
+            );
+        }
+    }
+}
+
 /// 不带字形整形器发射独立 [`LightDirectionPad3D`] 控件。
 #[must_use]
 pub fn emit_light_direction_pad_3d(
@@ -1308,209 +1502,84 @@ where
         );
     }
 
-    // 2. 伴生滑条发射闭包（同步发出 sub_a11y 滑条节点）。
-    let mut emit_slider = |part: LightDirectionPadPart,
-                           track_rect: Rect,
-                           label: &str,
-                           value_text: &str,
-                           frac: f32,
-                           val: f32,
-                           min_val: f32,
-                           max_val: f32,
-                           step: f64| {
-        let label_origin = Vec2::new(track_rect.origin.x, track_rect.origin.y - 16.0);
-        let label_quads = shape(label, label_origin, 11.0);
-        glyphs_with_opacity(
-            &label_quads,
-            Token::TEXT_SECONDARY,
-            opacity,
-            fg_z,
-            &mut primitives,
-            &mut payloads,
-        );
-        let value_origin = Vec2::new(
-            track_rect.origin.x + track_rect.size.x - 44.0,
-            track_rect.origin.y - 16.0,
-        );
-        let value_quads = shape(value_text, value_origin, 11.0);
-        glyphs_with_opacity(
-            &value_quads,
-            Token::TEXT_PRIMARY,
-            opacity,
-            fg_z,
-            &mut primitives,
-            &mut payloads,
-        );
-
-        let clamped = frac.clamp(0.0, 1.0);
-        let bar_y = track_rect.origin.y + (track_rect.size.y - TRACK_HEIGHT) * 0.5;
-        let bar_rect = Rect::new(track_rect.origin.x, bar_y, track_rect.size.x, TRACK_HEIGHT);
-        let mut bg = surface(bar_rect, TRACK_HEIGHT * 0.5, Token::CONTROL_TRACK, ctrl_z);
-        bg.z_and_opacity = GpuPrimitiveInstance::pack_z_opacity(ctrl_z, opacity);
-        primitives.push(bg);
-
-        let fill_w = track_rect.size.x * clamped;
-        if fill_w > 0.5 {
-            let fill_rect = Rect::new(track_rect.origin.x, bar_y, fill_w, TRACK_HEIGHT);
-            let mut fill = surface(fill_rect, TRACK_HEIGHT * 0.5, Token::ACCENT, reticle_z);
-            fill.z_and_opacity = GpuPrimitiveInstance::pack_z_opacity(reticle_z, opacity);
-            primitives.push(fill);
-        }
-
-        let hot = desc.hovered_part == Some(part) || desc.active_part == Some(part);
-        let thumb_r = if hot {
-            THUMB_DIAMETER * 0.5 + 1.0
-        } else {
-            THUMB_DIAMETER * 0.5
-        };
-        let thumb_cx = track_rect.origin.x + track_rect.size.x * clamped;
-        let thumb_cy = track_rect.origin.y + track_rect.size.y * 0.5;
-        let thumb_rect = Rect::new(
-            thumb_cx - thumb_r,
-            thumb_cy - thumb_r,
-            thumb_r * 2.0,
-            thumb_r * 2.0,
-        );
-        let mut thumb = instance(
-            thumb_rect,
-            [thumb_r; 4],
-            Token::CONTROL_THUMB,
-            Token::ACCENT,
-            1.5,
-            0.0,
-            PrimType::RoundedRect,
-            SubElement::Content,
-            fg_z,
-        );
-        thumb.z_and_opacity = GpuPrimitiveInstance::pack_z_opacity(fg_z, opacity);
-        primitives.push(thumb);
-
-        let part_node = part.hit_node(node);
-        sub_a11y.push((
-            part_node,
-            A11yNode::new(Role::Slider, label.to_owned(), track_rect)
-                .with_value(value_text.to_owned())
-                .with_numeric_value(f64::from(val))
-                .with_numeric_range(f64::from(min_val), f64::from(max_val), Some(step))
-                .with_focusable(active_interactive)
-                .disabled(state.disabled),
-        ));
-        if active_interactive {
-            sub_hits.push(
-                HitRegion::new(part_node, CONTROL_LAYER, u32::from(fg_z), track_rect)
-                    .with_shape(Shape::Rect)
-                    .with_cursor(CursorKind::Pointer),
-            );
-        }
+    // 2. 经由绘制上下文统一发射伴生滑条、按钮与色板，避免闭包间多重可变借用冲突。
+    let mut ctx = PadDrawCtx {
+        node,
+        desc,
+        opacity,
+        ctrl_z,
+        reticle_z,
+        fg_z,
+        active_interactive,
+        disabled: state.disabled,
+        primitives: &mut primitives,
+        payloads: &mut payloads,
+        sub_hits: &mut sub_hits,
+        sub_a11y: &mut sub_a11y,
+        shape: &mut shape,
     };
-
-    // 3. 按钮发射闭包（同步发出 sub_a11y 按钮节点）。
-    let mut emit_action_button =
-        |part: LightDirectionPadPart, btn_rect: Rect, label: &str, enabled: bool| {
-            let btn_enabled = active_interactive && enabled;
-            let btn_opacity = if enabled { opacity } else { opacity * 0.45 };
-            let hot = desc.hovered_part == Some(part);
-            let active = desc.active_part == Some(part);
-            let (fill, border) = if active && btn_enabled {
-                (Token::PRESSED, Token::OUTLINE_STRONG)
-            } else if hot && btn_enabled {
-                (Token::HOVER, Token::OUTLINE_STRONG)
-            } else {
-                (Token::SURFACE_SUNKEN, Token::OUTLINE)
-            };
-            let mut bg = outlined(btn_rect, CONTROL_RADIUS, fill, border, 1.0, 0.0, ctrl_z);
-            bg.z_and_opacity = GpuPrimitiveInstance::pack_z_opacity(ctrl_z, btn_opacity);
-            primitives.push(bg);
-            let text_origin = Vec2::new(
-                btn_rect.origin.x + 6.0,
-                btn_rect.origin.y + (btn_rect.size.y - 10.5) * 0.5,
-            );
-            let quads = shape(label, text_origin, 10.5);
-            glyphs_with_opacity(
-                &quads,
-                Token::TEXT_PRIMARY,
-                btn_opacity,
-                fg_z,
-                &mut primitives,
-                &mut payloads,
-            );
-            let part_node = part.hit_node(node);
-            let mut btn_a11y = A11yNode::new(Role::Button, label.to_owned(), btn_rect)
-                .with_focusable(btn_enabled)
-                .disabled(!btn_enabled);
-            if btn_enabled {
-                btn_a11y = btn_a11y.clickable();
-            }
-            sub_a11y.push((part_node, btn_a11y));
-            if btn_enabled {
-                sub_hits.push(
-                    HitRegion::new(part_node, CONTROL_LAYER, u32::from(fg_z), btn_rect)
-                        .with_shape(Shape::Rounded {
-                            radii: [CONTROL_RADIUS; 4],
-                            corner_n: 2.0,
-                        })
-                        .with_cursor(CursorKind::Pointer),
-                );
-            }
-        };
 
     // 4. Azimuth / Elevation 双滑块降级路径（供纯键盘/屏幕阅读器/标准 SliderDesc 路径使用）。
     if desc.show_azimuth_elevation_fallback {
         let az_frac = (az_deg + 180.0) / 360.0;
         let el_frac = (el_deg - 5.0) / 85.0;
-        emit_slider(
-            LightDirectionPadPart::AzimuthTrack,
-            layout.azimuth_track,
-            desc.labels.azimuth,
-            &format!("{az_deg:.0} {}", desc.labels.unit_deg),
-            az_frac,
-            az_deg,
-            -180.0,
-            180.0,
-            1.0,
-        );
-        emit_slider(
-            LightDirectionPadPart::ElevationTrack,
-            layout.elevation_track,
-            desc.labels.elevation,
-            &format!("{el_deg:.0} {}", desc.labels.unit_deg),
-            el_frac,
-            el_deg,
-            5.0,
-            90.0,
-            1.0,
-        );
+        let az_text = format!("{az_deg:.0} {}", desc.labels.unit_deg);
+        ctx.emit_slider(PadSliderSpec {
+            part: LightDirectionPadPart::AzimuthTrack,
+            track_rect: layout.azimuth_track,
+            label: desc.labels.azimuth,
+            value_text: &az_text,
+            frac: az_frac,
+            val: az_deg,
+            min_val: -180.0,
+            max_val: 180.0,
+            step: 1.0,
+        });
+        let el_text = format!("{el_deg:.0} {}", desc.labels.unit_deg);
+        ctx.emit_slider(PadSliderSpec {
+            part: LightDirectionPadPart::ElevationTrack,
+            track_rect: layout.elevation_track,
+            label: desc.labels.elevation,
+            value_text: &el_text,
+            frac: el_frac,
+            val: el_deg,
+            min_val: 5.0,
+            max_val: 90.0,
+            step: 1.0,
+        });
     }
 
     // 5. Companion surface material & key light parameter controls.
     if desc.show_material_controls {
         let key_int_frac = (desc.key_light_intensity - LIGHT_PAD_MIN_KEY_LIGHT_INTENSITY)
             / (LIGHT_PAD_MAX_KEY_LIGHT_INTENSITY - LIGHT_PAD_MIN_KEY_LIGHT_INTENSITY);
-        emit_slider(
-            LightDirectionPadPart::KeyLightIntensityTrack,
-            layout.key_light_intensity_track,
-            desc.labels.key_light_intensity,
-            &format!("{:.2}", desc.key_light_intensity),
-            key_int_frac,
-            desc.key_light_intensity,
-            LIGHT_PAD_MIN_KEY_LIGHT_INTENSITY,
-            LIGHT_PAD_MAX_KEY_LIGHT_INTENSITY,
-            0.1,
-        );
+        let key_int_text = format!("{:.2}", desc.key_light_intensity);
+        ctx.emit_slider(PadSliderSpec {
+            part: LightDirectionPadPart::KeyLightIntensityTrack,
+            track_rect: layout.key_light_intensity_track,
+            label: desc.labels.key_light_intensity,
+            value_text: &key_int_text,
+            frac: key_int_frac,
+            val: desc.key_light_intensity,
+            min_val: LIGHT_PAD_MIN_KEY_LIGHT_INTENSITY,
+            max_val: LIGHT_PAD_MAX_KEY_LIGHT_INTENSITY,
+            step: 0.1,
+        });
 
         // 主方向光颜色色板标题与 5 枚预设色块。
         let key_swatch_label_origin = Vec2::new(
             layout.key_light_color_swatches[0].origin.x,
             layout.key_light_color_swatches[0].origin.y - HEADER_HEIGHT - ITEM_GAP,
         );
-        let key_swatch_quads = shape(desc.labels.key_light_color, key_swatch_label_origin, 11.0);
+        let key_swatch_quads =
+            (ctx.shape)(desc.labels.key_light_color, key_swatch_label_origin, 11.0);
         glyphs_with_opacity(
             &key_swatch_quads,
             Token::TEXT_SECONDARY,
             opacity,
             fg_z,
-            &mut primitives,
-            &mut payloads,
+            ctx.primitives,
+            ctx.payloads,
         );
 
         for (idx, rgb) in KEY_LIGHT_COLOR_SWATCHES.iter().enumerate() {
@@ -1526,7 +1595,7 @@ where
                 ctrl_z,
             );
             swatch_fill.z_and_opacity = GpuPrimitiveInstance::pack_z_opacity(ctrl_z, opacity);
-            primitives.push(swatch_fill);
+            ctx.primitives.push(swatch_fill);
 
             let border_tok = if selected {
                 Token::TEXT_PRIMARY
@@ -1545,7 +1614,7 @@ where
                 reticle_z,
             );
             border.z_and_opacity = GpuPrimitiveInstance::pack_z_opacity(reticle_z, opacity);
-            primitives.push(border);
+            ctx.primitives.push(border);
 
             let part_node = part.hit_node(node);
             let mut sw_a11y = A11yNode::new(
@@ -1560,9 +1629,9 @@ where
             if active_interactive {
                 sw_a11y = sw_a11y.clickable();
             }
-            sub_a11y.push((part_node, sw_a11y));
+            ctx.sub_a11y.push((part_node, sw_a11y));
             if active_interactive {
-                sub_hits.push(
+                ctx.sub_hits.push(
                     HitRegion::new(part_node, CONTROL_LAYER, u32::from(fg_z), sw_rect)
                         .with_shape(Shape::Rounded {
                             radii: [CONTROL_RADIUS; 4],
@@ -1575,43 +1644,46 @@ where
 
         let exposure_frac = (desc.exposure - LIGHT_PAD_MIN_EXPOSURE)
             / (LIGHT_PAD_MAX_EXPOSURE - LIGHT_PAD_MIN_EXPOSURE);
-        emit_slider(
-            LightDirectionPadPart::ExposureTrack,
-            layout.exposure_track,
-            desc.labels.exposure,
-            &format!("{:.2}", desc.exposure),
-            exposure_frac,
-            desc.exposure,
-            LIGHT_PAD_MIN_EXPOSURE,
-            LIGHT_PAD_MAX_EXPOSURE,
-            0.05,
-        );
+        let exposure_text = format!("{:.2}", desc.exposure);
+        ctx.emit_slider(PadSliderSpec {
+            part: LightDirectionPadPart::ExposureTrack,
+            track_rect: layout.exposure_track,
+            label: desc.labels.exposure,
+            value_text: &exposure_text,
+            frac: exposure_frac,
+            val: desc.exposure,
+            min_val: LIGHT_PAD_MIN_EXPOSURE,
+            max_val: LIGHT_PAD_MAX_EXPOSURE,
+            step: 0.05,
+        });
         let env_rot_frac =
             desc.env_rotation_rad.rem_euclid(core::f32::consts::TAU) / core::f32::consts::TAU;
         let env_rot_deg = desc.env_rotation_rad.to_degrees().rem_euclid(360.0);
-        emit_slider(
-            LightDirectionPadPart::EnvRotationTrack,
-            layout.env_rotation_track,
-            desc.labels.env_rotation,
-            &format!("{env_rot_deg:.0} {}", desc.labels.unit_deg),
-            env_rot_frac,
-            env_rot_deg,
-            0.0,
-            360.0,
-            1.0,
-        );
+        let env_rot_text = format!("{env_rot_deg:.0} {}", desc.labels.unit_deg);
+        ctx.emit_slider(PadSliderSpec {
+            part: LightDirectionPadPart::EnvRotationTrack,
+            track_rect: layout.env_rotation_track,
+            label: desc.labels.env_rotation,
+            value_text: &env_rot_text,
+            frac: env_rot_frac,
+            val: env_rot_deg,
+            min_val: 0.0,
+            max_val: 360.0,
+            step: 1.0,
+        });
         let env_int_frac = desc.env_intensity / LIGHT_PAD_MAX_ENV_INTENSITY;
-        emit_slider(
-            LightDirectionPadPart::EnvIntensityTrack,
-            layout.env_intensity_track,
-            desc.labels.env_intensity,
-            &format!("{:.2}", desc.env_intensity),
-            env_int_frac,
-            desc.env_intensity,
-            0.0,
-            LIGHT_PAD_MAX_ENV_INTENSITY,
-            0.05,
-        );
+        let env_int_text = format!("{:.2}", desc.env_intensity);
+        ctx.emit_slider(PadSliderSpec {
+            part: LightDirectionPadPart::EnvIntensityTrack,
+            track_rect: layout.env_intensity_track,
+            label: desc.labels.env_intensity,
+            value_text: &env_int_text,
+            frac: env_int_frac,
+            val: desc.env_intensity,
+            min_val: 0.0,
+            max_val: LIGHT_PAD_MAX_ENV_INTENSITY,
+            step: 0.05,
+        });
 
         let roughness_frac = (desc.roughness - LIGHT_PAD_MIN_ROUGHNESS)
             / (LIGHT_PAD_MAX_ROUGHNESS - LIGHT_PAD_MIN_ROUGHNESS);
@@ -1620,18 +1692,18 @@ where
         } else {
             desc.labels.native_value.to_owned()
         };
-        emit_slider(
-            LightDirectionPadPart::RoughnessTrack,
-            layout.roughness_track,
-            desc.labels.roughness,
-            &rough_text,
-            roughness_frac,
-            desc.roughness,
-            LIGHT_PAD_MIN_ROUGHNESS,
-            LIGHT_PAD_MAX_ROUGHNESS,
-            0.01,
-        );
-        emit_action_button(
+        ctx.emit_slider(PadSliderSpec {
+            part: LightDirectionPadPart::RoughnessTrack,
+            track_rect: layout.roughness_track,
+            label: desc.labels.roughness,
+            value_text: &rough_text,
+            frac: roughness_frac,
+            val: desc.roughness,
+            min_val: LIGHT_PAD_MIN_ROUGHNESS,
+            max_val: LIGHT_PAD_MAX_ROUGHNESS,
+            step: 0.01,
+        });
+        ctx.emit_action_button(
             LightDirectionPadPart::ClearRoughness,
             layout.clear_roughness_rect,
             desc.labels.clear_override,
@@ -1643,49 +1715,50 @@ where
         } else {
             desc.labels.native_value.to_owned()
         };
-        emit_slider(
-            LightDirectionPadPart::MetallicTrack,
-            layout.metallic_track,
-            desc.labels.metallic,
-            &metal_text,
-            desc.metallic,
-            desc.metallic,
-            0.0,
-            1.0,
-            0.01,
-        );
-        emit_action_button(
+        ctx.emit_slider(PadSliderSpec {
+            part: LightDirectionPadPart::MetallicTrack,
+            track_rect: layout.metallic_track,
+            label: desc.labels.metallic,
+            value_text: &metal_text,
+            frac: desc.metallic,
+            val: desc.metallic,
+            min_val: 0.0,
+            max_val: 1.0,
+            step: 0.01,
+        });
+        ctx.emit_action_button(
             LightDirectionPadPart::ClearMetallic,
             layout.clear_metallic_rect,
             desc.labels.clear_override,
             desc.metallic_overridden,
         );
 
-        emit_slider(
-            LightDirectionPadPart::WireframeOpacityTrack,
-            layout.wireframe_opacity_track,
-            desc.labels.wireframe_opacity,
-            &format!("{:.2}", desc.wireframe_opacity),
-            desc.wireframe_opacity,
-            desc.wireframe_opacity,
-            0.0,
-            1.0,
-            0.01,
-        );
+        let wf_opacity_text = format!("{:.2}", desc.wireframe_opacity);
+        ctx.emit_slider(PadSliderSpec {
+            part: LightDirectionPadPart::WireframeOpacityTrack,
+            track_rect: layout.wireframe_opacity_track,
+            label: desc.labels.wireframe_opacity,
+            value_text: &wf_opacity_text,
+            frac: desc.wireframe_opacity,
+            val: desc.wireframe_opacity,
+            min_val: 0.0,
+            max_val: 1.0,
+            step: 0.01,
+        });
 
         // 线框配色色板标题与 6 枚预设色块。
         let swatch_label_origin = Vec2::new(
             layout.wireframe_swatches[0].origin.x,
             layout.wireframe_swatches[0].origin.y - HEADER_HEIGHT - ITEM_GAP,
         );
-        let swatch_quads = shape(desc.labels.wireframe_color, swatch_label_origin, 11.0);
+        let swatch_quads = (ctx.shape)(desc.labels.wireframe_color, swatch_label_origin, 11.0);
         glyphs_with_opacity(
             &swatch_quads,
             Token::TEXT_SECONDARY,
             opacity,
             fg_z,
-            &mut primitives,
-            &mut payloads,
+            ctx.primitives,
+            ctx.payloads,
         );
 
         for (idx, rgba) in WIREFRAME_COLOR_SWATCHES.iter().enumerate() {
@@ -1701,7 +1774,7 @@ where
                 ctrl_z,
             );
             swatch_fill.z_and_opacity = GpuPrimitiveInstance::pack_z_opacity(ctrl_z, opacity);
-            primitives.push(swatch_fill);
+            ctx.primitives.push(swatch_fill);
 
             let border_tok = if selected {
                 Token::TEXT_PRIMARY
@@ -1720,7 +1793,7 @@ where
                 reticle_z,
             );
             border.z_and_opacity = GpuPrimitiveInstance::pack_z_opacity(reticle_z, opacity);
-            primitives.push(border);
+            ctx.primitives.push(border);
 
             let part_node = part.hit_node(node);
             let mut sw_a11y = A11yNode::new(
@@ -1735,9 +1808,9 @@ where
             if active_interactive {
                 sw_a11y = sw_a11y.clickable();
             }
-            sub_a11y.push((part_node, sw_a11y));
+            ctx.sub_a11y.push((part_node, sw_a11y));
             if active_interactive {
-                sub_hits.push(
+                ctx.sub_hits.push(
                     HitRegion::new(part_node, CONTROL_LAYER, u32::from(fg_z), sw_rect)
                         .with_shape(Shape::Rounded {
                             radii: [CONTROL_RADIUS; 4],
@@ -1749,13 +1822,13 @@ where
         }
 
         // 底部重置按钮行：重置光照默认 & 清除全部材质覆盖回原生材质。
-        emit_action_button(
+        ctx.emit_action_button(
             LightDirectionPadPart::ResetLighting,
             layout.reset_lighting_rect,
             desc.labels.reset_lighting,
             true,
         );
-        emit_action_button(
+        ctx.emit_action_button(
             LightDirectionPadPart::ResetMaterial,
             layout.reset_material_rect,
             desc.labels.reset_material,
