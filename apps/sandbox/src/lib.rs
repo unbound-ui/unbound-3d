@@ -35,7 +35,7 @@ use unbound_3d_ui::{
     CameraInspectorPart, ClipPlaneClampInfo, EscapeOutcome, LightDirectionPad3DDesc,
     LightDirectionPadPart, OrientationGizmo3DDesc, Viewport3DCameraInspectorDesc,
     Viewport3DController, Viewport3DDesc, Viewport3DDisplaySettings, Viewport3DEvent,
-    Viewport3DNavigationConfig, Viewport3DNavigationPreset, Viewport3DNodeBindings,
+    Viewport3DNavigationPreset, Viewport3DNodeBindings,
     Viewport3DScaleBarDesc, Viewport3DState, Viewport3DStateHostExt, Viewport3DStatsData,
     Viewport3DStatsOverlayDesc, Viewport3DToolbarDesc, camera_inspector_drag_event,
     camera_inspector_event_for_hit, emit_light_direction_pad_3d_with_shaper,
@@ -502,7 +502,7 @@ impl ShowcaseApp {
         }
     }
 
-    fn handle_button_click(&self, state: &mut ShowcaseState, node: u64) -> bool {
+    fn handle_button_click(&mut self, state: &mut ShowcaseState, node: u64) -> bool {
         // 顶部 12 种调试着色模式直选弹层（BG-05）。
         if (BTN_SHADING_DIRECT_BASE..BTN_SHADING_DIRECT_BASE + 12).contains(&node) {
             let idx = (node - BTN_SHADING_DIRECT_BASE) as usize;
@@ -965,7 +965,7 @@ impl ShowcaseApp {
                 // 自更新器状态卡（BG-08 独立主/次/取消动作 + R2-4 错误长词软换行）。
                 let status_style = TextStyle {
                     font_size: 12.0,
-                    font_weight: 400,
+                    weight: 400,
                     ..TextStyle::default()
                 };
                 if state.update_ui.phase == UpdateUiPhase::Failed {
@@ -973,7 +973,7 @@ impl ShowcaseApp {
                         NODE_UPDATE_STATUS,
                         state.update_ui.status_line.clone(),
                         status_style,
-                        Token::DANGER,
+                        Token::ERROR,
                     );
                 } else {
                     col.text_muted_wrap(
@@ -1976,7 +1976,7 @@ impl Application for ShowcaseApp {
                 let modal_y = (state.last_window_size.y * 0.30).max(TOP_BAR_Y_PX);
                 let body_style = TextStyle {
                     font_size: 12.0,
-                    font_weight: 400,
+                    weight: 400,
                     ..TextStyle::default()
                 };
                 ui.floating_surface(
