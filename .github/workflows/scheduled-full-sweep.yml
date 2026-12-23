@@ -30,4 +30,9 @@ jobs:
       force: ${{ inputs.force || false }}
       windows_commands: |
         cargo nextest run --workspace --profile ci -E 'not (package(unbound-3d-render) & (binary(pbr_lavapipe_regression) | binary(shadows_debug_and_helpers)))'
-    secrets: inherit
+    secrets:
+      SCCACHE_BUCKET: ${{ secrets.SCCACHE_BUCKET }}
+      SCCACHE_ENDPOINT: ${{ secrets.SCCACHE_ENDPOINT }}
+      SCCACHE_REGION: ${{ secrets.SCCACHE_REGION }}
+      SCCACHE_RW_ACCESS_KEY_ID: ${{ secrets.SCCACHE_RW_ACCESS_KEY_ID }}
+      SCCACHE_RW_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_RW_SECRET_ACCESS_KEY }}
