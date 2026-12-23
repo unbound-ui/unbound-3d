@@ -870,7 +870,7 @@ mod tests {
         assert!(state.apply_event(&Viewport3DEvent::SetExposure(3.5)));
         assert_eq!(
             state.handle_escape(true),
-            crate::EscapeOutcome::CancelledActiveEdit
+            crate::EscapeOutcome::RolledBackEdit
         );
         assert!(!state.is_editing());
         assert!((state.lighting.exposure - 2.5).abs() < 1e-6);
@@ -879,7 +879,7 @@ mod tests {
         // 无活动编辑时按 Esc：优先关闭顶层浮层，其次 NoOp。
         assert_eq!(
             state.handle_escape(true),
-            crate::EscapeOutcome::DismissedOverlay
+            crate::EscapeOutcome::DismissOverlay
         );
         assert_eq!(state.handle_escape(false), crate::EscapeOutcome::NoOp);
     }
@@ -915,46 +915,46 @@ mod tests {
             ..Modifiers::default()
         };
         assert_eq!(
-            crate::translate_viewport_shortcut_with_scope(
-                crate::ShortcutScope::Viewport,
+            crate::translate_viewport_shortcut_with_state(
                 AppKey::Character('r'),
                 Modifiers::default(),
+                false,
                 DebugShadingMode::SolidLit,
             ),
             Some(Viewport3DEvent::ResetCamera)
         );
         assert_eq!(
-            crate::translate_viewport_shortcut_with_scope(
-                crate::ShortcutScope::TextInputFocused,
+            crate::translate_viewport_shortcut_with_state(
                 AppKey::Character('r'),
                 Modifiers::default(),
+                true,
                 DebugShadingMode::SolidLit,
             ),
             None
         );
         assert_eq!(
-            crate::translate_viewport_shortcut_with_scope(
-                crate::ShortcutScope::TextInputFocused,
+            crate::translate_viewport_shortcut_with_state(
                 AppKey::Character('z'),
                 ctrl,
+                true,
                 DebugShadingMode::SolidLit,
             ),
             None
         );
         assert_eq!(
-            crate::translate_viewport_shortcut_with_scope(
-                crate::ShortcutScope::Viewport,
+            crate::translate_viewport_shortcut_with_state(
                 AppKey::Character('z'),
                 ctrl,
+                false,
                 DebugShadingMode::SolidLit,
             ),
             Some(Viewport3DEvent::Undo)
         );
         assert_eq!(
-            crate::translate_viewport_shortcut_with_scope(
-                crate::ShortcutScope::Viewport,
+            crate::translate_viewport_shortcut_with_state(
                 AppKey::Character('y'),
                 ctrl,
+                false,
                 DebugShadingMode::SolidLit,
             ),
             Some(Viewport3DEvent::Redo)

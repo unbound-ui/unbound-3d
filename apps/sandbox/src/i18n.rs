@@ -28,6 +28,9 @@ impl SandboxStrings {
             shading_depth: self.tb_shading_depth,
             shading_overdraw: self.tb_shading_overdraw,
             shading_matcap: self.tb_shading_matcap,
+            shading_picker_label: "Shading Mode",
+            shading_prev: self.btn_prev_mode,
+            shading_next: "Next",
             projection_perspective: self.tb_projection_perspective,
             projection_orthographic: self.tb_projection_orthographic,
             grid: self.tb_grid,
@@ -90,6 +93,11 @@ impl SandboxStrings {
             clip_manual: self.cam_clip_manual,
             near: self.cam_near,
             far: self.cam_far,
+            reset_camera: self.btn_reset_camera,
+            clip_clamp_near_warning: "Near plane clamped below far plane.",
+            clip_clamp_far_warning: "Far plane clamped above near plane.",
+            unit_deg: "deg",
+            not_available: "--",
         }
     }
 
@@ -105,6 +113,16 @@ impl SandboxStrings {
             metallic: self.light_metallic,
             wireframe_opacity: self.light_wireframe_opacity,
             wireframe_color: self.light_wireframe_color,
+            key_light_intensity: self.light_key_intensity,
+            key_light_color: self.light_key_color,
+            azimuth: self.light_azimuth,
+            elevation: self.light_elevation,
+            clear_override: self.btn_clear_override,
+            overridden_badge: self.badge_override_active,
+            reset_lighting: self.btn_reset_lighting,
+            reset_material: self.btn_reset_material,
+            native_value: self.badge_asset_default,
+            unit_deg: "deg",
         }
     }
 
