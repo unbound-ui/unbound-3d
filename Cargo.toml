@@ -18,18 +18,18 @@ accesskit = { version = "0.25", features = ["serde"] }
 ash = "0.38"
 bytemuck = { version = "1.25", features = ["derive"] }
 unbound-updater-core = { git = "https://github.com/unbound-ui/unbound-updater.git", rev = "5d4e3f7ccefb7f1b9bcbb88d5552126d0fa6c550" }
-unbound-a11y = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "041a7d3bd659c41ea1727f67844765d94cdf0c8f" }
-unbound-app = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "041a7d3bd659c41ea1727f67844765d94cdf0c8f" }
-unbound-gpu = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "041a7d3bd659c41ea1727f67844765d94cdf0c8f" }
-unbound-i18n = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "041a7d3bd659c41ea1727f67844765d94cdf0c8f" }
-unbound-i18n-codegen = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "041a7d3bd659c41ea1727f67844765d94cdf0c8f" }
-unbound-input = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "041a7d3bd659c41ea1727f67844765d94cdf0c8f" }
-unbound-math = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "041a7d3bd659c41ea1727f67844765d94cdf0c8f" }
-unbound-text = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "041a7d3bd659c41ea1727f67844765d94cdf0c8f" }
-unbound-theme = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "041a7d3bd659c41ea1727f67844765d94cdf0c8f" }
-unbound-ui = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "041a7d3bd659c41ea1727f67844765d94cdf0c8f" }
-unbound-updater-ui = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "041a7d3bd659c41ea1727f67844765d94cdf0c8f" }
-unbound-widgets = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "041a7d3bd659c41ea1727f67844765d94cdf0c8f", default-features = false }
+unbound-a11y = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "53d38591a4dfba733413a8c2dbdf652b58ed57b6" }
+unbound-app = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "53d38591a4dfba733413a8c2dbdf652b58ed57b6" }
+unbound-gpu = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "53d38591a4dfba733413a8c2dbdf652b58ed57b6" }
+unbound-i18n = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "53d38591a4dfba733413a8c2dbdf652b58ed57b6" }
+unbound-i18n-codegen = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "53d38591a4dfba733413a8c2dbdf652b58ed57b6" }
+unbound-input = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "53d38591a4dfba733413a8c2dbdf652b58ed57b6" }
+unbound-math = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "53d38591a4dfba733413a8c2dbdf652b58ed57b6" }
+unbound-text = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "53d38591a4dfba733413a8c2dbdf652b58ed57b6" }
+unbound-theme = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "53d38591a4dfba733413a8c2dbdf652b58ed57b6" }
+unbound-ui = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "53d38591a4dfba733413a8c2dbdf652b58ed57b6" }
+unbound-updater-ui = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "53d38591a4dfba733413a8c2dbdf652b58ed57b6" }
+unbound-widgets = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "53d38591a4dfba733413a8c2dbdf652b58ed57b6", default-features = false }
 
 # 测试构建瘦身：工作区 crate 采用 opt-level = 0 压低编译耗时与 CI 内存峰值（本机保留行号表维持完整 panic 堆栈）；第三方依赖保持最高优化且关闭调试信息。
 [profile.test]
