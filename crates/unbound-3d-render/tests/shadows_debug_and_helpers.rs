@@ -453,14 +453,28 @@ fn ground_grid_and_aabb_wireframe_render_with_depth_occlusion_and_up_axis() {
 #[test]
 fn material_and_wireframe_overrides_affect_pixels_and_clear_restores_native() {
     let mut renderer = HeadlessRenderer::new().expect("headless Vulkan 1.3 renderer");
-    let (verts, indices) =
-        quad_verts(-0.95, -0.95, 0.95, 0.95, 0.0, [0.0, 0.0, 1.0], [1.0, 1.0, 1.0]);
+    let (verts, indices) = quad_verts(
+        -0.95,
+        -0.95,
+        0.95,
+        0.95,
+        0.0,
+        [0.0, 0.0, 1.0],
+        [1.0, 1.0, 1.0],
+    );
     let native_mat = PbrMaterial::default()
         .with_base_color([0.8, 0.6, 0.35, 1.0])
         .with_metallic(0.0)
         .with_roughness(0.85);
-    let mesh = MeshData::new(verts, indices, vec![Submesh::new(0, 6, 0)], vec![native_mat]);
-    renderer.upload_mesh(mesh).expect("upload override test quad");
+    let mesh = MeshData::new(
+        verts,
+        indices,
+        vec![Submesh::new(0, 6, 0)],
+        vec![native_mat],
+    );
+    renderer
+        .upload_mesh(mesh)
+        .expect("upload override test quad");
 
     let mut input = RenderPassInput::new(64, 64);
     input.camera = ortho_camera(1.0);
@@ -546,4 +560,3 @@ fn material_and_wireframe_overrides_affect_pixels_and_clear_restores_native() {
         "changing wireframe_opacity must alter alpha-blended wireframe output pixels"
     );
 }
-

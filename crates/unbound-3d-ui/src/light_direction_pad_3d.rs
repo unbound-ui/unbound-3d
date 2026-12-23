@@ -17,7 +17,7 @@ use unbound_widgets::CONTROL_LAYER;
 use unbound_widgets::primitive::{
     arc_stroke, glyphs_with_opacity, instance, outlined, polyline_stroke, surface, surface_colored,
 };
-use unbound_widgets::{ControlState, ColorSwatchDesc, SliderDesc, SurfaceChrome, WidgetOutput};
+use unbound_widgets::{ColorSwatchDesc, ControlState, SliderDesc, SurfaceChrome, WidgetOutput};
 
 use crate::state::Viewport3DDisplaySettings;
 use crate::viewport_3d::{VIEWPORT_3D_DEFAULT_Z, Viewport3DEvent};
@@ -432,9 +432,10 @@ impl<'a> LightDirectionPad3DDesc<'a> {
         };
         Self {
             key_light_dir: lighting.key_light_direction,
-            key_light_intensity: lighting
-                .key_light_intensity
-                .clamp(LIGHT_PAD_MIN_KEY_LIGHT_INTENSITY, LIGHT_PAD_MAX_KEY_LIGHT_INTENSITY),
+            key_light_intensity: lighting.key_light_intensity.clamp(
+                LIGHT_PAD_MIN_KEY_LIGHT_INTENSITY,
+                LIGHT_PAD_MAX_KEY_LIGHT_INTENSITY,
+            ),
             key_light_color: lighting.key_light_color,
             exposure: lighting
                 .exposure
@@ -633,7 +634,11 @@ impl<'a> LightDirectionPad3DDesc<'a> {
 
     /// 返回指定滑条子部件对应的标准 `unbound_widgets::SliderDesc`（供上层按标准控件体系装配/降级）。
     #[must_use]
-    pub fn slider_desc_for_part(&self, part: LightDirectionPadPart, rect: Rect) -> Option<SliderDesc> {
+    pub fn slider_desc_for_part(
+        &self,
+        part: LightDirectionPadPart,
+        rect: Rect,
+    ) -> Option<SliderDesc> {
         let (az_deg, el_deg) = light_dir_to_azimuth_elevation_deg(self.key_light_dir);
         match part {
             LightDirectionPadPart::AzimuthTrack => Some(
@@ -1182,7 +1187,12 @@ where
             spec.track_rect.size.x,
             TRACK_HEIGHT,
         );
-        let mut bg = surface(bar_rect, TRACK_HEIGHT * 0.5, Token::CONTROL_TRACK, self.ctrl_z);
+        let mut bg = surface(
+            bar_rect,
+            TRACK_HEIGHT * 0.5,
+            Token::CONTROL_TRACK,
+            self.ctrl_z,
+        );
         bg.z_and_opacity = GpuPrimitiveInstance::pack_z_opacity(self.ctrl_z, self.opacity);
         self.primitives.push(bg);
 
@@ -1194,8 +1204,8 @@ where
             self.primitives.push(fill);
         }
 
-        let hot = self.desc.hovered_part == Some(spec.part)
-            || self.desc.active_part == Some(spec.part);
+        let hot =
+            self.desc.hovered_part == Some(spec.part) || self.desc.active_part == Some(spec.part);
         let thumb_r = if hot {
             THUMB_DIAMETER * 0.5 + 1.0
         } else {
@@ -1273,7 +1283,15 @@ where
         } else {
             (Token::SURFACE_SUNKEN, Token::OUTLINE)
         };
-        let mut bg = outlined(btn_rect, CONTROL_RADIUS, fill, border, 1.0, 0.0, self.ctrl_z);
+        let mut bg = outlined(
+            btn_rect,
+            CONTROL_RADIUS,
+            fill,
+            border,
+            1.0,
+            0.0,
+            self.ctrl_z,
+        );
         bg.z_and_opacity = GpuPrimitiveInstance::pack_z_opacity(self.ctrl_z, btn_opacity);
         self.primitives.push(bg);
         let text_origin = Vec2::new(
@@ -1484,7 +1502,10 @@ where
         A11yNode::new(Role::Slider, desc.alt.to_owned(), pad_rect)
             .with_value(format!(
                 "{} {az_deg:.0} {}, {} {el_deg:.0} {}",
-                desc.labels.azimuth, desc.labels.unit_deg, desc.labels.elevation, desc.labels.unit_deg
+                desc.labels.azimuth,
+                desc.labels.unit_deg,
+                desc.labels.elevation,
+                desc.labels.unit_deg
             ))
             .with_numeric_value(f64::from(el_deg))
             .with_numeric_range(5.0, 90.0, Some(1.0))

@@ -477,7 +477,12 @@ pub fn compute_camera_inspector_layout(rect: Rect) -> CameraInspectorLayout {
     let mut y = rect.origin.y + PANEL_PADDING;
 
     let reset_w = 52.0_f32.min((inner_w * 0.35).max(32.0));
-    let header_rect = Rect::new(inner_x, y, (inner_w - reset_w - ITEM_GAP).max(24.0), HEADER_HEIGHT);
+    let header_rect = Rect::new(
+        inner_x,
+        y,
+        (inner_w - reset_w - ITEM_GAP).max(24.0),
+        HEADER_HEIGHT,
+    );
     let reset_button_rect = Rect::new(
         inner_x + inner_w - reset_w,
         y - 2.0,

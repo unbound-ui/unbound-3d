@@ -747,7 +747,10 @@ mod nav_preset_tests {
         assert!(!model.is_open());
         assert!(result.is_some());
         if let Some((cfg, notice)) = result {
-            assert_eq!(cfg, restore_nav_preset_defaults(Viewport3DNavigationPreset::Blender));
+            assert_eq!(
+                cfg,
+                restore_nav_preset_defaults(Viewport3DNavigationPreset::Blender)
+            );
             assert!(!has_custom_nav_params(&cfg));
             assert_eq!(
                 notice,

@@ -576,7 +576,10 @@ fn project_banner_snapshot(
             let (primary_label, primary_action) = if *can_resume {
                 (strings.updater_btn_resume_update, UpdateActionKind::Resume)
             } else {
-                (strings.updater_btn_retry_check, UpdateActionKind::RetryCheck)
+                (
+                    strings.updater_btn_retry_check,
+                    UpdateActionKind::RetryCheck,
+                )
             };
             UpdateUiProjection {
                 phase: UpdateUiPhase::Failed,

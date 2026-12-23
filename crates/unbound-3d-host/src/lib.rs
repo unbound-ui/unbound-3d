@@ -297,7 +297,13 @@ impl Viewport3DHostController {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.wireframe_color = color.map(|c| if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.0 });
+        state.wireframe_color = color.map(|c| {
+            if c.is_finite() {
+                c.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        });
     }
 
     /// 设置线框叠加不透明度（自动钳制至 `0.0..=1.0`）。

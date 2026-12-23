@@ -35,15 +35,15 @@ use unbound_3d_ui::{
     CameraInspectorPart, ClipPlaneClampInfo, EscapeOutcome, LightDirectionPad3DDesc,
     LightDirectionPadPart, OrientationGizmo3DDesc, Viewport3DCameraInspectorDesc,
     Viewport3DController, Viewport3DDesc, Viewport3DDisplaySettings, Viewport3DEvent,
-    Viewport3DNavigationPreset, Viewport3DNodeBindings,
-    Viewport3DScaleBarDesc, Viewport3DState, Viewport3DStateHostExt, Viewport3DStatsData,
-    Viewport3DStatsOverlayDesc, Viewport3DToolbarDesc, camera_inspector_drag_event,
-    camera_inspector_event_for_hit, emit_light_direction_pad_3d_with_shaper,
-    emit_orientation_gizmo_3d, emit_viewport_3d_camera_inspector_with_shaper,
-    emit_viewport_3d_scale_bar_with_shaper, emit_viewport_3d_stats_overlay_with_shaper,
-    emit_viewport_3d_toolbar_with_shaper, light_pad_event_for_interaction,
-    light_pad_event_for_part, mount_custom_3d_widget, mount_viewport_3d_with_overlay,
-    shading_mode_uses_shadows, shading_select_event, translate_viewport_shortcut_with_state,
+    Viewport3DNavigationPreset, Viewport3DNodeBindings, Viewport3DScaleBarDesc, Viewport3DState,
+    Viewport3DStateHostExt, Viewport3DStatsData, Viewport3DStatsOverlayDesc, Viewport3DToolbarDesc,
+    camera_inspector_drag_event, camera_inspector_event_for_hit,
+    emit_light_direction_pad_3d_with_shaper, emit_orientation_gizmo_3d,
+    emit_viewport_3d_camera_inspector_with_shaper, emit_viewport_3d_scale_bar_with_shaper,
+    emit_viewport_3d_stats_overlay_with_shaper, emit_viewport_3d_toolbar_with_shaper,
+    light_pad_event_for_interaction, light_pad_event_for_part, mount_custom_3d_widget,
+    mount_viewport_3d_with_overlay, shading_mode_uses_shadows, shading_select_event,
+    translate_viewport_shortcut_with_state,
 };
 use unbound_app::prelude::{
     AlignX, AlignY, AppContext, AppEvent, AppKey, Application, ButtonDesc, ButtonVariant, Dim,
@@ -1040,8 +1040,11 @@ impl ShowcaseApp {
                     );
                     row.button(
                         BTN_SHADING_NEXT,
-                        ButtonDesc::new(Rect::ZERO, strings.fmt_btn_next_mode(state.shading_label()))
-                            .compact(),
+                        ButtonDesc::new(
+                            Rect::ZERO,
+                            strings.fmt_btn_next_mode(state.shading_label()),
+                        )
+                        .compact(),
                     );
                     row.button(
                         BTN_TOGGLE_MATCAP,
@@ -1868,8 +1871,8 @@ impl Application for ShowcaseApp {
                         },
                     );
                 } else {
-                    let island_x =
-                        (state.last_window_size.x - SIDEBAR_WIDTH - SAFE_MARGIN_PX).max(SAFE_MARGIN_PX);
+                    let island_x = (state.last_window_size.x - SIDEBAR_WIDTH - SAFE_MARGIN_PX)
+                        .max(SAFE_MARGIN_PX);
                     let island_desc =
                         FloatingSurfaceDesc::column(Vec2::new(island_x, INSPECTOR_TOP_Y_PX));
                     ui.floating_surface(NODE_SIDEBAR, island_desc, |island| {
@@ -1942,7 +1945,12 @@ impl Application for ShowcaseApp {
                             .width(Dim::px(modal_w))
                             .gap(6.0);
                         m.container(NODE_SHORTCUT_SCRIM, box_desc, |col| {
-                            col.text_primary(NODE_SHORTCUT_TITLE, strings.shortcut_help_title, 15.0, 600);
+                            col.text_primary(
+                                NODE_SHORTCUT_TITLE,
+                                strings.shortcut_help_title,
+                                15.0,
+                                600,
+                            );
                             let lines = [
                                 strings.shortcut_desc_views,
                                 strings.shortcut_desc_focus,

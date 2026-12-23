@@ -57,24 +57,24 @@ pub use unbound_3d_core::{
 pub use unbound_app::{CategoryMotionPolicy, MotionCategory, MotionPolicy};
 pub use viewport_3d::{
     ADAPTIVE_DEGRADE_BUDGET_RATIO, ADAPTIVE_RECOVER_BUDGET_RATIO, ADAPTIVE_RESOLUTION_STEPS,
-    AdaptiveResolutionConfig, CustomViewportDesc, ShadowToggleAvailability,
-    VIEWPORT_3D_DEFAULT_Z, VIEWPORT_3D_RADIUS, Viewport3DDesc, Viewport3DDragMode, Viewport3DEvent,
-    Viewport3DGesture, Viewport3DGestureEvent, Viewport3DHudAnchor, Viewport3DHudConfig,
-    Viewport3DNavigationConfig, Viewport3DNavigationLabels, Viewport3DNavigationPreset,
-    Viewport3DPointerTracker, ViewportId, clamp_render_scale, compute_viewport_physical_extent,
-    emit_viewport_3d, emit_viewport_3d_with_shaper, shading_mode_uses_shadows,
-    shadow_toggle_availability, shadow_toggle_availability_with_reason,
+    AdaptiveResolutionConfig, CustomViewportDesc, ShadowToggleAvailability, VIEWPORT_3D_DEFAULT_Z,
+    VIEWPORT_3D_RADIUS, Viewport3DDesc, Viewport3DDragMode, Viewport3DEvent, Viewport3DGesture,
+    Viewport3DGestureEvent, Viewport3DHudAnchor, Viewport3DHudConfig, Viewport3DNavigationConfig,
+    Viewport3DNavigationLabels, Viewport3DNavigationPreset, Viewport3DPointerTracker, ViewportId,
+    clamp_render_scale, compute_viewport_physical_extent, emit_viewport_3d,
+    emit_viewport_3d_with_shaper, shading_mode_uses_shadows, shadow_toggle_availability,
+    shadow_toggle_availability_with_reason,
 };
 pub use viewport_3d_camera_inspector::{
     CAMERA_INSPECTOR_DEFAULT_TARGET_RANGE, CAMERA_INSPECTOR_DEFAULT_WIDTH,
     CAMERA_INSPECTOR_DEFAULT_Z, CAMERA_INSPECTOR_MAX_FOV_DEG, CAMERA_INSPECTOR_MIN_FOV_DEG,
-    CameraInspectorLayout, CameraInspectorParamRowLayout, CameraInspectorPart,
-    ClipPlaneClampInfo, ClipPlaneClampReason, Viewport3DCameraInspectorDesc,
-    Viewport3DCameraInspectorLabels, camera_inspector_drag_event,
-    camera_inspector_drag_event_with_target_range, camera_inspector_event_for_hit,
-    clip_plane_slider_bounds, compute_camera_inspector_layout, emit_viewport_3d_camera_inspector,
-    emit_viewport_3d_camera_inspector_with_shaper, evaluate_clip_plane_manual,
-    format_camera_metric, make_manual_far_checked, make_manual_near_checked,
+    CameraInspectorLayout, CameraInspectorParamRowLayout, CameraInspectorPart, ClipPlaneClampInfo,
+    ClipPlaneClampReason, Viewport3DCameraInspectorDesc, Viewport3DCameraInspectorLabels,
+    camera_inspector_drag_event, camera_inspector_drag_event_with_target_range,
+    camera_inspector_event_for_hit, clip_plane_slider_bounds, compute_camera_inspector_layout,
+    emit_viewport_3d_camera_inspector, emit_viewport_3d_camera_inspector_with_shaper,
+    evaluate_clip_plane_manual, format_camera_metric, make_manual_far_checked,
+    make_manual_near_checked,
 };
 pub use viewport_3d_scale_bar::{
     VIEWPORT_3D_SCALE_BAR_BG_SUB_OFFSET, VIEWPORT_3D_SCALE_BAR_DEFAULT_MARGIN,
@@ -93,9 +93,8 @@ pub use viewport_3d_stats_overlay::{
 pub use viewport_3d_toolbar::{
     VIEWPORT_3D_TOOLBAR_BG_SUB_OFFSET, VIEWPORT_3D_TOOLBAR_DEFAULT_MARGIN,
     VIEWPORT_3D_TOOLBAR_DEFAULT_Z, Viewport3DToolbarAction, Viewport3DToolbarDesc,
-    Viewport3DToolbarLabels, cycle_shading_mode, cycle_shading_mode_prev,
-    emit_viewport_3d_toolbar, emit_viewport_3d_toolbar_with_shaper, shading_select_event,
-    toolbar_action_to_event,
+    Viewport3DToolbarLabels, cycle_shading_mode, cycle_shading_mode_prev, emit_viewport_3d_toolbar,
+    emit_viewport_3d_toolbar_with_shaper, shading_select_event, toolbar_action_to_event,
 };
 
 #[cfg(test)]
@@ -971,8 +970,7 @@ mod tests {
             near_info.reason,
             crate::ClipPlaneClampReason::NearClampedBelowFar
         );
-        let desc =
-            Viewport3DCameraInspectorDesc::new(cam).with_clip_clamp_info(Some(near_info));
+        let desc = Viewport3DCameraInspectorDesc::new(cam).with_clip_clamp_info(Some(near_info));
         assert_eq!(
             desc.clip_warning_text(),
             Some(Viewport3DCameraInspectorLabels::default().clip_clamp_near_warning)
@@ -1012,7 +1010,10 @@ mod tests {
         // 保留 1..=13 偏移并校验新增 14..=25 偏移双向映射。
         let base = 6000_u64;
         assert_eq!(LightDirectionPadPart::HemispherePad.sub_id_offset(), 1);
-        assert_eq!(LightDirectionPadPart::WireframeSwatch(5).sub_id_offset(), 13);
+        assert_eq!(
+            LightDirectionPadPart::WireframeSwatch(5).sub_id_offset(),
+            13
+        );
         for part in [
             LightDirectionPadPart::ClearRoughness,
             LightDirectionPadPart::ClearMetallic,
@@ -1038,15 +1039,17 @@ mod tests {
 
         let rect = Rect::new(0.0, 0.0, 280.0, desc.preferred_height());
         let layout = compute_light_pad_layout(rect, &desc);
-        assert!(desc
-            .slider_desc_for_part(LightDirectionPadPart::AzimuthTrack, layout.azimuth_track)
-            .is_some());
-        assert!(desc
-            .color_swatch_desc_for_part(
+        assert!(
+            desc.slider_desc_for_part(LightDirectionPadPart::AzimuthTrack, layout.azimuth_track)
+                .is_some()
+        );
+        assert!(
+            desc.color_swatch_desc_for_part(
                 LightDirectionPadPart::KeyLightColorSwatch(4),
                 layout.key_light_color_swatches[4],
             )
-            .is_some());
+            .is_some()
+        );
 
         // sub_a11y 必须覆盖半球板、滑条、色板与按钮。
         let out = emit_light_direction_pad_3d(base, rect, &desc, ControlState::default());
@@ -1068,6 +1071,10 @@ mod tests {
             nav_custom.with_preset_preserving_preferences(Viewport3DNavigationPreset::Blender);
         assert!(preserved.invert_y);
         assert!((preserved.orbit_sensitivity - 0.015).abs() < 1e-6);
-        assert!(!crate::Viewport3DNavigationLabels::default().invert_y.is_empty());
+        assert!(
+            !crate::Viewport3DNavigationLabels::default()
+                .invert_y
+                .is_empty()
+        );
     }
 }

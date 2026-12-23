@@ -597,4 +597,3 @@ fn host_bridge_syncs_material_and_wireframe_overrides_and_clear() {
         "wireframe opacity change must visibly change host-rendered pixels"
     );
 }
-
