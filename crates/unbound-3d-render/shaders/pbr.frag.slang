@@ -1,0 +1,335 @@
+// PBR 主通道片元着色器（Slang）：支持完整 PBR + IBL + 主光 PCF 阴影及多种诊断着色模式。
+
+struct FrameUniform {
+    float4x4 view_proj;
+    float4x4 view;
+    float4x4 light_view_proj;
+    float4 camera_pos_exposure;
+    float4 light_dir_intensity;
+    float4 light_color_env_intensity;
+    float4 env_params;
+    float4 shadow_params;
+    float4 debug_params;
+    float4 wireframe_color_opacity;
+    float4 material_override_params;
+};
+
+struct MaterialUniform {
+    float4 base_color;
+    float4 emissive_strength;
+    float4 pbr_params;
+    float4 alpha_flags;
+    float4 extra_flags;
+};
+
+struct PbrPushConstants {
+    uint debug_mode;
+};
+
+[[vk::binding(0, 0)]]
+ConstantBuffer<FrameUniform> frame_ubo;
+
+[[vk::binding(1, 0)]]
+Sampler2D u_brdf_lut;
+
+[[vk::binding(2, 0)]]
+SamplerCube u_prefilter_env;
+
+[[vk::binding(3, 0)]]
+Sampler2D u_shadow_map;
+
+[[vk::binding(4, 0)]]
+Sampler2D u_matcap_tex;
+
+[[vk::binding(0, 1)]]
+ConstantBuffer<MaterialUniform> mat_ubo;
+
+[[vk::binding(1, 1)]]
+Sampler2D u_base_color_tex;
+
+[[vk::binding(2, 1)]]
+Sampler2D u_normal_tex;
+
+[[vk::binding(3, 1)]]
+Sampler2D u_orm_tex;
+
+[[vk::binding(4, 1)]]
+Sampler2D u_emissive_tex;
+
+[[vk::push_constant]]
+PbrPushConstants pc;
+
+struct FsInput {
+    [[vk::location(0)]] float3 v_world_pos : TEXCOORD0;
+    [[vk::location(1)]] float3 v_normal : TEXCOORD1;
+    [[vk::location(2)]] float4 v_tangent : TEXCOORD2;
+    [[vk::location(3)]] float2 v_uv0 : TEXCOORD3;
+    [[vk::location(4)]] float3 v_color : TEXCOORD4;
+};
+
+static const float PI = 3.14159265359;
+static const float MAX_PREFILTER_LOD = 4.0;
+
+float3 safe_normalize(float3 v, float3 fallback) {
+    float len = length(v);
+    return (len > 1e-5) ? (v / len) : fallback;
+}
+
+// 与 GLSL mod(x, y) 语义保持一致（非截断取余，避免负 UV 棋盘格翻转）。
+float glsl_mod(float x, float y) {
+    return x - y * floor(x / y);
+}
+
+float3 srgb_to_linear(float3 c) {
+    float3 x = clamp(c, float3(0.0), float3(1.0));
+    float3 lo = x / 12.92;
+    float3 hi = pow((x + 0.055) / 1.055, float3(2.4));
+    return lerp(lo, hi, step(float3(0.04045), x));
+}
+
+float3 rotate_y(float3 v, float angle) {
+    float c = cos(angle);
+    float s = sin(angle);
+    return float3(c * v.x + s * v.z, v.y, -s * v.x + c * v.z);
+}
+
+float distribution_ggx(float ndoth, float roughness) {
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
+    return a2 / max(PI * denom * denom, 1e-5);
+}
+
+float geometry_schlick_ggx(float ndotx, float roughness) {
+    float r = roughness + 1.0;
+    float k = (r * r) * 0.125;
+    return ndotx / max(ndotx * (1.0 - k) + k, 1e-5);
+}
+
+float geometry_smith(float ndotv, float ndotl, float roughness) {
+    return geometry_schlick_ggx(ndotv, roughness) * geometry_schlick_ggx(ndotl, roughness);
+}
+
+float3 fresnel_schlick(float cos_theta, float3 f0) {
+    return f0 + (float3(1.0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+}
+
+float3 fresnel_schlick_roughness(float cos_theta, float3 f0, float roughness) {
+    return f0 + (max(float3(1.0 - roughness), f0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+}
+
+float sample_shadow_pcf(float3 world_pos, float3 n_geom, float ndotl) {
+    if (frame_ubo.shadow_params.x < 0.5) {
+        return 1.0;
+    }
+    float normal_bias = frame_ubo.shadow_params.w;
+    float4 light_clip = mul(frame_ubo.light_view_proj, float4(world_pos + n_geom * normal_bias, 1.0));
+    float3 proj = light_clip.xyz / max(light_clip.w, 1e-5);
+    float2 uv = proj.xy * 0.5 + 0.5;
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || proj.z <= 0.0 || proj.z >= 1.0) {
+        return 1.0;
+    }
+    float base_bias = frame_ubo.shadow_params.z;
+    float slope_bias = base_bias * (1.0 + (1.0 - clamp(ndotl, 0.0, 1.0)) * 2.0);
+    float texel_step = frame_ubo.shadow_params.y;
+
+    float lit = 0.0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            float2 offset = float2(float(dx), float(dy)) * texel_step;
+            float map_depth = u_shadow_map.Sample(uv + offset).r;
+            lit += ((proj.z - slope_bias) <= map_depth) ? 1.0 : 0.0;
+        }
+    }
+    return lit / 9.0;
+}
+
+[shader("fragment")]
+float4 main(
+    FsInput input,
+    float4 frag_coord : SV_Position,
+    bool is_front_face : SV_IsFrontFace
+) : SV_Target0 {
+    // 10: Overdraw 叠加过度绘制热力图（尽早输出避免丢弃或光照开销）。
+    if (pc.debug_mode == 10u) {
+        return float4(0.18, 0.06, 0.02, 1.0);
+    }
+
+    // 1: Wireframe 线框着色（消费宿主同步的线框颜色与不透明度）。
+    if (pc.debug_mode == 1u) {
+        float wire_alpha = clamp(frame_ubo.wireframe_color_opacity.a, 0.0, 1.0);
+        float3 wire_rgb = max(frame_ubo.wireframe_color_opacity.rgb, float3(0.0));
+        return float4(wire_rgb, wire_alpha);
+    }
+
+    // 3: PointCloud 点云着色。
+    if (pc.debug_mode == 3u) {
+        return float4(1.0, 0.72, 0.12, 1.0);
+    }
+
+    // sRGB BaseColor 解码至线性空间。
+    float3 albedo = srgb_to_linear(mat_ubo.base_color.rgb) * srgb_to_linear(input.v_color);
+    float alpha = mat_ubo.base_color.a;
+    if (mat_ubo.alpha_flags.y > 0.5) {
+        float4 tex_bc = u_base_color_tex.Sample(input.v_uv0);
+        albedo *= srgb_to_linear(tex_bc.rgb);
+        alpha *= tex_bc.a;
+    }
+
+    // Alpha Mask 裁剪。
+    float alpha_cutoff = mat_ubo.alpha_flags.x;
+    if (alpha_cutoff >= 0.0 && alpha < alpha_cutoff) {
+        discard;
+    }
+
+    // 切线空间正交基（TBN + 手性 tangent.w）。
+    float3 n_geom = safe_normalize(input.v_normal, float3(0.0, 1.0, 0.0));
+    if (!is_front_face) {
+        n_geom = -n_geom;
+    }
+    float3 t_raw = input.v_tangent.xyz - n_geom * dot(n_geom, input.v_tangent.xyz);
+    float3 t_fallback = (abs(n_geom.y) < 0.999)
+        ? safe_normalize(cross(float3(0.0, 1.0, 0.0), n_geom), float3(1.0, 0.0, 0.0))
+        : float3(1.0, 0.0, 0.0);
+    float3 t_vec = safe_normalize(t_raw, t_fallback);
+    float handedness = (input.v_tangent.w < 0.0) ? -1.0 : 1.0;
+    float3 b_vec = cross(n_geom, t_vec) * handedness;
+
+    float normal_scale = mat_ubo.pbr_params.z;
+    float3 n = n_geom;
+    if (mat_ubo.alpha_flags.z > 0.5) {
+        float3 n_map = u_normal_tex.Sample(input.v_uv0).xyz * 2.0 - 1.0;
+        n_map.xy *= normal_scale;
+        // 按列基向量展开 TBN * n_map，避免矩阵构造行列主序歧义。
+        n = safe_normalize(t_vec * n_map.x + b_vec * n_map.y + n_geom * n_map.z, n_geom);
+    }
+
+    // 2: Normals 世界空间法线可视化。
+    if (pc.debug_mode == 2u) {
+        return float4(srgb_to_linear(n * 0.5 + 0.5), 1.0);
+    }
+
+    // 4: Faceted 屏幕空间导数平直刻面着色。
+    if (pc.debug_mode == 4u) {
+        float3 dfx = ddx(input.v_world_pos);
+        float3 dfy = ddy(input.v_world_pos);
+        float3 n_flat = safe_normalize(cross(dfx, dfy), n_geom);
+        if (dot(n_flat, n_geom) < 0.0) {
+            n_flat = -n_flat;
+        }
+        float3 l_dir = safe_normalize(frame_ubo.light_dir_intensity.xyz, float3(0.55, 0.78, 0.55));
+        float ndl = max(dot(n_flat, l_dir), 0.0);
+        float3 flat_col = float3(0.12) + float3(0.78) * ndl;
+        return float4(flat_col, 1.0);
+    }
+
+    // 6: UvChecker 棋盘格 UV 诊断。
+    if (pc.debug_mode == 6u) {
+        float2 cell = floor(input.v_uv0 * 8.0);
+        float checker = glsl_mod(cell.x + cell.y, 2.0);
+        float3 tint = float3(frac(input.v_uv0.x), frac(input.v_uv0.y), 0.35);
+        float3 col = lerp(float3(0.08, 0.08, 0.12), tint, checker);
+        return float4(col, 1.0);
+    }
+
+    // 7: Tangent 切线向量与手性可视化。
+    if (pc.debug_mode == 7u) {
+        float3 t_col = t_vec * 0.5 + 0.5;
+        float h_tint = (handedness < 0.0) ? 0.55 : 1.0;
+        return float4(srgb_to_linear(t_col * h_tint), 1.0);
+    }
+
+    // 8: VertexColor 原始顶点色直出。
+    if (pc.debug_mode == 8u) {
+        return float4(srgb_to_linear(input.v_color), 1.0);
+    }
+
+    // 9: Depth Reverse-Z 线性化深度可视化（近亮远暗：near -> 1.0, far -> 0.0）。
+    if (pc.debug_mode == 9u) {
+        float d = clamp(frag_coord.z, 0.0, 1.0);
+        float near_p = max(frame_ubo.env_params.z, 1e-6);
+        float far_p = max(frame_ubo.env_params.w, near_p * 1.001 + 1e-6);
+        float norm_d;
+        if (frame_ubo.debug_params.z > 0.5) {
+            norm_d = 1.0 - d;
+        } else {
+            float linear = (near_p * far_p) / max(near_p + d * (far_p - near_p), 1e-12);
+            norm_d = clamp((linear - near_p) / (far_p - near_p), 0.0, 1.0);
+        }
+        float vis = 1.0 - norm_d;
+        return float4(float3(vis), 1.0);
+    }
+
+    // 11: MatCap 单槽球面环境映射。
+    if (pc.debug_mode == 11u) {
+        float3 view_n = safe_normalize(mul(frame_ubo.view, float4(n, 0.0)).xyz, float3(0.0, 0.0, 1.0));
+        float2 matcap_uv = float2(view_n.x * 0.49 + 0.5, 0.5 - view_n.y * 0.49);
+        float3 mc = srgb_to_linear(u_matcap_tex.Sample(matcap_uv).rgb);
+        return float4(mc, alpha);
+    }
+
+    // 0 (SolidLit) / 5 (SolidWithWireframe 首遍): 完整 PBR + IBL + 主光阴影。
+    float metallic = clamp(mat_ubo.pbr_params.x, 0.0, 1.0);
+    float roughness = clamp(mat_ubo.pbr_params.y, 0.04, 1.0);
+    float occlusion_strength = clamp(mat_ubo.pbr_params.w, 0.0, 1.0);
+    float ao = 1.0;
+
+    if (mat_ubo.alpha_flags.w > 0.5) {
+        float3 orm = u_orm_tex.Sample(input.v_uv0).rgb;
+        ao = lerp(1.0, orm.r, occlusion_strength);
+        roughness = clamp(roughness * orm.g, 0.04, 1.0);
+        metallic = clamp(metallic * orm.b, 0.0, 1.0);
+    }
+    if (frame_ubo.material_override_params.x >= 0.0) {
+        roughness = clamp(frame_ubo.material_override_params.x, 0.04, 1.0);
+    }
+    if (frame_ubo.material_override_params.y >= 0.0) {
+        metallic = clamp(frame_ubo.material_override_params.y, 0.0, 1.0);
+    }
+
+    float3 v = safe_normalize(frame_ubo.camera_pos_exposure.xyz - input.v_world_pos, float3(0.0, 0.0, 1.0));
+    float3 l = safe_normalize(frame_ubo.light_dir_intensity.xyz, float3(0.55, 0.78, 0.55));
+    float3 h = safe_normalize(v + l, l);
+
+    float ndotv = max(dot(n, v), 1e-4);
+    float ndotl = max(dot(n, l), 0.0);
+    float ndoth = max(dot(n, h), 0.0);
+    float hdotv = max(dot(h, v), 0.0);
+
+    float3 f0 = lerp(float3(0.04), albedo, metallic);
+
+    float d = distribution_ggx(ndoth, roughness);
+    float g = geometry_smith(ndotv, ndotl, roughness);
+    float3 f = fresnel_schlick(hdotv, f0);
+
+    float3 specular = (d * g * f) / max(4.0 * ndotv * ndotl, 1e-4);
+    float3 kd = (float3(1.0) - f) * (1.0 - metallic);
+    float3 diffuse = kd * albedo / PI;
+    float3 radiance = max(frame_ubo.light_color_env_intensity.rgb, float3(0.0))
+        * max(frame_ubo.light_dir_intensity.w, 0.0);
+    float shadow = sample_shadow_pcf(input.v_world_pos, n_geom, ndotl);
+    float3 direct = (diffuse + specular) * radiance * ndotl * shadow;
+
+    float env_intensity = max(frame_ubo.light_color_env_intensity.w, 0.0);
+    float env_rot = frame_ubo.env_params.x;
+    float3 n_env = rotate_y(n, env_rot);
+    float3 r_env = rotate_y(reflect(-v, n), env_rot);
+
+    float3 f_ibl = fresnel_schlick_roughness(ndotv, f0, roughness);
+    float3 kd_ibl = (float3(1.0) - f_ibl) * (1.0 - metallic);
+    float3 irradiance = u_prefilter_env.SampleLevel(n_env, MAX_PREFILTER_LOD).rgb;
+    float3 ibl_diffuse = kd_ibl * irradiance * albedo;
+
+    float3 prefiltered = u_prefilter_env.SampleLevel(r_env, roughness * MAX_PREFILTER_LOD).rgb;
+    float2 env_brdf = u_brdf_lut.Sample(float2(ndotv, roughness)).rg;
+    float3 ibl_specular = prefiltered * (f_ibl * env_brdf.x + env_brdf.y);
+    float3 ambient = (ibl_diffuse + ibl_specular) * env_intensity * ao;
+
+    float3 emissive = srgb_to_linear(mat_ubo.emissive_strength.rgb)
+        * max(mat_ubo.emissive_strength.w, 0.0);
+    if (mat_ubo.extra_flags.x > 0.5) {
+        emissive *= srgb_to_linear(u_emissive_tex.Sample(input.v_uv0).rgb);
+    }
+
+    return float4(direct + ambient + emissive, alpha);
+}

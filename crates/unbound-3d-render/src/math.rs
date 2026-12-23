@@ -170,7 +170,7 @@ pub fn orthographic_rh_zo_reverse_z(half_height: f32, aspect: f32, near: f32, fa
 
 /// 将透视 Reverse-Z NDC 深度（`d ∈ [0, 1]`）线性反演为视空间正距离（`[near, far]`）。
 ///
-/// 与 `shaders/pbr.frag` 中 `DebugShadingMode::Depth` 的反演公式严格同构。
+/// 与 `shaders/pbr.frag.slang` 中 `DebugShadingMode::Depth` 的反演公式严格同构。
 #[must_use]
 pub fn linearize_reverse_z_depth(ndc_z: f32, near: f32, far: f32) -> f32 {
     let d = ndc_z.clamp(0.0, 1.0);
