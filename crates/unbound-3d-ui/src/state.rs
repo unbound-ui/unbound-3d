@@ -1,7 +1,10 @@
-//! 权威 3D 视口状态机（[`Viewport3DState`]）与显示/辅助线框设置（[`Viewport3DDisplaySettings`]）。
+//! 权威 3D 视口状态机（[`Viewport3DState`]）、显示设置（[`Viewport3DDisplaySettings`]）
+//! 与纯 CPU 增量宿主同步差分器（[`Viewport3DSyncState`]）。
 //!
 //! 直接绑定 `unbound-3d-core` 单一事实源类型（[`OrbitCamera`]、[`UpAxis`]、[`DebugShadingMode`]、
 //! [`LightingConfig`]），不持有任何旧版内置网格渲染器参数，也不直接依赖 Vulkan 或宿主渲染层。
+//! 有界 Undo/Redo 历史栈与稳帧自适应分辨率缩放（DRS）已分别抽离至内部纯状态机模块
+//! `history` 与 `drs`。
 
 use unbound_3d_core::{
     CameraPresetTransition, DebugShadingMode, EnvironmentSource, LightingConfig, OrbitCamera,
@@ -10,14 +13,13 @@ use unbound_3d_core::{
 use unbound_app::{MotionCategory, MotionPolicy};
 use unbound_widgets::{ViewportId, clamp_render_scale};
 
+use crate::drs::{AdaptiveResolutionState, FrameTimingSample};
+use crate::history::Viewport3DHistory;
 use crate::light_direction_pad_3d::{
     LIGHT_PAD_MAX_ENV_INTENSITY, LIGHT_PAD_MAX_EXPOSURE, LIGHT_PAD_MAX_ROUGHNESS,
     LIGHT_PAD_MIN_EXPOSURE, LIGHT_PAD_MIN_ROUGHNESS,
 };
-use crate::viewport_3d::{
-    ADAPTIVE_DEGRADE_BUDGET_RATIO, ADAPTIVE_RECOVER_BUDGET_RATIO, ADAPTIVE_RESOLUTION_STEPS,
-    Viewport3DEvent, Viewport3DGesture, Viewport3DNavigationConfig,
-};
+use crate::viewport_3d::{Viewport3DEvent, Viewport3DGesture, Viewport3DNavigationConfig};
 
 /// 指针拖拽每逻辑像素对应的轨道旋转弧度。
 const ORBIT_RAD_PER_PX: f32 = 0.008;
@@ -42,6 +44,30 @@ const MIN_BOUNDS_RADIUS_FLOOR: f32 = 1e-6;
 
 /// 默认撤销/重做历史栈上限条目数。
 pub const DEFAULT_UNDO_HISTORY_LIMIT: usize = 64;
+
+#[inline]
+fn f32_eq(a: f32, b: f32) -> bool {
+    (a - b).abs() <= f32::EPSILON
+}
+
+#[inline]
+fn vec3_eq(a: [f32; 3], b: [f32; 3]) -> bool {
+    f32_eq(a[0], b[0]) && f32_eq(a[1], b[1]) && f32_eq(a[2], b[2])
+}
+
+#[inline]
+fn vec4_eq(a: [f32; 4], b: [f32; 4]) -> bool {
+    f32_eq(a[0], b[0]) && f32_eq(a[1], b[1]) && f32_eq(a[2], b[2]) && f32_eq(a[3], b[3])
+}
+
+#[inline]
+fn opt_f32_eq(a: Option<f32>, b: Option<f32>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => f32_eq(x, y),
+        (None, None) => true,
+        _ => false,
+    }
+}
 
 /// 可逆视口状态快照，供有界 Undo/Redo 历史栈与连续编辑 `Esc` 回滚复用。
 #[derive(Debug, Clone, PartialEq)]
@@ -71,6 +97,180 @@ pub enum EscapeOutcome {
     DismissOverlay,
     /// 第 3 优先级：无活动编辑态且无已打开浮层，保持无害空操作。
     NoOp,
+}
+
+/// 增量宿主同步的细粒度脏标记集合（按渲染桥接 setter 维度划分）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Viewport3DSyncDiff {
+    /// 轨道相机或上轴发生变更。
+    pub camera: bool,
+    /// 光照、曝光或 IBL 环境配置发生变更。
+    pub lighting: bool,
+    /// 调试着色模式发生变更。
+    pub shading_mode: bool,
+    /// 地面网格开关、上轴或高程发生变更。
+    pub ground_grid: bool,
+    /// AABB 包围盒框线开关发生变更。
+    pub aabb: bool,
+    /// HDR 清屏背景色发生变更。
+    pub clear_color: bool,
+    /// 单槽 MatCap 纹理逻辑 ID 发生变更。
+    pub matcap_texture_id: bool,
+    /// 线框高亮颜色发生变更。
+    pub wireframe_color: bool,
+    /// 线框不透明度发生变更。
+    pub wireframe_opacity: bool,
+    /// 全局 PBR 粗糙度调试覆盖发生变更。
+    pub roughness_override: bool,
+    /// 全局 PBR 金属度调试覆盖发生变更。
+    pub metallic_override: bool,
+    /// 生效动态渲染缩放系数发生变更。
+    pub render_scale: bool,
+}
+
+impl Viewport3DSyncDiff {
+    /// 返回全部 12 项均标记为脏的全量同步差分。
+    #[must_use]
+    pub const fn all_dirty() -> Self {
+        Self {
+            camera: true,
+            lighting: true,
+            shading_mode: true,
+            ground_grid: true,
+            aabb: true,
+            clear_color: true,
+            matcap_texture_id: true,
+            wireframe_color: true,
+            wireframe_opacity: true,
+            roughness_override: true,
+            metallic_override: true,
+            render_scale: true,
+        }
+    }
+
+    /// 返回是否存在任意待同步脏项。
+    #[must_use]
+    pub const fn any_dirty(&self) -> bool {
+        self.camera
+            || self.lighting
+            || self.shading_mode
+            || self.ground_grid
+            || self.aabb
+            || self.clear_color
+            || self.matcap_texture_id
+            || self.wireframe_color
+            || self.wireframe_opacity
+            || self.roughness_override
+            || self.metallic_override
+            || self.render_scale
+    }
+
+    /// 返回当前标记为脏的宿主同步项数量（`0..=12`）。
+    #[must_use]
+    pub const fn dirty_count(&self) -> usize {
+        self.camera as usize
+            + self.lighting as usize
+            + self.shading_mode as usize
+            + self.ground_grid as usize
+            + self.aabb as usize
+            + self.clear_color as usize
+            + self.matcap_texture_id as usize
+            + self.wireframe_color as usize
+            + self.wireframe_opacity as usize
+            + self.roughness_override as usize
+            + self.metallic_override as usize
+            + self.render_scale as usize
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SyncedHostSnapshot {
+    camera: OrbitCamera,
+    lighting: LightingConfig,
+    shading_mode: DebugShadingMode,
+    display: Viewport3DDisplaySettings,
+    active_render_scale: f32,
+}
+
+impl SyncedHostSnapshot {
+    #[inline]
+    fn from_state(state: &Viewport3DState) -> Self {
+        Self {
+            camera: state.camera,
+            lighting: state.lighting,
+            shading_mode: state.shading_mode,
+            display: state.display,
+            active_render_scale: state.active_render_scale,
+        }
+    }
+}
+
+/// 纯 CPU 增量宿主同步状态跟踪器：记录上次同步快照并精确计算本次需下发的最小差异集合。
+///
+/// 相比每帧全量下发全部 12 项宿主属性，在高频轨道拖拽（120Hz+）期间仅标记 `camera` 脏项，
+/// 将跨线程互斥锁获取次数从 12 次/帧降至 1 次/帧。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Viewport3DSyncState {
+    last_synced: Option<SyncedHostSnapshot>,
+}
+
+impl Viewport3DSyncState {
+    /// 创建尚未执行过同步的初始跟踪器（首次 [`Self::diff_and_mark`] 返回全量脏集）。
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { last_synced: None }
+    }
+
+    /// 清空已同步基线，强制下一次同步全量下发（例如宿主视口重建后调用）。
+    pub fn reset(&mut self) {
+        self.last_synced = None;
+    }
+
+    /// 比对 `state` 与上次已同步快照，返回最小差异集合并推进基线快照。
+    #[must_use]
+    pub fn diff_and_mark(&mut self, state: &Viewport3DState) -> Viewport3DSyncDiff {
+        let current = SyncedHostSnapshot::from_state(state);
+        let Some(prev) = self.last_synced else {
+            self.last_synced = Some(current);
+            return Viewport3DSyncDiff::all_dirty();
+        };
+
+        let diff = Viewport3DSyncDiff {
+            camera: prev.camera != current.camera,
+            lighting: prev.lighting != current.lighting,
+            shading_mode: prev.shading_mode != current.shading_mode,
+            ground_grid: prev.display.show_grid != current.display.show_grid
+                || prev.camera.up_axis != current.camera.up_axis
+                || !f32_eq(
+                    prev.display.ground_elevation,
+                    current.display.ground_elevation,
+                ),
+            aabb: prev.display.show_aabb != current.display.show_aabb,
+            clear_color: !vec4_eq(prev.display.clear_color, current.display.clear_color),
+            matcap_texture_id: prev.display.matcap_texture_id != current.display.matcap_texture_id,
+            wireframe_color: !vec4_eq(
+                prev.display.wireframe_color,
+                current.display.wireframe_color,
+            ),
+            wireframe_opacity: !f32_eq(
+                prev.display.wireframe_opacity,
+                current.display.wireframe_opacity,
+            ),
+            roughness_override: !opt_f32_eq(
+                prev.display.roughness_override,
+                current.display.roughness_override,
+            ),
+            metallic_override: !opt_f32_eq(
+                prev.display.metallic_override,
+                current.display.metallic_override,
+            ),
+            render_scale: !f32_eq(prev.active_render_scale, current.active_render_scale),
+        };
+        if diff.any_dirty() {
+            self.last_synced = Some(current);
+        }
+        diff
+    }
 }
 
 /// 计算有限包围盒 `(min, max)` 的包围球半径；非有限或退化时返回 `None`。
@@ -164,20 +364,12 @@ pub struct Viewport3DState {
     pub stats_collapsed: bool,
     /// 相机检视器面板是否处于展开状态（默认折叠）。
     pub camera_inspector_open: bool,
-    /// 连续超预算帧计数（供 DRS 降档判定）。
-    drs_degrade_streak: u32,
-    /// 连续低负载帧计数（供 DRS 升档判定）。
-    drs_recover_streak: u32,
-    /// 自上次 DRS 变档以来的确定性冷却累计时长（秒，基于 `frame_ms` 累加，零 `Instant` 依赖）。
-    drs_cooldown_elapsed_secs: f64,
-    /// 有界撤销历史栈（仅记录已提交的可逆变更快照）。
-    undo_stack: Vec<Viewport3DSnapshot>,
-    /// 重做历史栈（新变更提交时清空）。
-    redo_stack: Vec<Viewport3DSnapshot>,
-    /// 历史栈最大容量上限。
-    undo_limit: usize,
-    /// 连续拖曳/编辑手势开始前捕获的基线快照（供 `Esc` 回滚与手势合并入栈）。
-    active_edit_snapshot: Option<Viewport3DSnapshot>,
+    /// 稳帧自适应分辨率缩放（DRS）内部状态机。
+    drs: AdaptiveResolutionState,
+    /// 有界 Undo/Redo 与连续编辑手势历史状态机。
+    history: Viewport3DHistory,
+    /// 状态单调修订版本号（仅在发生实际状态变更时递增，供 O(1) 脏检查）。
+    revision: u64,
 }
 
 impl Viewport3DState {
@@ -204,14 +396,21 @@ impl Viewport3DState {
             motion_policy: MotionPolicy::normal(),
             stats_collapsed: false,
             camera_inspector_open: false,
-            drs_degrade_streak: 0,
-            drs_recover_streak: 0,
-            drs_cooldown_elapsed_secs: 0.0,
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
-            undo_limit: DEFAULT_UNDO_HISTORY_LIMIT,
-            active_edit_snapshot: None,
+            drs: AdaptiveResolutionState::default(),
+            history: Viewport3DHistory::new(DEFAULT_UNDO_HISTORY_LIMIT),
+            revision: 0,
         }
+    }
+
+    /// 返回单调递增的状态修订版本号（仅在通过状态机方法产生实际状态变化时递增）。
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    #[inline]
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// 设置初始活跃相机与重置基线相机。
@@ -281,6 +480,7 @@ impl Viewport3DState {
 
     /// 更新场景包围盒，并在相机尚未手动指定 `scene_radius` 时同步记录包围球半径。
     pub fn set_bounds(&mut self, bounds: Option<([f32; 3], [f32; 3])>) {
+        let mut changed = self.bounds != bounds;
         self.bounds = bounds;
         if let Some((min, max)) = bounds
             && self.camera.scene_radius.is_none()
@@ -290,6 +490,10 @@ impl Viewport3DState {
             if self.default_camera.scene_radius.is_none() {
                 self.default_camera.scene_radius = Some(radius);
             }
+            changed = true;
+        }
+        if changed {
+            self.bump_revision();
         }
     }
 
@@ -306,14 +510,18 @@ impl Viewport3DState {
         self.base_render_scale = clamped;
         if !self.is_continuous_rendering() || !self.navigation.adaptive_resolution.enabled {
             self.active_render_scale = clamped;
-            self.reset_drs_counters();
+            self.drs.reset();
         } else if (prev_active - prev_base).abs() <= f32::EPSILON
             || self.active_render_scale > clamped
         {
             self.active_render_scale = clamped;
         }
-        (prev_base - self.base_render_scale).abs() > f32::EPSILON
-            || (prev_active - self.active_render_scale).abs() > f32::EPSILON
+        let changed = (prev_base - self.base_render_scale).abs() > f32::EPSILON
+            || (prev_active - self.active_render_scale).abs() > f32::EPSILON;
+        if changed {
+            self.bump_revision();
+        }
+        changed
     }
 
     /// 记录单帧渲染耗时并驱动稳帧自适应分辨率缩放（DRS）状态机。
@@ -326,65 +534,23 @@ impl Viewport3DState {
     ///
     /// 若 `active_render_scale` 发生实际切换返回 `true`。
     pub fn record_frame_timing(&mut self, frame_ms: f32, budget_ms: f32, is_idle: bool) -> bool {
+        let is_continuous = self.is_continuous_rendering();
         let cfg = self.navigation.adaptive_resolution;
-        if !cfg.enabled || !self.is_continuous_rendering() {
-            return self.restore_scale_if_idle();
+        let changed = self.drs.record_frame_timing(
+            self.base_render_scale,
+            &mut self.active_render_scale,
+            cfg,
+            is_continuous,
+            FrameTimingSample {
+                frame_ms,
+                budget_ms,
+                is_idle,
+            },
+        );
+        if changed {
+            self.bump_revision();
         }
-        if is_idle
-            || !frame_ms.is_finite()
-            || frame_ms <= 0.0
-            || !budget_ms.is_finite()
-            || budget_ms <= 0.0
-        {
-            return false;
-        }
-
-        self.drs_cooldown_elapsed_secs += f64::from(frame_ms) * 1e-3;
-
-        let degrade_threshold_ms = budget_ms * ADAPTIVE_DEGRADE_BUDGET_RATIO;
-        let recover_threshold_ms = budget_ms * ADAPTIVE_RECOVER_BUDGET_RATIO;
-
-        if frame_ms > degrade_threshold_ms {
-            self.drs_degrade_streak = self.drs_degrade_streak.saturating_add(1);
-            self.drs_recover_streak = 0;
-            if self.drs_degrade_streak >= cfg.degrade_frame_threshold.max(1)
-                && let Some(lower) = self.next_lower_scale()
-            {
-                self.active_render_scale = lower;
-                self.reset_drs_counters();
-                return true;
-            }
-            return false;
-        }
-
-        if frame_ms < recover_threshold_ms {
-            self.drs_degrade_streak = 0;
-            let base = clamp_render_scale(self.base_render_scale);
-            if self.active_render_scale < base - 1e-4 {
-                self.drs_recover_streak = self.drs_recover_streak.saturating_add(1);
-                let cooldown_secs = if cfg.cooldown_secs.is_finite() && cfg.cooldown_secs >= 0.0 {
-                    f64::from(cfg.cooldown_secs)
-                } else {
-                    0.6
-                };
-                if self.drs_recover_streak >= cfg.recover_frame_threshold.max(1)
-                    && self.drs_cooldown_elapsed_secs + 1e-6 >= cooldown_secs
-                    && let Some(higher) = self.next_higher_scale()
-                {
-                    self.active_render_scale = higher;
-                    self.reset_drs_counters();
-                    return true;
-                }
-            } else {
-                self.drs_recover_streak = 0;
-            }
-            return false;
-        }
-
-        // 稳帧带内重置连击计数，维持当前清晰度不变。
-        self.drs_degrade_streak = 0;
-        self.drs_recover_streak = 0;
-        false
+        changed
     }
 
     #[inline]
@@ -412,61 +578,38 @@ impl Viewport3DState {
         false
     }
 
-    #[inline]
-    fn reset_drs_counters(&mut self) {
-        self.drs_degrade_streak = 0;
-        self.drs_recover_streak = 0;
-        self.drs_cooldown_elapsed_secs = 0.0;
-    }
-
     fn restore_scale_if_idle(&mut self) -> bool {
-        if !self.is_continuous_rendering() || !self.navigation.adaptive_resolution.enabled {
-            self.reset_drs_counters();
-            let target = clamp_render_scale(self.base_render_scale);
-            if (self.active_render_scale - target).abs() > f32::EPSILON {
-                self.active_render_scale = target;
-                return true;
-            }
-        }
-        false
-    }
-
-    fn next_lower_scale(&self) -> Option<f32> {
-        let base = clamp_render_scale(self.base_render_scale);
-        let min_scale = clamp_render_scale(self.navigation.adaptive_resolution.min_scale).min(base);
-        for step in ADAPTIVE_RESOLUTION_STEPS {
-            let clamped = step.clamp(min_scale, base);
-            if clamped < self.active_render_scale - 1e-4 {
-                return Some(clamped);
-            }
-        }
-        None
-    }
-
-    fn next_higher_scale(&self) -> Option<f32> {
-        let base = clamp_render_scale(self.base_render_scale);
-        let min_scale = clamp_render_scale(self.navigation.adaptive_resolution.min_scale).min(base);
-        for step in ADAPTIVE_RESOLUTION_STEPS.into_iter().rev() {
-            let clamped = step.clamp(min_scale, base);
-            if clamped > self.active_render_scale + 1e-4 {
-                return Some(clamped);
-            }
-        }
-        None
+        let is_continuous = self.is_continuous_rendering();
+        self.drs.restore_if_idle(
+            self.base_render_scale,
+            &mut self.active_render_scale,
+            self.navigation.adaptive_resolution,
+            is_continuous,
+        )
     }
 
     /// 更新五分类动效策略；当对应分类关闭或处于减弱动效态时立即清理惯性、吸附进行中的预设视角过渡并尝试恢复渲染缩放。
     pub fn set_motion_policy(&mut self, policy: MotionPolicy) {
+        let mut changed = self.motion_policy != policy;
         self.motion_policy = policy;
-        if !policy.effective_enabled(MotionCategory::Scrolling) {
+        if !policy.effective_enabled(MotionCategory::Scrolling)
+            && self.angular_velocity != [0.0, 0.0]
+        {
             self.angular_velocity = [0.0, 0.0];
+            changed = true;
         }
         if policy.should_snap_for(MotionCategory::Movement, false)
             && let Some(transition) = self.transition.take()
         {
             self.camera.snap_to_preset(transition.target);
+            changed = true;
         }
-        let _ = self.restore_scale_if_idle();
+        if self.restore_scale_if_idle() {
+            changed = true;
+        }
+        if changed {
+            self.bump_revision();
+        }
     }
 
     /// 返回当前是否仍有连续动画（视角过渡、自动旋转或惯性阻尼）需要 `AppEvent::Tick` 驱动。
@@ -525,49 +668,39 @@ impl Viewport3DState {
         self.angular_velocity = [0.0, 0.0];
         let _ = self.set_base_render_scale(snapshot.base_render_scale);
         let _ = self.restore_scale_if_idle();
+        self.bump_revision();
     }
 
     /// 配置有界 Undo/Redo 历史栈最大容量（至少保留 `1` 条）。
     pub fn set_undo_limit(&mut self, limit: usize) {
-        let clamped = limit.max(1);
-        self.undo_limit = clamped;
-        if self.undo_stack.len() > clamped {
-            let drain = self.undo_stack.len() - clamped;
-            self.undo_stack.drain(0..drain);
-        }
-        if self.redo_stack.len() > clamped {
-            let drain = self.redo_stack.len() - clamped;
-            self.redo_stack.drain(0..drain);
-        }
+        self.history.set_limit(limit);
     }
 
     /// 开始一次连续拖曳/编辑手势，捕获回滚基线快照（重复调用保持首个基线）。
     pub fn begin_edit_gesture(&mut self) {
-        if self.active_edit_snapshot.is_none() {
-            self.active_edit_snapshot = Some(self.snapshot());
+        if !self.history.has_active_edit() {
+            let baseline = self.snapshot();
+            self.history.begin_edit(baseline);
         }
     }
 
     /// 提交当前连续编辑手势；若状态与基线快照不同则合并为单条 Undo 记录并清空 Redo 栈。
     pub fn commit_edit_gesture(&mut self) -> bool {
-        let Some(before) = self.active_edit_snapshot.take() else {
+        if !self.history.has_active_edit() {
             return false;
-        };
-        if before != self.snapshot() {
-            self.push_undo_snapshot(before);
-            true
-        } else {
-            false
         }
+        let current = self.snapshot();
+        self.history.commit_edit(&current)
     }
 
     /// 取消当前连续编辑手势并回滚至操作前快照，且不污染 Undo/Redo 历史栈。
     pub fn cancel_edit_gesture(&mut self) -> bool {
-        let Some(before) = self.active_edit_snapshot.take() else {
+        let Some(before) = self.history.take_active_edit() else {
             if self.is_interacting {
                 self.is_interacting = false;
                 self.angular_velocity = [0.0, 0.0];
                 let _ = self.restore_scale_if_idle();
+                self.bump_revision();
                 return true;
             }
             return false;
@@ -580,52 +713,32 @@ impl Viewport3DState {
     /// 返回当前是否处于连续拖曳或未提交的编辑手势中。
     #[must_use]
     pub const fn is_editing(&self) -> bool {
-        self.is_interacting || self.active_edit_snapshot.is_some()
+        self.is_interacting || self.history.has_active_edit()
     }
 
     /// 将指定快照压入有界 Undo 栈并清空 Redo 栈。
     pub fn push_undo_snapshot(&mut self, snapshot: Viewport3DSnapshot) {
-        if self.undo_limit == 0 {
-            return;
-        }
-        if self.undo_stack.len() >= self.undo_limit {
-            let drain = self.undo_stack.len() - self.undo_limit + 1;
-            self.undo_stack.drain(0..drain);
-        }
-        self.undo_stack.push(snapshot);
-        self.redo_stack.clear();
+        self.history.push_undo(snapshot);
     }
 
     /// 执行一次撤销，将当前状态压入 Redo 栈；若无可撤销记录返回 `false`。
     pub fn undo(&mut self) -> bool {
-        let Some(prev) = self.undo_stack.pop() else {
+        let current = self.snapshot();
+        let Some(prev) = self.history.undo(current) else {
             return false;
         };
-        self.active_edit_snapshot = None;
         self.is_interacting = false;
-        let current = self.snapshot();
-        if self.redo_stack.len() >= self.undo_limit {
-            let drain = self.redo_stack.len() - self.undo_limit + 1;
-            self.redo_stack.drain(0..drain);
-        }
-        self.redo_stack.push(current);
         self.restore_snapshot(&prev);
         true
     }
 
     /// 执行一次重做，将当前状态压回 Undo 栈；若无可重做记录返回 `false`。
     pub fn redo(&mut self) -> bool {
-        let Some(next) = self.redo_stack.pop() else {
+        let current = self.snapshot();
+        let Some(next) = self.history.redo(current) else {
             return false;
         };
-        self.active_edit_snapshot = None;
         self.is_interacting = false;
-        let current = self.snapshot();
-        if self.undo_stack.len() >= self.undo_limit {
-            let drain = self.undo_stack.len() - self.undo_limit + 1;
-            self.undo_stack.drain(0..drain);
-        }
-        self.undo_stack.push(current);
         self.restore_snapshot(&next);
         true
     }
@@ -633,32 +746,30 @@ impl Viewport3DState {
     /// 返回当前是否存在可撤销记录。
     #[must_use]
     pub fn can_undo(&self) -> bool {
-        !self.undo_stack.is_empty()
+        self.history.can_undo()
     }
 
     /// 返回当前是否存在可重做记录。
     #[must_use]
     pub fn can_redo(&self) -> bool {
-        !self.redo_stack.is_empty()
+        self.history.can_redo()
     }
 
     /// 返回当前 Undo 栈条目数。
     #[must_use]
     pub fn undo_len(&self) -> usize {
-        self.undo_stack.len()
+        self.history.undo_len()
     }
 
     /// 返回当前 Redo 栈条目数。
     #[must_use]
     pub fn redo_len(&self) -> usize {
-        self.redo_stack.len()
+        self.history.redo_len()
     }
 
     /// 清空 Undo/Redo 历史栈与暂存编辑快照。
     pub fn clear_history(&mut self) {
-        self.undo_stack.clear();
-        self.redo_stack.clear();
-        self.active_edit_snapshot = None;
+        self.history.clear();
     }
 
     /// 严格按三级优先级处理 `Esc` 键（1: 取消活动编辑并回滚；2: 关闭栈顶浮层；3: 无害空操作）。
@@ -712,18 +823,19 @@ impl Viewport3DState {
     /// 将单条 [`Viewport3DEvent`] 应用到状态机；若状态发生实际变化返回 `true`。
     pub fn apply_event(&mut self, event: &Viewport3DEvent) -> bool {
         // 离散可逆变更在无活动编辑手势时自动记录 Undo 快照。
-        let pending_undo = if self.active_edit_snapshot.is_none() && Self::is_undoable_event(event)
-        {
+        let pending_undo = if !self.history.has_active_edit() && Self::is_undoable_event(event) {
             Some(self.snapshot())
         } else {
             None
         };
         let changed = self.apply_event_inner(event);
-        if changed
-            && let Some(before) = pending_undo
-            && before != self.snapshot()
-        {
-            self.push_undo_snapshot(before);
+        if changed {
+            self.bump_revision();
+            if let Some(before) = pending_undo
+                && before != self.snapshot()
+            {
+                self.push_undo_snapshot(before);
+            }
         }
         changed
     }
@@ -872,15 +984,24 @@ impl Viewport3DState {
                 {
                     return false;
                 }
+                let mut next_camera = self.camera;
+                next_camera.orbit_yaw = *yaw;
+                next_camera.orbit_pitch = *pitch;
+                next_camera.distance = *distance;
+                next_camera.target = *target;
+                next_camera.fov_y_rad = fov_y_rad.clamp(0.05, core::f32::consts::PI - 0.05);
+                next_camera.set_constraints(next_camera.constraints);
+                if next_camera == self.camera
+                    && self.transition.is_none()
+                    && !self.turntable_enabled
+                    && self.angular_velocity == [0.0, 0.0]
+                {
+                    return false;
+                }
                 self.transition = None;
                 self.turntable_enabled = false;
                 self.angular_velocity = [0.0, 0.0];
-                self.camera.orbit_yaw = *yaw;
-                self.camera.orbit_pitch = *pitch;
-                self.camera.distance = *distance;
-                self.camera.target = *target;
-                self.camera.fov_y_rad = fov_y_rad.clamp(0.05, core::f32::consts::PI - 0.05);
-                self.camera.set_constraints(self.camera.constraints);
+                self.camera = next_camera;
                 let _ = self.restore_scale_if_idle();
                 true
             }
@@ -893,34 +1014,48 @@ impl Viewport3DState {
                     return false;
                 }
                 let inv_len = len_sq.sqrt().recip();
-                self.lighting.key_light_direction =
-                    [dir[0] * inv_len, dir[1] * inv_len, dir[2] * inv_len];
+                let normalized = [dir[0] * inv_len, dir[1] * inv_len, dir[2] * inv_len];
+                if vec3_eq(self.lighting.key_light_direction, normalized) {
+                    return false;
+                }
+                self.lighting.key_light_direction = normalized;
                 true
             }
             Viewport3DEvent::SetKeyLightIntensity(intensity) => {
                 if !intensity.is_finite() {
                     return false;
                 }
-                self.lighting.key_light_intensity = intensity.clamp(0.0, 20.0);
+                let clamped = intensity.clamp(0.0, 20.0);
+                if f32_eq(self.lighting.key_light_intensity, clamped) {
+                    return false;
+                }
+                self.lighting.key_light_intensity = clamped;
                 true
             }
             Viewport3DEvent::SetKeyLightColor(color) => {
                 if !color.iter().all(|v| v.is_finite()) {
                     return false;
                 }
-                self.lighting.key_light_color = [
+                let clamped = [
                     color[0].clamp(0.0, 1.0),
                     color[1].clamp(0.0, 1.0),
                     color[2].clamp(0.0, 1.0),
                 ];
+                if vec3_eq(self.lighting.key_light_color, clamped) {
+                    return false;
+                }
+                self.lighting.key_light_color = clamped;
                 true
             }
             Viewport3DEvent::SetExposure(exposure) => {
                 if !exposure.is_finite() {
                     return false;
                 }
-                self.lighting.exposure =
-                    exposure.clamp(LIGHT_PAD_MIN_EXPOSURE, LIGHT_PAD_MAX_EXPOSURE);
+                let clamped = exposure.clamp(LIGHT_PAD_MIN_EXPOSURE, LIGHT_PAD_MAX_EXPOSURE);
+                if f32_eq(self.lighting.exposure, clamped) {
+                    return false;
+                }
+                self.lighting.exposure = clamped;
                 true
             }
             Viewport3DEvent::SetEnvironmentIntensity(intensity) => {
@@ -931,6 +1066,9 @@ impl Viewport3DState {
                 match &mut self.lighting.environment {
                     EnvironmentSource::ProceduralStudio { intensity: dst, .. }
                     | EnvironmentSource::ExternalCubemap { intensity: dst, .. } => {
+                        if f32_eq(*dst, clamped) {
+                            return false;
+                        }
                         *dst = clamped;
                     }
                 }
@@ -948,6 +1086,9 @@ impl Viewport3DState {
                     | EnvironmentSource::ExternalCubemap {
                         rotation_rad: dst, ..
                     } => {
+                        if f32_eq(*dst, normalized) {
+                            return false;
+                        }
                         *dst = normalized;
                     }
                 }
@@ -964,19 +1105,37 @@ impl Viewport3DState {
                 if !roughness.is_finite() {
                     return false;
                 }
-                self.display.roughness_override =
-                    Some(roughness.clamp(LIGHT_PAD_MIN_ROUGHNESS, LIGHT_PAD_MAX_ROUGHNESS));
+                let clamped = roughness.clamp(LIGHT_PAD_MIN_ROUGHNESS, LIGHT_PAD_MAX_ROUGHNESS);
+                if self
+                    .display
+                    .roughness_override
+                    .is_some_and(|v| f32_eq(v, clamped))
+                {
+                    return false;
+                }
+                self.display.roughness_override = Some(clamped);
                 true
             }
             Viewport3DEvent::SetMetallic(metallic) => {
                 if !metallic.is_finite() {
                     return false;
                 }
-                self.display.metallic_override = Some(metallic.clamp(0.0, 1.0));
+                let clamped = metallic.clamp(0.0, 1.0);
+                if self
+                    .display
+                    .metallic_override
+                    .is_some_and(|v| f32_eq(v, clamped))
+                {
+                    return false;
+                }
+                self.display.metallic_override = Some(clamped);
                 true
             }
             Viewport3DEvent::SetWireframeColor(color) => {
                 if !color.iter().all(|v| v.is_finite()) {
+                    return false;
+                }
+                if vec4_eq(self.display.wireframe_color, *color) {
                     return false;
                 }
                 self.display.wireframe_color = *color;
@@ -986,7 +1145,11 @@ impl Viewport3DState {
                 if !opacity.is_finite() {
                     return false;
                 }
-                self.display.wireframe_opacity = opacity.clamp(0.0, 1.0);
+                let clamped = opacity.clamp(0.0, 1.0);
+                if f32_eq(self.display.wireframe_opacity, clamped) {
+                    return false;
+                }
+                self.display.wireframe_opacity = clamped;
                 true
             }
             Viewport3DEvent::SetClipMode(mode) => {
@@ -1002,18 +1165,26 @@ impl Viewport3DState {
             }
             Viewport3DEvent::SetBaseRenderScale(scale) => self.set_base_render_scale(*scale),
             Viewport3DEvent::SetNavigationConfig(config) => {
+                let mut changed = self.navigation != *config;
                 self.navigation = *config;
-                if !self.navigation.inertia_enabled {
+                if !self.navigation.inertia_enabled && self.angular_velocity != [0.0, 0.0] {
                     self.angular_velocity = [0.0, 0.0];
+                    changed = true;
                 }
-                let _ = self.restore_scale_if_idle();
+                if self.restore_scale_if_idle() {
+                    changed = true;
+                }
                 if self.navigation.adaptive_resolution.enabled {
                     let base = clamp_render_scale(self.base_render_scale);
                     let min_scale =
                         clamp_render_scale(self.navigation.adaptive_resolution.min_scale).min(base);
-                    self.active_render_scale = self.active_render_scale.clamp(min_scale, base);
+                    let clamped_active = self.active_render_scale.clamp(min_scale, base);
+                    if !f32_eq(clamped_active, self.active_render_scale) {
+                        self.active_render_scale = clamped_active;
+                        changed = true;
+                    }
                 }
-                true
+                changed
             }
             Viewport3DEvent::ClearRoughnessOverride => {
                 if self.display.roughness_override.is_none() {
@@ -1187,6 +1358,10 @@ impl Viewport3DState {
 
         if self.restore_scale_if_idle() {
             changed = true;
+        }
+
+        if changed {
+            self.bump_revision();
         }
 
         changed

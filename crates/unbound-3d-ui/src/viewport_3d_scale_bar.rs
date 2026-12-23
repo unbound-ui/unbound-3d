@@ -250,23 +250,29 @@ impl<'a> Viewport3DScaleBarDesc<'a> {
         )
     }
 
-    /// Computes the outer container rectangle inside `host_rect`.
+    /// 基于已计算的 `pixel_width` 计算比例尺外框矩形，避免在单帧发射中重复求解世界刻度。
     #[must_use]
-    pub fn scale_bar_rect(&self, host_rect: Rect) -> Rect {
+    fn scale_bar_rect_for_metrics(&self, host_rect: Rect, pixel_width: f32) -> Rect {
         let margin = if self.margin.is_finite() && self.margin >= 0.0 {
             self.margin
         } else {
             VIEWPORT_3D_SCALE_BAR_DEFAULT_MARGIN
         };
-        let metrics = self.metrics(host_rect);
         let max_w = (host_rect.width() - margin * 2.0).max(32.0);
-        let pill_w = (metrics.pixel_width + PILL_PAD_X * 2.0).min(max_w);
+        let pill_w = (pixel_width + PILL_PAD_X * 2.0).min(max_w);
         anchor_hud_rect(
             host_rect,
             Vec2::new(pill_w, PILL_HEIGHT),
             self.anchor,
             margin,
         )
+    }
+
+    /// Computes the outer container rectangle inside `host_rect`.
+    #[must_use]
+    pub fn scale_bar_rect(&self, host_rect: Rect) -> Rect {
+        let metrics = self.metrics(host_rect);
+        self.scale_bar_rect_for_metrics(host_rect, metrics.pixel_width)
     }
 }
 
@@ -305,7 +311,7 @@ where
 
     let opacity = if state.disabled { 0.45 } else { 1.0 };
     let metrics = desc.metrics(host_rect);
-    let pill_rect = desc.scale_bar_rect(host_rect);
+    let pill_rect = desc.scale_bar_rect_for_metrics(host_rect, metrics.pixel_width);
     let base_z = desc.z;
     let bar_z = base_z.saturating_add(1);
     let text_z = base_z.saturating_add(2);

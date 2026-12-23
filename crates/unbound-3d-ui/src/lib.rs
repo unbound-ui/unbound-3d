@@ -12,6 +12,8 @@
 //! - 启用可选特性 `host-bridge` 时导出 [`host_bridge`] 模块一键同步至 `Viewport3DHostController`。
 
 pub mod controller;
+mod drs;
+mod history;
 #[cfg(feature = "host-bridge")]
 pub mod host_bridge;
 pub mod light_direction_pad_3d;
@@ -29,7 +31,9 @@ pub use controller::{
     translate_viewport_shortcut_with_scope, translate_viewport_shortcut_with_state,
 };
 #[cfg(feature = "host-bridge")]
-pub use host_bridge::{Viewport3DStateHostExt, sync_state_to_host_controller};
+pub use host_bridge::{
+    Viewport3DHostSyncTracker, Viewport3DStateHostExt, sync_state_to_host_controller,
+};
 pub use light_direction_pad_3d::{
     KEY_LIGHT_COLOR_SWATCHES, LIGHT_PAD_3D_DEFAULT_PAD_SIZE, LIGHT_PAD_3D_DEFAULT_WIDTH,
     LIGHT_PAD_3D_DEFAULT_Z, LIGHT_PAD_MAX_ENV_INTENSITY, LIGHT_PAD_MAX_EXPOSURE,
@@ -48,7 +52,8 @@ pub use orientation_gizmo_3d::{
 };
 pub use state::{
     DEFAULT_TURNTABLE_SPEED_RAD_PER_SEC, DEFAULT_UNDO_HISTORY_LIMIT, EscapeOutcome,
-    Viewport3DDisplaySettings, Viewport3DSnapshot, Viewport3DState,
+    Viewport3DDisplaySettings, Viewport3DSnapshot, Viewport3DState, Viewport3DSyncDiff,
+    Viewport3DSyncState,
 };
 pub use unbound_3d_core::{
     CameraConstraints, CameraPresetTransition, ClipPlaneMode, DebugShadingMode, EnvironmentSource,
@@ -1076,5 +1081,161 @@ mod tests {
                 .invert_y
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn high_frequency_property_setters_suppress_noops_and_advance_revision_monotonically() {
+        let mut state = Viewport3DState::new(ViewportId::new(950));
+        let rev0 = state.revision();
+
+        // 重复写入与当前等价的属性值必须返回 false 且不推进 revision。
+        assert!(!state.apply_event(&Viewport3DEvent::SetExposure(state.lighting.exposure)));
+        assert!(!state.apply_event(&Viewport3DEvent::SetKeyLightIntensity(
+            state.lighting.key_light_intensity
+        )));
+        assert!(!state.apply_event(&Viewport3DEvent::SetKeyLightColor(
+            state.lighting.key_light_color
+        )));
+        assert!(!state.apply_event(&Viewport3DEvent::SetWireframeOpacity(
+            state.display.wireframe_opacity
+        )));
+        assert!(!state.apply_event(&Viewport3DEvent::SetWireframeColor(
+            state.display.wireframe_color
+        )));
+        assert!(!state.apply_event(&Viewport3DEvent::SetNavigationConfig(state.navigation)));
+        assert!(!state.apply_event(&Viewport3DEvent::SetCameraPose {
+            target: state.camera.target,
+            yaw: state.camera.orbit_yaw,
+            pitch: state.camera.orbit_pitch,
+            distance: state.camera.distance,
+            fov_y_rad: state.camera.fov_y_rad,
+        }));
+        assert_eq!(state.revision(), rev0);
+
+        // 真实变更返回 true 并推进 revision；紧随其后的相同值被去重。
+        assert!(state.apply_event(&Viewport3DEvent::SetExposure(1.65)));
+        let rev1 = state.revision();
+        assert!(rev1 > rev0);
+        assert!(!state.apply_event(&Viewport3DEvent::SetExposure(1.65)));
+        assert_eq!(state.revision(), rev1);
+
+        assert!(state.apply_event(&Viewport3DEvent::SetRoughness(0.42)));
+        let rev2 = state.revision();
+        assert!(rev2 > rev1);
+        assert!(!state.apply_event(&Viewport3DEvent::SetRoughness(0.42)));
+        assert_eq!(state.revision(), rev2);
+
+        assert!(state.apply_event(&Viewport3DEvent::SetMetallic(0.8)));
+        assert!(!state.apply_event(&Viewport3DEvent::SetMetallic(0.8)));
+
+        assert!(state.apply_event(&Viewport3DEvent::SetEnvironmentIntensity(1.5)));
+        assert!(!state.apply_event(&Viewport3DEvent::SetEnvironmentIntensity(1.5)));
+
+        assert!(state.apply_event(&Viewport3DEvent::SetEnvironmentRotation(0.75)));
+        assert!(!state.apply_event(&Viewport3DEvent::SetEnvironmentRotation(0.75)));
+    }
+
+    #[test]
+    fn sync_state_diffs_only_changed_host_properties_and_supports_reset() {
+        let mut state = Viewport3DState::new(ViewportId::new(951));
+        let mut sync = crate::Viewport3DSyncState::new();
+
+        // 首次同步全部 12 项均标脏。
+        let first = sync.diff_and_mark(&state);
+        assert_eq!(first, crate::Viewport3DSyncDiff::all_dirty());
+        assert_eq!(first.dirty_count(), 12);
+
+        // 无变更帧零脏项。
+        let idle = sync.diff_and_mark(&state);
+        assert!(!idle.any_dirty());
+        assert_eq!(idle.dirty_count(), 0);
+
+        // 仅拖拽/修改相机：只标记 camera 一项脏。
+        assert!(state.apply_event(&Viewport3DEvent::SetCameraPose {
+            target: [0.25, 0.0, 0.0],
+            yaw: state.camera.orbit_yaw + 0.3,
+            pitch: state.camera.orbit_pitch,
+            distance: state.camera.distance,
+            fov_y_rad: state.camera.fov_y_rad,
+        }));
+        let cam_only = sync.diff_and_mark(&state);
+        assert!(cam_only.camera);
+        assert_eq!(cam_only.dirty_count(), 1);
+
+        // 仅修改曝光：只标记 lighting 一项脏。
+        assert!(state.apply_event(&Viewport3DEvent::SetExposure(1.4)));
+        let light_only = sync.diff_and_mark(&state);
+        assert!(light_only.lighting);
+        assert_eq!(light_only.dirty_count(), 1);
+
+        // 仅修改着色模式：只标记 shading_mode 一项脏。
+        assert!(state.apply_event(&Viewport3DEvent::SetShadingMode(DebugShadingMode::MatCap)));
+        let shading_only = sync.diff_and_mark(&state);
+        assert!(shading_only.shading_mode);
+        assert_eq!(shading_only.dirty_count(), 1);
+
+        // reset 后重新全量标脏。
+        sync.reset();
+        let after_reset = sync.diff_and_mark(&state);
+        assert_eq!(after_reset.dirty_count(), 12);
+    }
+
+    #[test]
+    fn hud_emitters_preserve_exact_shaped_text_and_layout_after_dedup() {
+        let host = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let state = ControlState::default();
+
+        // 1. StatsOverlay 展开态复用的单缓冲文本必须与 all_formatted_lines 完全一致。
+        let extra = [("Draws", "12"), ("Meshes", "4")];
+        let stats_desc = Viewport3DStatsOverlayDesc::new(Viewport3DStatsData {
+            vertex_count: 12_345,
+            triangle_count: 6_789,
+            bounds_size: [1.25, 2.5, 3.75],
+            render_scale: 0.75,
+            projection: crate::ProjectionMode::Orthographic,
+        })
+        .with_extra_rows(&extra);
+        let mut shaped_expanded = Vec::new();
+        let _ = crate::emit_viewport_3d_stats_overlay_with_shaper(
+            7000,
+            host,
+            &stats_desc,
+            state,
+            |text, _, _| {
+                shaped_expanded.push(text.to_owned());
+                Vec::new()
+            },
+        );
+        let expected_lines = stats_desc.all_formatted_lines();
+        assert_eq!(shaped_expanded.len(), 1 + expected_lines.len());
+        assert_eq!(shaped_expanded[0], "Stats -");
+        assert_eq!(&shaped_expanded[1..], expected_lines.as_slice());
+
+        // 2. ScaleBar 发射后的单次 metrics 与 scale_bar_rect 外框一致。
+        let cam = OrbitCamera::default();
+        let scale_desc = Viewport3DScaleBarDesc::new(cam);
+        let expected_rect = scale_desc.scale_bar_rect(host);
+        let mut shaped_scale = Vec::new();
+        let scale_out = crate::emit_viewport_3d_scale_bar_with_shaper(
+            7100,
+            host,
+            &scale_desc,
+            state,
+            |text, _, _| {
+                shaped_scale.push(text.to_owned());
+                Vec::new()
+            },
+        );
+        assert_eq!(scale_out.surfaces[0].rect, expected_rect);
+        assert_eq!(shaped_scale, vec![scale_desc.metrics(host).label]);
+
+        // 3. Toolbar 发射后的 8 个按钮命中区与公开 button_rects 完全一致。
+        let tb_desc = Viewport3DToolbarDesc::new();
+        let expected_btns = tb_desc.button_rects(host);
+        let tb_out = crate::emit_viewport_3d_toolbar(7200, host, &tb_desc, state);
+        assert_eq!(tb_out.sub_hits.len(), 9);
+        for (idx, expected) in expected_btns.iter().enumerate() {
+            assert_eq!(tb_out.sub_hits[idx + 1].bounds, *expected);
+        }
     }
 }

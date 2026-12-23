@@ -307,15 +307,15 @@ impl<'a> Viewport3DStatsOverlayDesc<'a> {
         hit_node == Self::toggle_hit_node(base)
     }
 
-    /// Computes the outer bounding rectangle of the overlay (card or compact badge) inside `host_rect`.
+    /// 基于已判定的展开态计算浮层外框矩形，避免重复评估折叠宽度。
     #[must_use]
-    pub fn overlay_rect(&self, host_rect: Rect) -> Rect {
+    fn overlay_rect_for_expanded(&self, host_rect: Rect, expanded: bool) -> Rect {
         let margin = if self.margin.is_finite() && self.margin >= 0.0 {
             self.margin
         } else {
             VIEWPORT_3D_STATS_DEFAULT_MARGIN
         };
-        let size = if self.is_expanded(host_rect) {
+        let size = if expanded {
             Vec2::new(
                 CARD_WIDTH.min((host_rect.width() - margin * 2.0).max(BADGE_WIDTH)),
                 self.card_height(),
@@ -326,11 +326,10 @@ impl<'a> Viewport3DStatsOverlayDesc<'a> {
         anchor_hud_rect(host_rect, size, self.anchor, margin)
     }
 
-    /// Computes the clickable toggle badge rectangle inside `host_rect`.
+    /// 基于已计算的外框矩形与展开态计算折叠按钮区域，避免重复计算外框。
     #[must_use]
-    pub fn toggle_rect(&self, host_rect: Rect) -> Rect {
-        let outer = self.overlay_rect(host_rect);
-        if self.is_expanded(host_rect) {
+    fn toggle_rect_for_layout(outer: Rect, expanded: bool) -> Rect {
+        if expanded {
             Rect::new(
                 outer.origin.x + CARD_PADDING,
                 outer.origin.y + 5.0,
@@ -340,6 +339,20 @@ impl<'a> Viewport3DStatsOverlayDesc<'a> {
         } else {
             outer
         }
+    }
+
+    /// Computes the outer bounding rectangle of the overlay (card or compact badge) inside `host_rect`.
+    #[must_use]
+    pub fn overlay_rect(&self, host_rect: Rect) -> Rect {
+        self.overlay_rect_for_expanded(host_rect, self.is_expanded(host_rect))
+    }
+
+    /// Computes the clickable toggle badge rectangle inside `host_rect`.
+    #[must_use]
+    pub fn toggle_rect(&self, host_rect: Rect) -> Rect {
+        let expanded = self.is_expanded(host_rect);
+        let outer = self.overlay_rect_for_expanded(host_rect, expanded);
+        Self::toggle_rect_for_layout(outer, expanded)
     }
 
     /// Formats the 5 telemetry lines displayed in expanded mode.
@@ -426,8 +439,8 @@ where
 
     let opacity = if state.disabled { 0.45 } else { 1.0 };
     let expanded = desc.is_expanded(host_rect);
-    let outer_rect = desc.overlay_rect(host_rect);
-    let toggle_rect = desc.toggle_rect(host_rect);
+    let outer_rect = desc.overlay_rect_for_expanded(host_rect, expanded);
+    let toggle_rect = Viewport3DStatsOverlayDesc::toggle_rect_for_layout(outer_rect, expanded);
     let base_z = desc.z;
     let ctrl_z = base_z.saturating_add(1);
     let text_z = base_z.saturating_add(2);
@@ -465,9 +478,13 @@ where
             primitives.push(header_btn);
         }
 
-        let header_text = format!("{} -", desc.labels.badge);
+        use core::fmt::Write as _;
+
+        // 复用单一字符串缓冲格式化标题与全部遥测行，避免每帧分配 Vec<String> 及多份临时 String。
+        let mut text_buf = String::with_capacity(48);
+        let _ = write!(&mut text_buf, "{} -", desc.labels.badge);
         let header_quads = shape(
-            &header_text,
+            &text_buf,
             Vec2::new(toggle_rect.origin.x + 6.0, toggle_rect.origin.y + 2.0),
             11.0,
         );
@@ -480,8 +497,32 @@ where
             &mut payloads,
         );
 
-        let lines = desc.all_formatted_lines();
-        for (idx, line) in lines.iter().enumerate() {
+        let bx = if desc.stats.bounds_size[0].is_finite() {
+            desc.stats.bounds_size[0].max(0.0)
+        } else {
+            0.0
+        };
+        let by = if desc.stats.bounds_size[1].is_finite() {
+            desc.stats.bounds_size[1].max(0.0)
+        } else {
+            0.0
+        };
+        let bz = if desc.stats.bounds_size[2].is_finite() {
+            desc.stats.bounds_size[2].max(0.0)
+        } else {
+            0.0
+        };
+        let scale = if desc.stats.render_scale.is_finite() {
+            desc.stats.render_scale.max(0.0)
+        } else {
+            1.0
+        };
+        let proj = match desc.stats.projection {
+            ProjectionMode::Perspective => desc.labels.perspective,
+            ProjectionMode::Orthographic => desc.labels.orthographic,
+        };
+
+        let mut emit_row = |idx: usize, line: &str| {
             let y = outer_rect.origin.y + 26.0 + idx as f32 * ROW_HEIGHT;
             let quads = shape(line, Vec2::new(outer_rect.origin.x + CARD_PADDING, y), 10.5);
             glyphs_with_opacity(
@@ -492,6 +533,44 @@ where
                 &mut primitives,
                 &mut payloads,
             );
+        };
+
+        text_buf.clear();
+        let _ = write!(
+            &mut text_buf,
+            "{}: {}",
+            desc.labels.vertices, desc.stats.vertex_count
+        );
+        emit_row(0, &text_buf);
+
+        text_buf.clear();
+        let _ = write!(
+            &mut text_buf,
+            "{}: {}",
+            desc.labels.triangles, desc.stats.triangle_count
+        );
+        emit_row(1, &text_buf);
+
+        text_buf.clear();
+        let _ = write!(
+            &mut text_buf,
+            "{}: {bx:.1}x{by:.1}x{bz:.1}",
+            desc.labels.bounds
+        );
+        emit_row(2, &text_buf);
+
+        text_buf.clear();
+        let _ = write!(&mut text_buf, "{}: {scale:.2}x", desc.labels.scale);
+        emit_row(3, &text_buf);
+
+        text_buf.clear();
+        let _ = write!(&mut text_buf, "{}: {proj}", desc.labels.projection);
+        emit_row(4, &text_buf);
+
+        for (extra_idx, &(label, value)) in desc.extra_rows.iter().enumerate() {
+            text_buf.clear();
+            let _ = write!(&mut text_buf, "{label}: {value}");
+            emit_row(BASE_ROW_COUNT + extra_idx, &text_buf);
         }
 
         if active_interactive {

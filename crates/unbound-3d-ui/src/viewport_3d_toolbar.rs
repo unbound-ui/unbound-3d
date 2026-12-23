@@ -520,10 +520,9 @@ impl<'a> Viewport3DToolbarDesc<'a> {
         )
     }
 
-    /// 按 [`Viewport3DToolbarAction::ALL`] 顺序计算 8 个按钮的布局矩形。
+    /// 基于已求得的外框胶囊矩形计算 8 个按钮的布局矩形，避免重复锚定计算。
     #[must_use]
-    pub fn button_rects(&self, host_rect: Rect) -> [Rect; 8] {
-        let pill = self.toolbar_rect(host_rect);
+    fn button_rects_in_pill(pill: Rect) -> [Rect; 8] {
         let inner_w = (pill.width() - PILL_PADDING * 2.0).max(1.0);
         let gaps_w = BUTTON_GAP * (Viewport3DToolbarAction::ALL.len() as f32 - 1.0);
         let natural_btn_w: f32 = Viewport3DToolbarAction::ALL
@@ -541,6 +540,12 @@ impl<'a> Viewport3DToolbarDesc<'a> {
             cursor_x += w + BUTTON_GAP;
         }
         rects
+    }
+
+    /// 按 [`Viewport3DToolbarAction::ALL`] 顺序计算 8 个按钮的布局矩形。
+    #[must_use]
+    pub fn button_rects(&self, host_rect: Rect) -> [Rect; 8] {
+        Self::button_rects_in_pill(self.toolbar_rect(host_rect))
     }
 
     #[must_use]
@@ -611,7 +616,7 @@ where
 
     let opacity = if state.disabled { 0.45 } else { 1.0 };
     let pill_rect = desc.toolbar_rect(host_rect);
-    let btn_rects = desc.button_rects(host_rect);
+    let btn_rects = Viewport3DToolbarDesc::button_rects_in_pill(pill_rect);
     let base_z = desc.z;
     let btn_z = base_z.saturating_add(1);
     let text_z = base_z.saturating_add(2);
