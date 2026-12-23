@@ -1015,6 +1015,27 @@ pub fn light_pad_event_for_part(
         return None;
     }
     let layout = compute_light_pad_layout(rect, desc);
+    light_pad_event_for_part_with_layout(part, pointer_pos, &layout, desc)
+}
+
+/// 复用预计算的 [`LightDirectionPadLayout`] 将指针交互映射为 [`Viewport3DEvent`]，
+/// 避免高频 `PointerMove` 拖曳期间重复计算整个光照面板布局。
+#[must_use]
+pub fn light_pad_event_for_part_with_layout(
+    part: LightDirectionPadPart,
+    pointer_pos: Vec2,
+    layout: &LightDirectionPadLayout,
+    desc: &LightDirectionPad3DDesc<'_>,
+) -> Option<Viewport3DEvent> {
+    let is_dir_part = matches!(
+        part,
+        LightDirectionPadPart::HemispherePad
+            | LightDirectionPadPart::AzimuthTrack
+            | LightDirectionPadPart::ElevationTrack
+    );
+    if !desc.show_material_controls && !is_dir_part {
+        return None;
+    }
     match part {
         LightDirectionPadPart::HemispherePad => Some(Viewport3DEvent::SetKeyLightDir(
             hemisphere_point_to_light_dir(pointer_pos, layout.pad_rect),

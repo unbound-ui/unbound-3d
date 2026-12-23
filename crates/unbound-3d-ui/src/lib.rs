@@ -40,6 +40,7 @@ pub use light_direction_pad_3d::{
     compute_light_pad_layout, emit_light_direction_pad_3d, emit_light_direction_pad_3d_with_shaper,
     hemisphere_point_to_light_dir, light_dir_to_azimuth_elevation_deg,
     light_dir_to_hemisphere_point, light_pad_event_for_interaction, light_pad_event_for_part,
+    light_pad_event_for_part_with_layout,
 };
 pub use orientation_gizmo_3d::{
     GizmoAxis, GizmoCorner, ORIENTATION_GIZMO_DEFAULT_MARGIN, ORIENTATION_GIZMO_DEFAULT_SIZE,
@@ -48,7 +49,7 @@ pub use orientation_gizmo_3d::{
 };
 pub use state::{
     DEFAULT_TURNTABLE_SPEED_RAD_PER_SEC, DEFAULT_UNDO_HISTORY_LIMIT, EscapeOutcome,
-    Viewport3DDisplaySettings, Viewport3DSnapshot, Viewport3DState,
+    Viewport3DDirtyMask, Viewport3DDisplaySettings, Viewport3DSnapshot, Viewport3DState,
 };
 pub use unbound_3d_core::{
     CameraConstraints, CameraPresetTransition, ClipPlaneMode, DebugShadingMode, EnvironmentSource,
@@ -70,11 +71,11 @@ pub use viewport_3d_camera_inspector::{
     CAMERA_INSPECTOR_DEFAULT_Z, CAMERA_INSPECTOR_MAX_FOV_DEG, CAMERA_INSPECTOR_MIN_FOV_DEG,
     CameraInspectorLayout, CameraInspectorParamRowLayout, CameraInspectorPart, ClipPlaneClampInfo,
     ClipPlaneClampReason, Viewport3DCameraInspectorDesc, Viewport3DCameraInspectorLabels,
-    camera_inspector_drag_event, camera_inspector_drag_event_with_target_range,
-    camera_inspector_event_for_hit, clip_plane_slider_bounds, compute_camera_inspector_layout,
-    emit_viewport_3d_camera_inspector, emit_viewport_3d_camera_inspector_with_shaper,
-    evaluate_clip_plane_manual, format_camera_metric, make_manual_far_checked,
-    make_manual_near_checked,
+    camera_inspector_drag_event, camera_inspector_drag_event_with_layout,
+    camera_inspector_drag_event_with_target_range, camera_inspector_event_for_hit,
+    clip_plane_slider_bounds, compute_camera_inspector_layout, emit_viewport_3d_camera_inspector,
+    emit_viewport_3d_camera_inspector_with_shaper, evaluate_clip_plane_manual,
+    format_camera_metric, make_manual_far_checked, make_manual_near_checked,
 };
 pub use viewport_3d_scale_bar::{
     VIEWPORT_3D_SCALE_BAR_BG_SUB_OFFSET, VIEWPORT_3D_SCALE_BAR_DEFAULT_MARGIN,
@@ -1075,6 +1076,279 @@ mod tests {
             !crate::Viewport3DNavigationLabels::default()
                 .invert_y
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn high_frequency_noop_property_updates_suppress_redundant_rebuilds_and_undo_churn() {
+        let mut state = Viewport3DState::new(ViewportId::new(901));
+        assert_eq!(state.state_revision(), 0);
+        assert!(state.dirty_mask().is_empty());
+
+        // 1. 首次有效设置应返回 true、累加对应脏域并入 Undo 栈。
+        assert!(state.apply_event(&Viewport3DEvent::SetKeyLightIntensity(4.5)));
+        let rev_after_intensity = state.state_revision();
+        assert_eq!(rev_after_intensity, 1);
+        assert_eq!(
+            state.take_dirty_mask(),
+            crate::Viewport3DDirtyMask::LIGHTING
+        );
+        assert_eq!(state.undo_len(), 1);
+
+        // 相同值或容差内微抖动必须被去重抑制，不触发重绘也不污染 Undo 栈。
+        assert!(!state.apply_event(&Viewport3DEvent::SetKeyLightIntensity(4.5)));
+        assert!(!state.apply_event(&Viewport3DEvent::SetKeyLightIntensity(4.5 + 1e-7)));
+        assert_eq!(state.state_revision(), rev_after_intensity);
+        assert!(state.dirty_mask().is_empty());
+        assert_eq!(state.undo_len(), 1);
+
+        // 夹紧边界重复拖曳：首次越界生效，后续继续越界拖曳必须返回 false。
+        assert!(state.apply_event(&Viewport3DEvent::SetExposure(99.0)));
+        assert_eq!(
+            state.take_dirty_mask(),
+            crate::Viewport3DDirtyMask::LIGHTING
+        );
+        let rev_clamped = state.state_revision();
+        assert!(!state.apply_event(&Viewport3DEvent::SetExposure(120.0)));
+        assert!(!state.apply_event(&Viewport3DEvent::SetExposure(LIGHT_PAD_MAX_EXPOSURE)));
+        assert_eq!(state.state_revision(), rev_clamped);
+        assert!(state.dirty_mask().is_empty());
+
+        // 光照方向归一化后相同应去重。
+        assert!(state.apply_event(&Viewport3DEvent::SetKeyLightDir([0.0, 3.0, 4.0])));
+        let rev_dir = state.state_revision();
+        assert!(!state.apply_event(&Viewport3DEvent::SetKeyLightDir([0.0, 6.0, 8.0])));
+        assert_eq!(state.state_revision(), rev_dir);
+
+        // 环境光强度/旋转、颜色、材质覆盖与线框不透明度均满足无变化去重。
+        assert!(state.apply_event(&Viewport3DEvent::SetKeyLightColor([1.0, 0.8, 0.6])));
+        assert!(!state.apply_event(&Viewport3DEvent::SetKeyLightColor([1.5, 0.8, 0.6])));
+
+        assert!(state.apply_event(&Viewport3DEvent::SetEnvironmentIntensity(1.25)));
+        assert!(!state.apply_event(&Viewport3DEvent::SetEnvironmentIntensity(1.25)));
+
+        assert!(state.apply_event(&Viewport3DEvent::SetEnvironmentRotation(1.0)));
+        assert!(!state.apply_event(&Viewport3DEvent::SetEnvironmentRotation(
+            1.0 + core::f32::consts::TAU
+        )));
+
+        assert!(state.apply_event(&Viewport3DEvent::SetRoughness(0.35)));
+        assert_eq!(
+            state.take_dirty_mask(),
+            crate::Viewport3DDirtyMask::LIGHTING.union(crate::Viewport3DDirtyMask::DISPLAY)
+        );
+        assert!(!state.apply_event(&Viewport3DEvent::SetRoughness(0.35)));
+
+        assert!(state.apply_event(&Viewport3DEvent::SetMetallic(0.8)));
+        assert!(!state.apply_event(&Viewport3DEvent::SetMetallic(0.8)));
+
+        assert!(state.apply_event(&Viewport3DEvent::SetWireframeColor([0.2, 0.4, 0.6, 1.0])));
+        assert!(!state.apply_event(&Viewport3DEvent::SetWireframeColor([0.2, 0.4, 0.6, 1.0])));
+
+        assert!(state.apply_event(&Viewport3DEvent::SetWireframeOpacity(0.5)));
+        assert!(!state.apply_event(&Viewport3DEvent::SetWireframeOpacity(0.5)));
+        assert_eq!(state.take_dirty_mask(), crate::Viewport3DDirtyMask::DISPLAY);
+
+        // 相机姿态与导航配置重复应用去重。
+        let pose = Viewport3DEvent::SetCameraPose {
+            yaw: 0.75,
+            pitch: 0.25,
+            distance: 6.0,
+            target: [1.0, 2.0, 3.0],
+            fov_y_rad: 0.9,
+        };
+        assert!(state.apply_event(&pose));
+        assert_eq!(state.take_dirty_mask(), crate::Viewport3DDirtyMask::CAMERA);
+        let rev_pose = state.state_revision();
+        assert!(!state.apply_event(&pose));
+        assert_eq!(state.state_revision(), rev_pose);
+        assert!(state.dirty_mask().is_empty());
+
+        let nav = state.navigation;
+        assert!(!state.apply_event(&Viewport3DEvent::SetNavigationConfig(nav)));
+        let nav_changed = Viewport3DNavigationConfig {
+            invert_y: !nav.invert_y,
+            ..nav
+        };
+        assert!(state.apply_event(&Viewport3DEvent::SetNavigationConfig(nav_changed)));
+        assert_eq!(
+            state.take_dirty_mask(),
+            crate::Viewport3DDirtyMask::NAVIGATION
+        );
+
+        // ResetCamera 重复调用在已处于默认姿态时应返回 false。
+        assert!(state.apply_event(&Viewport3DEvent::ResetCamera));
+        assert_eq!(state.take_dirty_mask(), crate::Viewport3DDirtyMask::CAMERA);
+        assert!(!state.apply_event(&Viewport3DEvent::ResetCamera));
+
+        // 相机检视器开关标记 HUD 域脏。
+        assert!(state.apply_event(&Viewport3DEvent::ToggleCameraInspector));
+        assert_eq!(state.take_dirty_mask(), crate::Viewport3DDirtyMask::HUD);
+
+        // Undo 正确恢复并标记全量脏域。
+        assert!(state.undo());
+        assert_eq!(state.take_dirty_mask(), crate::Viewport3DDirtyMask::ALL);
+    }
+
+    #[test]
+    fn controller_zero_alloc_dispatch_matches_translate_and_marks_hud_dirty() {
+        let vp_id = ViewportId::new(902);
+        let base_node = 42_000_u64;
+        let mut ctrl_a = Viewport3DController::new(vp_id, base_node);
+        let mut ctrl_b = Viewport3DController::new(vp_id, base_node);
+        let mut state = Viewport3DState::new(vp_id);
+        let mut ctx_a = AppContext::new(Vec2::new(1280.0, 720.0));
+        let mut ctx_b = AppContext::new(Vec2::new(1280.0, 720.0));
+
+        // 验证 dispatch_app_event 与 translate_app_event 在拖拽序列上逐事件完全一致。
+        let sequence = [
+            AppEvent::PointerDown {
+                pos: Vec2::new(100.0, 100.0),
+                target: Some(base_node),
+                button: PointerButton::Left,
+                click_count: 1,
+            },
+            AppEvent::PointerMove {
+                pos: Vec2::new(124.0, 112.0),
+                hovered: Some(base_node),
+            },
+            AppEvent::PointerMove {
+                pos: Vec2::new(140.0, 118.0),
+                hovered: Some(base_node),
+            },
+            AppEvent::PointerUp {
+                pos: Vec2::new(140.0, 118.0),
+                target: Some(base_node),
+                button: PointerButton::Left,
+            },
+        ];
+
+        for ev in &sequence {
+            let via_vec = ctrl_a.translate_app_event(ev, &state, &mut ctx_a);
+            let mut via_dispatch = Vec::new();
+            ctrl_b.dispatch_app_event(ev, &state, &mut ctx_b, |out_ev| {
+                via_dispatch.push(out_ev);
+            });
+            assert_eq!(via_vec, via_dispatch);
+        }
+
+        // 验证 handle_app_event 在点击统计叠层折叠按钮时正确标记 HUD 脏域。
+        let _ = state.take_dirty_mask();
+        let mut ctrl = Viewport3DController::new(vp_id, base_node);
+        let mut ctx = AppContext::new(Vec2::new(1280.0, 720.0));
+        let stats_toggle = AppEvent::Click {
+            node: base_node.wrapping_add(VIEWPORT_3D_STATS_TOGGLE_SUB_OFFSET),
+            pos: Vec2::new(10.0, 10.0),
+            count: 1,
+        };
+        assert!(ctrl.handle_app_event(&stats_toggle, &mut state, &mut ctx));
+        assert!(state.stats_collapsed);
+        assert!(
+            state
+                .take_dirty_mask()
+                .contains(crate::Viewport3DDirtyMask::HUD)
+        );
+    }
+
+    #[test]
+    fn cached_layout_hud_and_inspector_helpers_match_full_recompute_identically() {
+        let host_rect = Rect::new(0.0, 0.0, 1280.0, 720.0);
+        let camera = OrbitCamera::default();
+
+        // 1. Scale bar: 复用 metrics 推导外框矩形与直接调用 scale_bar_rect 完全一致。
+        let scale_desc = Viewport3DScaleBarDesc::new(camera);
+        let metrics = scale_desc.metrics(host_rect);
+        assert_eq!(
+            scale_desc.scale_bar_rect_for_metrics(host_rect, &metrics),
+            scale_desc.scale_bar_rect(host_rect)
+        );
+
+        // 2. Toolbar: 复用 pill_rect 推导按钮矩形与 button_rects 完全一致。
+        let tb_desc = Viewport3DToolbarDesc::new();
+        let pill = tb_desc.toolbar_rect(host_rect);
+        assert_eq!(
+            Viewport3DToolbarDesc::button_rects_in_pill(pill),
+            tb_desc.button_rects(host_rect)
+        );
+
+        // 3. Stats overlay: 复用展开态与外框矩形与原接口完全一致，且单缓冲格式化文本完整无缺。
+        let mut stats = Viewport3DStatsData::new();
+        stats.vertex_count = 12_345;
+        stats.triangle_count = 4_567;
+        stats.bounds_size = [2.0, 3.5, 4.25];
+        let extra = [("Mode", "PBR")];
+        let stats_desc = Viewport3DStatsOverlayDesc::new(stats).with_extra_rows(&extra);
+        let expanded = stats_desc.is_expanded(host_rect);
+        let outer = stats_desc.overlay_rect_for_expanded(host_rect, expanded);
+        assert_eq!(outer, stats_desc.overlay_rect(host_rect));
+        assert_eq!(
+            Viewport3DStatsOverlayDesc::toggle_rect_for_layout(outer, expanded),
+            stats_desc.toggle_rect(host_rect)
+        );
+        let mut shaped_texts = Vec::new();
+        let _ = crate::emit_viewport_3d_stats_overlay_with_shaper(
+            777,
+            host_rect,
+            &stats_desc,
+            ControlState::default(),
+            |text, _, _| {
+                shaped_texts.push(text.to_owned());
+                Vec::new()
+            },
+        );
+        let expected_lines = stats_desc.all_formatted_lines();
+        assert_eq!(shaped_texts.len(), 1 + expected_lines.len());
+        assert_eq!(shaped_texts[0], format!("{} -", stats_desc.labels.badge));
+        assert_eq!(&shaped_texts[1..], expected_lines.as_slice());
+
+        // 4. Camera inspector: 复用预计算布局映射拖曳事件与完整重算完全一致。
+        let insp_rect = Rect::new(20.0, 20.0, CAMERA_INSPECTOR_DEFAULT_WIDTH, 420.0);
+        let insp_layout = compute_camera_inspector_layout(insp_rect);
+        let yaw_rect = insp_layout.rect_for_part(CameraInspectorPart::YawTrack);
+        let sample_pos = Vec2::new(
+            yaw_rect.origin.x + yaw_rect.width() * 0.72,
+            yaw_rect.center().y,
+        );
+        assert_eq!(
+            crate::camera_inspector_drag_event_with_layout(
+                CameraInspectorPart::YawTrack,
+                sample_pos,
+                &insp_layout,
+                &camera,
+                crate::CAMERA_INSPECTOR_DEFAULT_TARGET_RANGE,
+            ),
+            camera_inspector_drag_event(
+                CameraInspectorPart::YawTrack,
+                sample_pos,
+                insp_rect,
+                &camera
+            )
+        );
+
+        // 5. Light direction pad: 复用预计算布局映射拖曳事件与完整重算完全一致。
+        let lighting = LightingConfig::default();
+        let display = Viewport3DDisplaySettings::default();
+        let light_desc = LightDirectionPad3DDesc::from_lighting(&lighting, &display);
+        let light_rect = Rect::new(10.0, 10.0, 280.0, light_desc.preferred_height());
+        let light_layout = compute_light_pad_layout(light_rect, &light_desc);
+        let exp_rect = light_layout.exposure_track;
+        let exp_pos = Vec2::new(
+            exp_rect.origin.x + exp_rect.width() * 0.65,
+            exp_rect.center().y,
+        );
+        assert_eq!(
+            crate::light_pad_event_for_part_with_layout(
+                LightDirectionPadPart::ExposureTrack,
+                exp_pos,
+                &light_layout,
+                &light_desc,
+            ),
+            crate::light_pad_event_for_part(
+                LightDirectionPadPart::ExposureTrack,
+                exp_pos,
+                light_rect,
+                &light_desc,
+            )
         );
     }
 }

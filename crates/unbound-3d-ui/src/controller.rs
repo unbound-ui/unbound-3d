@@ -15,7 +15,7 @@ use unbound_math::Vec2;
 use unbound_widgets::{PerformanceSnapshot, TextCtx, ViewportId, WidgetOutput};
 
 use crate::orientation_gizmo_3d::GizmoAxis;
-use crate::state::Viewport3DState;
+use crate::state::{Viewport3DDirtyMask, Viewport3DState};
 use crate::viewport_3d::{Viewport3DDesc, Viewport3DEvent, Viewport3DPointerTracker};
 use crate::viewport_3d_stats_overlay::VIEWPORT_3D_STATS_TOGGLE_SUB_OFFSET;
 use crate::viewport_3d_toolbar::{
@@ -192,6 +192,20 @@ impl Viewport3DController {
         ctx: &mut AppContext,
     ) -> Vec<Viewport3DEvent> {
         let mut out = Vec::new();
+        self.dispatch_app_event(event, state, ctx, |ev| out.push(ev));
+        out
+    }
+
+    /// 零堆分配事件分发核心：将通用 [`AppEvent`] 翻译后逐条回调至 `emit`。
+    pub fn dispatch_app_event<F>(
+        &mut self,
+        event: &AppEvent,
+        state: &Viewport3DState,
+        ctx: &mut AppContext,
+        mut emit: F,
+    ) where
+        F: FnMut(Viewport3DEvent),
+    {
         let modifiers = ctx.modifiers();
 
         match event {
@@ -221,7 +235,7 @@ impl Viewport3DController {
                         ctx.stop_pointer_propagation();
                         // 按下仅建立捕获并按需停止自动转台，待越过 drag_slop 产生实际位移后再发射 DragStart。
                         if state.turntable_enabled {
-                            out.push(Viewport3DEvent::SetTurntable(false));
+                            emit(Viewport3DEvent::SetTurntable(false));
                         }
                     }
                 }
@@ -232,7 +246,7 @@ impl Viewport3DController {
                     if self.drag_started {
                         if let Some(gesture_ev) = self.tracker.on_pointer_move(*pos, self.dpi_scale)
                         {
-                            out.push(Viewport3DEvent::Gesture(gesture_ev.gesture));
+                            emit(Viewport3DEvent::Gesture(gesture_ev.gesture));
                         }
                     } else {
                         let scale = if self.dpi_scale.is_finite() && self.dpi_scale > 0.0 {
@@ -251,9 +265,9 @@ impl Viewport3DController {
                         {
                             self.drag_started = true;
                             if let Some(mode) = self.tracker.active_mode() {
-                                out.push(Viewport3DEvent::DragStart { mode });
+                                emit(Viewport3DEvent::DragStart { mode });
                             }
-                            out.push(Viewport3DEvent::Gesture(gesture_ev.gesture));
+                            emit(Viewport3DEvent::Gesture(gesture_ev.gesture));
                         }
                     }
                 }
@@ -269,10 +283,10 @@ impl Viewport3DController {
                             if !self.drag_started {
                                 self.drag_started = true;
                                 if let Some(mode) = self.tracker.active_mode() {
-                                    out.push(Viewport3DEvent::DragStart { mode });
+                                    emit(Viewport3DEvent::DragStart { mode });
                                 }
                             }
-                            out.push(Viewport3DEvent::Gesture(gesture_ev.gesture));
+                            emit(Viewport3DEvent::Gesture(gesture_ev.gesture));
                         }
                     }
                 } else if *node == self.bindings.viewport_node {
@@ -290,7 +304,7 @@ impl Viewport3DController {
                         self.press_pos = Some(*pos);
                         ctx.request_capture(self.bindings.viewport_node);
                         ctx.stop_pointer_propagation();
-                        out.push(Viewport3DEvent::DragStart { mode });
+                        emit(Viewport3DEvent::DragStart { mode });
                     }
                 }
             }
@@ -302,10 +316,10 @@ impl Viewport3DController {
                         if !self.drag_started {
                             self.drag_started = true;
                             if let Some(mode) = self.tracker.active_mode() {
-                                out.push(Viewport3DEvent::DragStart { mode });
+                                emit(Viewport3DEvent::DragStart { mode });
                             }
                         }
-                        out.push(Viewport3DEvent::Gesture(gesture_ev.gesture));
+                        emit(Viewport3DEvent::Gesture(gesture_ev.gesture));
                     }
                 }
             }
@@ -317,7 +331,7 @@ impl Viewport3DController {
                     self.press_pos = None;
                     if self.drag_started {
                         self.drag_started = false;
-                        out.push(Viewport3DEvent::DragEnd);
+                        emit(Viewport3DEvent::DragEnd);
                     }
                 }
             }
@@ -328,7 +342,7 @@ impl Viewport3DController {
                     self.press_pos = None;
                     if self.drag_started {
                         self.drag_started = false;
-                        out.push(Viewport3DEvent::DragEnd);
+                        emit(Viewport3DEvent::DragEnd);
                     }
                 }
             }
@@ -341,27 +355,27 @@ impl Viewport3DController {
                         self.dpi_scale,
                         state.navigation,
                     ) {
-                        out.push(Viewport3DEvent::Gesture(gesture_ev.gesture));
+                        emit(Viewport3DEvent::Gesture(gesture_ev.gesture));
                     }
                 }
             }
             AppEvent::DoubleClick { node, .. } => {
                 if *node == self.bindings.viewport_node {
-                    out.push(Viewport3DEvent::FocusBounds);
+                    emit(Viewport3DEvent::FocusBounds);
                 }
             }
             AppEvent::Click { node, .. } => {
                 if let Some(gizmo_base) = self.bindings.gizmo_node
                     && let Some(axis) = GizmoAxis::from_hit_node(gizmo_base, *node)
                 {
-                    out.push(Viewport3DEvent::SnapPreset(
+                    emit(Viewport3DEvent::SnapPreset(
                         axis.view_preset_for_axis(state.up_axis()),
                     ));
                 }
                 if let Some(tb_base) = self.bindings.toolbar_node
                     && let Some(action) = Viewport3DToolbarAction::from_hit_node(tb_base, *node)
                 {
-                    out.push(toolbar_action_to_event(action, state.shading_mode));
+                    emit(toolbar_action_to_event(action, state.shading_mode));
                 }
             }
             AppEvent::Key {
@@ -377,7 +391,7 @@ impl Viewport3DController {
                     }
                     self.drag_started = false;
                     self.press_pos = None;
-                    out.push(Viewport3DEvent::CancelActiveEdit);
+                    emit(Viewport3DEvent::CancelActiveEdit);
                 } else if !ctx.is_text_input_active()
                     && let Some(ev) = translate_viewport_shortcut_with_state(
                         *key,
@@ -386,13 +400,11 @@ impl Viewport3DController {
                         state.shading_mode,
                     )
                 {
-                    out.push(ev);
+                    emit(ev);
                 }
             }
             _ => {}
         }
-
-        out
     }
 
     /// 从 [`PerformanceSnapshot`] 提取帧耗时并进行同帧去重，驱动 [`Viewport3DState`] 的 DRS 状态机。
@@ -438,6 +450,7 @@ impl Viewport3DController {
             && *node == stats_base.wrapping_add(VIEWPORT_3D_STATS_TOGGLE_SUB_OFFSET)
         {
             state.stats_collapsed = !state.stats_collapsed;
+            state.mark_dirty(Viewport3DDirtyMask::HUD);
             changed = true;
         }
 
@@ -449,8 +462,25 @@ impl Viewport3DController {
             }
         } else {
             state.set_motion_policy(motion_policy);
-            let events = self.translate_app_event(event, state, ctx);
-            for ev in &events {
+            // 单次 AppEvent 最多翻译为 2 条 Viewport3DEvent（如 DragStart + Gesture 或 Gizmo + Toolbar），
+            // 使用定长栈缓冲避免高频 PointerMove/Drag 路径每次触发堆分配。
+            let mut inline_events: [Option<Viewport3DEvent>; 2] = [None, None];
+            let mut inline_len = 0usize;
+            let mut overflow_events: Vec<Viewport3DEvent> = Vec::new();
+            self.dispatch_app_event(event, state, ctx, |ev| {
+                if let Some(slot) = inline_events.get_mut(inline_len) {
+                    *slot = Some(ev);
+                    inline_len += 1;
+                } else {
+                    overflow_events.push(ev);
+                }
+            });
+            for ev in inline_events[..inline_len].iter().flatten() {
+                if state.apply_event(ev) {
+                    changed = true;
+                }
+            }
+            for ev in &overflow_events {
                 if state.apply_event(ev) {
                     changed = true;
                 }
