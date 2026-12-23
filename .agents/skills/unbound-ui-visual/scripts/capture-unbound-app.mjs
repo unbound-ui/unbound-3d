@@ -3,6 +3,22 @@ import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
+const SUPPORTED_ACTION_OPS = new Set([
+  "wait_ready",
+  "wait_text",
+  "click",
+  "click_role",
+  "right_click",
+  "drag",
+  "resize",
+  "invoke",
+  "press_key",
+  "type_text",
+  "scroll",
+  "assert_visible",
+  "assert_rect_moved",
+]);
+
 function parseArgs(argv) {
   const opts = {
     appBin: process.env.VISUAL_APP_BIN || "",
@@ -22,6 +38,10 @@ function parseArgs(argv) {
     scenarioPath: "",
     settleMs: Number(process.env.VISUAL_SETTLE_MS || "1500"),
     recordSeconds: Number(process.env.VISUAL_RECORD_SECONDS || "5"),
+    recordSecondsExplicit: Boolean(process.env.VISUAL_RECORD_SECONDS),
+    strictActions:
+      process.env.VISUAL_STRICT_ACTIONS === "1" ||
+      process.env.VISUAL_STRICT_ACTIONS === "true",
     launchArgs: [],
     noLaunch: false,
     dryRun: false,
@@ -61,6 +81,9 @@ function parseArgs(argv) {
       opts.settleMs = Number(argv[++i] || "1500");
     } else if (arg === "--record-seconds") {
       opts.recordSeconds = Number(argv[++i] || "5");
+      opts.recordSecondsExplicit = true;
+    } else if (arg === "--strict-actions") {
+      opts.strictActions = true;
     } else if (arg === "--launch-arg") {
       opts.launchArgs.push(argv[++i] || "");
     } else if (arg === "--no-launch") {
@@ -95,6 +118,7 @@ function printHelp() {
       "  --scenario <path>       Declarative scenario JSON file",
       "  --settle-ms <ms>        Post-action frame settle wait in ms (default: 1500)",
       "  --record-seconds <sec>  Default flow recording duration in seconds (default: 5)",
+      "  --strict-actions        Exit non-zero if interactive/assertion actions are skipped",
       "  --launch-arg <arg>      Extra argument passed to app binary (repeatable)",
       "  --no-launch             Attach to an already running app instance",
       "  --dry-run               Print capture plan and write report without launching app",
@@ -134,10 +158,18 @@ function sleep(ms) {
 }
 
 function safeName(raw) {
-  return String(raw || "capture")
-    .trim()
-    .replace(/[^a-zA-Z0-9._-]+/g, "_")
-    .replace(/^_+|_+$/g, "") || "capture";
+  return (
+    String(raw || "capture")
+      .trim()
+      .replace(/[^a-zA-Z0-9._-]+/g, "_")
+      .replace(/^_+|_+$/g, "") || "capture"
+  );
+}
+
+function applyThemeSuffix(name, theme) {
+  if (!theme) return name;
+  const suffix = `_${safeName(theme)}`;
+  return name.endsWith(suffix) ? name : `${name}${suffix}`;
 }
 
 function loadScenario(opts) {
@@ -145,24 +177,53 @@ function loadScenario(opts) {
     const raw = fs.readFileSync(opts.scenarioPath, "utf8");
     return JSON.parse(raw);
   }
+  const steps = [
+    {
+      kind: "state",
+      name: `${safeName(opts.boardId)}_default`,
+      actions: [{ op: "wait_ready", timeout_ms: 10000 }],
+    },
+  ];
+  if (opts.recordSecondsExplicit && Number.isFinite(opts.recordSeconds) && opts.recordSeconds > 0) {
+    steps.push({
+      kind: "flow",
+      name: `${safeName(opts.boardId)}_flow`,
+      duration_sec: opts.recordSeconds,
+      actions: [{ op: "wait_ready", timeout_ms: 5000 }],
+    });
+  }
   return {
     board_id: opts.boardId,
     settle_ms: opts.settleMs,
     launch_args: opts.launchArgs,
-    steps: [
-      {
-        kind: "state",
-        name: `${safeName(opts.boardId)}_default`,
-        actions: [{ op: "wait_ready", timeout_ms: 10000 }],
-      },
-    ],
+    steps,
   };
+}
+
+function isAssertionOp(op) {
+  return op.startsWith("assert_");
+}
+
+function isInteractiveOp(op) {
+  return Boolean(op) && op !== "wait_ready";
 }
 
 function runControlAction(backend, opts, action) {
   const op = String(action.op || "").trim();
-  if (!op || backend === "none" || backend.startsWith("missing:")) {
-    return { skipped: true, reason: `backend=${backend}`, op };
+  if (!op) {
+    return { skipped: true, reason: "empty-op", op: "" };
+  }
+  if (!SUPPORTED_ACTION_OPS.has(op)) {
+    throw new Error(`Unsupported control action op: ${op}`);
+  }
+  if (backend === "none" || backend.startsWith("missing:")) {
+    return {
+      skipped: true,
+      reason: `backend=${backend}`,
+      op,
+      requires_backend: isInteractiveOp(op),
+      is_assertion: isAssertionOp(op),
+    };
   }
 
   const bin = backend === "unbound-agent" ? opts.agentBin : opts.mcpBin;
@@ -275,36 +336,41 @@ function terminateProcess(child) {
   }
 }
 
-async function main() {
-  const opts = parseArgs(process.argv.slice(2));
-  if (opts.help) {
-    printHelp();
-    return;
+function auditActionLogs(stepName, actionLogs, issues) {
+  const skippedInteractive = [];
+  const skippedAssertions = [];
+  for (const log of actionLogs) {
+    if (log && log.skipped && log.requires_backend) {
+      skippedInteractive.push(log.op);
+      if (log.is_assertion) {
+        skippedAssertions.push(log.op);
+      }
+    }
   }
-
-  fs.mkdirSync(opts.outputDir, { recursive: true });
-  const backend = resolveControlBackend(
-    opts.controlMode,
-    opts.agentBin,
-    opts.mcpBin,
-  );
-  const scenario = loadScenario(opts);
-  const defaultSettle = opts.platform === "linux" ? 3000 : 1500;
-  const settleMs = Number(scenario.settle_ms || opts.settleMs || defaultSettle);
-  const launchArgs = [
-    ...(Array.isArray(scenario.launch_args) ? scenario.launch_args : []),
-    ...opts.launchArgs,
-  ];
-  const steps = Array.isArray(scenario.steps) ? scenario.steps : [];
-
-  const issues = [];
-  const media = [];
-  const stepResults = [];
-
-  if (backend.startsWith("missing:")) {
-    issues.push(`control-backend-unavailable:${backend.slice("missing:".length)}`);
+  if (skippedAssertions.length > 0) {
+    issues.push(
+      `assertion-skipped-no-control-backend:${stepName}:${skippedAssertions.join(",")}`,
+    );
+  } else if (skippedInteractive.length > 0) {
+    issues.push(
+      `actions-skipped-no-control-backend:${stepName}:${skippedInteractive.join(",")}`,
+    );
   }
+  return skippedInteractive.length > 0;
+}
 
+async function runThemePass({
+  theme,
+  opts,
+  backend,
+  scenario,
+  settleMs,
+  launchArgs,
+  steps,
+  issues,
+  media,
+  stepResults,
+}) {
   let appProc = null;
   if (!opts.dryRun && !opts.noLaunch) {
     if (!opts.appBin) {
@@ -313,17 +379,23 @@ async function main() {
       const spawnEnv = { ...process.env };
       if (!spawnEnv.RUST_BACKTRACE) spawnEnv.RUST_BACKTRACE = "1";
       if (!spawnEnv.RUST_LOG) spawnEnv.RUST_LOG = "info";
+      if (theme) {
+        spawnEnv.UNBOUND_THEME = theme;
+      }
       if (opts.platform === "linux" && !spawnEnv.DISPLAY) {
         spawnEnv.DISPLAY = ":99";
       }
-      const appLogFd = fs.openSync(path.join(opts.outputDir, "app-output.log"), "a");
+      const logName = theme ? `app-output-${safeName(theme)}.log` : "app-output.log";
+      const appLogFd = fs.openSync(path.join(opts.outputDir, logName), "a");
       appProc = spawn(opts.appBin, launchArgs, {
         cwd: path.dirname(opts.appBin),
         env: spawnEnv,
         stdio: ["ignore", appLogFd, appLogFd],
       });
       appProc.on("exit", (code) => {
-        try { fs.closeSync(appLogFd); } catch {}
+        try {
+          fs.closeSync(appLogFd);
+        } catch {}
         if (code !== null && code !== 0) {
           issues.push(`app-exited-nonzero:${code}`);
         }
@@ -335,20 +407,34 @@ async function main() {
   try {
     for (const step of steps) {
       const kind = step.kind === "flow" ? "flow" : "state";
-      const name = safeName(step.name || `${opts.boardId}_${kind}`);
+      const baseName = safeName(step.name || `${opts.boardId}_${kind}`);
+      const name = applyThemeSuffix(baseName, theme);
       const actions = Array.isArray(step.actions) ? step.actions : [];
       const startedAt = Date.now();
       const actionLogs = [];
 
       if (opts.dryRun) {
         const fileName = kind === "flow" ? `${name}.mp4` : `${name}.png`;
+        for (const a of actions) {
+          const op = String(a.op || "").trim();
+          if (op && !SUPPORTED_ACTION_OPS.has(op)) {
+            throw new Error(`Unsupported control action op: ${op}`);
+          }
+          actionLogs.push({
+            op,
+            skipped: true,
+            requires_backend: isInteractiveOp(op),
+            is_assertion: isAssertionOp(op),
+          });
+        }
         stepResults.push({
           kind,
           name,
+          theme: theme || undefined,
           status: "dry-run",
           output_file: fileName,
           duration_ms: 0,
-          actions: actions.map((a) => ({ op: a.op, skipped: true })),
+          actions: actionLogs,
         });
         continue;
       }
@@ -359,6 +445,10 @@ async function main() {
         try {
           for (const act of actions) {
             actionLogs.push(runControlAction(backend, opts, act));
+          }
+          const hadSkipped = auditActionLogs(name, actionLogs, issues);
+          if (hadSkipped) {
+            stepStatus = "warning";
           }
           await sleep(Number(step.settle_ms || settleMs));
           const outFile = path.join(opts.outputDir, `${name}.png`);
@@ -375,6 +465,7 @@ async function main() {
           media.push({
             kind: "image",
             name,
+            theme: theme || undefined,
             file: path.basename(outFile),
             size_bytes: stat.size,
           });
@@ -386,6 +477,7 @@ async function main() {
         stepResults.push({
           kind,
           name,
+          theme: theme || undefined,
           status: stepStatus,
           error: stepError || undefined,
           duration_ms: Date.now() - startedAt,
@@ -408,10 +500,15 @@ async function main() {
               }
             },
           );
+          const hadSkipped = auditActionLogs(name, actionLogs, issues);
+          if (hadSkipped) {
+            stepStatus = "warning";
+          }
           const stat = fs.statSync(outFile);
           media.push({
             kind: "video",
             name,
+            theme: theme || undefined,
             file: path.basename(outFile),
             size_bytes: stat.size,
             duration_sec: durationSec,
@@ -424,6 +521,7 @@ async function main() {
         stepResults.push({
           kind,
           name,
+          theme: theme || undefined,
           status: stepStatus,
           error: stepError || undefined,
           duration_ms: Date.now() - startedAt,
@@ -434,16 +532,72 @@ async function main() {
   } finally {
     terminateProcess(appProc);
   }
+}
+
+async function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  if (opts.help) {
+    printHelp();
+    return;
+  }
+
+  fs.mkdirSync(opts.outputDir, { recursive: true });
+  const backend = resolveControlBackend(
+    opts.controlMode,
+    opts.agentBin,
+    opts.mcpBin,
+  );
+  const scenario = loadScenario(opts);
+  const strictActions = Boolean(opts.strictActions || scenario.strict_actions);
+  const defaultSettle = opts.platform === "linux" ? 3000 : 1500;
+  const settleMs = Number(scenario.settle_ms || opts.settleMs || defaultSettle);
+  const launchArgs = [
+    ...(Array.isArray(scenario.launch_args) ? scenario.launch_args : []),
+    ...opts.launchArgs,
+  ];
+  const steps = Array.isArray(scenario.steps) ? scenario.steps : [];
+  const themePasses = opts.themes.length > 0 ? opts.themes : [""];
+
+  const issues = [];
+  const media = [];
+  const stepResults = [];
+
+  if (backend.startsWith("missing:")) {
+    issues.push(`control-backend-unavailable:${backend.slice("missing:".length)}`);
+  }
+
+  for (const theme of themePasses) {
+    await runThemePass({
+      theme,
+      opts,
+      backend,
+      scenario,
+      settleMs,
+      launchArgs,
+      steps,
+      issues,
+      media,
+      stepResults,
+    });
+  }
+
+  const hasSkippedActions = issues.some(
+    (item) =>
+      item.startsWith("actions-skipped-no-control-backend:") ||
+      item.startsWith("assertion-skipped-no-control-backend:"),
+  );
 
   const report = {
     schema_version: 1,
     platform: opts.platform,
     board_id: opts.boardId,
     board_name: opts.boardName || opts.boardId,
+    themes: opts.themes,
     app_bin: opts.appBin,
     control_backend: backend,
     ffmpeg_bin: opts.ffmpegBin,
     dry_run: opts.dryRun,
+    strict_actions: strictActions,
     status: opts.dryRun ? "dry-run" : issues.length > 0 ? "warning" : "ok",
     issues,
     media,
@@ -464,7 +618,7 @@ async function main() {
   }
 
   process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
-  if (!opts.dryRun && media.length === 0 && issues.length > 0) {
+  if (!opts.dryRun && ((media.length === 0 && issues.length > 0) || (strictActions && hasSkippedActions))) {
     process.exit(1);
   }
 }
