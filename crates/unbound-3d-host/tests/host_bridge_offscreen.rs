@@ -629,9 +629,7 @@ fn host_bridge_exports_serializable_render_diagnostics_snapshot() {
         renderer
             .sync_viewport_target(id, ViewportRenderPassDesc::new(id), Some((64, 64)))
             .expect("sync viewport target");
-        renderer
-            .render(&empty_scene(1))
-            .expect("render host frame");
+        renderer.render(&empty_scene(1)).expect("render host frame");
     }
 
     let snap = controller.render_diagnostics();
