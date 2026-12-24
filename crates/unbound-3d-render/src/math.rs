@@ -6,8 +6,14 @@
 use glam::{Mat4 as GlamMat4, Vec3 as GlamVec3};
 use unbound_3d_core::{CameraProjection, CameraState};
 
-/// 4x4 列主序浮点矩阵（与 GLSL `mat4` 内存布局一致）。
-pub type Mat4 = [[f32; 4]; 4];
+/// 4x4 列主序原始浮点数组矩阵（与 GLSL `mat4` 内存布局一致，避免与 `unbound_3d_core::Mat4` 即 `glam::Mat4` 同名冲突）。
+pub type Mat4Array = [[f32; 4]; 4];
+
+/// 旧版 4x4 列主序数组矩阵别名；请迁移至 [`Mat4Array`] 或 `unbound_3d_core::Mat4`（`glam::Mat4`）。
+#[deprecated(
+    note = "use `Mat4Array` for raw `[[f32; 4]; 4]` arrays or `unbound_3d_core::Mat4` (`glam::Mat4`) instead"
+)]
+pub type Mat4 = Mat4Array;
 
 /// 投影与裁剪面尺度安全下限，覆盖微米级到公里级全尺度资产。
 pub const MIN_CLIP_SCALE: f32 = 1e-6;
@@ -88,7 +94,7 @@ pub fn normalize3(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
 
 /// 列主序 4x4 矩阵乘法（`a * b`）。
 #[must_use]
-pub fn mul_mat4(a: Mat4, b: Mat4) -> Mat4 {
+pub fn mul_mat4(a: Mat4Array, b: Mat4Array) -> Mat4Array {
     let mut out = [[0.0_f32; 4]; 4];
     for col in 0..4 {
         for row in 0..4 {
@@ -120,7 +126,7 @@ pub fn sanitize_clip_range(near: f32, far: f32) -> (f32, f32) {
 
 /// 构建右手坐标系 LookAt 视图矩阵（自动消毒非有限输入，避免 `NaN`/`Inf` 污染矩阵）。
 #[must_use]
-pub fn look_at_rh(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> Mat4 {
+pub fn look_at_rh(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> Mat4Array {
     let safe_eye = sanitize_vec3(eye, [0.0, 0.0, 3.0]);
     let safe_target = sanitize_vec3(target, [0.0, 0.0, 0.0]);
     let f = normalize3(sub3(safe_target, safe_eye), [0.0, 0.0, -1.0]);
@@ -145,7 +151,7 @@ pub fn look_at_rh(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> Mat4 {
 ///
 /// 配合 Vulkan 负视口高度（`height = -h`）使用，使世界 `+Y` 映射至图像顶部且保持逆时针正面绕序。
 #[must_use]
-pub fn perspective_rh_zo(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+pub fn perspective_rh_zo(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Mat4Array {
     let safe_aspect = sanitize_aspect(aspect);
     let (safe_near, safe_far) = sanitize_clip_range(near, far);
     let f = (sanitize_fov_y(fov_y_rad) * 0.5).tan().recip();
@@ -164,7 +170,7 @@ pub fn perspective_rh_zo(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Ma
 /// 主渲染通道使用此矩阵配合 `D32_SFLOAT`、`GREATER_OR_EQUAL` 与清屏深度 `0.0`，
 /// 消除微尺度近裁剪面与高纵深比下的远处深度精度坍塌。
 #[must_use]
-pub fn perspective_rh_zo_reverse_z(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+pub fn perspective_rh_zo_reverse_z(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Mat4Array {
     let safe_aspect = sanitize_aspect(aspect);
     let (safe_near, safe_far) = sanitize_clip_range(near, far);
     let f = (sanitize_fov_y(fov_y_rad) * 0.5).tan().recip();
@@ -183,7 +189,7 @@ pub fn perspective_rh_zo_reverse_z(fov_y_rad: f32, aspect: f32, near: f32, far: 
 ///
 /// 定向光阴影贴图因正交深度天然线性，维持标准 `[0, 1]` 约定使用此函数。
 #[must_use]
-pub fn orthographic_rh_zo(half_height: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+pub fn orthographic_rh_zo(half_height: f32, aspect: f32, near: f32, far: f32) -> Mat4Array {
     let h = sanitize_half_height(half_height);
     let w = (h * sanitize_aspect(aspect)).max(MIN_CLIP_SCALE);
     let (safe_near, safe_far) = sanitize_clip_range(near, far);
@@ -199,7 +205,12 @@ pub fn orthographic_rh_zo(half_height: f32, aspect: f32, near: f32, far: f32) ->
 
 /// 构建右手坐标系、Reverse-Z 深度范围 `[1, 0]`（`near -> 1.0, far -> 0.0`）的正交投影矩阵。
 #[must_use]
-pub fn orthographic_rh_zo_reverse_z(half_height: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+pub fn orthographic_rh_zo_reverse_z(
+    half_height: f32,
+    aspect: f32,
+    near: f32,
+    far: f32,
+) -> Mat4Array {
     let h = sanitize_half_height(half_height);
     let w = (h * sanitize_aspect(aspect)).max(MIN_CLIP_SCALE);
     let (safe_near, safe_far) = sanitize_clip_range(near, far);
@@ -230,7 +241,7 @@ pub fn linearize_reverse_z_depth(ndc_z: f32, near: f32, far: f32) -> f32 {
 
 /// 单次构建主渲染通道的 `(view, proj * view)`，避免热路径重复调用 [`look_at_rh`]。
 #[must_use]
-pub(crate) fn camera_view_and_proj(camera: &CameraState, aspect: f32) -> (Mat4, Mat4) {
+pub(crate) fn camera_view_and_proj(camera: &CameraState, aspect: f32) -> (Mat4Array, Mat4Array) {
     let view = look_at_rh(camera.position, camera.target, camera.up);
     let proj = match camera.projection {
         CameraProjection::Perspective { fov_y_rad } => {
@@ -245,7 +256,7 @@ pub(crate) fn camera_view_and_proj(camera: &CameraState, aspect: f32) -> (Mat4, 
 
 /// 根据相机状态与视口宽高比计算主渲染通道的 Reverse-Z `proj * view` 矩阵。
 #[must_use]
-pub fn camera_view_proj(camera: &CameraState, aspect: f32) -> Mat4 {
+pub fn camera_view_proj(camera: &CameraState, aspect: f32) -> Mat4Array {
     camera_view_and_proj(camera, aspect).1
 }
 
@@ -317,12 +328,12 @@ pub fn camera_view_proj_glam(camera: &CameraState, aspect: f32) -> GlamMat4 {
 #[cfg(test)]
 mod tests {
     use super::{
-        Mat4, linearize_reverse_z_depth, orthographic_rh_zo, orthographic_rh_zo_reverse_z,
+        Mat4Array, linearize_reverse_z_depth, orthographic_rh_zo, orthographic_rh_zo_reverse_z,
         perspective_rh_zo_reverse_z,
     };
 
     /// 将视空间坐标 `(0, 0, z_view, 1)` 经投影矩阵变换并执行齐次除法返回 `ndc_z`。
-    fn project_z_ndc(proj: Mat4, z_view: f32) -> f32 {
+    fn project_z_ndc(proj: Mat4Array, z_view: f32) -> f32 {
         let clip_z = proj[2][2] * z_view + proj[3][2];
         let clip_w = proj[2][3] * z_view + proj[3][3];
         clip_z / clip_w

@@ -28,7 +28,7 @@ use crate::instancing::{
     cull_and_batch_view,
 };
 use crate::math::{
-    Mat4, camera_view_and_proj, look_at_rh, mul_mat4, normalize3, orthographic_rh_zo,
+    Mat4Array, camera_view_and_proj, look_at_rh, mul_mat4, normalize3, orthographic_rh_zo,
     sanitize_clip_range,
 };
 use crate::mesh_gpu::GpuMesh;
@@ -1373,7 +1373,7 @@ impl PbrRenderer {
                 ResourceState::Undefined,
             )
         });
-        let output_color_res = graph.import_image(
+        let output_color_res = graph.import_externally_managed_image(
             "output_color",
             vk::ImageAspectFlags::COLOR,
             ResourceState::Undefined,
@@ -1446,7 +1446,7 @@ impl PbrRenderer {
         for &pass_id in compiled.execution_order() {
             if pass_id == shadow_pass_id {
                 let t0 = Instant::now();
-                compiled.emit_barriers_for_pass(&self.ctx.device, cmd, pass_id, &bindings);
+                compiled.emit_barriers_for_pass(&self.ctx.device, cmd, pass_id, &bindings)?;
                 let (draw_calls, triangles) = self.record_shadow_pass_body(
                     cmd,
                     shadow_active,
@@ -1464,7 +1464,7 @@ impl PbrRenderer {
                 ));
             } else if pass_id == pbr_pass_id {
                 let t0 = Instant::now();
-                compiled.emit_barriers_for_pass(&self.ctx.device, cmd, pass_id, &bindings);
+                compiled.emit_barriers_for_pass(&self.ctx.device, cmd, pass_id, &bindings)?;
                 let (draw_calls, triangles) = self.record_main_pbr_pass_body(
                     cmd,
                     input,
@@ -1486,7 +1486,7 @@ impl PbrRenderer {
             } else if pass_id == tonemap_pass_id {
                 // 在 pre_render 结束前发射 Tonemap 读依赖 Barrier（hdr_color -> SHADER_READ_ONLY_OPTIMAL），
                 // 确保在宿主开启 Dynamic Rendering Pass 之前完成布局转换。
-                compiled.emit_barriers_for_pass(&self.ctx.device, cmd, pass_id, &bindings);
+                compiled.emit_barriers_for_pass(&self.ctx.device, cmd, pass_id, &bindings)?;
             }
         }
         let pre_render_elapsed_us = frame_start.elapsed().as_micros() as u64;
@@ -2873,7 +2873,7 @@ fn compute_shadow_normal_bias(bounds: Aabb) -> f32 {
 }
 
 /// 构建定向光标准 `[0, 1]` 正交阴影视图投影矩阵（解除大尺度半径与近平面硬地板）。
-fn compute_light_view_proj(bounds: Aabb, light_dir: [f32; 3]) -> Mat4 {
+fn compute_light_view_proj(bounds: Aabb, light_dir: [f32; 3]) -> Mat4Array {
     let safe_bounds = if bounds.is_valid() {
         bounds
     } else {
