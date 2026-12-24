@@ -687,7 +687,10 @@ fn render_graph_diagnostics_snapshot_tracks_passes_draws_triangles_and_vram() {
     let p_pbr = snap.find_pass("main_hdr_pbr").expect("main_hdr_pbr pass");
     let p_tone = snap.find_pass("tonemap").expect("tonemap pass");
     assert_eq!(p_shadow.execution_order, Some(0));
-    assert_eq!(p_shadow.status, unbound_3d_render::RenderPassStatus::Executed);
+    assert_eq!(
+        p_shadow.status,
+        unbound_3d_render::RenderPassStatus::Executed
+    );
     assert_eq!(p_shadow.draw_calls, 1);
     assert_eq!(p_shadow.triangles, 2);
     assert_eq!(p_pbr.execution_order, Some(1));
@@ -709,7 +712,9 @@ fn render_graph_diagnostics_snapshot_tracks_passes_draws_triangles_and_vram() {
     input.quality_tier = unbound_3d_core::RenderQualityTier::Preview;
     input.shadows_enabled = false;
     let _ = renderer.render_rgba8(&input).expect("init dummy shadow");
-    let _ = renderer.render_rgba8(&input).expect("render without shadow");
+    let _ = renderer
+        .render_rgba8(&input)
+        .expect("render without shadow");
     let snap_no_shadow = renderer.diagnostics_snapshot().clone();
     assert_eq!(snap_no_shadow.shadow_resolution, 0);
     assert_eq!(snap_no_shadow.executed_pass_count, 2);

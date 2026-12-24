@@ -1370,11 +1370,7 @@ impl PbrRenderer {
         Ok(())
     }
 
-    fn finalize_tonemap_diagnostics(
-        &mut self,
-        tonemap_elapsed_us: u64,
-        target_extent: (u32, u32),
-    ) {
+    fn finalize_tonemap_diagnostics(&mut self, tonemap_elapsed_us: u64, target_extent: (u32, u32)) {
         let Some(pending) = &self.pending_graph_frame else {
             return;
         };

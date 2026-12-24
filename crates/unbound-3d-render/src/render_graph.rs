@@ -57,9 +57,7 @@ impl ResourceState {
 
     /// 转换为 Vulkan 1.3 `Synchronization2` 对应的 `(layout, stage_mask, access_mask)`。
     #[must_use]
-    pub const fn to_vk_sync(
-        self,
-    ) -> (vk::ImageLayout, vk::PipelineStageFlags2, vk::AccessFlags2) {
+    pub const fn to_vk_sync(self) -> (vk::ImageLayout, vk::PipelineStageFlags2, vk::AccessFlags2) {
         match self {
             Self::Undefined => (
                 vk::ImageLayout::UNDEFINED,
@@ -466,7 +464,8 @@ impl RenderGraphBuilder {
             let cycle_passes: Vec<String> = in_degree
                 .iter()
                 .enumerate()
-                .filter_map(|(idx, &deg)| (deg > 0).then(|| self.passes[idx].name.clone()))
+                .filter(|&(_, &deg)| deg > 0)
+                .map(|(idx, _)| self.passes[idx].name.clone())
                 .collect();
             return Err(RenderGraphError::CycleDetected {
                 passes: cycle_passes,
@@ -948,11 +947,8 @@ mod tests {
     fn reading_uninitialized_undefined_resource_fails_state_transition_validation() {
         let mut builder = RenderGraphBuilder::new();
         let uninit = builder.create_transient_image("uninit_color", vk::ImageAspectFlags::COLOR);
-        let out = builder.import_image(
-            "out",
-            vk::ImageAspectFlags::COLOR,
-            ResourceState::Undefined,
-        );
+        let out =
+            builder.import_image("out", vk::ImageAspectFlags::COLOR, ResourceState::Undefined);
 
         builder
             .add_pass("consumer")
@@ -1024,11 +1020,8 @@ mod tests {
         let tmp_a = builder.create_transient_image("tmp_a", vk::ImageAspectFlags::COLOR);
         let tmp_b = builder.create_transient_image("tmp_b", vk::ImageAspectFlags::COLOR);
         let dead_rt = builder.create_transient_image("dead_rt", vk::ImageAspectFlags::COLOR);
-        let out = builder.import_image(
-            "out",
-            vk::ImageAspectFlags::COLOR,
-            ResourceState::Undefined,
-        );
+        let out =
+            builder.import_image("out", vk::ImageAspectFlags::COLOR, ResourceState::Undefined);
 
         let p1 = builder
             .add_pass("stage_1")

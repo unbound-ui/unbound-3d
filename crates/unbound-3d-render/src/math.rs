@@ -252,7 +252,11 @@ pub fn camera_view_proj(camera: &CameraState, aspect: f32) -> Mat4 {
 /// 使用 `glam::Vec3` 构建右手坐标系 LookAt 视图矩阵（[`glam::Mat4`]，零拷贝布局等价于 [`look_at_rh`]）。
 #[must_use]
 pub fn look_at_rh_glam(eye: GlamVec3, target: GlamVec3, up: GlamVec3) -> GlamMat4 {
-    GlamMat4::from_cols_array_2d(&look_at_rh(eye.to_array(), target.to_array(), up.to_array()))
+    GlamMat4::from_cols_array_2d(&look_at_rh(
+        eye.to_array(),
+        target.to_array(),
+        up.to_array(),
+    ))
 }
 
 /// 构建右手坐标系、标准深度范围 `[0, 1]` 的透视投影 [`glam::Mat4`]。
@@ -286,7 +290,12 @@ pub fn orthographic_rh_zo_reverse_z_glam(
     near: f32,
     far: f32,
 ) -> GlamMat4 {
-    GlamMat4::from_cols_array_2d(&orthographic_rh_zo_reverse_z(half_height, aspect, near, far))
+    GlamMat4::from_cols_array_2d(&orthographic_rh_zo_reverse_z(
+        half_height,
+        aspect,
+        near,
+        far,
+    ))
 }
 
 /// 单次构建主渲染通道的 `glam` `(view, proj * view)` 矩阵对。
@@ -456,14 +465,13 @@ mod tests {
         let up = glam::Vec3::Y;
         let view_arr = super::look_at_rh(eye.to_array(), target.to_array(), up.to_array());
         let view_glam = super::look_at_rh_glam(eye, target, up);
-        assert_eq!(bytemuck::bytes_of(&view_glam), bytemuck::bytes_of(&view_arr));
-
-        let proj_arr = perspective_rh_zo_reverse_z(
-            core::f32::consts::FRAC_PI_4,
-            16.0 / 9.0,
-            0.05,
-            500.0,
+        assert_eq!(
+            bytemuck::bytes_of(&view_glam),
+            bytemuck::bytes_of(&view_arr)
         );
+
+        let proj_arr =
+            perspective_rh_zo_reverse_z(core::f32::consts::FRAC_PI_4, 16.0 / 9.0, 0.05, 500.0);
         let proj_glam = super::perspective_rh_zo_reverse_z_glam(
             core::f32::consts::FRAC_PI_4,
             16.0 / 9.0,

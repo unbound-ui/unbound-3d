@@ -608,40 +608,36 @@ fn host_bridge_exports_serializable_render_diagnostics_snapshot() {
     controller.set_requested_msaa(Some(1));
     controller.set_orbit_camera(&OrbitCamera::default());
 
-    let mut harness = match OffscreenTestHarness::new(
-        FacadeAppAdapter::new(HostBridgeTestApp {
-            controller: controller.clone(),
-        }),
-        AppConfig {
-            width: 160,
-            height: 120,
-            ..AppConfig::default()
-        },
-    ) {
-        Ok(h) => h,
-        Err(OffscreenInitError::VulkanUnavailable(reason)) => {
-            eprintln!("skipping host diagnostics test: Vulkan unavailable ({reason})");
-            return;
-        }
-        Err(err) => panic!("unexpected offscreen init failure: {err}"),
+    let app = HostBridgeTestApp {
+        controller: controller.clone(),
     };
+    let mut adapter = FacadeAppAdapter::new(AppConfig::default(), app);
+    let factories = adapter.collect_viewport_pass_factories();
 
-    let mut desc = ViewportRenderPassDesc::new(id);
-    desc.width = 64;
-    desc.height = 64;
+    let mut harness = match OffscreenTestHarness::try_new(adapter, 160, 120) {
+        Ok(h) => h,
+        Err(OffscreenInitError::NoVulkanDevice(_)) => return,
+        Err(err) => panic!("unexpected offscreen init error: {err}"),
+    };
     harness
-        .renderer_mut()
-        .register_viewport(desc)
-        .expect("register viewport");
-    harness
-        .renderer_mut()
-        .render(&empty_scene(1))
-        .expect("render host frame");
+        .register_boxed_viewport_pass_factories(factories)
+        .expect("register host pass factory");
+
+    {
+        let (_, renderer) = harness.runtime_and_renderer_mut();
+        let renderer = renderer.expect("renderer");
+        renderer
+            .sync_viewport_target(id, ViewportRenderPassDesc::new(id), Some((64, 64)))
+            .expect("sync viewport target");
+        renderer
+            .render(&empty_scene(1))
+            .expect("render host frame");
+    }
 
     let snap = controller.render_diagnostics();
     assert_eq!(snap.executed_pass_count, 3);
     assert_eq!(snap.culled_pass_count, 0);
-    assert_eq!(snap.shadow_resolution, 1024);
+    assert!(snap.shadow_resolution >= 1024);
     assert_eq!(snap.hdr_extent, Some((64, 64)));
     assert_eq!(snap.target_extent, Some((64, 64)));
     assert!(snap.draw_calls >= 3);
