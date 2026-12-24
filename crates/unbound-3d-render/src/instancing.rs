@@ -195,7 +195,6 @@ impl GpuInstanceData {
     }
 
     /// 返回 PBR 主通道的 Binding 1 实例化顶点输入描述（locations 5..=10）。
-    #[must_use]
     pub fn pbr_vertex_input_descriptions() -> (
         vk::VertexInputBindingDescription,
         [vk::VertexInputAttributeDescription; 6],
@@ -242,7 +241,6 @@ impl GpuInstanceData {
     }
 
     /// 返回阴影深度通道的 Binding 1 实例化顶点输入描述（仅绑定模型矩阵 locations 5..=8）。
-    #[must_use]
     pub fn shadow_vertex_input_descriptions() -> (
         vk::VertexInputBindingDescription,
         [vk::VertexInputAttributeDescription; 4],

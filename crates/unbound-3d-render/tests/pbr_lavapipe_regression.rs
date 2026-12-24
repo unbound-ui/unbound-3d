@@ -732,11 +732,12 @@ fn render_graph_diagnostics_snapshot_tracks_passes_draws_triangles_and_vram() {
 fn multi_mesh_instancing_1000_plus_and_per_view_per_shadow_culling() {
     let mut renderer = HeadlessRenderer::new().expect("headless renderer");
 
-    // 网格 1：自发光白四边形，由每实例 color_tint 决定最终颜色。
+    // 网格 1：漫反射白四边形，由每实例 color_tint 调制 albedo 决定最终颜色。
     let (quad_verts, quad_indices) = make_quad(-0.18, -0.18, 0.18, 0.18, 0.0, 1.0, 1.0);
-    let emissive_white = PbrMaterial::default()
+    let matte_white = PbrMaterial::default()
         .with_base_color([1.0, 1.0, 1.0, 1.0])
-        .with_emissive([1.0, 1.0, 1.0], 2.0);
+        .with_metallic(0.0)
+        .with_roughness(1.0);
     let mesh_quad = MeshId::new(1);
     renderer
         .upload_pool_mesh(
@@ -745,12 +746,12 @@ fn multi_mesh_instancing_1000_plus_and_per_view_per_shadow_culling() {
                 quad_verts,
                 quad_indices,
                 vec![Submesh::new(0, 6, 0)],
-                vec![emissive_white],
+                vec![matte_white],
             ),
         )
         .expect("upload pool quad mesh");
 
-    // 网格 2：自发光白三角形，验证多网格同时合批绘制。
+    // 网格 2：漫反射白三角形，验证多网格同时合批绘制。
     let tri_verts = vec![
         PbrVertex::new([-0.18, -0.18, 0.0], [0.0, 0.0, 1.0]),
         PbrVertex::new([0.18, -0.18, 0.0], [0.0, 0.0, 1.0]),
@@ -764,7 +765,7 @@ fn multi_mesh_instancing_1000_plus_and_per_view_per_shadow_culling() {
                 tri_verts,
                 vec![0, 1, 2],
                 vec![Submesh::new(0, 3, 0)],
-                vec![emissive_white],
+                vec![matte_white],
             ),
         )
         .expect("upload pool tri mesh");
@@ -835,9 +836,9 @@ fn multi_mesh_instancing_1000_plus_and_per_view_per_shadow_culling() {
     input.shadows_enabled = true;
     input.requested_msaa = 1;
     input.lighting = LightingConfig {
-        key_light_direction: [0.25, 0.85, 0.45],
+        key_light_direction: [0.0, 0.0, 1.0],
         key_light_color: [1.0, 1.0, 1.0],
-        key_light_intensity: 1.5,
+        key_light_intensity: 5.0,
         environment: EnvironmentSource::ProceduralStudio {
             intensity: 0.0,
             rotation_rad: 0.0,
@@ -854,11 +855,11 @@ fn multi_mesh_instancing_1000_plus_and_per_view_per_shadow_culling() {
     let right_px = pixel_at(&rgba, 64, 48, 32);
     let center_px = pixel_at(&rgba, 64, 32, 32);
     assert!(
-        left_px[0] > 160 && left_px[0] > left_px[1] + 90,
+        left_px[0] > 160 && left_px[0] > left_px[1].saturating_add(90),
         "left instanced quads must render strongly red: {left_px:?}"
     );
     assert!(
-        right_px[1] > 160 && right_px[1] > right_px[0] + 90,
+        right_px[1] > 160 && right_px[1] > right_px[0].saturating_add(90),
         "right instanced triangles must render strongly green: {right_px:?}"
     );
     assert!(
