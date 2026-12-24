@@ -96,9 +96,13 @@ impl ResourceState {
     }
 }
 
-/// Render Graph 编译期校验错误。
+/// Render Graph 编译期校验与运行期屏障绑定错误。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RenderGraphError {
+    /// 逻辑资源名称为空。
+    EmptyResourceName,
+    /// 存在重名逻辑资源。
+    DuplicateResourceName(String),
     /// Pass 名称为空。
     EmptyPassName,
     /// 存在重名 Pass。
@@ -137,11 +141,22 @@ pub enum RenderGraphError {
         /// 期望目标状态。
         to: ResourceState,
     },
+    /// 图内托管资源在发射 Barrier 时缺失有效物理 `vk::Image` 绑定（未传入或为 `vk::Image::null()`）。
+    MissingImageBinding {
+        /// 触发错误的 Pass 名称。
+        pass: String,
+        /// 缺失绑定的资源名称。
+        resource: String,
+    },
 }
 
 impl fmt::Display for RenderGraphError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::EmptyResourceName => write!(f, "render graph resource name must not be empty"),
+            Self::DuplicateResourceName(name) => {
+                write!(f, "duplicate render graph resource name: {name}")
+            }
             Self::EmptyPassName => write!(f, "render graph pass name must not be empty"),
             Self::DuplicatePassName(name) => {
                 write!(f, "duplicate render graph pass name: {name}")
@@ -182,6 +197,12 @@ impl fmt::Display for RenderGraphError {
                     "invalid resource state transition in pass '{pass}' for '{resource}': {from:?} -> {to:?}"
                 )
             }
+            Self::MissingImageBinding { pass, resource } => {
+                write!(
+                    f,
+                    "missing non-null Vulkan image binding in pass '{pass}' for graph-managed resource '{resource}'"
+                )
+            }
         }
     }
 }
@@ -205,6 +226,7 @@ struct ResourceDecl {
     aspect: vk::ImageAspectFlags,
     initial_state: ResourceState,
     imported: bool,
+    external_barriers: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -285,7 +307,7 @@ impl RenderGraphBuilder {
         Self::default()
     }
 
-    /// 导入外部或持久图像资源，并指定帧初语义状态。
+    /// 导入由 Render Graph 托管同步屏障的外部或持久图像资源，并指定帧初语义状态。
     pub fn import_image(
         &mut self,
         name: impl Into<String>,
@@ -298,6 +320,28 @@ impl RenderGraphBuilder {
             aspect,
             initial_state,
             imported: true,
+            external_barriers: false,
+        });
+        id
+    }
+
+    /// 导入由外部宿主独立托管 Vulkan 布局转换的图像资源（如最终输出目标 `output_color`）。
+    ///
+    /// 该资源仍完整参与依赖排序、死 Pass 剔除、状态合法性校验与诊断生命周期统计，
+    /// 但编译期不会为其生成 [`PlannedBarrier`]，执行期也不要求在 `bindings` 中提供物理句柄。
+    pub fn import_externally_managed_image(
+        &mut self,
+        name: impl Into<String>,
+        aspect: vk::ImageAspectFlags,
+        initial_state: ResourceState,
+    ) -> ResourceId {
+        let id = ResourceId(self.resources.len() as u32);
+        self.resources.push(ResourceDecl {
+            name: name.into(),
+            aspect,
+            initial_state,
+            imported: true,
+            external_barriers: true,
         });
         id
     }
@@ -314,6 +358,7 @@ impl RenderGraphBuilder {
             aspect,
             initial_state: ResourceState::Undefined,
             imported: false,
+            external_barriers: false,
         });
         id
     }
@@ -335,7 +380,17 @@ impl RenderGraphBuilder {
         let pass_count = self.passes.len();
         let res_count = self.resources.len();
 
-        // 1. 基础声明合法性校验（空名、重名、越界 ResourceId、单 Pass 内状态冲突）。
+        // 1. 基础声明合法性校验（资源与 Pass 的空名/重名、越界 ResourceId、单 Pass 内状态冲突）。
+        let mut seen_resource_names = BTreeSet::new();
+        for res in &self.resources {
+            if res.name.is_empty() {
+                return Err(RenderGraphError::EmptyResourceName);
+            }
+            if !seen_resource_names.insert(res.name.as_str()) {
+                return Err(RenderGraphError::DuplicateResourceName(res.name.clone()));
+            }
+        }
+
         let mut seen_names = BTreeSet::new();
         for pass in &self.passes {
             if pass.name.is_empty() {
@@ -461,11 +516,9 @@ impl RenderGraphBuilder {
         }
 
         if topo_order.len() != pass_count {
-            let cycle_passes: Vec<String> = in_degree
-                .iter()
-                .enumerate()
-                .filter(|&(_, &deg)| deg > 0)
-                .map(|(idx, _)| self.passes[idx].name.clone())
+            let cycle_passes: Vec<String> = find_cycle_node_indices(&adj)
+                .into_iter()
+                .map(|idx| self.passes[idx].name.clone())
                 .collect();
             return Err(RenderGraphError::CycleDetected {
                 passes: cycle_passes,
@@ -523,8 +576,10 @@ impl RenderGraphBuilder {
                     });
                 }
 
-                // 当布局或写后读/写后写同步需求发生变化时生成屏障。
-                if prev_state != acc.state || (prev_state.is_write() && acc.is_write) {
+                // 仅对图内托管资源生成 Synchronization2 屏障；外部托管资源由宿主自行转换布局。
+                if !res_decl.external_barriers
+                    && (prev_state != acc.state || (prev_state.is_write() && acc.is_write))
+                {
                     pass_barriers[pass_idx].push(PlannedBarrier {
                         resource: acc.resource,
                         aspect: res_decl.aspect,
@@ -659,6 +714,14 @@ impl CompiledRenderGraph {
             .is_some()
     }
 
+    /// 判断指定逻辑资源是否声明为外部宿主托管布局转换。
+    #[must_use]
+    pub fn is_resource_externally_managed(&self, resource: ResourceId) -> bool {
+        self.resources
+            .get(resource.0 as usize)
+            .is_some_and(|r| r.external_barriers)
+    }
+
     /// 查询指定 Pass 执行前需要插入的编译期 Barrier 列表。
     #[must_use]
     pub fn barriers_for_pass(&self, pass: PassId) -> &[PlannedBarrier] {
@@ -667,29 +730,57 @@ impl CompiledRenderGraph {
             .map_or(&[], Vec::as_slice)
     }
 
-    /// 将指定 Pass 关联且已绑定物理 `vk::Image` 的所有编译期 Barrier 合批提交至命令缓冲。
-    pub fn emit_barriers_for_pass(
+    /// 将指定 Pass 的编译期 Barrier 解析为物理 [`ImageBarrierDesc`] 列表。
+    ///
+    /// 若任一图内托管资源的计划屏障缺失绑定或绑定了 `vk::Image::null()`，
+    /// 返回 [`RenderGraphError::MissingImageBinding`] 而非静默跳过。
+    pub fn resolve_barriers_for_pass(
         &self,
-        device: &ash::Device,
-        cmd: vk::CommandBuffer,
         pass: PassId,
         bindings: &[(ResourceId, vk::Image)],
-    ) {
+    ) -> Result<Vec<ImageBarrierDesc>, RenderGraphError> {
         let planned = self.barriers_for_pass(pass);
         if planned.is_empty() {
-            return;
+            return Ok(Vec::new());
         }
+        let pass_name = self
+            .passes
+            .get(pass.0 as usize)
+            .map_or("<unknown>", |p| p.name.as_str());
         let mut descs = Vec::with_capacity(planned.len());
         for barrier in planned {
             if let Some(&(_, image)) = bindings.iter().find(|(id, _)| *id == barrier.resource)
                 && image != vk::Image::null()
             {
                 descs.push(barrier.to_image_barrier_desc(image));
+            } else {
+                let resource_name = self
+                    .resources
+                    .get(barrier.resource.0 as usize)
+                    .map_or("<unknown>", |r| r.name.as_str());
+                return Err(RenderGraphError::MissingImageBinding {
+                    pass: pass_name.to_owned(),
+                    resource: resource_name.to_owned(),
+                });
             }
         }
+        Ok(descs)
+    }
+
+    /// 将指定 Pass 的所有图内托管编译期 Barrier 合批提交至命令缓冲；
+    /// 若缺失有效物理 `vk::Image` 绑定则返回 [`RenderGraphError::MissingImageBinding`]。
+    pub fn emit_barriers_for_pass(
+        &self,
+        device: &ash::Device,
+        cmd: vk::CommandBuffer,
+        pass: PassId,
+        bindings: &[(ResourceId, vk::Image)],
+    ) -> Result<(), RenderGraphError> {
+        let descs = self.resolve_barriers_for_pass(pass, bindings)?;
         if !descs.is_empty() {
             cmd_transition_images(device, cmd, &descs);
         }
+        Ok(())
     }
 
     /// 按拓扑执行顺序一次性驱动全部活跃 Pass：自动提交 Barrier 并记录各 Pass 统计。
@@ -705,7 +796,7 @@ impl CompiledRenderGraph {
     {
         let mut results = Vec::with_capacity(self.execution_order.len());
         for &pass_id in &self.execution_order {
-            self.emit_barriers_for_pass(device, cmd, pass_id, bindings);
+            self.emit_barriers_for_pass(device, cmd, pass_id, bindings)?;
             let name = self.passes[pass_id.0 as usize].name.as_str();
             let stats = record_pass(pass_id, name)?;
             results.push((pass_id, stats));
@@ -805,9 +896,87 @@ impl CompiledRenderGraph {
     }
 }
 
+/// 使用 Tarjan 强连通分量算法提取真正位于有向环路中的节点索引（按声明序升序返回），
+/// 避免把仅位于环路下游或双环桥接路径上的非环节点混入报错列表。
+fn find_cycle_node_indices(adj: &[BTreeSet<usize>]) -> Vec<usize> {
+    struct TarjanState<'a> {
+        adj: &'a [BTreeSet<usize>],
+        next_index: usize,
+        indices: Vec<Option<usize>>,
+        lowlink: Vec<usize>,
+        stack: Vec<usize>,
+        on_stack: Vec<bool>,
+        in_cycle: Vec<bool>,
+    }
+
+    fn strongconnect(v: usize, state: &mut TarjanState<'_>) {
+        let v_idx = state.next_index;
+        state.next_index += 1;
+        state.indices[v] = Some(v_idx);
+        state.lowlink[v] = v_idx;
+        state.stack.push(v);
+        state.on_stack[v] = true;
+
+        for &w in &state.adj[v] {
+            if state.indices[w].is_none() {
+                strongconnect(w, state);
+                state.lowlink[v] = state.lowlink[v].min(state.lowlink[w]);
+            } else if state.on_stack[w]
+                && let Some(w_idx) = state.indices[w]
+            {
+                state.lowlink[v] = state.lowlink[v].min(w_idx);
+            }
+        }
+
+        if state.lowlink[v] == v_idx {
+            let mut scc = Vec::new();
+            while let Some(w) = state.stack.pop() {
+                state.on_stack[w] = false;
+                scc.push(w);
+                if w == v {
+                    break;
+                }
+            }
+            if scc.len() > 1 {
+                for node in scc {
+                    state.in_cycle[node] = true;
+                }
+            } else if let Some(&single) = scc.first()
+                && state.adj[single].contains(&single)
+            {
+                state.in_cycle[single] = true;
+            }
+        }
+    }
+
+    let n = adj.len();
+    let mut state = TarjanState {
+        adj,
+        next_index: 0,
+        indices: vec![None; n],
+        lowlink: vec![0; n],
+        stack: Vec::with_capacity(n),
+        on_stack: vec![false; n],
+        in_cycle: vec![false; n],
+    };
+
+    for v in 0..n {
+        if state.indices[v].is_none() {
+            strongconnect(v, &mut state);
+        }
+    }
+
+    state
+        .in_cycle
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, is_cycle)| is_cycle.then_some(idx))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use ash::vk;
+    use ash::vk::{self, Handle};
 
     use crate::diagnostics::{CullingDiagnostics, RenderPassStatus};
     use crate::render_graph::{
@@ -1097,5 +1266,210 @@ mod tests {
         assert_eq!(snap.find_resource("tmp_a").map(|r| r.aliased), Some(true));
         assert_eq!(snap.find_resource("tmp_b").map(|r| r.aliased), Some(true));
         assert_eq!(snap.find_resource("dead_rt").map(|r| r.culled), Some(true));
+    }
+
+    #[test]
+    fn empty_and_duplicate_resource_names_are_rejected() {
+        let mut empty_builder = RenderGraphBuilder::new();
+        let res = empty_builder.create_transient_image("", vk::ImageAspectFlags::COLOR);
+        empty_builder
+            .add_pass("p")
+            .write(res, ResourceState::ColorAttachmentWrite)
+            .side_effect()
+            .build();
+        assert_eq!(
+            empty_builder.compile().expect_err("empty resource name must fail"),
+            RenderGraphError::EmptyResourceName
+        );
+
+        let mut dup_builder = RenderGraphBuilder::new();
+        let a = dup_builder.import_image(
+            "hdr_color",
+            vk::ImageAspectFlags::COLOR,
+            ResourceState::Undefined,
+        );
+        let b = dup_builder.create_transient_image("hdr_color", vk::ImageAspectFlags::COLOR);
+        dup_builder
+            .add_pass("p")
+            .write(a, ResourceState::ColorAttachmentWrite)
+            .write(b, ResourceState::ColorAttachmentWrite)
+            .side_effect()
+            .build();
+        assert_eq!(
+            dup_builder
+                .compile()
+                .expect_err("duplicate resource name must fail"),
+            RenderGraphError::DuplicateResourceName("hdr_color".to_owned())
+        );
+    }
+
+    #[test]
+    fn cycle_detection_excludes_downstream_and_bridge_non_cycle_nodes() {
+        // 环路 pass_a <-> pass_b 驱动下游非环节点 downstream_out。
+        let mut tail_builder = RenderGraphBuilder::new();
+        let tex_a = tail_builder.create_transient_image("tex_a", vk::ImageAspectFlags::COLOR);
+        let tex_b = tail_builder.create_transient_image("tex_b", vk::ImageAspectFlags::COLOR);
+        let tex_out = tail_builder.import_externally_managed_image(
+            "out",
+            vk::ImageAspectFlags::COLOR,
+            ResourceState::Undefined,
+        );
+        tail_builder
+            .add_pass("pass_a")
+            .read(tex_b, ResourceState::FragmentShaderRead)
+            .write(tex_a, ResourceState::ColorAttachmentWrite)
+            .build();
+        tail_builder
+            .add_pass("pass_b")
+            .read(tex_a, ResourceState::FragmentShaderRead)
+            .write(tex_b, ResourceState::ColorAttachmentWrite)
+            .build();
+        tail_builder
+            .add_pass("downstream_out")
+            .read(tex_b, ResourceState::FragmentShaderRead)
+            .write(tex_out, ResourceState::ColorAttachmentWrite)
+            .side_effect()
+            .build();
+
+        assert_eq!(
+            tail_builder.compile().expect_err("cycle with tail must fail"),
+            RenderGraphError::CycleDetected {
+                passes: vec!["pass_a".to_owned(), "pass_b".to_owned()],
+            }
+        );
+
+        // 双环 (c1_a <-> c1_b) -> bridge -> (c2_a <-> c2_b)，桥接节点 bridge 不应混入环报错。
+        let mut bridge_builder = RenderGraphBuilder::new();
+        let r1 = bridge_builder.create_transient_image("r1", vk::ImageAspectFlags::COLOR);
+        let r2 = bridge_builder.create_transient_image("r2", vk::ImageAspectFlags::COLOR);
+        let r_mid = bridge_builder.create_transient_image("r_mid", vk::ImageAspectFlags::COLOR);
+        let r3 = bridge_builder.create_transient_image("r3", vk::ImageAspectFlags::COLOR);
+        let r4 = bridge_builder.create_transient_image("r4", vk::ImageAspectFlags::COLOR);
+        bridge_builder
+            .add_pass("c1_a")
+            .read(r2, ResourceState::FragmentShaderRead)
+            .write(r1, ResourceState::ColorAttachmentWrite)
+            .build();
+        bridge_builder
+            .add_pass("c1_b")
+            .read(r1, ResourceState::FragmentShaderRead)
+            .write(r2, ResourceState::ColorAttachmentWrite)
+            .build();
+        bridge_builder
+            .add_pass("bridge")
+            .read(r2, ResourceState::FragmentShaderRead)
+            .write(r_mid, ResourceState::ColorAttachmentWrite)
+            .build();
+        bridge_builder
+            .add_pass("c2_a")
+            .read(r_mid, ResourceState::FragmentShaderRead)
+            .read(r4, ResourceState::FragmentShaderRead)
+            .write(r3, ResourceState::ColorAttachmentWrite)
+            .build();
+        bridge_builder
+            .add_pass("c2_b")
+            .read(r3, ResourceState::FragmentShaderRead)
+            .write(r4, ResourceState::ColorAttachmentWrite)
+            .side_effect()
+            .build();
+
+        assert_eq!(
+            bridge_builder
+                .compile()
+                .expect_err("two cycles with bridge must fail"),
+            RenderGraphError::CycleDetected {
+                passes: vec![
+                    "c1_a".to_owned(),
+                    "c1_b".to_owned(),
+                    "c2_a".to_owned(),
+                    "c2_b".to_owned(),
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn externally_managed_resource_skips_barriers_while_missing_binding_errors() {
+        let mut builder = RenderGraphBuilder::new();
+        let hdr = builder.import_image(
+            "hdr_color",
+            vk::ImageAspectFlags::COLOR,
+            ResourceState::Undefined,
+        );
+        let output = builder.import_externally_managed_image(
+            "output_color",
+            vk::ImageAspectFlags::COLOR,
+            ResourceState::Undefined,
+        );
+
+        let pbr = builder
+            .add_pass("main_hdr_pbr")
+            .write(hdr, ResourceState::ColorAttachmentWrite)
+            .build();
+        let tonemap = builder
+            .add_pass("tonemap")
+            .read(hdr, ResourceState::FragmentShaderRead)
+            .write(output, ResourceState::ColorAttachmentWrite)
+            .side_effect()
+            .build();
+
+        let compiled = builder.compile().expect("graph must compile");
+        assert!(!compiled.is_resource_externally_managed(hdr));
+        assert!(compiled.is_resource_externally_managed(output));
+
+        // 外部托管的 output_color 不生成 PlannedBarrier，tonemap 仅包含 hdr_color 读屏障。
+        assert_eq!(
+            compiled.barriers_for_pass(tonemap),
+            &[PlannedBarrier {
+                resource: hdr,
+                aspect: vk::ImageAspectFlags::COLOR,
+                old_state: ResourceState::ColorAttachmentWrite,
+                new_state: ResourceState::FragmentShaderRead,
+            }]
+        );
+
+        // 缺少图内托管资源 hdr_color 绑定或绑定 null 句柄时必须显式报错。
+        assert_eq!(
+            compiled
+                .resolve_barriers_for_pass(pbr, &[])
+                .expect_err("missing binding must error"),
+            RenderGraphError::MissingImageBinding {
+                pass: "main_hdr_pbr".to_owned(),
+                resource: "hdr_color".to_owned(),
+            }
+        );
+        assert_eq!(
+            compiled
+                .resolve_barriers_for_pass(pbr, &[(hdr, vk::Image::null())])
+                .expect_err("null image binding must error"),
+            RenderGraphError::MissingImageBinding {
+                pass: "main_hdr_pbr".to_owned(),
+                resource: "hdr_color".to_owned(),
+            }
+        );
+
+        // 绑定有效物理图像后，即使未绑定外部托管的 output_color 也能正常解析屏障。
+        let fake_hdr = vk::Image::from_raw(1);
+        let tonemap_descs = compiled
+            .resolve_barriers_for_pass(tonemap, &[(hdr, fake_hdr)])
+            .expect("externally managed output_color needs no binding");
+        assert_eq!(tonemap_descs.len(), 1);
+        assert_eq!(tonemap_descs[0].image, fake_hdr);
+        assert_eq!(
+            tonemap_descs[0].new_layout,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        );
+
+        // 校验根模块重导出（*_glam 与 ImageBarrierDesc / Mat4Array）。
+        let _root_barrier: crate::ImageBarrierDesc = tonemap_descs[0];
+        let _root_arr: crate::Mat4Array = [[0.0; 4]; 4];
+        let _ = crate::look_at_rh_glam(glam::Vec3::Z, glam::Vec3::ZERO, glam::Vec3::Y);
+        let _ = crate::perspective_rh_zo_glam(1.0, 1.0, 0.1, 100.0);
+        let _ = crate::perspective_rh_zo_reverse_z_glam(1.0, 1.0, 0.1, 100.0);
+        let _ = crate::orthographic_rh_zo_glam(1.0, 1.0, 0.1, 100.0);
+        let _ = crate::orthographic_rh_zo_reverse_z_glam(1.0, 1.0, 0.1, 100.0);
+        let cam = unbound_3d_core::CameraState::default();
+        let _ = crate::camera_view_and_proj_glam(&cam, 1.0);
+        let _ = crate::camera_view_proj_glam(&cam, 1.0);
     }
 }

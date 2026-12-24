@@ -28,6 +28,11 @@ pub use headless::HeadlessRenderer;
 pub use helpers::{GroundGridConfig, LineVertex, UpAxis};
 pub use ibl::{ProceduralIblResources, f32_to_f16};
 pub use instancing::{GpuInstanceData, InstanceBatch, MeshId, SceneInstance};
+pub use math::{
+    Mat4Array, camera_view_and_proj_glam, camera_view_proj_glam, look_at_rh_glam,
+    orthographic_rh_zo_glam, orthographic_rh_zo_reverse_z_glam, perspective_rh_zo_glam,
+    perspective_rh_zo_reverse_z_glam,
+};
 pub use mesh_gpu::{DEFAULT_VBO_RING_LEN, GpuMesh};
 pub use render_graph::{
     CompiledRenderGraph, PassBuilder, PassExecutionStats, PassId, PlannedBarrier,
@@ -36,4 +41,4 @@ pub use render_graph::{
 pub use renderer::{PbrRenderer, RenderPassInput};
 pub use skinning::{DEFAULT_SKIN_RING_LEN, SkinningPalettePool, skin_vertex_input_descriptions};
 pub use texture::{TextureRgba8, TextureStore};
-pub use vk_helpers::DeviceContext;
+pub use vk_helpers::{DeviceContext, ImageBarrierDesc};

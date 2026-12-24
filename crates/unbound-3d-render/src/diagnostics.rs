@@ -64,7 +64,11 @@ pub struct RenderResourceDiagnostics {
     pub culled: bool,
 }
 
-/// 单帧渲染管线完整诊断快照（100% 纯数据、确定性且可序列化）。
+/// 单帧渲染管线完整诊断快照（纯数据且可序列化）。
+///
+/// 拓扑顺序、剔除状态、DrawCall/三角形计数与资源生命周期字段严格确定；
+/// `cpu_record_time_us` 为本机墙钟录制耗时，跨帧或跨平台回归比对请使用
+/// [`Self::without_timings`] 或 [`Self::eq_deterministic`]。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RenderDiagnosticsSnapshot {
     /// Render Graph 声明的全部 Pass 诊断条目（含执行与被剔除状态）。
@@ -95,6 +99,16 @@ pub struct RenderDiagnosticsSnapshot {
     pub cpu_record_time_us: u64,
 }
 
+impl RenderPassDiagnostics {
+    /// 返回剥离墙钟耗时（`cpu_record_time_us = 0`）的确定性副本。
+    #[must_use]
+    pub fn without_timings(&self) -> Self {
+        let mut normalized = self.clone();
+        normalized.cpu_record_time_us = 0;
+        normalized
+    }
+}
+
 impl RenderDiagnosticsSnapshot {
     /// 返回 Render Graph 声明的 Pass 总数（含已执行与已剔除）。
     #[must_use]
@@ -112,6 +126,24 @@ impl RenderDiagnosticsSnapshot {
     #[must_use]
     pub fn find_resource(&self, name: &str) -> Option<&RenderResourceDiagnostics> {
         self.resources.iter().find(|r| r.name == name)
+    }
+
+    /// 返回剥离快照级与各 Pass 墙钟耗时（`cpu_record_time_us = 0`）的确定性副本，
+    /// 便于无头回归测试执行跨帧/跨机器 JSON 或结构比对。
+    #[must_use]
+    pub fn without_timings(&self) -> Self {
+        let mut normalized = self.clone();
+        normalized.cpu_record_time_us = 0;
+        for pass in &mut normalized.passes {
+            pass.cpu_record_time_us = 0;
+        }
+        normalized
+    }
+
+    /// 忽略墙钟录制耗时（`cpu_record_time_us`），判断两份诊断快照的确定性字段是否完全一致。
+    #[must_use]
+    pub fn eq_deterministic(&self, other: &Self) -> bool {
+        self.without_timings() == other.without_timings()
     }
 }
 
@@ -197,5 +229,20 @@ mod tests {
             decoded.find_resource("hdr_color").and_then(|r| r.last_pass),
             Some(2)
         );
+
+        let mut different_timing = snap.clone();
+        different_timing.cpu_record_time_us = 9999;
+        different_timing.passes[0].cpu_record_time_us = 777;
+        assert_ne!(snap, different_timing);
+        assert!(snap.eq_deterministic(&different_timing));
+        assert_eq!(
+            serde_json::to_string(&snap.without_timings()).expect("serialize normalized"),
+            serde_json::to_string(&different_timing.without_timings())
+                .expect("serialize normalized")
+        );
+
+        let mut different_draws = different_timing;
+        different_draws.draw_calls += 1;
+        assert!(!snap.eq_deterministic(&different_draws));
     }
 }
