@@ -238,15 +238,49 @@ impl PbrMaterial {
         self
     }
 
-    /// 返回经微表面下限钳制后的有效粗糙度（`[0.04, 1.0]`）。
+    /// 返回经微表面下限钳制后的有效粗糙度（`[0.04, 1.0]`，非有限值回退至默认值 `0.5`）。
     #[must_use]
     pub fn clamped_roughness(&self) -> f32 {
-        self.roughness.clamp(0.04, 1.0)
+        if self.roughness.is_finite() {
+            self.roughness.clamp(0.04, 1.0)
+        } else {
+            0.5
+        }
     }
 
-    /// 返回钳制至 `[0.0, 1.0]` 的有效金属度。
+    /// 返回钳制至 `[0.0, 1.0]` 的有效金属度（非有限值回退至默认值 `0.0`）。
     #[must_use]
     pub fn clamped_metallic(&self) -> f32 {
-        self.metallic.clamp(0.0, 1.0)
+        if self.metallic.is_finite() {
+            self.metallic.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PbrMaterial;
+
+    #[test]
+    fn clamped_roughness_and_metallic_sanitize_nan_and_inf() {
+        let nan_mat = PbrMaterial::default()
+            .with_roughness(f32::NAN)
+            .with_metallic(f32::NAN);
+        assert_eq!(nan_mat.clamped_roughness(), 0.5);
+        assert_eq!(nan_mat.clamped_metallic(), 0.0);
+
+        let inf_mat = PbrMaterial::default()
+            .with_roughness(f32::INFINITY)
+            .with_metallic(f32::NEG_INFINITY);
+        assert_eq!(inf_mat.clamped_roughness(), 0.5);
+        assert_eq!(inf_mat.clamped_metallic(), 0.0);
+
+        let valid_mat = PbrMaterial::default()
+            .with_roughness(0.01)
+            .with_metallic(1.5);
+        assert_eq!(valid_mat.clamped_roughness(), 0.04);
+        assert_eq!(valid_mat.clamped_metallic(), 1.0);
     }
 }

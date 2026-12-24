@@ -21,6 +21,18 @@ struct OffscreenTarget {
 
 impl OffscreenTarget {
     fn create(ctx: &DeviceContext, width: u32, height: u32) -> RenderResult<Self> {
+        let max_dim = ctx.device_properties.limits.max_image_dimension2_d.max(1);
+        if width == 0 || height == 0 || width > max_dim || height > max_dim {
+            return Err(RenderError::InvalidInput(format!(
+                "offscreen target dimensions {width}x{height} out of valid range 1..={max_dim}"
+            )));
+        }
+        let byte_len = (width as vk::DeviceSize)
+            .checked_mul(height as vk::DeviceSize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| {
+                RenderError::InvalidInput("offscreen readback buffer size overflow".to_owned())
+            })?;
         let image = GpuImage::new(
             ctx,
             ImageDesc {
@@ -36,7 +48,6 @@ impl OffscreenTarget {
                 aspect: vk::ImageAspectFlags::COLOR,
             },
         )?;
-        let byte_len = (width as vk::DeviceSize) * (height as vk::DeviceSize) * 4;
         let readback = GpuBuffer::new(
             ctx,
             byte_len,
@@ -188,6 +199,13 @@ impl HeadlessRenderer {
             ));
         }
 
+        let byte_len = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| {
+                RenderError::InvalidInput("offscreen readback byte length overflow".to_owned())
+            })?;
+
         let needs_rebuild = match &self.offscreen {
             Some(t) => t.image.width != w || t.image.height != h,
             None => true,
@@ -199,7 +217,9 @@ impl HeadlessRenderer {
             }
         }
 
-        let target = self.offscreen.as_ref().expect("offscreen target ensured");
+        let target = self.offscreen.as_ref().ok_or_else(|| {
+            RenderError::InvalidInput("offscreen target failed to initialize".to_owned())
+        })?;
         let target_image = target.image.image;
         let target_view = target.image.view;
         let readback_buf = target.readback.buffer;
@@ -276,10 +296,11 @@ impl HeadlessRenderer {
             Ok(())
         })?;
 
-        let byte_len = (w as usize) * (h as usize) * 4;
         self.offscreen
             .as_ref()
-            .expect("offscreen target present")
+            .ok_or_else(|| {
+                RenderError::InvalidInput("offscreen target missing during readback".to_owned())
+            })?
             .readback
             .read_bytes(&self.ctx.device, byte_len)
     }

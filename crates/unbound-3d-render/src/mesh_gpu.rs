@@ -28,11 +28,7 @@ pub struct GpuMesh {
 impl GpuMesh {
     /// 上传 [`MeshData`] 至 GPU：初始化持久化 IBO 与 `DEFAULT_VBO_RING_LEN` 槽位 `vbo_ring`。
     pub fn upload(ctx: &DeviceContext, mesh_data: MeshData) -> RenderResult<Self> {
-        if mesh_data.vertices.is_empty() || mesh_data.indices.is_empty() {
-            return Err(RenderError::InvalidInput(
-                "mesh upload requires non-empty vertices and indices".to_owned(),
-            ));
-        }
+        validate_mesh_bounds(&mesh_data)?;
 
         let vbo_bytes: &[u8] = bytemuck::cast_slice(&mesh_data.vertices);
         let ibo_bytes: &[u8] = bytemuck::cast_slice(&mesh_data.indices);
@@ -80,6 +76,11 @@ impl GpuMesh {
         device: &ash::Device,
         update: &FrameVertexUpdate,
     ) -> RenderResult<usize> {
+        if self.vbo_ring.is_empty() {
+            return Err(RenderError::InvalidInput(
+                "cannot update vertices on a destroyed GpuMesh".to_owned(),
+            ));
+        }
         update.apply_to_vertices(&mut self.mesh_data.vertices)?;
         self.mesh_data.bounds = Aabb::from_vertices(&self.mesh_data.vertices);
         self.active_vbo_slot = (self.active_vbo_slot + 1) % self.vbo_ring.len();
@@ -161,6 +162,23 @@ impl GpuMesh {
         scratch.clear();
         scratch.extend_from_slice(&self.static_submesh_order);
         let fallback_center = self.bounds().map_or([0.0, 0.0, 0.0], |b| b.center());
+        let safe_cam = [
+            if camera_pos[0].is_finite() {
+                camera_pos[0]
+            } else {
+                0.0
+            },
+            if camera_pos[1].is_finite() {
+                camera_pos[1]
+            } else {
+                0.0
+            },
+            if camera_pos[2].is_finite() {
+                camera_pos[2]
+            } else {
+                0.0
+            },
+        ];
         scratch[self.blend_start_index..].sort_by(|&a, &b| {
             let center_a = self.mesh_data.submeshes[a]
                 .bounds
@@ -168,8 +186,8 @@ impl GpuMesh {
             let center_b = self.mesh_data.submeshes[b]
                 .bounds
                 .map_or(fallback_center, |bb| bb.center());
-            let dist_a = dist_sq(camera_pos, center_a);
-            let dist_b = dist_sq(camera_pos, center_b);
+            let dist_a = dist_sq(safe_cam, center_a);
+            let dist_b = dist_sq(safe_cam, center_b);
             dist_b.total_cmp(&dist_a).then_with(|| a.cmp(&b))
         });
         scratch.as_slice()
@@ -269,4 +287,102 @@ fn dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
     let dy = a[1] - b[1];
     let dz = a[2] - b[2];
     dx * dx + dy * dy + dz * dz
+}
+
+/// 校验上传网格的顶点、索引与子网格区间边界，防止 GPU 越界索引读取或绘制调用。
+pub(crate) fn validate_mesh_bounds(mesh_data: &MeshData) -> RenderResult<()> {
+    if mesh_data.vertices.is_empty() || mesh_data.indices.is_empty() {
+        return Err(RenderError::InvalidInput(
+            "mesh upload requires non-empty vertices and indices".to_owned(),
+        ));
+    }
+
+    let vertex_count = mesh_data.vertices.len();
+    for (pos, &idx) in mesh_data.indices.iter().enumerate() {
+        if (idx as usize) >= vertex_count {
+            return Err(RenderError::InvalidInput(format!(
+                "mesh index[{pos}] = {idx} out of bounds for {vertex_count} vertices"
+            )));
+        }
+    }
+
+    let index_len = mesh_data.indices.len() as u64;
+    for (sub_idx, sub) in mesh_data.submeshes.iter().enumerate() {
+        let end = (sub.index_offset as u64)
+            .checked_add(sub.index_count as u64)
+            .ok_or_else(|| {
+                RenderError::InvalidInput(format!("submesh[{sub_idx}] index range overflow"))
+            })?;
+        if end > index_len {
+            return Err(RenderError::InvalidInput(format!(
+                "submesh[{sub_idx}] index range {}..{} exceeds index buffer length {}",
+                sub.index_offset, end, index_len
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use unbound_3d_core::{MeshData, PbrMaterial, PbrVertex, Submesh};
+
+    use super::validate_mesh_bounds;
+
+    #[test]
+    fn validate_mesh_bounds_rejects_submesh_offset_overflow_and_oob() {
+        let verts = vec![
+            PbrVertex::new([0.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            PbrVertex::new([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            PbrVertex::new([0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+        ];
+        let oob_submesh = MeshData::new(
+            verts.clone(),
+            vec![0, 1, 2],
+            vec![Submesh::new(2, 3, 0)],
+            vec![PbrMaterial::default()],
+        );
+        assert!(validate_mesh_bounds(&oob_submesh).is_err());
+
+        let overflow_submesh = MeshData::new(
+            verts,
+            vec![0, 1, 2],
+            vec![Submesh::new(u32::MAX, 3, 0)],
+            vec![PbrMaterial::default()],
+        );
+        assert!(validate_mesh_bounds(&overflow_submesh).is_err());
+    }
+
+    #[test]
+    fn validate_mesh_bounds_rejects_out_of_bounds_vertex_index() {
+        let verts = vec![
+            PbrVertex::new([0.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            PbrVertex::new([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        ];
+        let bad_idx = MeshData::new(
+            verts,
+            vec![0, 1, 2],
+            vec![Submesh::new(0, 3, 0)],
+            vec![PbrMaterial::default()],
+        );
+        let err = validate_mesh_bounds(&bad_idx).expect_err("oob vertex index must fail");
+        assert!(err.to_string().contains("out of bounds"));
+    }
+
+    #[test]
+    fn validate_mesh_bounds_accepts_valid_mesh() {
+        let verts = vec![
+            PbrVertex::new([0.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            PbrVertex::new([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            PbrVertex::new([0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+        ];
+        let ok = MeshData::new(
+            verts,
+            vec![0, 1, 2],
+            vec![Submesh::new(0, 3, 0)],
+            vec![PbrMaterial::default()],
+        );
+        assert!(validate_mesh_bounds(&ok).is_ok());
+    }
 }

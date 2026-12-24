@@ -4,8 +4,11 @@ use bytemuck::{Pod, Zeroable};
 use unbound_3d_core::Aabb;
 pub use unbound_3d_core::UpAxis;
 
-use crate::error::RenderResult;
+use crate::error::{RenderError, RenderResult};
 use crate::texture::TextureRgba8;
+
+/// 程序化 MatCap 纹理尺寸安全上限（防止恶意或误传超大尺寸导致整数溢出或 OOM）。
+const MAX_PROCEDURAL_MATCAP_SIZE: u32 = 4096;
 
 /// 辅助线框渲染顶点（位置 + 线性 RGBA 颜色）。
 #[repr(C)]
@@ -52,14 +55,29 @@ impl Default for GroundGridConfig {
 /// 向顶点缓冲追加世界坐标地面网格线段（含红/蓝或红/绿主轴标识）。
 pub fn append_ground_grid(out: &mut Vec<LineVertex>, cfg: &GroundGridConfig) {
     let n = cfg.half_extent.clamp(1, 64);
-    let step = cfg.step.max(1e-6);
+    let step = if cfg.step.is_finite() {
+        cfg.step.max(1e-6)
+    } else {
+        0.5
+    };
+    let elevation = if cfg.elevation.is_finite() {
+        cfg.elevation
+    } else {
+        0.0
+    };
     let max_coord = (n as f32) * step;
+    if !max_coord.is_finite() {
+        return;
+    }
     let minor_col = [0.22, 0.24, 0.28, 0.85];
     let x_axis_col = [0.85, 0.20, 0.20, 1.0];
     let second_axis_col = match cfg.up_axis {
         UpAxis::YUp => [0.20, 0.45, 0.90, 1.0],
         UpAxis::ZUp => [0.20, 0.80, 0.30, 1.0],
     };
+
+    // 预分配全部线段顶点容量，消除循环增长导致的多次重分配。
+    out.reserve(((2 * n + 1) as usize) * 4);
 
     for i in -n..=n {
         let offset = (i as f32) * step;
@@ -68,16 +86,16 @@ pub fn append_ground_grid(out: &mut Vec<LineVertex>, cfg: &GroundGridConfig) {
 
         let (a0, a1, b0, b1) = match cfg.up_axis {
             UpAxis::YUp => (
-                [-max_coord, cfg.elevation, offset],
-                [max_coord, cfg.elevation, offset],
-                [offset, cfg.elevation, -max_coord],
-                [offset, cfg.elevation, max_coord],
+                [-max_coord, elevation, offset],
+                [max_coord, elevation, offset],
+                [offset, elevation, -max_coord],
+                [offset, elevation, max_coord],
             ),
             UpAxis::ZUp => (
-                [-max_coord, offset, cfg.elevation],
-                [max_coord, offset, cfg.elevation],
-                [offset, -max_coord, cfg.elevation],
-                [offset, max_coord, cfg.elevation],
+                [-max_coord, offset, elevation],
+                [max_coord, offset, elevation],
+                [offset, -max_coord, elevation],
+                [offset, max_coord, elevation],
             ),
         };
 
@@ -93,6 +111,12 @@ pub fn append_aabb_wireframe(out: &mut Vec<LineVertex>, aabb: Aabb, color: [f32;
     if !aabb.is_valid() {
         return;
     }
+    let safe_color = [
+        if color[0].is_finite() { color[0] } else { 1.0 },
+        if color[1].is_finite() { color[1] } else { 1.0 },
+        if color[2].is_finite() { color[2] } else { 1.0 },
+        if color[3].is_finite() { color[3] } else { 1.0 },
+    ];
     let [x0, y0, z0] = aabb.min;
     let [x1, y1, z1] = aabb.max;
     let c = [
@@ -119,16 +143,28 @@ pub fn append_aabb_wireframe(out: &mut Vec<LineVertex>, aabb: Aabb, color: [f32;
         (2, 6),
         (3, 7),
     ];
+    out.reserve(EDGES.len() * 2);
     for (a, b) in EDGES {
-        out.push(LineVertex::new(c[a], color));
-        out.push(LineVertex::new(c[b], color));
+        out.push(LineVertex::new(c[a], safe_color));
+        out.push(LineVertex::new(c[b], safe_color));
     }
 }
 
 /// 生成内置陶瓷球面程序化 MatCap 纹理（无需外部贴图即可开箱使用 `MatCap` 模式）。
 pub fn generate_default_matcap_rgba8(size: u32) -> RenderResult<TextureRgba8> {
+    if size > MAX_PROCEDURAL_MATCAP_SIZE {
+        return Err(RenderError::InvalidInput(format!(
+            "procedural matcap size {size} exceeds safe limit {MAX_PROCEDURAL_MATCAP_SIZE}"
+        )));
+    }
     let dim = size.max(16);
-    let mut pixels = Vec::with_capacity((dim * dim * 4) as usize);
+    let byte_len = (dim as usize)
+        .checked_mul(dim as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| {
+            RenderError::InvalidInput("procedural matcap dimensions overflow".to_owned())
+        })?;
+    let mut pixels = Vec::with_capacity(byte_len);
     let key_dir = [0.42_f32, 0.58, 0.70];
     let rim_dir = [-0.55_f32, 0.35, 0.75];
 
@@ -204,5 +240,30 @@ mod tests {
             (max_clamped_x - 1e-6).abs() < 1e-9,
             "expected floor-clamped grid extent 1e-6, got {max_clamped_x}"
         );
+    }
+
+    #[test]
+    fn ground_grid_sanitizes_nan_inf_step_and_elevation() {
+        let mut lines = Vec::new();
+        let cfg = GroundGridConfig {
+            up_axis: UpAxis::YUp,
+            half_extent: 2,
+            step: f32::NAN,
+            elevation: f32::INFINITY,
+        };
+        append_ground_grid(&mut lines, &cfg);
+        assert_eq!(lines.len(), 20);
+        assert!(
+            lines
+                .iter()
+                .all(|v| v.position.iter().all(|c| c.is_finite()))
+        );
+    }
+
+    #[test]
+    fn generate_default_matcap_rejects_oversized_dimensions_without_oom() {
+        let err = super::generate_default_matcap_rgba8(u32::MAX)
+            .expect_err("oversized matcap must be rejected");
+        assert!(err.to_string().contains("exceeds safe limit"));
     }
 }
