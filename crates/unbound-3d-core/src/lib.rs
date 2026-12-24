@@ -4,6 +4,7 @@ pub mod camera;
 pub mod config;
 pub mod geometry;
 pub mod material;
+pub mod math;
 pub mod mesh;
 pub mod vertex;
 
@@ -17,6 +18,11 @@ pub use config::{
 };
 pub use geometry::{GeometryError, fallback_tangent_for_normal, generate_tangents};
 pub use material::{AlphaMode, PbrMaterial, TextureColorSpace, TextureSlot, WrapMode};
+pub use math::{
+    Mat3, Mat4, Quat, Vec2, Vec3, Vec4, compose_trs, mat4_from_cols_array_2d,
+    mat4_to_cols_array_2d, transform_aabb, vec3_from_array, vec3_to_array, vec4_from_array,
+    vec4_to_array,
+};
 pub use mesh::{Aabb, MeshData, SimpleMeshUpload, Submesh};
 pub use vertex::{FrameVertexUpdate, PbrVertex};
 

@@ -6,6 +6,7 @@ use std::ffi::CStr;
 use ash::vk;
 use unbound_3d_core::{FrameVertexUpdate, MeshData};
 
+use crate::diagnostics::RenderDiagnosticsSnapshot;
 use crate::error::{RenderError, RenderResult};
 use crate::renderer::{PbrRenderer, RenderPassInput};
 use crate::texture::TextureRgba8;
@@ -172,6 +173,12 @@ impl HeadlessRenderer {
     #[must_use]
     pub const fn renderer(&self) -> &PbrRenderer {
         &self.renderer
+    }
+
+    /// 返回最近一帧的纯数据渲染诊断快照（含 Render Graph Pass 列表、DrawCall、三角形与显存统计）。
+    #[must_use]
+    pub const fn diagnostics_snapshot(&self) -> &RenderDiagnosticsSnapshot {
+        self.renderer.diagnostics_snapshot()
     }
 
     /// 上传或替换 RGBA8 纹理。

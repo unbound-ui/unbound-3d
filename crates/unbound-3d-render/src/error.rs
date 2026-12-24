@@ -5,6 +5,8 @@ use std::fmt;
 use ash::vk;
 use unbound_3d_core::GeometryError;
 
+use crate::render_graph::RenderGraphError;
+
 /// `unbound-3d-render` 渲染内核错误枚举。
 #[derive(Debug)]
 pub enum RenderError {
@@ -25,6 +27,8 @@ pub enum RenderError {
     InvalidInput(String),
     /// 几何数据校验失败（来自 `unbound-3d-core`）。
     Geometry(GeometryError),
+    /// 单线程 Render Graph 编译或状态转换校验失败。
+    RenderGraph(RenderGraphError),
 }
 
 impl fmt::Display for RenderError {
@@ -42,6 +46,7 @@ impl fmt::Display for RenderError {
             ),
             Self::InvalidInput(msg) => write!(f, "invalid renderer input: {msg}"),
             Self::Geometry(err) => write!(f, "geometry error: {err}"),
+            Self::RenderGraph(err) => write!(f, "render graph error: {err}"),
         }
     }
 }
@@ -57,6 +62,12 @@ impl From<vk::Result> for RenderError {
 impl From<GeometryError> for RenderError {
     fn from(value: GeometryError) -> Self {
         Self::Geometry(value)
+    }
+}
+
+impl From<RenderGraphError> for RenderError {
+    fn from(value: RenderGraphError) -> Self {
+        Self::RenderGraph(value)
     }
 }
 

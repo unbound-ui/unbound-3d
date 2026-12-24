@@ -1,8 +1,9 @@
-//! 轻量级列主序 4x4 矩阵与右手坐标系相机投影数学工具（零额外数学 crate 依赖）。
+//! 轻量级列主序 4x4 矩阵与右手坐标系相机投影数学工具（兼容原始数组与 `glam` 接口）。
 //!
 //! 主渲染通道采用 Vulkan Reverse-Z（`D32_SFLOAT`：近平面映射至 `1.0`，远平面映射至 `0.0`），
 //! 定向光阴影贴图维持标准正交 `[0, 1]`（近平面 `0.0`，远平面 `1.0`）。
 
+use glam::{Mat4 as GlamMat4, Vec3 as GlamVec3};
 use unbound_3d_core::{CameraProjection, CameraState};
 
 /// 4x4 列主序浮点矩阵（与 GLSL `mat4` 内存布局一致）。
@@ -248,6 +249,71 @@ pub fn camera_view_proj(camera: &CameraState, aspect: f32) -> Mat4 {
     camera_view_and_proj(camera, aspect).1
 }
 
+/// 使用 `glam::Vec3` 构建右手坐标系 LookAt 视图矩阵（[`glam::Mat4`]，零拷贝布局等价于 [`look_at_rh`]）。
+#[must_use]
+pub fn look_at_rh_glam(eye: GlamVec3, target: GlamVec3, up: GlamVec3) -> GlamMat4 {
+    GlamMat4::from_cols_array_2d(&look_at_rh(
+        eye.to_array(),
+        target.to_array(),
+        up.to_array(),
+    ))
+}
+
+/// 构建右手坐标系、标准深度范围 `[0, 1]` 的透视投影 [`glam::Mat4`]。
+#[must_use]
+pub fn perspective_rh_zo_glam(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> GlamMat4 {
+    GlamMat4::from_cols_array_2d(&perspective_rh_zo(fov_y_rad, aspect, near, far))
+}
+
+/// 构建右手坐标系、Reverse-Z 深度范围 `[1, 0]` 的透视投影 [`glam::Mat4`]。
+#[must_use]
+pub fn perspective_rh_zo_reverse_z_glam(
+    fov_y_rad: f32,
+    aspect: f32,
+    near: f32,
+    far: f32,
+) -> GlamMat4 {
+    GlamMat4::from_cols_array_2d(&perspective_rh_zo_reverse_z(fov_y_rad, aspect, near, far))
+}
+
+/// 构建右手坐标系、标准深度范围 `[0, 1]` 的正交投影 [`glam::Mat4`]。
+#[must_use]
+pub fn orthographic_rh_zo_glam(half_height: f32, aspect: f32, near: f32, far: f32) -> GlamMat4 {
+    GlamMat4::from_cols_array_2d(&orthographic_rh_zo(half_height, aspect, near, far))
+}
+
+/// 构建右手坐标系、Reverse-Z 深度范围 `[1, 0]` 的正交投影 [`glam::Mat4`]。
+#[must_use]
+pub fn orthographic_rh_zo_reverse_z_glam(
+    half_height: f32,
+    aspect: f32,
+    near: f32,
+    far: f32,
+) -> GlamMat4 {
+    GlamMat4::from_cols_array_2d(&orthographic_rh_zo_reverse_z(
+        half_height,
+        aspect,
+        near,
+        far,
+    ))
+}
+
+/// 单次构建主渲染通道的 `glam` `(view, proj * view)` 矩阵对。
+#[must_use]
+pub fn camera_view_and_proj_glam(camera: &CameraState, aspect: f32) -> (GlamMat4, GlamMat4) {
+    let (view, view_proj) = camera_view_and_proj(camera, aspect);
+    (
+        GlamMat4::from_cols_array_2d(&view),
+        GlamMat4::from_cols_array_2d(&view_proj),
+    )
+}
+
+/// 根据相机状态与视口宽高比计算主渲染通道的 Reverse-Z `proj * view` [`glam::Mat4`]。
+#[must_use]
+pub fn camera_view_proj_glam(camera: &CameraState, aspect: f32) -> GlamMat4 {
+    camera_view_and_proj_glam(camera, aspect).1
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -390,5 +456,37 @@ mod tests {
 
         let depth = linearize_reverse_z_depth(f32::NAN, f32::NAN, f32::INFINITY);
         assert!(depth.is_finite() && depth > 0.0);
+    }
+
+    #[test]
+    fn glam_matrix_wrappers_match_array_implementations_byte_for_byte() {
+        let eye = glam::Vec3::new(1.0, 2.0, 5.0);
+        let target = glam::Vec3::new(0.0, 0.5, 0.0);
+        let up = glam::Vec3::Y;
+        let view_arr = super::look_at_rh(eye.to_array(), target.to_array(), up.to_array());
+        let view_glam = super::look_at_rh_glam(eye, target, up);
+        assert_eq!(
+            bytemuck::bytes_of(&view_glam),
+            bytemuck::bytes_of(&view_arr)
+        );
+
+        let proj_arr =
+            perspective_rh_zo_reverse_z(core::f32::consts::FRAC_PI_4, 16.0 / 9.0, 0.05, 500.0);
+        let proj_glam = super::perspective_rh_zo_reverse_z_glam(
+            core::f32::consts::FRAC_PI_4,
+            16.0 / 9.0,
+            0.05,
+            500.0,
+        );
+        assert_eq!(proj_glam.to_cols_array_2d(), proj_arr);
+
+        let ortho_arr = orthographic_rh_zo(2.0, 1.5, 0.1, 100.0);
+        let ortho_glam = super::orthographic_rh_zo_glam(2.0, 1.5, 0.1, 100.0);
+        assert_eq!(ortho_glam.to_cols_array_2d(), ortho_arr);
+
+        let cam = unbound_3d_core::CameraState::default();
+        let vp_arr = super::camera_view_proj(&cam, 1.5);
+        let vp_glam = super::camera_view_proj_glam(&cam, 1.5);
+        assert_eq!(vp_glam.to_cols_array_2d(), vp_arr);
     }
 }

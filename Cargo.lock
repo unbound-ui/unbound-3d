@@ -993,6 +993,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "glam"
+version = "0.33.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "37bfe73dc8ec21f54d181e5a60554327ec3f1c600c455a75ccbfc65d2106a6c4"
+dependencies = [
+ "bytemuck",
+ "serde_core",
+]
+
+[[package]]
 name = "half"
 version = "2.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2727,6 +2737,7 @@ name = "unbound-3d-core"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "glam",
 ]
 
 [[package]]
@@ -2734,6 +2745,7 @@ name = "unbound-3d-host"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "serde_json",
  "unbound-3d-core",
  "unbound-3d-render",
  "unbound-app",
@@ -2747,6 +2759,9 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "bytemuck",
+ "glam",
+ "serde",
+ "serde_json",
  "unbound-3d-core",
 ]
 

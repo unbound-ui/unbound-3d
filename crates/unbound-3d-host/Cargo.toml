@@ -14,5 +14,6 @@ unbound-gpu.workspace = true
 unbound-ui.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 unbound-app = { workspace = true, features = ["offscreen"] }
 unbound-ui = { workspace = true, features = ["offscreen"] }
