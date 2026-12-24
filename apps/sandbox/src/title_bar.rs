@@ -89,8 +89,8 @@ pub struct TitleBarRenderParams {
 pub const fn locale_short_label(locale: Locale) -> &'static str {
     match locale {
         Locale::EnUs => "EN",
-        Locale::ZhCn => "简中",
-        Locale::ZhTw => "繁中",
+        Locale::ZhCn => "ZH",
+        Locale::ZhTw => "TW",
         Locale::JaJp => "JA",
         Locale::KoKr => "KO",
         Locale::DeDe => "DE",
