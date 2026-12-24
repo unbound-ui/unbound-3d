@@ -21,8 +21,8 @@ use unbound_3d_core::{
     MeshData, OrbitCamera, RenderQualityTier, UpAxis,
 };
 pub use unbound_3d_render::{
-    CullingDiagnostics, RenderDiagnosticsSnapshot, RenderPassDiagnostics, RenderPassStatus,
-    RenderResourceDiagnostics,
+    CullingDiagnostics, MeshId, RenderDiagnosticsSnapshot, RenderPassDiagnostics, RenderPassStatus,
+    RenderResourceDiagnostics, SceneInstance,
 };
 use unbound_3d_render::{DeviceContext, PbrRenderer, RenderError, RenderPassInput, TextureRgba8};
 use unbound_app::ViewportPassFactory;
@@ -58,11 +58,23 @@ struct ShadowTextureEntry {
     revision: u64,
 }
 
+#[derive(Clone)]
+struct ShadowPoolMeshEntry {
+    mesh: MeshData,
+    mesh_revision: u64,
+    latest_vertex_update: Option<Arc<FrameVertexUpdate>>,
+    vertex_revision: u64,
+}
+
 struct HostSceneState {
     mesh: Option<MeshData>,
     mesh_revision: u64,
     latest_vertex_update: Option<Arc<FrameVertexUpdate>>,
     vertex_revision: u64,
+    pool_meshes: BTreeMap<MeshId, ShadowPoolMeshEntry>,
+    pool_mesh_revision_seq: u64,
+    instances: Arc<Vec<SceneInstance>>,
+    instances_revision: u64,
     textures: BTreeMap<u32, ShadowTextureEntry>,
     texture_revision_seq: u64,
     lighting: LightingConfig,
@@ -102,6 +114,10 @@ impl Default for HostSceneState {
             mesh_revision: 0,
             latest_vertex_update: None,
             vertex_revision: 0,
+            pool_meshes: BTreeMap::new(),
+            pool_mesh_revision_seq: 0,
+            instances: Arc::new(Vec::new()),
+            instances_revision: 0,
             textures: BTreeMap::new(),
             texture_revision_seq: 0,
             lighting: LightingConfig::default(),
@@ -202,6 +218,59 @@ impl Viewport3DHostController {
         let mut state = lock_state(&self.state);
         state.latest_vertex_update = Some(Arc::new(update));
         state.vertex_revision = state.vertex_revision.wrapping_add(1);
+    }
+
+    /// 向多物体网格池注册或替换指定 [`MeshId`] 的网格资产（存入 CPU 影子状态供 `DeviceLost` 重放）。
+    pub fn set_pool_mesh(&self, mesh_id: MeshId, mesh: MeshData) {
+        let mut state = lock_state(&self.state);
+        state.pool_mesh_revision_seq = state.pool_mesh_revision_seq.wrapping_add(1);
+        let rev = state.pool_mesh_revision_seq;
+        state.pool_meshes.insert(
+            mesh_id,
+            ShadowPoolMeshEntry {
+                mesh,
+                mesh_revision: rev,
+                latest_vertex_update: None,
+                vertex_revision: 0,
+            },
+        );
+    }
+
+    /// 从多物体网格池移除指定 [`MeshId`] 的网格资产；若存在则返回 `true`。
+    pub fn remove_pool_mesh(&self, mesh_id: MeshId) -> bool {
+        let mut state = lock_state(&self.state);
+        state.pool_meshes.remove(&mesh_id).is_some()
+    }
+
+    /// 清空多物体网格池中的全部网格资产。
+    pub fn clear_pool_meshes(&self) {
+        let mut state = lock_state(&self.state);
+        state.pool_meshes.clear();
+    }
+
+    /// 对多物体网格池中指定 [`MeshId`] 的网格提交帧间动画顶点热更新。
+    pub fn update_pool_mesh_vertices(&self, mesh_id: MeshId, update: FrameVertexUpdate) -> bool {
+        let mut state = lock_state(&self.state);
+        let Some(entry) = state.pool_meshes.get_mut(&mesh_id) else {
+            return false;
+        };
+        entry.latest_vertex_update = Some(Arc::new(update));
+        entry.vertex_revision = entry.vertex_revision.wrapping_add(1);
+        true
+    }
+
+    /// 提交多物体 / GPU 实例化场景实例列表（非空时启用 BVH 视锥剔除与实例化合批渲染）。
+    pub fn set_instances(&self, instances: Vec<SceneInstance>) {
+        let mut state = lock_state(&self.state);
+        state.instances = Arc::new(instances);
+        state.instances_revision = state.instances_revision.wrapping_add(1);
+    }
+
+    /// 清空多物体实例列表（清空后若存在单物体网格则自动回退单物体兼容路径）。
+    pub fn clear_instances(&self) {
+        let mut state = lock_state(&self.state);
+        state.instances = Arc::new(Vec::new());
+        state.instances_revision = state.instances_revision.wrapping_add(1);
     }
 
     /// 提交或替换指定逻辑 ID 的 RGBA8 纹理（可用于 PBR 贴图槽或单槽 `MatCap`）。
@@ -353,6 +422,8 @@ impl Viewport3DHostController {
             renderer: None,
             synced_mesh_revision: 0,
             synced_vertex_revision: 0,
+            synced_pool_meshes: BTreeMap::new(),
+            synced_instances_revision: 0,
             synced_texture_revisions: HashMap::new(),
             last_exposure: 1.0,
         }
@@ -402,6 +473,8 @@ pub struct Unbound3DViewportPass {
     renderer: Option<PbrRenderer>,
     synced_mesh_revision: u64,
     synced_vertex_revision: u64,
+    synced_pool_meshes: BTreeMap<MeshId, (u64, u64)>,
+    synced_instances_revision: u64,
     synced_texture_revisions: HashMap<u32, u64>,
     last_exposure: f32,
 }
@@ -443,6 +516,8 @@ impl CustomViewportPass for Unbound3DViewportPass {
         }
         self.synced_mesh_revision = 0;
         self.synced_vertex_revision = 0;
+        self.synced_pool_meshes.clear();
+        self.synced_instances_revision = 0;
         self.synced_texture_revisions.clear();
 
         let ctx = unsafe {
@@ -467,13 +542,27 @@ impl CustomViewportPass for Unbound3DViewportPass {
         )
         .map_err(map_render_error)?;
 
-        // 从 CPU 影子状态提取零拷贝纹理/顶点句柄快照，避免持锁期间执行 Vulkan 上传或大缓冲深拷贝。
-        let (textures_snapshot, mesh_snapshot, mesh_rev, vert_snapshot, vert_rev) = {
+        // 从 CPU 影子状态提取零拷贝纹理/顶点/实例句柄快照，避免持锁期间执行 Vulkan 上传。
+        let (
+            textures_snapshot,
+            mesh_snapshot,
+            mesh_rev,
+            vert_snapshot,
+            vert_rev,
+            pool_meshes_snapshot,
+            instances_snapshot,
+            instances_rev,
+        ) = {
             let state = lock_state(&self.state);
             let textures: Vec<(u32, u64, Arc<TextureRgba8>)> = state
                 .textures
                 .iter()
                 .map(|(&id, entry)| (id, entry.revision, Arc::clone(&entry.data)))
+                .collect();
+            let pool_meshes: Vec<(MeshId, ShadowPoolMeshEntry)> = state
+                .pool_meshes
+                .iter()
+                .map(|(&id, entry)| (id, entry.clone()))
                 .collect();
             (
                 textures,
@@ -481,6 +570,9 @@ impl CustomViewportPass for Unbound3DViewportPass {
                 state.mesh_revision,
                 state.latest_vertex_update.as_ref().map(Arc::clone),
                 state.vertex_revision,
+                pool_meshes,
+                Arc::clone(&state.instances),
+                state.instances_revision,
             )
         };
 
@@ -511,6 +603,23 @@ impl CustomViewportPass for Unbound3DViewportPass {
             self.synced_vertex_revision = vert_rev;
         }
 
+        for (mesh_id, entry) in pool_meshes_snapshot {
+            renderer
+                .upload_pool_mesh(mesh_id, entry.mesh)
+                .map_err(map_render_error)?;
+            if let Some(update) = entry.latest_vertex_update {
+                let _ = renderer
+                    .update_pool_mesh_vertices(mesh_id, &update)
+                    .map_err(map_render_error)?;
+            }
+            self.synced_pool_meshes
+                .insert(mesh_id, (entry.mesh_revision, entry.vertex_revision));
+        }
+        if !instances_snapshot.is_empty() {
+            renderer.set_instances(&instances_snapshot);
+        }
+        self.synced_instances_revision = instances_rev;
+
         let vram = renderer.vram_bytes();
         self.renderer = Some(renderer);
 
@@ -527,6 +636,8 @@ impl CustomViewportPass for Unbound3DViewportPass {
         }
         self.synced_mesh_revision = 0;
         self.synced_vertex_revision = 0;
+        self.synced_pool_meshes.clear();
+        self.synced_instances_revision = 0;
         self.synced_texture_revisions.clear();
 
         let mut state = lock_state(&self.state);
@@ -549,7 +660,18 @@ impl CustomViewportPass for Unbound3DViewportPass {
 
         renderer.set_frame_generation(ctx.frame.frame_index, ctx.frame.completed_generation);
 
-        let (pending_textures, pending_mesh, mesh_rev, pending_vertices, vert_rev, render_input) = {
+        let (
+            pending_textures,
+            pending_mesh,
+            mesh_rev,
+            pending_vertices,
+            vert_rev,
+            removed_pool_meshes,
+            pending_pool_meshes,
+            pending_pool_vertices,
+            pending_instances,
+            render_input,
+        ) = {
             let state = lock_state(&self.state);
             let mut textures = Vec::new();
             for (&tex_id, entry) in &state.textures {
@@ -564,6 +686,39 @@ impl CustomViewportPass for Unbound3DViewportPass {
             };
             let vert_change = if state.vertex_revision != self.synced_vertex_revision {
                 state.latest_vertex_update.as_ref().map(Arc::clone)
+            } else {
+                None
+            };
+
+            let removed_pools: Vec<MeshId> = self
+                .synced_pool_meshes
+                .keys()
+                .copied()
+                .filter(|id| !state.pool_meshes.contains_key(id))
+                .collect();
+            let mut pool_uploads = Vec::new();
+            let mut pool_vert_updates = Vec::new();
+            for (&mesh_id, entry) in &state.pool_meshes {
+                match self.synced_pool_meshes.get(&mesh_id).copied() {
+                    Some((synced_mrev, synced_vrev)) if synced_mrev == entry.mesh_revision => {
+                        if synced_vrev != entry.vertex_revision
+                            && let Some(update) = entry.latest_vertex_update.as_ref()
+                        {
+                            pool_vert_updates.push((
+                                mesh_id,
+                                entry.mesh_revision,
+                                entry.vertex_revision,
+                                Arc::clone(update),
+                            ));
+                        }
+                    }
+                    _ => {
+                        pool_uploads.push((mesh_id, entry.clone()));
+                    }
+                }
+            }
+            let instances_change = if state.instances_revision != self.synced_instances_revision {
+                Some((Arc::clone(&state.instances), state.instances_revision))
             } else {
                 None
             };
@@ -606,6 +761,10 @@ impl CustomViewportPass for Unbound3DViewportPass {
                 state.mesh_revision,
                 vert_change,
                 state.vertex_revision,
+                removed_pools,
+                pool_uploads,
+                pool_vert_updates,
+                instances_change,
                 input,
             )
         };
@@ -649,6 +808,63 @@ impl CustomViewportPass for Unbound3DViewportPass {
                     frame_error = Some(format!("frame vertex update failed: {err}"));
                 }
             }
+        }
+
+        for mesh_id in removed_pool_meshes {
+            renderer.remove_pool_mesh(mesh_id);
+            self.synced_pool_meshes.remove(&mesh_id);
+        }
+
+        for (mesh_id, entry) in pending_pool_meshes {
+            match renderer.upload_pool_mesh(mesh_id, entry.mesh) {
+                Ok(()) => {
+                    let mut synced_vrev = 0;
+                    if let Some(update) = entry.latest_vertex_update {
+                        match renderer.update_pool_mesh_vertices(mesh_id, &update) {
+                            Ok(_) => {
+                                synced_vrev = entry.vertex_revision;
+                            }
+                            Err(err) => {
+                                frame_error = Some(format!(
+                                    "pool mesh ({}) vertex update failed: {err}",
+                                    mesh_id.raw()
+                                ));
+                            }
+                        }
+                    }
+                    self.synced_pool_meshes
+                        .insert(mesh_id, (entry.mesh_revision, synced_vrev));
+                }
+                Err(err) => {
+                    frame_error = Some(format!(
+                        "pool mesh ({}) upload failed: {err}",
+                        mesh_id.raw()
+                    ));
+                }
+            }
+        }
+
+        for (mesh_id, mrev, vrev, update) in pending_pool_vertices {
+            match renderer.update_pool_mesh_vertices(mesh_id, &update) {
+                Ok(_) => {
+                    self.synced_pool_meshes.insert(mesh_id, (mrev, vrev));
+                }
+                Err(err) => {
+                    frame_error = Some(format!(
+                        "pool mesh ({}) vertex update failed: {err}",
+                        mesh_id.raw()
+                    ));
+                }
+            }
+        }
+
+        if let Some((instances, rev)) = pending_instances {
+            if instances.is_empty() {
+                renderer.clear_instances();
+            } else {
+                renderer.set_instances(&instances);
+            }
+            self.synced_instances_revision = rev;
         }
 
         self.last_exposure = render_input.lighting.exposure;
@@ -800,5 +1016,60 @@ mod tests {
         controller.set_shadows_enabled(false);
         assert_eq!(controller.diagnostics().rendered_frames, 0);
         assert_eq!(controller.last_error(), None);
+    }
+
+    #[test]
+    fn host_controller_manages_pool_meshes_and_scene_instances_shadow_state() {
+        let controller = Viewport3DHostController::new(ViewportId::new(150));
+        let mesh_a = MeshId::new(1);
+        let mesh_b = MeshId::new(2);
+
+        let dummy_mesh = MeshData::new(
+            vec![
+                unbound_3d_core::PbrVertex::new([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+                unbound_3d_core::PbrVertex::new([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+                unbound_3d_core::PbrVertex::new([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+            ],
+            vec![0, 1, 2],
+            vec![unbound_3d_core::Submesh::new(0, 3, 0)],
+            vec![unbound_3d_core::PbrMaterial::default()],
+        );
+
+        controller.set_pool_mesh(mesh_a, dummy_mesh.clone());
+        controller.set_pool_mesh(mesh_b, dummy_mesh);
+        assert!(controller.update_pool_mesh_vertices(
+            mesh_a,
+            FrameVertexUpdate::new(vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]]),
+        ));
+        assert!(!controller.update_pool_mesh_vertices(
+            MeshId::new(99),
+            FrameVertexUpdate::new(vec![[0.0, 0.0, 0.0]]),
+        ));
+
+        controller.set_instances(vec![
+            SceneInstance::new(1, mesh_a, unbound_3d_core::Mat4::IDENTITY),
+            SceneInstance::new(2, mesh_b, unbound_3d_core::Mat4::IDENTITY)
+                .with_color_tint([0.2, 0.8, 0.4, 1.0]),
+        ]);
+
+        {
+            let state = lock_state(&controller.state);
+            assert_eq!(state.pool_meshes.len(), 2);
+            assert_eq!(state.instances.len(), 2);
+            assert_eq!(state.instances_revision, 1);
+            assert_eq!(state.pool_meshes[&mesh_a].vertex_revision, 1);
+        }
+
+        assert!(controller.remove_pool_mesh(mesh_b));
+        assert!(!controller.remove_pool_mesh(mesh_b));
+        controller.clear_instances();
+        controller.clear_pool_meshes();
+
+        {
+            let state = lock_state(&controller.state);
+            assert!(state.pool_meshes.is_empty());
+            assert!(state.instances.is_empty());
+            assert_eq!(state.instances_revision, 2);
+        }
     }
 }

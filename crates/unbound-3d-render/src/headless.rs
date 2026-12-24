@@ -8,6 +8,7 @@ use unbound_3d_core::{FrameVertexUpdate, MeshData};
 
 use crate::diagnostics::RenderDiagnosticsSnapshot;
 use crate::error::{RenderError, RenderResult};
+use crate::instancing::{MeshId, SceneInstance};
 use crate::renderer::{PbrRenderer, RenderPassInput};
 use crate::texture::TextureRgba8;
 use crate::vk_helpers::{
@@ -194,6 +195,40 @@ impl HeadlessRenderer {
     /// 帧间动画顶点热更新（零重建 IBO）。
     pub fn update_frame_vertices(&mut self, update: &FrameVertexUpdate) -> RenderResult<usize> {
         self.renderer.update_frame_vertices(update)
+    }
+
+    /// 向多网格资源池上传或替换指定 [`MeshId`] 的网格数据。
+    pub fn upload_pool_mesh(&mut self, mesh_id: MeshId, mesh: MeshData) -> RenderResult<()> {
+        self.renderer.upload_pool_mesh(mesh_id, mesh)
+    }
+
+    /// 从多网格资源池移除指定 [`MeshId`] 的网格资源。
+    pub fn remove_pool_mesh(&mut self, mesh_id: MeshId) -> bool {
+        self.renderer.remove_pool_mesh(mesh_id)
+    }
+
+    /// 清空多网格资源池中的全部网格。
+    pub fn clear_pool_meshes(&mut self) {
+        self.renderer.clear_pool_meshes();
+    }
+
+    /// 对资源池中指定 [`MeshId`] 执行帧间动画顶点热更新。
+    pub fn update_pool_mesh_vertices(
+        &mut self,
+        mesh_id: MeshId,
+        update: &FrameVertexUpdate,
+    ) -> RenderResult<usize> {
+        self.renderer.update_pool_mesh_vertices(mesh_id, update)
+    }
+
+    /// 设置本帧起生效的多物体场景实例列表（启用 GPU Instancing 与 Per-View/Per-Shadow BVH 剔除）。
+    pub fn set_instances(&mut self, instances: &[SceneInstance]) {
+        self.renderer.set_instances(instances);
+    }
+
+    /// 清空多物体场景实例列表（回退至单物体兼容路径或空场景）。
+    pub fn clear_instances(&mut self) {
+        self.renderer.clear_instances();
     }
 
     /// 执行完整 PBR + 阴影 + 调试/辅助几何 + ACES Tonemap 离屏渲染并回读 `R8G8B8A8_UNORM` 像素数组。

@@ -9,6 +9,7 @@ pub mod error;
 pub mod headless;
 pub mod helpers;
 pub mod ibl;
+pub mod instancing;
 pub mod math;
 pub mod mesh_gpu;
 mod pipeline;
@@ -25,6 +26,7 @@ pub use error::{RenderError, RenderResult};
 pub use headless::HeadlessRenderer;
 pub use helpers::{GroundGridConfig, LineVertex, UpAxis};
 pub use ibl::{ProceduralIblResources, f32_to_f16};
+pub use instancing::{GpuInstanceData, InstanceBatch, MeshId, SceneInstance};
 pub use mesh_gpu::{DEFAULT_VBO_RING_LEN, GpuMesh};
 pub use render_graph::{
     CompiledRenderGraph, PassBuilder, PassExecutionStats, PassId, PlannedBarrier,

@@ -15,7 +15,8 @@ use unbound_3d_core::{
     LightingConfig, MeshData, OrbitCamera, PbrMaterial, PbrVertex, RenderQualityTier, Submesh,
     TextureSlot, UpAxis, generate_tangents,
 };
-use unbound_3d_host::Viewport3DHostController;
+use unbound_3d_core::{Mat4, Vec3};
+use unbound_3d_host::{MeshId, SceneInstance, Viewport3DHostController};
 use unbound_3d_render::TextureRgba8;
 use unbound_app::testing::{OffscreenInitError, OffscreenTestHarness};
 use unbound_gpu::{Camera, PassLayer, SceneUpload, ViewportId, ViewportRenderPassDesc};
@@ -647,4 +648,90 @@ fn host_bridge_exports_serializable_render_diagnostics_snapshot() {
     let decoded: unbound_3d_host::RenderDiagnosticsSnapshot =
         serde_json::from_str(&json).expect("host render diagnostics must deserialize");
     assert_eq!(decoded, snap);
+}
+
+#[test]
+fn host_bridge_renders_multi_mesh_instancing_and_reports_culling_diagnostics() {
+    let id = ViewportId::new(150);
+    let controller = Viewport3DHostController::new(id);
+    controller.set_clear_color([0.01, 0.01, 0.02, 1.0]);
+    controller.set_quality_tier(RenderQualityTier::Studio);
+    controller.set_shadows_enabled(true);
+    controller.set_requested_msaa(Some(1));
+    controller.set_camera(Some(CameraState {
+        position: [0.0, 0.4, 4.0],
+        target: [0.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        near: 0.1,
+        far: 50.0,
+        projection: CameraProjection::Perspective {
+            fov_y_rad: 45.0_f32.to_radians(),
+        },
+    }));
+
+    let mesh_a = MeshId::new(10);
+    let mesh_b = MeshId::new(20);
+    controller.set_pool_mesh(mesh_a, build_uv_sphere(0.45, 8, 12, None));
+    controller.set_pool_mesh(mesh_b, build_uv_sphere(0.35, 8, 12, None));
+
+    let mut instances = Vec::new();
+    // 2 个视锥内可见实例（分属 2 个不同网格）+ 6 个远端视锥外实例。
+    instances.push(
+        SceneInstance::new(1, mesh_a, Mat4::from_translation(Vec3::new(-0.7, 0.0, 0.0)))
+            .with_color_tint([1.0, 0.3, 0.2, 1.0]),
+    );
+    instances.push(
+        SceneInstance::new(2, mesh_b, Mat4::from_translation(Vec3::new(0.7, 0.0, 0.0)))
+            .with_color_tint([0.2, 0.9, 0.4, 1.0]),
+    );
+    for i in 0..6_u32 {
+        instances.push(SceneInstance::new(
+            10 + i,
+            mesh_a,
+            Mat4::from_translation(Vec3::new(120.0 + (i as f32) * 5.0, 40.0, 0.0)),
+        ));
+    }
+    controller.set_instances(instances);
+
+    let app = HostBridgeTestApp {
+        controller: controller.clone(),
+    };
+    let mut adapter = FacadeAppAdapter::new(AppConfig::default(), app);
+    let factories = adapter.collect_viewport_pass_factories();
+
+    let mut harness = match OffscreenTestHarness::try_new(adapter, 160, 120) {
+        Ok(h) => h,
+        Err(OffscreenInitError::NoVulkanDevice(_)) => return,
+        Err(err) => panic!("unexpected offscreen init error: {err}"),
+    };
+    harness
+        .register_boxed_viewport_pass_factories(factories)
+        .expect("register host pass factory");
+
+    let rgba8 = {
+        let (_, renderer) = harness.runtime_and_renderer_mut();
+        let renderer = renderer.expect("renderer");
+        renderer
+            .sync_viewport_target(id, ViewportRenderPassDesc::new(id), Some((96, 72)))
+            .expect("sync viewport target");
+        renderer
+            .render(&empty_scene(1))
+            .expect("render instanced host frame");
+        renderer
+            .readback_viewport_rgba8(id)
+            .expect("readback instanced host frame")
+            .rgba8
+    };
+
+    assert!(
+        count_non_dark_pixels(&rgba8) > 120,
+        "multi-mesh instanced scene in host bridge must render visible spheres"
+    );
+
+    let snap = controller.render_diagnostics();
+    assert_eq!(snap.culling.total_instances, 8);
+    assert_eq!(snap.culling.visible_instances, 2);
+    assert_eq!(snap.culling.main_view_culled_instances, 6);
+    assert_eq!(snap.culling.shadow_view_culled_instances, 6);
+    assert_eq!(snap.culling.total_batches, 2);
 }

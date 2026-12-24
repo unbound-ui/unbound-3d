@@ -1,4 +1,4 @@
-// PBR 主通道片元着色器（Slang）：支持完整 PBR + IBL + 主光 PCF 阴影及多种诊断着色模式。
+// PBR 主通道片元着色器（Slang）：支持完整 PBR + IBL + 主光 PCF 阴影、每实例颜色/材质调制及多种诊断着色模式。
 
 struct FrameUniform {
     float4x4 view_proj;
@@ -65,6 +65,8 @@ struct FsInput {
     [[vk::location(2)]] float4 v_tangent : TEXCOORD2;
     [[vk::location(3)]] float2 v_uv0 : TEXCOORD3;
     [[vk::location(4)]] float3 v_color : TEXCOORD4;
+    [[vk::location(5)]] float4 v_inst_color : TEXCOORD5;
+    [[vk::location(6)]] float4 v_inst_mat_params : TEXCOORD6;
 };
 
 static const float PI = 3.14159265359;
@@ -167,9 +169,11 @@ float4 main(
         return float4(1.0, 0.72, 0.12, 1.0);
     }
 
-    // sRGB BaseColor 解码至线性空间。
-    float3 albedo = srgb_to_linear(mat_ubo.base_color.rgb) * srgb_to_linear(input.v_color);
-    float alpha = mat_ubo.base_color.a;
+    // sRGB BaseColor 解码至线性空间，并叠加每实例线性颜色/透明度调制因子。
+    float3 albedo = srgb_to_linear(mat_ubo.base_color.rgb)
+        * srgb_to_linear(input.v_color)
+        * max(input.v_inst_color.rgb, float3(0.0));
+    float alpha = mat_ubo.base_color.a * clamp(input.v_inst_color.a, 0.0, 1.0);
     if (mat_ubo.alpha_flags.y > 0.5) {
         float4 tex_bc = u_base_color_tex.Sample(input.v_uv0);
         albedo *= srgb_to_linear(tex_bc.rgb);
@@ -269,8 +273,8 @@ float4 main(
     }
 
     // 0 (SolidLit) / 5 (SolidWithWireframe 首遍): 完整 PBR + IBL + 主光阴影。
-    float metallic = clamp(mat_ubo.pbr_params.x, 0.0, 1.0);
-    float roughness = clamp(mat_ubo.pbr_params.y, 0.04, 1.0);
+    float metallic = clamp(mat_ubo.pbr_params.x + input.v_inst_mat_params.y, 0.0, 1.0);
+    float roughness = clamp(mat_ubo.pbr_params.y * max(input.v_inst_mat_params.x, 0.0), 0.04, 1.0);
     float occlusion_strength = clamp(mat_ubo.pbr_params.w, 0.0, 1.0);
     float ao = 1.0;
 
@@ -326,7 +330,8 @@ float4 main(
     float3 ambient = (ibl_diffuse + ibl_specular) * env_intensity * ao;
 
     float3 emissive = srgb_to_linear(mat_ubo.emissive_strength.rgb)
-        * max(mat_ubo.emissive_strength.w, 0.0);
+        * max(mat_ubo.emissive_strength.w, 0.0)
+        * max(input.v_inst_mat_params.z, 0.0);
     if (mat_ubo.extra_flags.x > 0.5) {
         emissive *= srgb_to_linear(u_emissive_tex.Sample(input.v_uv0).rgb);
     }

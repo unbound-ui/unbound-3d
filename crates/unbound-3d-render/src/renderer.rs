@@ -6,13 +6,15 @@
 //! - Y-Up / Z-Up 世界地面网格与 AABB 包围盒框线叠加；
 //! - 独立 ACES Filmic Tonemap + `linear_to_srgb()` 全屏后处理 Pass。
 
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use unbound_3d_core::{
-    Aabb, AlphaMode, CameraProjection, CameraState, CullMode, DebugShadingMode, EnvironmentSource,
-    FrameVertexUpdate, FrontFace, LightingConfig, MeshData, PbrMaterial, RenderQualityTier,
+    Aabb, AlphaMode, Bvh, CameraProjection, CameraState, CullMode, DebugShadingMode,
+    EnvironmentSource, FrameVertexUpdate, FrontFace, Frustum, LightingConfig, MeshData,
+    PbrMaterial, RenderQualityTier,
 };
 
 use crate::diagnostics::{CullingDiagnostics, RenderDiagnosticsSnapshot};
@@ -21,6 +23,10 @@ use crate::helpers::{
     GroundGridConfig, LineVertex, UpAxis, append_aabb_wireframe, append_ground_grid,
 };
 use crate::ibl::ProceduralIblResources;
+use crate::instancing::{
+    GpuInstanceData, InstanceBatch, MeshId, ResolvedInstance, SceneInstance, build_scene_bvh,
+    cull_and_batch_view,
+};
 use crate::math::{
     Mat4, camera_view_and_proj, look_at_rh, mul_mat4, normalize3, orthographic_rh_zo,
     sanitize_clip_range,
@@ -317,6 +323,12 @@ struct MaterialGpuTable {
     sets: Vec<vk::DescriptorSet>,
 }
 
+struct PoolMeshEntry {
+    gpu_mesh: GpuMesh,
+    material_table: Option<MaterialGpuTable>,
+    materials_dirty: bool,
+}
+
 impl MaterialGpuTable {
     fn destroy(&mut self, device: &ash::Device) {
         if self.pool != vk::DescriptorPool::null() {
@@ -409,6 +421,21 @@ pub struct PbrRenderer {
     submesh_order_scratch: Vec<usize>,
     material_table: Option<MaterialGpuTable>,
     materials_dirty: bool,
+    /// 多网格资源池（按确定性 `MeshId` 有序存储，支持多物体 GPU Instancing）。
+    mesh_pool: BTreeMap<MeshId, PoolMeshEntry>,
+    scene_instances: Vec<SceneInstance>,
+    resolved_instances: Vec<ResolvedInstance>,
+    scene_bvh: Bvh,
+    bvh_dirty: bool,
+    /// 单物体向后兼容路径使用的恒等实例缓冲（1 项单位矩阵 + 默认参数）。
+    identity_instance_buffer: GpuBuffer,
+    /// 主视口可见实例动态扩容 GPU 缓冲。
+    main_instance_buffer: Option<GpuBuffer>,
+    /// 阴影视口可见实例动态扩容 GPU 缓冲。
+    shadow_instance_buffer: Option<GpuBuffer>,
+    cull_slot_scratch: Vec<u32>,
+    main_gpu_instances_scratch: Vec<GpuInstanceData>,
+    shadow_gpu_instances_scratch: Vec<GpuInstanceData>,
     current_generation: u64,
     retired: Vec<(u64, RetiredGpuResource)>,
     pending_graph_frame: Option<PendingGraphFrame>,
@@ -470,6 +497,16 @@ impl PbrRenderer {
             vk::BufferUsageFlags::UNIFORM_BUFFER,
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
         )?;
+
+        let identity_instance = GpuInstanceData::identity();
+        let identity_instance_buffer = GpuBuffer::new(
+            &ctx,
+            core::mem::size_of::<GpuInstanceData>() as vk::DeviceSize,
+            vk::BufferUsageFlags::VERTEX_BUFFER,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )?;
+        identity_instance_buffer
+            .write_bytes(&ctx.device, bytemuck::bytes_of(&identity_instance))?;
 
         let hdr_sampler_info = vk::SamplerCreateInfo::default()
             .mag_filter(vk::Filter::LINEAR)
@@ -718,6 +755,17 @@ impl PbrRenderer {
             submesh_order_scratch: Vec::new(),
             material_table: None,
             materials_dirty: false,
+            mesh_pool: BTreeMap::new(),
+            scene_instances: Vec::new(),
+            resolved_instances: Vec::new(),
+            scene_bvh: Bvh::new(),
+            bvh_dirty: false,
+            identity_instance_buffer,
+            main_instance_buffer: None,
+            shadow_instance_buffer: None,
+            cull_slot_scratch: Vec::new(),
+            main_gpu_instances_scratch: Vec::new(),
+            shadow_gpu_instances_scratch: Vec::new(),
             current_generation: 0,
             retired: Vec::new(),
             pending_graph_frame: None,
@@ -749,11 +797,18 @@ impl PbrRenderer {
         }
     }
 
+    fn mark_all_materials_dirty(&mut self) {
+        self.materials_dirty = true;
+        for entry in self.mesh_pool.values_mut() {
+            entry.materials_dirty = true;
+        }
+    }
+
     /// 上传或更新指定逻辑 ID 的 RGBA8 纹理（可用于 PBR 贴图槽或单槽 `MatCap`）。
     pub fn upload_texture(&mut self, texture_id: u32, tex: &TextureRgba8) -> RenderResult<()> {
         self.textures
             .upload_rgba8(&self.ctx, self.upload_pool, texture_id, tex)?;
-        self.materials_dirty = true;
+        self.mark_all_materials_dirty();
         if self.bound_matcap_id == Some(texture_id) {
             self.refresh_matcap_binding(self.bound_matcap_id);
         }
@@ -772,7 +827,7 @@ impl PbrRenderer {
     {
         self.textures
             .upload_rgba8_with_submit(&self.ctx, submit, texture_id, tex)?;
-        self.materials_dirty = true;
+        self.mark_all_materials_dirty();
         if self.bound_matcap_id == Some(texture_id) {
             self.refresh_matcap_binding(self.bound_matcap_id);
         }
@@ -794,7 +849,7 @@ impl PbrRenderer {
         if let Some(old) = old_img {
             self.retire_or_destroy(RetiredGpuResource::Image(old));
         }
-        self.materials_dirty = true;
+        self.mark_all_materials_dirty();
         if self.bound_matcap_id == Some(texture_id) {
             self.refresh_matcap_binding(self.bound_matcap_id);
         }
@@ -838,6 +893,92 @@ impl PbrRenderer {
                 m.active_vbo_slot(),
             )
         })
+    }
+
+    /// 向多网格资源池上传或替换指定 [`MeshId`] 的网格数据（支持多物体 GPU Instancing）。
+    pub fn upload_pool_mesh(&mut self, mesh_id: MeshId, mesh: MeshData) -> RenderResult<()> {
+        let gpu_mesh = GpuMesh::upload(&self.ctx, mesh)?;
+        let new_entry = PoolMeshEntry {
+            gpu_mesh,
+            material_table: None,
+            materials_dirty: true,
+        };
+        if let Some(old) = self.mesh_pool.insert(mesh_id, new_entry) {
+            self.retire_or_destroy(RetiredGpuResource::Mesh(old.gpu_mesh));
+            if let Some(table) = old.material_table {
+                self.retire_or_destroy(RetiredGpuResource::MaterialTable(table));
+            }
+        }
+        self.bvh_dirty = true;
+        Ok(())
+    }
+
+    /// 从多网格资源池移除指定 [`MeshId`] 的网格资源（延迟安全回收）。
+    pub fn remove_pool_mesh(&mut self, mesh_id: MeshId) -> bool {
+        let Some(old) = self.mesh_pool.remove(&mesh_id) else {
+            return false;
+        };
+        self.retire_or_destroy(RetiredGpuResource::Mesh(old.gpu_mesh));
+        if let Some(table) = old.material_table {
+            self.retire_or_destroy(RetiredGpuResource::MaterialTable(table));
+        }
+        self.bvh_dirty = true;
+        true
+    }
+
+    /// 清空多网格资源池中的全部网格资源。
+    pub fn clear_pool_meshes(&mut self) {
+        let entries: Vec<_> = core::mem::take(&mut self.mesh_pool).into_values().collect();
+        for old in entries {
+            self.retire_or_destroy(RetiredGpuResource::Mesh(old.gpu_mesh));
+            if let Some(table) = old.material_table {
+                self.retire_or_destroy(RetiredGpuResource::MaterialTable(table));
+            }
+        }
+        self.bvh_dirty = true;
+    }
+
+    /// 对资源池中指定 [`MeshId`] 执行帧间动画顶点热更新（零重建 IBO，并标记 BVH 待同步）。
+    pub fn update_pool_mesh_vertices(
+        &mut self,
+        mesh_id: MeshId,
+        update: &FrameVertexUpdate,
+    ) -> RenderResult<usize> {
+        let entry = self.mesh_pool.get_mut(&mesh_id).ok_or_else(|| {
+            RenderError::InvalidInput(format!("pool mesh {} not found", mesh_id.raw()))
+        })?;
+        let slot = entry
+            .gpu_mesh
+            .update_frame_vertices(&self.ctx.device, update)?;
+        self.bvh_dirty = true;
+        Ok(slot)
+    }
+
+    /// 返回多网格资源池中当前已注册的网格数量。
+    #[must_use]
+    pub fn pool_mesh_count(&self) -> usize {
+        self.mesh_pool.len()
+    }
+
+    /// 提交多物体场景实例表（非空时启用 GPU Instancing 与 Per-View/Per-Shadow BVH 剔除）。
+    pub fn set_instances(&mut self, instances: &[SceneInstance]) {
+        self.scene_instances.clear();
+        self.scene_instances.extend_from_slice(instances);
+        self.bvh_dirty = true;
+    }
+
+    /// 清空多物体场景实例表（恢复至单物体兼容路径或空场景）。
+    pub fn clear_instances(&mut self) {
+        self.scene_instances.clear();
+        self.resolved_instances.clear();
+        self.scene_bvh.clear();
+        self.bvh_dirty = false;
+    }
+
+    /// 返回当前已提交的多物体场景实例总数。
+    #[must_use]
+    pub fn instance_count(&self) -> usize {
+        self.scene_instances.len()
     }
 
     /// 返回当前实际生效的 HDR MSAA 采样数（`1` 或 `4`）。
@@ -930,21 +1071,106 @@ impl PbrRenderer {
             self.rebuild_material_table()?;
             self.materials_dirty = false;
         }
+        self.rebuild_dirty_pool_material_tables()?;
 
-        // 仅在辅助线框配置或网格包围盒变化时重新生成并上传 line_vbo（稳态帧零分配、零上传）。
+        let multi_instance_mode = !self.scene_instances.is_empty();
+        if multi_instance_mode && self.bvh_dirty {
+            self.sync_scene_bvh();
+        }
+
+        // 仅在辅助线框配置或场景包围盒变化时重新生成并上传 line_vbo（稳态帧零分配、零上传）。
         let line_vertex_count = self.ensure_helper_lines(input)?;
 
-        // 更新 FrameUniform（单次构建 view 与 view_proj，消除重复 look_at_rh 计算）。
+        // 单次构建主相机 view/view_proj，并按主视口与阴影视口独立执行视锥/BVH 剔除与合批。
         let aspect = (hdr_w as f32) / (hdr_h as f32);
         let (view, view_proj) = camera_view_and_proj(&input.camera, aspect);
+        let main_frustum = Frustum::from_cols_array_2d_reverse_z(&view_proj);
         let light_dir = normalize3(input.lighting.key_light_direction, [0.55, 0.78, 0.55]);
-        let scene_aabb = self
-            .mesh
-            .as_ref()
-            .and_then(GpuMesh::bounds)
-            .filter(Aabb::is_valid)
-            .unwrap_or_else(|| Aabb::new([-1.5, -1.5, -1.5], [1.5, 1.5, 1.5]));
-        let light_view_proj = compute_light_view_proj(scene_aabb, light_dir);
+
+        let mut main_batches: Vec<InstanceBatch> = Vec::new();
+        let mut shadow_batches: Vec<InstanceBatch> = Vec::new();
+        let mut single_main_visible = false;
+        let mut single_shadow_visible = false;
+
+        let (scene_aabb, light_view_proj, culling) = if multi_instance_mode {
+            let (batches, main_visible, main_visible_bounds) = cull_and_batch_view(
+                &self.resolved_instances,
+                &self.scene_bvh,
+                &main_frustum,
+                false,
+                &mut self.cull_slot_scratch,
+                &mut self.main_gpu_instances_scratch,
+            );
+            main_batches = batches;
+            self.upload_main_instance_buffer()?;
+
+            let shadow_bounds = main_visible_bounds
+                .or_else(|| self.scene_bvh.root_bounds())
+                .filter(Aabb::is_valid)
+                .unwrap_or_else(|| Aabb::new([-1.5, -1.5, -1.5], [1.5, 1.5, 1.5]));
+            let lvp = compute_light_view_proj(shadow_bounds, light_dir);
+
+            let total_instances = self.resolved_instances.len() as u32;
+            let main_culled = total_instances.saturating_sub(main_visible);
+            let shadow_eligible = self
+                .resolved_instances
+                .iter()
+                .filter(|r| r.instance.cast_shadow)
+                .count() as u32;
+            let shadow_culled = if shadow_active {
+                let shadow_frustum = Frustum::from_cols_array_2d(&lvp);
+                let (s_batches, shadow_visible, _) = cull_and_batch_view(
+                    &self.resolved_instances,
+                    &self.scene_bvh,
+                    &shadow_frustum,
+                    true,
+                    &mut self.cull_slot_scratch,
+                    &mut self.shadow_gpu_instances_scratch,
+                );
+                shadow_batches = s_batches;
+                self.upload_shadow_instance_buffer()?;
+                shadow_eligible.saturating_sub(shadow_visible)
+            } else {
+                0
+            };
+
+            let diag = CullingDiagnostics {
+                total_batches: main_batches.len() as u32,
+                total_instances,
+                visible_instances: main_visible,
+                main_view_culled_instances: main_culled,
+                shadow_view_culled_instances: shadow_culled,
+            };
+            (shadow_bounds, lvp, diag)
+        } else {
+            let single_bounds = self.mesh.as_ref().and_then(GpuMesh::bounds);
+            let fallback_aabb = single_bounds
+                .filter(Aabb::is_valid)
+                .unwrap_or_else(|| Aabb::new([-1.5, -1.5, -1.5], [1.5, 1.5, 1.5]));
+            let lvp = compute_light_view_proj(fallback_aabb, light_dir);
+            let diag = if self.mesh.is_some() {
+                single_main_visible = single_bounds
+                    .filter(Aabb::is_valid)
+                    .is_none_or(|b| main_frustum.intersects_aabb(b));
+                let shadow_frustum = Frustum::from_cols_array_2d(&lvp);
+                single_shadow_visible = shadow_active
+                    && single_bounds
+                        .filter(Aabb::is_valid)
+                        .is_none_or(|b| shadow_frustum.intersects_aabb(b));
+                CullingDiagnostics {
+                    total_batches: u32::from(single_main_visible),
+                    total_instances: 1,
+                    visible_instances: u32::from(single_main_visible),
+                    main_view_culled_instances: u32::from(!single_main_visible),
+                    shadow_view_culled_instances: u32::from(
+                        shadow_active && !single_shadow_visible,
+                    ),
+                }
+            } else {
+                CullingDiagnostics::default()
+            };
+            (fallback_aabb, lvp, diag)
+        };
 
         let (raw_env_intensity, raw_env_rotation) = match input.lighting.environment {
             EnvironmentSource::ProceduralStudio {
@@ -1156,7 +1382,13 @@ impl PbrRenderer {
             if pass_id == shadow_pass_id {
                 let t0 = Instant::now();
                 compiled.emit_barriers_for_pass(&self.ctx.device, cmd, pass_id, &bindings);
-                let (draw_calls, triangles) = self.record_shadow_pass_body(cmd, shadow_active);
+                let (draw_calls, triangles) = self.record_shadow_pass_body(
+                    cmd,
+                    shadow_active,
+                    multi_instance_mode,
+                    single_shadow_visible,
+                    &shadow_batches,
+                );
                 pass_stats.push((
                     pass_id,
                     PassExecutionStats {
@@ -1174,6 +1406,9 @@ impl PbrRenderer {
                     pipeline_set_idx,
                     line_vertex_count,
                     safe_clear_color,
+                    multi_instance_mode,
+                    single_main_visible,
+                    &main_batches,
                 )?;
                 pass_stats.push((
                     pass_id,
@@ -1189,18 +1424,6 @@ impl PbrRenderer {
                 compiled.emit_barriers_for_pass(&self.ctx.device, cmd, pass_id, &bindings);
             }
         }
-
-        let culling = if self.mesh.is_some() {
-            CullingDiagnostics {
-                total_batches: 1,
-                total_instances: 1,
-                visible_instances: 1,
-                main_view_culled_instances: 0,
-                shadow_view_culled_instances: 0,
-            }
-        } else {
-            CullingDiagnostics::default()
-        };
         let pre_render_elapsed_us = frame_start.elapsed().as_micros() as u64;
         self.last_diagnostics = compiled.build_diagnostics_snapshot(
             &pass_stats,
@@ -1429,6 +1652,20 @@ impl PbrRenderer {
             return 0;
         }
         let mesh_bytes = self.mesh.as_ref().map_or(0, GpuMesh::vram_bytes);
+        let pool_bytes: u64 = self
+            .mesh_pool
+            .values()
+            .map(|entry| {
+                entry.gpu_mesh.vram_bytes()
+                    + entry
+                        .material_table
+                        .as_ref()
+                        .map_or(0, |t| t.ubo_buffer.size)
+            })
+            .sum();
+        let inst_bytes = self.identity_instance_buffer.size
+            + self.main_instance_buffer.as_ref().map_or(0, |b| b.size)
+            + self.shadow_instance_buffer.as_ref().map_or(0, |b| b.size);
         let hdr_bytes = self.hdr_targets.as_ref().map_or(0, HdrTargets::vram_bytes);
         let mat_bytes = self
             .material_table
@@ -1438,6 +1675,8 @@ impl PbrRenderer {
         self.ibl.vram_bytes()
             + self.textures.vram_bytes()
             + mesh_bytes
+            + pool_bytes
+            + inst_bytes
             + hdr_bytes
             + self.shadow_target.depth.size
             + line_bytes
@@ -1460,6 +1699,19 @@ impl PbrRenderer {
         if let Some(mut mesh) = self.mesh.take() {
             mesh.destroy(device);
         }
+        for mut entry in core::mem::take(&mut self.mesh_pool).into_values() {
+            if let Some(mut mat_table) = entry.material_table.take() {
+                mat_table.destroy(device);
+            }
+            entry.gpu_mesh.destroy(device);
+        }
+        if let Some(mut buf) = self.main_instance_buffer.take() {
+            buf.destroy(device);
+        }
+        if let Some(mut buf) = self.shadow_instance_buffer.take() {
+            buf.destroy(device);
+        }
+        self.identity_instance_buffer.destroy(device);
         if let Some(mut hdr) = self.hdr_targets.take() {
             hdr.destroy(device);
         }
@@ -1514,6 +1766,9 @@ impl PbrRenderer {
         &mut self,
         cmd: vk::CommandBuffer,
         shadow_active: bool,
+        multi_instance_mode: bool,
+        single_shadow_visible: bool,
+        shadow_batches: &[InstanceBatch],
     ) -> (u32, u64) {
         let res = self.shadow_target.resolution;
         let clear_depth = vk::ClearValue {
@@ -1544,7 +1799,13 @@ impl PbrRenderer {
         let mut triangles = 0_u64;
         unsafe {
             self.ctx.device.cmd_begin_rendering(cmd, &rendering_info);
-            if shadow_active && let Some(mesh) = &self.mesh {
+            let has_shadow_draws = shadow_active
+                && ((multi_instance_mode
+                    && !shadow_batches.is_empty()
+                    && self.shadow_instance_buffer.is_some())
+                    || (!multi_instance_mode && single_shadow_visible && self.mesh.is_some()));
+
+            if has_shadow_draws {
                 let viewport = vk::Viewport {
                     x: 0.0,
                     y: 0.0,
@@ -1568,36 +1829,93 @@ impl PbrRenderer {
                     &[self.frame_set],
                     &[],
                 );
-                let vbo = mesh.active_vbo();
-                self.ctx
-                    .device
-                    .cmd_bind_vertex_buffers(cmd, 0, &[vbo], &[0]);
-                self.ctx
-                    .device
-                    .cmd_bind_index_buffer(cmd, mesh.ibo(), 0, vk::IndexType::UINT32);
 
-                for sub in mesh.submeshes() {
-                    if sub.index_count == 0 {
-                        continue;
+                if multi_instance_mode {
+                    if let Some(inst_buf) = &self.shadow_instance_buffer {
+                        for batch in shadow_batches {
+                            let Some(entry) = self.mesh_pool.get(&batch.mesh_id) else {
+                                continue;
+                            };
+                            let mesh = &entry.gpu_mesh;
+                            let vbo = mesh.active_vbo();
+                            self.ctx.device.cmd_bind_vertex_buffers(
+                                cmd,
+                                0,
+                                &[vbo, inst_buf.buffer],
+                                &[0, 0],
+                            );
+                            self.ctx.device.cmd_bind_index_buffer(
+                                cmd,
+                                mesh.ibo(),
+                                0,
+                                vk::IndexType::UINT32,
+                            );
+                            for sub in mesh.submeshes() {
+                                if sub.index_count == 0 {
+                                    continue;
+                                }
+                                let mat = mesh
+                                    .materials()
+                                    .get(sub.material_index)
+                                    .copied()
+                                    .unwrap_or_default();
+                                if matches!(mat.alpha_mode, AlphaMode::Blend) {
+                                    continue;
+                                }
+                                self.ctx.device.cmd_draw_indexed(
+                                    cmd,
+                                    sub.index_count,
+                                    batch.instance_count,
+                                    sub.index_offset,
+                                    0,
+                                    batch.first_instance,
+                                );
+                                draw_calls = draw_calls.saturating_add(1);
+                                triangles = triangles.saturating_add(
+                                    u64::from(sub.index_count / 3)
+                                        .saturating_mul(u64::from(batch.instance_count)),
+                                );
+                            }
+                        }
                     }
-                    let mat = mesh
-                        .materials()
-                        .get(sub.material_index)
-                        .copied()
-                        .unwrap_or_default();
-                    if matches!(mat.alpha_mode, AlphaMode::Blend) {
-                        continue;
-                    }
-                    self.ctx.device.cmd_draw_indexed(
+                } else if let Some(mesh) = &self.mesh {
+                    let vbo = mesh.active_vbo();
+                    self.ctx.device.cmd_bind_vertex_buffers(
                         cmd,
-                        sub.index_count,
-                        1,
-                        sub.index_offset,
                         0,
-                        0,
+                        &[vbo, self.identity_instance_buffer.buffer],
+                        &[0, 0],
                     );
-                    draw_calls = draw_calls.saturating_add(1);
-                    triangles = triangles.saturating_add(u64::from(sub.index_count / 3));
+                    self.ctx.device.cmd_bind_index_buffer(
+                        cmd,
+                        mesh.ibo(),
+                        0,
+                        vk::IndexType::UINT32,
+                    );
+
+                    for sub in mesh.submeshes() {
+                        if sub.index_count == 0 {
+                            continue;
+                        }
+                        let mat = mesh
+                            .materials()
+                            .get(sub.material_index)
+                            .copied()
+                            .unwrap_or_default();
+                        if matches!(mat.alpha_mode, AlphaMode::Blend) {
+                            continue;
+                        }
+                        self.ctx.device.cmd_draw_indexed(
+                            cmd,
+                            sub.index_count,
+                            1,
+                            sub.index_offset,
+                            0,
+                            0,
+                        );
+                        draw_calls = draw_calls.saturating_add(1);
+                        triangles = triangles.saturating_add(u64::from(sub.index_count / 3));
+                    }
                 }
             }
             self.ctx.device.cmd_end_rendering(cmd);
@@ -1607,6 +1925,7 @@ impl PbrRenderer {
         (draw_calls, triangles)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_main_pbr_pass_body(
         &mut self,
         cmd: vk::CommandBuffer,
@@ -1614,6 +1933,9 @@ impl PbrRenderer {
         pipeline_set_idx: usize,
         line_vertex_count: u32,
         safe_clear_color: [f32; 4],
+        multi_instance_mode: bool,
+        single_main_visible: bool,
+        main_batches: &[InstanceBatch],
     ) -> RenderResult<(u32, u64)> {
         let targets = self.hdr_targets.as_ref().ok_or_else(|| {
             RenderError::InvalidInput("HDR render targets failed to initialize".to_owned())
@@ -1687,11 +2009,98 @@ impl PbrRenderer {
             self.ctx.device.cmd_set_viewport(cmd, 0, &[viewport]);
             self.ctx.device.cmd_set_scissor(cmd, 0, &[render_area]);
 
-            if let (Some(mesh), Some(mat_table)) = (&self.mesh, &self.material_table) {
+            let base_front = map_front_face(input.front_face);
+            let primary_mode_id = match input.debug_mode {
+                DebugShadingMode::SolidWithWireframe => DebugShadingMode::SolidLit.shader_mode_id(),
+                other => other.shader_mode_id(),
+            };
+
+            if multi_instance_mode {
+                if !main_batches.is_empty()
+                    && let Some(inst_buf) = &self.main_instance_buffer
+                {
+                    self.ctx.device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.pbr_pipeline_layout,
+                        0,
+                        &[self.frame_set],
+                        &[],
+                    );
+                    self.ctx.device.cmd_set_front_face(cmd, base_front);
+
+                    for batch in main_batches {
+                        let Some(entry) = self.mesh_pool.get(&batch.mesh_id) else {
+                            continue;
+                        };
+                        let Some(mat_table) = &entry.material_table else {
+                            continue;
+                        };
+                        let mesh = &entry.gpu_mesh;
+                        let vbo = mesh.active_vbo();
+                        self.ctx.device.cmd_bind_vertex_buffers(
+                            cmd,
+                            0,
+                            &[vbo, inst_buf.buffer],
+                            &[0, 0],
+                        );
+                        self.ctx.device.cmd_bind_index_buffer(
+                            cmd,
+                            mesh.ibo(),
+                            0,
+                            vk::IndexType::UINT32,
+                        );
+                        let order = mesh.submesh_draw_order(
+                            input.camera.position,
+                            &mut self.submesh_order_scratch,
+                        );
+                        let (dc1, tri1) = draw_submeshes(
+                            &self.ctx.device,
+                            self.pbr_pipeline_layout,
+                            cmd,
+                            mesh,
+                            mat_table,
+                            pipelines,
+                            order,
+                            input.debug_mode,
+                            primary_mode_id,
+                            input.cull_mode,
+                            batch.first_instance,
+                            batch.instance_count,
+                        );
+                        draw_calls = draw_calls.saturating_add(dc1);
+                        triangles = triangles.saturating_add(tri1);
+
+                        if input.debug_mode == DebugShadingMode::SolidWithWireframe {
+                            let (dc2, tri2) = draw_submeshes(
+                                &self.ctx.device,
+                                self.pbr_pipeline_layout,
+                                cmd,
+                                mesh,
+                                mat_table,
+                                pipelines,
+                                order,
+                                DebugShadingMode::Wireframe,
+                                DebugShadingMode::Wireframe.shader_mode_id(),
+                                CullMode::None,
+                                batch.first_instance,
+                                batch.instance_count,
+                            );
+                            draw_calls = draw_calls.saturating_add(dc2);
+                            triangles = triangles.saturating_add(tri2);
+                        }
+                    }
+                }
+            } else if single_main_visible
+                && let (Some(mesh), Some(mat_table)) = (&self.mesh, &self.material_table)
+            {
                 let vbo = mesh.active_vbo();
-                self.ctx
-                    .device
-                    .cmd_bind_vertex_buffers(cmd, 0, &[vbo], &[0]);
+                self.ctx.device.cmd_bind_vertex_buffers(
+                    cmd,
+                    0,
+                    &[vbo, self.identity_instance_buffer.buffer],
+                    &[0, 0],
+                );
                 self.ctx
                     .device
                     .cmd_bind_index_buffer(cmd, mesh.ibo(), 0, vk::IndexType::UINT32);
@@ -1706,15 +2115,8 @@ impl PbrRenderer {
 
                 let order =
                     mesh.submesh_draw_order(input.camera.position, &mut self.submesh_order_scratch);
-                let base_front = map_front_face(input.front_face);
                 self.ctx.device.cmd_set_front_face(cmd, base_front);
 
-                let primary_mode_id = match input.debug_mode {
-                    DebugShadingMode::SolidWithWireframe => {
-                        DebugShadingMode::SolidLit.shader_mode_id()
-                    }
-                    other => other.shader_mode_id(),
-                };
                 let (dc1, tri1) = draw_submeshes(
                     &self.ctx.device,
                     self.pbr_pipeline_layout,
@@ -1726,6 +2128,8 @@ impl PbrRenderer {
                     input.debug_mode,
                     primary_mode_id,
                     input.cull_mode,
+                    0,
+                    1,
                 );
                 draw_calls = draw_calls.saturating_add(dc1);
                 triangles = triangles.saturating_add(tri1);
@@ -1743,6 +2147,8 @@ impl PbrRenderer {
                         DebugShadingMode::Wireframe,
                         DebugShadingMode::Wireframe.shader_mode_id(),
                         CullMode::None,
+                        0,
+                        1,
                     );
                     draw_calls = draw_calls.saturating_add(dc2);
                     triangles = triangles.saturating_add(tri2);
@@ -1780,7 +2186,11 @@ impl PbrRenderer {
     }
 
     fn ensure_helper_lines(&mut self, input: &RenderPassInput) -> RenderResult<u32> {
-        let bounds = self.mesh.as_ref().and_then(GpuMesh::bounds);
+        let bounds = if !self.scene_instances.is_empty() {
+            self.scene_bvh.root_bounds()
+        } else {
+            self.mesh.as_ref().and_then(GpuMesh::bounds)
+        };
         let key = HelperLinesKey::from_input(input, bounds);
         if self.helper_lines_key == Some(key) {
             return Ok(self.helper_line_vertex_count);
@@ -1921,6 +2331,103 @@ impl PbrRenderer {
         Ok(idx)
     }
 
+    fn sync_scene_bvh(&mut self) {
+        let mut local_bounds = BTreeMap::new();
+        for (&mesh_id, entry) in &self.mesh_pool {
+            if let Some(aabb) = entry.gpu_mesh.bounds().filter(Aabb::is_valid) {
+                local_bounds.insert(mesh_id, aabb);
+            }
+        }
+        let (resolved, bvh) = build_scene_bvh(&self.scene_instances, &local_bounds);
+        self.resolved_instances = resolved;
+        self.scene_bvh = bvh;
+        self.bvh_dirty = false;
+    }
+
+    fn upload_main_instance_buffer(&mut self) -> RenderResult<()> {
+        if self.main_gpu_instances_scratch.is_empty() {
+            return Ok(());
+        }
+        let stride = core::mem::size_of::<GpuInstanceData>();
+        let needed = (self.main_gpu_instances_scratch.len() * stride) as vk::DeviceSize;
+        let needs_alloc = self
+            .main_instance_buffer
+            .as_ref()
+            .is_none_or(|b| b.size < needed);
+        if needs_alloc {
+            let cap = needed.max((stride * 64) as vk::DeviceSize);
+            let buf = GpuBuffer::new(
+                &self.ctx,
+                cap,
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )?;
+            if let Some(old) = self.main_instance_buffer.replace(buf) {
+                self.retire_or_destroy(RetiredGpuResource::Buffer(old));
+            }
+        }
+        if let Some(buf) = self.main_instance_buffer.as_ref() {
+            let bytes: &[u8] = bytemuck::cast_slice(&self.main_gpu_instances_scratch);
+            buf.write_bytes(&self.ctx.device, bytes)?;
+        }
+        Ok(())
+    }
+
+    fn upload_shadow_instance_buffer(&mut self) -> RenderResult<()> {
+        if self.shadow_gpu_instances_scratch.is_empty() {
+            return Ok(());
+        }
+        let stride = core::mem::size_of::<GpuInstanceData>();
+        let needed = (self.shadow_gpu_instances_scratch.len() * stride) as vk::DeviceSize;
+        let needs_alloc = self
+            .shadow_instance_buffer
+            .as_ref()
+            .is_none_or(|b| b.size < needed);
+        if needs_alloc {
+            let cap = needed.max((stride * 64) as vk::DeviceSize);
+            let buf = GpuBuffer::new(
+                &self.ctx,
+                cap,
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )?;
+            if let Some(old) = self.shadow_instance_buffer.replace(buf) {
+                self.retire_or_destroy(RetiredGpuResource::Buffer(old));
+            }
+        }
+        if let Some(buf) = self.shadow_instance_buffer.as_ref() {
+            let bytes: &[u8] = bytemuck::cast_slice(&self.shadow_gpu_instances_scratch);
+            buf.write_bytes(&self.ctx.device, bytes)?;
+        }
+        Ok(())
+    }
+
+    fn rebuild_dirty_pool_material_tables(&mut self) -> RenderResult<()> {
+        let dirty_ids: Vec<MeshId> = self
+            .mesh_pool
+            .iter()
+            .filter_map(|(&id, entry)| entry.materials_dirty.then_some(id))
+            .collect();
+        for mesh_id in dirty_ids {
+            let new_table = {
+                let Some(entry) = self.mesh_pool.get(&mesh_id) else {
+                    continue;
+                };
+                self.build_material_table_for_materials(entry.gpu_mesh.materials())?
+            };
+            let old_table = if let Some(entry) = self.mesh_pool.get_mut(&mesh_id) {
+                entry.materials_dirty = false;
+                entry.material_table.replace(new_table)
+            } else {
+                None
+            };
+            if let Some(old) = old_table {
+                self.retire_or_destroy(RetiredGpuResource::MaterialTable(old));
+            }
+        }
+        Ok(())
+    }
+
     fn rebuild_material_table(&mut self) -> RenderResult<()> {
         if let Some(old) = self.material_table.take() {
             self.retire_or_destroy(RetiredGpuResource::MaterialTable(old));
@@ -1928,11 +2435,19 @@ impl PbrRenderer {
         let Some(mesh) = &self.mesh else {
             return Ok(());
         };
+        let table = self.build_material_table_for_materials(mesh.materials())?;
+        self.material_table = Some(table);
+        Ok(())
+    }
 
-        let materials: Vec<PbrMaterial> = if mesh.materials().is_empty() {
+    fn build_material_table_for_materials(
+        &self,
+        raw_materials: &[PbrMaterial],
+    ) -> RenderResult<MaterialGpuTable> {
+        let materials: Vec<PbrMaterial> = if raw_materials.is_empty() {
             vec![PbrMaterial::default()]
         } else {
-            mesh.materials().to_vec()
+            raw_materials.to_vec()
         };
         let count = materials.len();
 
@@ -2102,12 +2617,11 @@ impl PbrRenderer {
         }
 
         ubo_buffer.write_bytes(&self.ctx.device, &cpu_ubo)?;
-        self.material_table = Some(MaterialGpuTable {
+        Ok(MaterialGpuTable {
             pool,
             ubo_buffer,
             sets,
-        });
-        Ok(())
+        })
     }
 }
 
@@ -2256,6 +2770,8 @@ unsafe fn draw_submeshes(
     mode: DebugShadingMode,
     push_mode_id: u32,
     cull_mode: CullMode,
+    first_instance: u32,
+    instance_count: u32,
 ) -> (u32, u64) {
     unsafe {
         device.cmd_push_constants(
@@ -2333,11 +2849,20 @@ unsafe fn draw_submeshes(
         }
 
         unsafe {
-            device.cmd_draw_indexed(cmd, sub.index_count, 1, sub.index_offset, 0, 0);
+            device.cmd_draw_indexed(
+                cmd,
+                sub.index_count,
+                instance_count,
+                sub.index_offset,
+                0,
+                first_instance,
+            );
         }
         draw_calls = draw_calls.saturating_add(1);
         if mode != DebugShadingMode::PointCloud {
-            triangles = triangles.saturating_add(u64::from(sub.index_count / 3));
+            triangles = triangles.saturating_add(
+                u64::from(sub.index_count / 3).saturating_mul(u64::from(instance_count)),
+            );
         }
     }
     (draw_calls, triangles)

@@ -1,4 +1,4 @@
-// 方向光阴影深度通道顶点着色器（Slang）。
+// 方向光阴影深度通道顶点着色器（Slang）：支持 GPU Instancing 模型矩阵变换。
 
 struct FrameUniform {
     float4x4 view_proj;
@@ -19,6 +19,10 @@ ConstantBuffer<FrameUniform> frame_ubo;
 
 struct VsInput {
     [[vk::location(0)]] float3 in_pos : POSITION;
+    [[vk::location(5)]] float4 inst_model_0 : TEXCOORD5;
+    [[vk::location(6)]] float4 inst_model_1 : TEXCOORD6;
+    [[vk::location(7)]] float4 inst_model_2 : TEXCOORD7;
+    [[vk::location(8)]] float4 inst_model_3 : TEXCOORD8;
 };
 
 struct VsOutput {
@@ -28,6 +32,10 @@ struct VsOutput {
 [shader("vertex")]
 VsOutput main(VsInput input) {
     VsOutput output;
-    output.position = mul(frame_ubo.light_view_proj, float4(input.in_pos, 1.0));
+    float4 world_pos4 = input.inst_model_0 * input.in_pos.x
+        + input.inst_model_1 * input.in_pos.y
+        + input.inst_model_2 * input.in_pos.z
+        + input.inst_model_3;
+    output.position = mul(frame_ubo.light_view_proj, world_pos4);
     return output;
 }

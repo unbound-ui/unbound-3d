@@ -15,7 +15,8 @@ use unbound_3d_core::{
     AlphaMode, CameraProjection, CameraState, EnvironmentSource, FrameVertexUpdate, LightingConfig,
     MeshData, PbrMaterial, PbrVertex, Submesh, TextureSlot, WrapMode,
 };
-use unbound_3d_render::{HeadlessRenderer, RenderPassInput, TextureRgba8};
+use unbound_3d_core::{Mat4, Vec3};
+use unbound_3d_render::{HeadlessRenderer, MeshId, RenderPassInput, SceneInstance, TextureRgba8};
 
 fn ortho_camera() -> CameraState {
     CameraState {
@@ -725,4 +726,186 @@ fn render_graph_diagnostics_snapshot_tracks_passes_draws_triangles_and_vram() {
     );
     assert_eq!(snap_no_shadow.draw_calls, 2);
     assert_eq!(snap_no_shadow.triangles, 3);
+}
+
+#[test]
+fn multi_mesh_instancing_1000_plus_and_per_view_per_shadow_culling() {
+    let mut renderer = HeadlessRenderer::new().expect("headless renderer");
+
+    // 网格 1：漫反射白四边形，由每实例 color_tint 调制 albedo 决定最终颜色。
+    let (quad_verts, quad_indices) = make_quad(-0.18, -0.18, 0.18, 0.18, 0.0, 1.0, 1.0);
+    let matte_white = PbrMaterial::default()
+        .with_base_color([1.0, 1.0, 1.0, 1.0])
+        .with_metallic(0.0)
+        .with_roughness(1.0);
+    let mesh_quad = MeshId::new(1);
+    renderer
+        .upload_pool_mesh(
+            mesh_quad,
+            MeshData::new(
+                quad_verts,
+                quad_indices,
+                vec![Submesh::new(0, 6, 0)],
+                vec![matte_white],
+            ),
+        )
+        .expect("upload pool quad mesh");
+
+    // 网格 2：漫反射白三角形，验证多网格同时合批绘制。
+    let tri_verts = vec![
+        PbrVertex::new([-0.18, -0.18, 0.0], [0.0, 0.0, 1.0]),
+        PbrVertex::new([0.18, -0.18, 0.0], [0.0, 0.0, 1.0]),
+        PbrVertex::new([0.0, 0.22, 0.0], [0.0, 0.0, 1.0]),
+    ];
+    let mesh_tri = MeshId::new(2);
+    renderer
+        .upload_pool_mesh(
+            mesh_tri,
+            MeshData::new(
+                tri_verts,
+                vec![0, 1, 2],
+                vec![Submesh::new(0, 3, 0)],
+                vec![matte_white],
+            ),
+        )
+        .expect("upload pool tri mesh");
+    assert_eq!(renderer.renderer().pool_mesh_count(), 2);
+
+    // 构造 1,050 个实例：1,000 个四边形（200 视锥内偏左红 + 800 远端视锥外）与 50 个三角形（30 视锥内偏右绿 + 20 远端不投射阴影）。
+    let mut instances = Vec::with_capacity(1050);
+    let mut next_id = 1_u32;
+
+    for i in 0..200_u32 {
+        let frac = (i as f32) / 199.0;
+        let y = -0.35 + frac * 0.70;
+        let z = -0.15 + ((i % 5) as f32) * 0.05;
+        instances.push(
+            SceneInstance::new(
+                next_id,
+                mesh_quad,
+                Mat4::from_translation(Vec3::new(-0.5, y, z)),
+            )
+            .with_color_tint([1.0, 0.04, 0.04, 1.0]),
+        );
+        next_id += 1;
+    }
+    for i in 0..800_u32 {
+        let x = 140.0 + (i as f32) * 2.0;
+        instances.push(
+            SceneInstance::new(
+                next_id,
+                mesh_quad,
+                Mat4::from_translation(Vec3::new(x, 80.0, 0.0)),
+            )
+            .with_color_tint([0.2, 0.2, 1.0, 1.0]),
+        );
+        next_id += 1;
+    }
+    for i in 0..30_u32 {
+        let frac = (i as f32) / 29.0;
+        let y = -0.35 + frac * 0.70;
+        instances.push(
+            SceneInstance::new(
+                next_id,
+                mesh_tri,
+                Mat4::from_translation(Vec3::new(0.5, y, 0.0)),
+            )
+            .with_color_tint([0.04, 1.0, 0.04, 1.0]),
+        );
+        next_id += 1;
+    }
+    for i in 0..20_u32 {
+        let x = -160.0 - (i as f32) * 2.0;
+        instances.push(
+            SceneInstance::new(
+                next_id,
+                mesh_tri,
+                Mat4::from_translation(Vec3::new(x, -90.0, 0.0)),
+            )
+            .with_cast_shadow(false),
+        );
+        next_id += 1;
+    }
+    renderer.set_instances(&instances);
+    assert_eq!(renderer.renderer().instance_count(), 1050);
+
+    let mut input = RenderPassInput::new(64, 64);
+    input.camera = ortho_camera();
+    input.clear_color = [0.0, 0.0, 0.0, 1.0];
+    input.quality_tier = unbound_3d_core::RenderQualityTier::Studio;
+    input.shadows_enabled = true;
+    input.requested_msaa = 1;
+    input.lighting = LightingConfig {
+        key_light_direction: [0.0, 0.0, 1.0],
+        key_light_color: [1.0, 1.0, 1.0],
+        key_light_intensity: 5.0,
+        environment: EnvironmentSource::ProceduralStudio {
+            intensity: 0.0,
+            rotation_rad: 0.0,
+        },
+        exposure: 1.0,
+    };
+
+    let rgba = renderer
+        .render_rgba8(&input)
+        .expect("render instanced scene");
+
+    // 校验左侧红四边形实例化着色、右侧绿三角形实例化着色以及中央留白。
+    let left_px = pixel_at(&rgba, 64, 16, 32);
+    let right_px = pixel_at(&rgba, 64, 48, 32);
+    let center_px = pixel_at(&rgba, 64, 32, 32);
+    assert!(
+        left_px[0] > 160 && left_px[0] > left_px[1].saturating_add(90),
+        "left instanced quads must render strongly red: {left_px:?}"
+    );
+    assert!(
+        right_px[1] > 160 && right_px[1] > right_px[0].saturating_add(90),
+        "right instanced triangles must render strongly green: {right_px:?}"
+    );
+    assert!(
+        center_px[0] < 10 && center_px[1] < 10 && center_px[2] < 10,
+        "center gap between batches must stay dark background: {center_px:?}"
+    );
+
+    // 校验 RenderDiagnosticsSnapshot 中的 Per-View / Per-Shadow 剔除统计与合批 DrawCall 计数。
+    let snap = renderer.diagnostics_snapshot().clone();
+    assert_eq!(snap.culling.total_instances, 1050);
+    assert_eq!(snap.culling.visible_instances, 230);
+    assert_eq!(snap.culling.main_view_culled_instances, 820);
+    assert_eq!(snap.culling.shadow_view_culled_instances, 800);
+    assert_eq!(snap.culling.total_batches, 2);
+
+    let p_pbr = snap.find_pass("main_hdr_pbr").expect("main_hdr_pbr pass");
+    assert_eq!(
+        p_pbr.draw_calls, 2,
+        "230 visible instances across 2 meshes must collapse into exactly 2 instanced draw calls"
+    );
+    assert_eq!(p_pbr.triangles, 200 * 2 + 30);
+
+    let p_shadow = snap.find_pass("shadow_depth").expect("shadow_depth pass");
+    assert_eq!(p_shadow.draw_calls, 2);
+
+    // 校验清空实例列表后单物体旧 API 100% 向后兼容回退。
+    renderer.clear_instances();
+    renderer
+        .upload_mesh(single_quad_mesh(
+            PbrMaterial::default()
+                .with_base_color([0.0, 0.0, 0.0, 1.0])
+                .with_metallic(0.0)
+                .with_roughness(1.0)
+                .with_emissive([0.05, 0.1, 1.0], 2.0),
+        ))
+        .expect("upload fallback single mesh");
+    let fallback_rgba = renderer
+        .render_rgba8(&input)
+        .expect("render single-object fallback");
+    let center_blue = pixel_at(&fallback_rgba, 64, 32, 32);
+    assert!(
+        center_blue[2] > 160 && center_blue[2] > center_blue[0].saturating_add(80),
+        "clearing instances must cleanly restore single-object rendering: {center_blue:?}"
+    );
+    let snap_fallback = renderer.diagnostics_snapshot();
+    assert_eq!(snap_fallback.culling.total_instances, 1);
+    assert_eq!(snap_fallback.culling.visible_instances, 1);
+    assert_eq!(snap_fallback.culling.total_batches, 1);
 }
