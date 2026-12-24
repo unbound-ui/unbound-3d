@@ -13,7 +13,7 @@ use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use unbound_3d_core::{
     Aabb, AlphaMode, Bvh, CameraProjection, CameraState, CullMode, DebugShadingMode,
-    EnvironmentSource, FrameVertexUpdate, FrontFace, Frustum, LightingConfig, MeshData,
+    EnvironmentSource, FrameVertexUpdate, FrontFace, Frustum, LightingConfig, Mat3x4, MeshData,
     PbrMaterial, RenderQualityTier,
 };
 
@@ -33,17 +33,21 @@ use crate::math::{
 };
 use crate::mesh_gpu::GpuMesh;
 use crate::pipeline::{
-    PbrPipelineSet, TonemapPipelineKey, build_shadow_pipeline, build_tonemap_pipeline,
+    PbrPipelineSet, TonemapPipelineKey, build_shadow_pipeline, build_skinned_shadow_pipeline,
+    build_tonemap_pipeline,
 };
 use crate::render_graph::{
     CompiledRenderGraph, PassExecutionStats, PassId, RenderGraphBuilder, ResourceId, ResourceState,
 };
+use crate::skinning::SkinningPalettePool;
 use crate::texture::{TextureRgba8, TextureStore};
 use crate::vk_helpers::{
     DeviceContext, GpuBuffer, GpuImage, ImageDesc, create_shader_module, submit_one_time,
 };
 
 const PBR_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pbr.vert.spv"));
+const PBR_SKINNED_VERT_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/pbr_skinned.vert.spv"));
 const PBR_FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pbr.frag.spv"));
 const LINE_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/line.vert.spv"));
 const LINE_FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/line.frag.spv"));
@@ -386,6 +390,7 @@ pub struct PbrRenderer {
     shadow_active_resolution: u32,
     shadow_pipeline_layout: vk::PipelineLayout,
     shadow_pipeline: vk::Pipeline,
+    shadow_skinned_pipeline: vk::Pipeline,
 
     line_pipeline_layout: vk::PipelineLayout,
     line_vert_module: vk::ShaderModule,
@@ -407,6 +412,7 @@ pub struct PbrRenderer {
 
     pbr_pipeline_layout: vk::PipelineLayout,
     pbr_vert_module: vk::ShaderModule,
+    pbr_skinned_vert_module: vk::ShaderModule,
     pbr_frag_module: vk::ShaderModule,
     /// 按 MSAA 采样数缓存的 PBR 管线集合（1x / 4x 共存，切换画质档位零重建）。
     pbr_pipelines: Vec<PbrPipelineSet>,
@@ -425,8 +431,14 @@ pub struct PbrRenderer {
     mesh_pool: BTreeMap<MeshId, PoolMeshEntry>,
     scene_instances: Vec<SceneInstance>,
     resolved_instances: Vec<ResolvedInstance>,
+    unbounded_instance_slots: Vec<u32>,
     scene_bvh: Bvh,
     bvh_dirty: bool,
+    /// 每帧环形全局 SSBO 48B 骨骼矩阵池。
+    skin_palette_pool: SkinningPalettePool,
+    skin_matrices_cpu: Vec<Mat3x4>,
+    skin_matrices_dirty: bool,
+    bound_skin_buffer: vk::Buffer,
     /// 单物体向后兼容路径使用的恒等实例缓冲（1 项单位矩阵 + 默认参数）。
     identity_instance_buffer: GpuBuffer,
     /// 主视口可见实例动态扩容 GPU 缓冲。
@@ -507,6 +519,8 @@ impl PbrRenderer {
         )?;
         identity_instance_buffer
             .write_bytes(&ctx.device, bytemuck::bytes_of(&identity_instance))?;
+        let skin_palette_pool = SkinningPalettePool::new(&ctx)?;
+        let bound_skin_buffer = skin_palette_pool.active_buffer();
 
         let hdr_sampler_info = vk::SamplerCreateInfo::default()
             .mag_filter(vk::Filter::LINEAR)
@@ -554,6 +568,11 @@ impl PbrRenderer {
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(5)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::VERTEX),
         ];
         let frame_set_layout = unsafe {
             ctx.device.create_descriptor_set_layout(
@@ -615,6 +634,9 @@ impl PbrRenderer {
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .descriptor_count(6),
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1),
         ];
         let static_pool = unsafe {
             ctx.device.create_descriptor_pool(
@@ -646,6 +668,7 @@ impl PbrRenderer {
             shadow_sampler,
             matcap_view,
             matcap_sampler,
+            bound_skin_buffer,
         );
 
         let pbr_push_range = vk::PushConstantRange::default()
@@ -666,6 +689,7 @@ impl PbrRenderer {
                 .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)?
         };
         let pbr_vert_module = create_shader_module(&ctx.device, PBR_VERT_SPV)?;
+        let pbr_skinned_vert_module = create_shader_module(&ctx.device, PBR_SKINNED_VERT_SPV)?;
         let pbr_frag_module = create_shader_module(&ctx.device, PBR_FRAG_SPV)?;
 
         let shadow_pipeline_layout = unsafe {
@@ -677,6 +701,8 @@ impl PbrRenderer {
         };
         let shadow_pipeline =
             build_shadow_pipeline(&ctx.device, pipeline_cache, shadow_pipeline_layout)?;
+        let shadow_skinned_pipeline =
+            build_skinned_shadow_pipeline(&ctx.device, pipeline_cache, shadow_pipeline_layout)?;
 
         let line_pipeline_layout = unsafe {
             ctx.device.create_pipeline_layout(
@@ -727,6 +753,7 @@ impl PbrRenderer {
             shadow_active_resolution: 0,
             shadow_pipeline_layout,
             shadow_pipeline,
+            shadow_skinned_pipeline,
             line_pipeline_layout,
             line_vert_module,
             line_frag_module,
@@ -745,6 +772,7 @@ impl PbrRenderer {
             bound_matcap_id: None,
             pbr_pipeline_layout,
             pbr_vert_module,
+            pbr_skinned_vert_module,
             pbr_frag_module,
             pbr_pipelines: Vec::new(),
             tonemap_pipeline_layout,
@@ -758,8 +786,13 @@ impl PbrRenderer {
             mesh_pool: BTreeMap::new(),
             scene_instances: Vec::new(),
             resolved_instances: Vec::new(),
+            unbounded_instance_slots: Vec::new(),
             scene_bvh: Bvh::new(),
             bvh_dirty: false,
+            skin_palette_pool,
+            skin_matrices_cpu: Vec::new(),
+            skin_matrices_dirty: false,
+            bound_skin_buffer,
             identity_instance_buffer,
             main_instance_buffer: None,
             shadow_instance_buffer: None,
@@ -971,6 +1004,7 @@ impl PbrRenderer {
     pub fn clear_instances(&mut self) {
         self.scene_instances.clear();
         self.resolved_instances.clear();
+        self.unbounded_instance_slots.clear();
         self.scene_bvh.clear();
         self.bvh_dirty = false;
     }
@@ -979,6 +1013,32 @@ impl PbrRenderer {
     #[must_use]
     pub fn instance_count(&self) -> usize {
         self.scene_instances.len()
+    }
+
+    /// 更新本帧全局 SSBO 48B [`Mat3x4`] 骨骼矩阵池（将在 `pre_render` 轮转至下一环形槽位并上传）。
+    pub fn set_skin_matrices(&mut self, matrices: &[Mat3x4]) {
+        self.skin_matrices_cpu.clear();
+        self.skin_matrices_cpu
+            .extend(matrices.iter().copied().map(Mat3x4::sanitized));
+        self.skin_matrices_dirty = true;
+    }
+
+    /// 清空全局骨骼矩阵池（回退至单槽单位矩阵兜底）。
+    pub fn clear_skin_matrices(&mut self) {
+        self.skin_matrices_cpu.clear();
+        self.skin_matrices_dirty = true;
+    }
+
+    /// 返回当前 CPU 侧提交的骨骼矩阵总数。
+    #[must_use]
+    pub fn skin_matrix_count(&self) -> usize {
+        self.skin_matrices_cpu.len()
+    }
+
+    /// 返回环形全局骨骼 SSBO 池占用的显存字节数。
+    #[must_use]
+    pub fn skin_palette_vram_bytes(&self) -> u64 {
+        self.skin_palette_pool.vram_bytes()
     }
 
     /// 返回当前实际生效的 HDR MSAA 采样数（`1` 或 `4`）。
@@ -1072,6 +1132,9 @@ impl PbrRenderer {
             self.materials_dirty = false;
         }
         self.rebuild_dirty_pool_material_tables()?;
+        if self.skin_matrices_dirty {
+            self.sync_skin_palette_ssbo()?;
+        }
 
         let multi_instance_mode = !self.scene_instances.is_empty();
         if multi_instance_mode && self.bvh_dirty {
@@ -1096,6 +1159,7 @@ impl PbrRenderer {
             let (batches, main_visible, main_visible_bounds) = cull_and_batch_view(
                 &self.resolved_instances,
                 &self.scene_bvh,
+                &self.unbounded_instance_slots,
                 &main_frustum,
                 false,
                 &mut self.cull_slot_scratch,
@@ -1122,6 +1186,7 @@ impl PbrRenderer {
                 let (s_batches, shadow_visible, _) = cull_and_batch_view(
                     &self.resolved_instances,
                     &self.scene_bvh,
+                    &self.unbounded_instance_slots,
                     &shadow_frustum,
                     true,
                     &mut self.cull_slot_scratch,
@@ -1665,7 +1730,8 @@ impl PbrRenderer {
             .sum();
         let inst_bytes = self.identity_instance_buffer.size
             + self.main_instance_buffer.as_ref().map_or(0, |b| b.size)
-            + self.shadow_instance_buffer.as_ref().map_or(0, |b| b.size);
+            + self.shadow_instance_buffer.as_ref().map_or(0, |b| b.size)
+            + self.skin_palette_pool.vram_bytes();
         let hdr_bytes = self.hdr_targets.as_ref().map_or(0, HdrTargets::vram_bytes);
         let mat_bytes = self
             .material_table
@@ -1712,6 +1778,7 @@ impl PbrRenderer {
             buf.destroy(device);
         }
         self.identity_instance_buffer.destroy(device);
+        self.skin_palette_pool.destroy(device);
         if let Some(mut hdr) = self.hdr_targets.take() {
             hdr.destroy(device);
         }
@@ -1735,6 +1802,7 @@ impl PbrRenderer {
                 device.destroy_pipeline(pipe, None);
             }
             device.destroy_pipeline(self.shadow_pipeline, None);
+            device.destroy_pipeline(self.shadow_skinned_pipeline, None);
             device.destroy_pipeline_layout(self.shadow_pipeline_layout, None);
             device.destroy_shader_module(self.line_vert_module, None);
             device.destroy_shader_module(self.line_frag_module, None);
@@ -1744,6 +1812,7 @@ impl PbrRenderer {
             device.destroy_shader_module(self.tonemap_frag_module, None);
             device.destroy_pipeline_layout(self.tonemap_pipeline_layout, None);
             device.destroy_shader_module(self.pbr_vert_module, None);
+            device.destroy_shader_module(self.pbr_skinned_vert_module, None);
             device.destroy_shader_module(self.pbr_frag_module, None);
             device.destroy_pipeline_layout(self.pbr_pipeline_layout, None);
             if self.pipeline_cache != vk::PipelineCache::null() {
@@ -1816,11 +1885,6 @@ impl PbrRenderer {
                 };
                 self.ctx.device.cmd_set_viewport(cmd, 0, &[viewport]);
                 self.ctx.device.cmd_set_scissor(cmd, 0, &[render_area]);
-                self.ctx.device.cmd_bind_pipeline(
-                    cmd,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    self.shadow_pipeline,
-                );
                 self.ctx.device.cmd_bind_descriptor_sets(
                     cmd,
                     vk::PipelineBindPoint::GRAPHICS,
@@ -1829,6 +1893,7 @@ impl PbrRenderer {
                     &[self.frame_set],
                     &[],
                 );
+                let mut bound_shadow_pipeline = vk::Pipeline::null();
 
                 if multi_instance_mode {
                     if let Some(inst_buf) = &self.shadow_instance_buffer {
@@ -1838,12 +1903,31 @@ impl PbrRenderer {
                             };
                             let mesh = &entry.gpu_mesh;
                             let vbo = mesh.active_vbo();
-                            self.ctx.device.cmd_bind_vertex_buffers(
-                                cmd,
-                                0,
-                                &[vbo, inst_buf.buffer],
-                                &[0, 0],
-                            );
+                            let target_pipe = if let Some(skin_vbo) = mesh.skin_vbo() {
+                                self.ctx.device.cmd_bind_vertex_buffers(
+                                    cmd,
+                                    0,
+                                    &[vbo, skin_vbo, inst_buf.buffer],
+                                    &[0, 0, 0],
+                                );
+                                self.shadow_skinned_pipeline
+                            } else {
+                                self.ctx.device.cmd_bind_vertex_buffers(
+                                    cmd,
+                                    0,
+                                    &[vbo, inst_buf.buffer],
+                                    &[0, 0],
+                                );
+                                self.shadow_pipeline
+                            };
+                            if target_pipe != bound_shadow_pipeline {
+                                self.ctx.device.cmd_bind_pipeline(
+                                    cmd,
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    target_pipe,
+                                );
+                                bound_shadow_pipeline = target_pipe;
+                            }
                             self.ctx.device.cmd_bind_index_buffer(
                                 cmd,
                                 mesh.ibo(),
@@ -1880,12 +1964,30 @@ impl PbrRenderer {
                     }
                 } else if let Some(mesh) = &self.mesh {
                     let vbo = mesh.active_vbo();
-                    self.ctx.device.cmd_bind_vertex_buffers(
-                        cmd,
-                        0,
-                        &[vbo, self.identity_instance_buffer.buffer],
-                        &[0, 0],
-                    );
+                    let target_pipe = if let Some(skin_vbo) = mesh.skin_vbo() {
+                        self.ctx.device.cmd_bind_vertex_buffers(
+                            cmd,
+                            0,
+                            &[vbo, skin_vbo, self.identity_instance_buffer.buffer],
+                            &[0, 0, 0],
+                        );
+                        self.shadow_skinned_pipeline
+                    } else {
+                        self.ctx.device.cmd_bind_vertex_buffers(
+                            cmd,
+                            0,
+                            &[vbo, self.identity_instance_buffer.buffer],
+                            &[0, 0],
+                        );
+                        self.shadow_pipeline
+                    };
+                    if target_pipe != bound_shadow_pipeline {
+                        self.ctx.device.cmd_bind_pipeline(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            target_pipe,
+                        );
+                    }
                     self.ctx.device.cmd_bind_index_buffer(
                         cmd,
                         mesh.ibo(),
@@ -2038,12 +2140,21 @@ impl PbrRenderer {
                         };
                         let mesh = &entry.gpu_mesh;
                         let vbo = mesh.active_vbo();
-                        self.ctx.device.cmd_bind_vertex_buffers(
-                            cmd,
-                            0,
-                            &[vbo, inst_buf.buffer],
-                            &[0, 0],
-                        );
+                        if let Some(skin_vbo) = mesh.skin_vbo() {
+                            self.ctx.device.cmd_bind_vertex_buffers(
+                                cmd,
+                                0,
+                                &[vbo, skin_vbo, inst_buf.buffer],
+                                &[0, 0, 0],
+                            );
+                        } else {
+                            self.ctx.device.cmd_bind_vertex_buffers(
+                                cmd,
+                                0,
+                                &[vbo, inst_buf.buffer],
+                                &[0, 0],
+                            );
+                        }
                         self.ctx.device.cmd_bind_index_buffer(
                             cmd,
                             mesh.ibo(),
@@ -2095,12 +2206,21 @@ impl PbrRenderer {
                 && let (Some(mesh), Some(mat_table)) = (&self.mesh, &self.material_table)
             {
                 let vbo = mesh.active_vbo();
-                self.ctx.device.cmd_bind_vertex_buffers(
-                    cmd,
-                    0,
-                    &[vbo, self.identity_instance_buffer.buffer],
-                    &[0, 0],
-                );
+                if let Some(skin_vbo) = mesh.skin_vbo() {
+                    self.ctx.device.cmd_bind_vertex_buffers(
+                        cmd,
+                        0,
+                        &[vbo, skin_vbo, self.identity_instance_buffer.buffer],
+                        &[0, 0, 0],
+                    );
+                } else {
+                    self.ctx.device.cmd_bind_vertex_buffers(
+                        cmd,
+                        0,
+                        &[vbo, self.identity_instance_buffer.buffer],
+                        &[0, 0],
+                    );
+                }
                 self.ctx
                     .device
                     .cmd_bind_index_buffer(cmd, mesh.ibo(), 0, vk::IndexType::UINT32);
@@ -2321,6 +2441,7 @@ impl PbrRenderer {
             self.pbr_pipeline_layout,
             self.line_pipeline_layout,
             self.pbr_vert_module,
+            self.pbr_skinned_vert_module,
             self.pbr_frag_module,
             self.line_vert_module,
             self.line_frag_module,
@@ -2338,10 +2459,35 @@ impl PbrRenderer {
                 local_bounds.insert(mesh_id, aabb);
             }
         }
-        let (resolved, bvh) = build_scene_bvh(&self.scene_instances, &local_bounds);
+        let (resolved, bvh, unbounded) = build_scene_bvh(&self.scene_instances, &local_bounds);
         self.resolved_instances = resolved;
+        self.unbounded_instance_slots = unbounded;
         self.scene_bvh = bvh;
         self.bvh_dirty = false;
+    }
+
+    fn sync_skin_palette_ssbo(&mut self) -> RenderResult<()> {
+        let (buf, retired) = self
+            .skin_palette_pool
+            .upload_frame(&self.ctx, &self.skin_matrices_cpu)?;
+        if let Some(old_buf) = retired {
+            self.retire_or_destroy(RetiredGpuResource::Buffer(old_buf));
+        }
+        if buf != self.bound_skin_buffer {
+            self.bound_skin_buffer = buf;
+            let ssbo_info = vk::DescriptorBufferInfo::default()
+                .buffer(buf)
+                .offset(0)
+                .range(vk::WHOLE_SIZE);
+            let write = vk::WriteDescriptorSet::default()
+                .dst_set(self.frame_set)
+                .dst_binding(5)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(std::slice::from_ref(&ssbo_info));
+            unsafe { self.ctx.device.update_descriptor_sets(&[write], &[]) };
+        }
+        self.skin_matrices_dirty = false;
+        Ok(())
     }
 
     fn upload_main_instance_buffer(&mut self) -> RenderResult<()> {
@@ -2635,11 +2781,16 @@ fn write_frame_descriptor_set(
     shadow_sampler: vk::Sampler,
     matcap_view: vk::ImageView,
     matcap_sampler: vk::Sampler,
+    skin_ssbo: vk::Buffer,
 ) {
     let frame_buf_info = vk::DescriptorBufferInfo::default()
         .buffer(frame_ubo)
         .offset(0)
         .range(core::mem::size_of::<FrameUniform>() as vk::DeviceSize);
+    let skin_buf_info = vk::DescriptorBufferInfo::default()
+        .buffer(skin_ssbo)
+        .offset(0)
+        .range(vk::WHOLE_SIZE);
     let brdf_img_info = vk::DescriptorImageInfo::default()
         .sampler(ibl.brdf_sampler)
         .image_view(ibl.brdf_lut.view)
@@ -2682,6 +2833,11 @@ fn write_frame_descriptor_set(
             .dst_binding(4)
             .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
             .image_info(std::slice::from_ref(&matcap_img_info)),
+        vk::WriteDescriptorSet::default()
+            .dst_set(frame_set)
+            .dst_binding(5)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(std::slice::from_ref(&skin_buf_info)),
     ];
     unsafe { device.update_descriptor_sets(&writes, &[]) };
 }
@@ -2804,12 +2960,23 @@ unsafe fn draw_submeshes(
         let mat = mesh.materials().get(mat_idx).copied().unwrap_or_default();
         let is_blend = matches!(mat.alpha_mode, AlphaMode::Blend);
 
-        let pipeline = match mode {
-            DebugShadingMode::Wireframe => pipelines.wireframe,
-            DebugShadingMode::PointCloud => pipelines.point_cloud,
-            DebugShadingMode::Overdraw => pipelines.overdraw,
-            _ if is_blend => pipelines.blend_fill,
-            _ => pipelines.opaque_fill,
+        let skinned = mesh.is_skinned();
+        let pipeline = if skinned {
+            match mode {
+                DebugShadingMode::Wireframe => pipelines.skinned_wireframe,
+                DebugShadingMode::PointCloud => pipelines.skinned_point_cloud,
+                DebugShadingMode::Overdraw => pipelines.skinned_overdraw,
+                _ if is_blend => pipelines.skinned_blend_fill,
+                _ => pipelines.skinned_opaque_fill,
+            }
+        } else {
+            match mode {
+                DebugShadingMode::Wireframe => pipelines.wireframe,
+                DebugShadingMode::PointCloud => pipelines.point_cloud,
+                DebugShadingMode::Overdraw => pipelines.overdraw,
+                _ if is_blend => pipelines.blend_fill,
+                _ => pipelines.opaque_fill,
+            }
         };
         if pipeline != bound_pipeline {
             unsafe {

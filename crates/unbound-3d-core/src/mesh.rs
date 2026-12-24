@@ -4,6 +4,7 @@ use core::cmp::Ordering;
 
 use crate::geometry::{GeometryError, generate_tangents};
 use crate::material::{AlphaMode, PbrMaterial};
+use crate::skinning::SkinVertex;
 use crate::vertex::PbrVertex;
 
 /// 三维轴对齐包围盒（Axis-Aligned Bounding Box）。
@@ -197,6 +198,8 @@ pub struct MeshData {
     pub materials: Vec<PbrMaterial>,
     /// 整体网格包围盒。
     pub bounds: Option<Aabb>,
+    /// 可选分离式蒙皮附加顶点流（Binding 1；未蒙皮静态网格保持 `None`，零额外显存分配）。
+    pub skin_vertices: Option<Vec<SkinVertex>>,
 }
 
 impl MeshData {
@@ -215,7 +218,21 @@ impl MeshData {
             submeshes,
             materials,
             bounds,
+            skin_vertices: None,
         }
+    }
+
+    /// 附加分离式蒙皮顶点流（长度须与 `vertices` 严格一致），启用 GPU 蒙皮渲染路径。
+    #[must_use]
+    pub fn with_skin_vertices(mut self, skin_vertices: Vec<SkinVertex>) -> Self {
+        self.skin_vertices = Some(skin_vertices);
+        self
+    }
+
+    /// 返回当前网格是否携带有效的分离式蒙皮顶点流。
+    #[must_use]
+    pub fn is_skinned(&self) -> bool {
+        self.skin_vertices.as_ref().is_some_and(|v| !v.is_empty())
     }
 
     /// 返回是否存在任意 `AlphaMode::Blend` 透明子网格。
@@ -430,6 +447,7 @@ impl SimpleMeshUpload {
             submeshes: vec![submesh],
             materials: vec![material],
             bounds,
+            skin_vertices: None,
         })
     }
 }

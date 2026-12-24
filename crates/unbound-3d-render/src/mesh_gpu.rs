@@ -15,6 +15,8 @@ pub const DEFAULT_VBO_RING_LEN: usize = 3;
 pub struct GpuMesh {
     mesh_data: MeshData,
     vbo_ring: Vec<GpuBuffer>,
+    /// 分离式蒙皮附加顶点缓冲（Binding 1）；未蒙皮静态网格保持 `None`，零额外显存分配。
+    skin_vbo: Option<GpuBuffer>,
     active_vbo_slot: usize,
     ibo: GpuBuffer,
     ibo_rebuild_count: u64,
@@ -48,6 +50,20 @@ impl GpuMesh {
             vbo_ring.push(buf);
         }
 
+        let skin_vbo = if let Some(skin_vertices) = &mesh_data.skin_vertices {
+            let skin_bytes: &[u8] = bytemuck::cast_slice(skin_vertices);
+            let buf = GpuBuffer::new(
+                ctx,
+                skin_bytes.len() as vk::DeviceSize,
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+                host_props,
+            )?;
+            buf.write_bytes(&ctx.device, skin_bytes)?;
+            Some(buf)
+        } else {
+            None
+        };
+
         let ibo = GpuBuffer::new(
             ctx,
             ibo_bytes.len() as vk::DeviceSize,
@@ -61,6 +77,7 @@ impl GpuMesh {
         Ok(Self {
             mesh_data,
             vbo_ring,
+            skin_vbo,
             active_vbo_slot: 0,
             ibo,
             ibo_rebuild_count: 0,
@@ -108,6 +125,24 @@ impl GpuMesh {
     #[must_use]
     pub const fn active_vbo_slot(&self) -> usize {
         self.active_vbo_slot
+    }
+
+    /// 返回可选分离式蒙皮附加顶点缓冲句柄（Binding 1；未蒙皮静态网格返回 `None`）。
+    #[must_use]
+    pub fn skin_vbo(&self) -> Option<vk::Buffer> {
+        self.skin_vbo.as_ref().map(|b| b.buffer)
+    }
+
+    /// 返回当前 GPU 网格是否分配了独立蒙皮附加顶点缓冲。
+    #[must_use]
+    pub const fn is_skinned(&self) -> bool {
+        self.skin_vbo.is_some()
+    }
+
+    /// 返回蒙皮附加顶点缓冲占用的显存字节数（未蒙皮静态网格严格为 `0`）。
+    #[must_use]
+    pub fn skin_vbo_bytes(&self) -> u64 {
+        self.skin_vbo.as_ref().map_or(0, |b| b.size)
     }
 
     /// 返回持久化 IBO 句柄。
@@ -193,11 +228,11 @@ impl GpuMesh {
         scratch.as_slice()
     }
 
-    /// 返回当前 VBO 环与 IBO 占用的显存字节数。
+    /// 返回当前 VBO 环、可选蒙皮顶点缓冲与 IBO 占用的显存字节数。
     #[must_use]
     pub fn vram_bytes(&self) -> u64 {
         let vbo_total: u64 = self.vbo_ring.iter().map(|b| b.size).sum();
-        vbo_total + self.ibo.size
+        vbo_total + self.skin_vbo_bytes() + self.ibo.size
     }
 
     /// 返回顶点结构体的 Vulkan 顶点绑定与属性描述（严格对齐 64B [`PbrVertex`]）。
@@ -241,12 +276,15 @@ impl GpuMesh {
         (binding, attrs)
     }
 
-    /// 显式释放 VBO 环与 IBO。
+    /// 显式释放 VBO 环、可选蒙皮顶点缓冲与 IBO。
     pub fn destroy(&mut self, device: &ash::Device) {
         for buf in &mut self.vbo_ring {
             buf.destroy(device);
         }
         self.vbo_ring.clear();
+        if let Some(mut skin_vbo) = self.skin_vbo.take() {
+            skin_vbo.destroy(device);
+        }
         self.ibo.destroy(device);
     }
 }
@@ -298,6 +336,14 @@ pub(crate) fn validate_mesh_bounds(mesh_data: &MeshData) -> RenderResult<()> {
     }
 
     let vertex_count = mesh_data.vertices.len();
+    if let Some(skin_vertices) = &mesh_data.skin_vertices
+        && skin_vertices.len() != vertex_count
+    {
+        return Err(RenderError::InvalidInput(format!(
+            "skin vertex stream length {} does not match vertex count {vertex_count}",
+            skin_vertices.len()
+        )));
+    }
     for (pos, &idx) in mesh_data.indices.iter().enumerate() {
         if (idx as usize) >= vertex_count {
             return Err(RenderError::InvalidInput(format!(
@@ -384,5 +430,31 @@ mod tests {
             vec![PbrMaterial::default()],
         );
         assert!(validate_mesh_bounds(&ok).is_ok());
+    }
+
+    #[test]
+    fn validate_mesh_bounds_checks_skin_vertex_stream_length() {
+        let verts = vec![
+            PbrVertex::new([0.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            PbrVertex::new([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            PbrVertex::new([0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+        ];
+        let bad = MeshData::new(
+            verts.clone(),
+            vec![0, 1, 2],
+            vec![Submesh::new(0, 3, 0)],
+            vec![PbrMaterial::default()],
+        )
+        .with_skin_vertices(vec![unbound_3d_core::SkinVertex::rigid(0); 2]);
+        assert!(validate_mesh_bounds(&bad).is_err());
+
+        let good = MeshData::new(
+            verts,
+            vec![0, 1, 2],
+            vec![Submesh::new(0, 3, 0)],
+            vec![PbrMaterial::default()],
+        )
+        .with_skin_vertices(vec![unbound_3d_core::SkinVertex::rigid(0); 3]);
+        assert!(validate_mesh_bounds(&good).is_ok());
     }
 }

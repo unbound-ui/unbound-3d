@@ -4,7 +4,7 @@
 use std::ffi::CStr;
 
 use ash::vk;
-use unbound_3d_core::{FrameVertexUpdate, MeshData};
+use unbound_3d_core::{FrameVertexUpdate, Mat3x4, MeshData};
 
 use crate::diagnostics::RenderDiagnosticsSnapshot;
 use crate::error::{RenderError, RenderResult};
@@ -229,6 +229,16 @@ impl HeadlessRenderer {
     /// 清空多物体场景实例列表（回退至单物体兼容路径或空场景）。
     pub fn clear_instances(&mut self) {
         self.renderer.clear_instances();
+    }
+
+    /// 设置本帧全局 SSBO 48B [`Mat3x4`] 骨骼矩阵池内容（通过每实例 `skin_palette_offset` 索引）。
+    pub fn set_skin_matrices(&mut self, matrices: &[Mat3x4]) {
+        self.renderer.set_skin_matrices(matrices);
+    }
+
+    /// 清空全局骨骼矩阵池（回退至单槽单位矩阵占位）。
+    pub fn clear_skin_matrices(&mut self) {
+        self.renderer.clear_skin_matrices();
     }
 
     /// 执行完整 PBR + 阴影 + 调试/辅助几何 + ACES Tonemap 离屏渲染并回读 `R8G8B8A8_UNORM` 像素数组。

@@ -9,9 +9,12 @@ use crate::error::{RenderError, RenderResult};
 use crate::helpers::LineVertex;
 use crate::instancing::GpuInstanceData;
 use crate::mesh_gpu::GpuMesh;
+use crate::skinning::skin_vertex_input_descriptions;
 use crate::vk_helpers::{DeviceContext, create_shader_module};
 
 const SHADOW_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shadow.vert.spv"));
+const SHADOW_SKINNED_VERT_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/shadow_skinned.vert.spv"));
 
 pub(crate) type TonemapPipelineKey = (vk::Format, vk::Format, vk::SampleCountFlags);
 
@@ -40,6 +43,11 @@ pub(crate) struct PbrPipelineSet {
     pub(crate) wireframe: vk::Pipeline,
     pub(crate) point_cloud: vk::Pipeline,
     pub(crate) overdraw: vk::Pipeline,
+    pub(crate) skinned_opaque_fill: vk::Pipeline,
+    pub(crate) skinned_blend_fill: vk::Pipeline,
+    pub(crate) skinned_wireframe: vk::Pipeline,
+    pub(crate) skinned_point_cloud: vk::Pipeline,
+    pub(crate) skinned_overdraw: vk::Pipeline,
     pub(crate) line_overlay: vk::Pipeline,
 }
 
@@ -51,6 +59,7 @@ impl PbrPipelineSet {
         pbr_layout: vk::PipelineLayout,
         line_layout: vk::PipelineLayout,
         pbr_vert: vk::ShaderModule,
+        pbr_skinned_vert: vk::ShaderModule,
         pbr_frag: vk::ShaderModule,
         line_vert: vk::ShaderModule,
         line_frag: vk::ShaderModule,
@@ -63,21 +72,60 @@ impl PbrPipelineSet {
             vk::PolygonMode::FILL
         };
 
+        let opaque_spec = PbrPipelineSpec {
+            samples,
+            topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+            polygon_mode: vk::PolygonMode::FILL,
+            depth_test: true,
+            depth_write: true,
+            depth_bias: false,
+            blend_mode: BlendMode::Opaque,
+        };
+        let blend_spec = PbrPipelineSpec {
+            samples,
+            topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+            polygon_mode: vk::PolygonMode::FILL,
+            depth_test: true,
+            depth_write: false,
+            depth_bias: false,
+            blend_mode: BlendMode::Alpha,
+        };
+        let wireframe_spec = PbrPipelineSpec {
+            samples,
+            topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+            polygon_mode: wire_mode,
+            depth_test: true,
+            depth_write: false,
+            depth_bias: true,
+            blend_mode: BlendMode::Alpha,
+        };
+        let point_cloud_spec = PbrPipelineSpec {
+            samples,
+            topology: vk::PrimitiveTopology::POINT_LIST,
+            polygon_mode: vk::PolygonMode::FILL,
+            depth_test: true,
+            depth_write: true,
+            depth_bias: false,
+            blend_mode: BlendMode::Opaque,
+        };
+        let overdraw_spec = PbrPipelineSpec {
+            samples,
+            topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+            polygon_mode: vk::PolygonMode::FILL,
+            depth_test: false,
+            depth_write: false,
+            depth_bias: false,
+            blend_mode: BlendMode::Additive,
+        };
+
         let opaque_fill = build_pbr_pipeline(
             device,
             pipeline_cache,
             pbr_layout,
             pbr_vert,
             pbr_frag,
-            PbrPipelineSpec {
-                samples,
-                topology: vk::PrimitiveTopology::TRIANGLE_LIST,
-                polygon_mode: vk::PolygonMode::FILL,
-                depth_test: true,
-                depth_write: true,
-                depth_bias: false,
-                blend_mode: BlendMode::Opaque,
-            },
+            opaque_spec,
+            false,
         )?;
         let blend_fill = build_pbr_pipeline(
             device,
@@ -85,15 +133,8 @@ impl PbrPipelineSet {
             pbr_layout,
             pbr_vert,
             pbr_frag,
-            PbrPipelineSpec {
-                samples,
-                topology: vk::PrimitiveTopology::TRIANGLE_LIST,
-                polygon_mode: vk::PolygonMode::FILL,
-                depth_test: true,
-                depth_write: false,
-                depth_bias: false,
-                blend_mode: BlendMode::Alpha,
-            },
+            blend_spec,
+            false,
         )?;
         let wireframe = build_pbr_pipeline(
             device,
@@ -101,15 +142,8 @@ impl PbrPipelineSet {
             pbr_layout,
             pbr_vert,
             pbr_frag,
-            PbrPipelineSpec {
-                samples,
-                topology: vk::PrimitiveTopology::TRIANGLE_LIST,
-                polygon_mode: wire_mode,
-                depth_test: true,
-                depth_write: false,
-                depth_bias: true,
-                blend_mode: BlendMode::Alpha,
-            },
+            wireframe_spec,
+            false,
         )?;
         let point_cloud = build_pbr_pipeline(
             device,
@@ -117,15 +151,8 @@ impl PbrPipelineSet {
             pbr_layout,
             pbr_vert,
             pbr_frag,
-            PbrPipelineSpec {
-                samples,
-                topology: vk::PrimitiveTopology::POINT_LIST,
-                polygon_mode: vk::PolygonMode::FILL,
-                depth_test: true,
-                depth_write: true,
-                depth_bias: false,
-                blend_mode: BlendMode::Opaque,
-            },
+            point_cloud_spec,
+            false,
         )?;
         let overdraw = build_pbr_pipeline(
             device,
@@ -133,16 +160,56 @@ impl PbrPipelineSet {
             pbr_layout,
             pbr_vert,
             pbr_frag,
-            PbrPipelineSpec {
-                samples,
-                topology: vk::PrimitiveTopology::TRIANGLE_LIST,
-                polygon_mode: vk::PolygonMode::FILL,
-                depth_test: false,
-                depth_write: false,
-                depth_bias: false,
-                blend_mode: BlendMode::Additive,
-            },
+            overdraw_spec,
+            false,
         )?;
+
+        let skinned_opaque_fill = build_pbr_pipeline(
+            device,
+            pipeline_cache,
+            pbr_layout,
+            pbr_skinned_vert,
+            pbr_frag,
+            opaque_spec,
+            true,
+        )?;
+        let skinned_blend_fill = build_pbr_pipeline(
+            device,
+            pipeline_cache,
+            pbr_layout,
+            pbr_skinned_vert,
+            pbr_frag,
+            blend_spec,
+            true,
+        )?;
+        let skinned_wireframe = build_pbr_pipeline(
+            device,
+            pipeline_cache,
+            pbr_layout,
+            pbr_skinned_vert,
+            pbr_frag,
+            wireframe_spec,
+            true,
+        )?;
+        let skinned_point_cloud = build_pbr_pipeline(
+            device,
+            pipeline_cache,
+            pbr_layout,
+            pbr_skinned_vert,
+            pbr_frag,
+            point_cloud_spec,
+            true,
+        )?;
+        let skinned_overdraw = build_pbr_pipeline(
+            device,
+            pipeline_cache,
+            pbr_layout,
+            pbr_skinned_vert,
+            pbr_frag,
+            overdraw_spec,
+            true,
+        )?;
+
         let line_overlay = build_line_pipeline(
             device,
             pipeline_cache,
@@ -159,6 +226,11 @@ impl PbrPipelineSet {
             wireframe,
             point_cloud,
             overdraw,
+            skinned_opaque_fill,
+            skinned_blend_fill,
+            skinned_wireframe,
+            skinned_point_cloud,
+            skinned_overdraw,
             line_overlay,
         })
     }
@@ -171,6 +243,11 @@ impl PbrPipelineSet {
                 &mut self.wireframe,
                 &mut self.point_cloud,
                 &mut self.overdraw,
+                &mut self.skinned_opaque_fill,
+                &mut self.skinned_blend_fill,
+                &mut self.skinned_wireframe,
+                &mut self.skinned_point_cloud,
+                &mut self.skinned_overdraw,
                 &mut self.line_overlay,
             ] {
                 if *p != vk::Pipeline::null() {
@@ -182,6 +259,7 @@ impl PbrPipelineSet {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_pbr_pipeline(
     device: &ash::Device,
     pipeline_cache: vk::PipelineCache,
@@ -189,6 +267,7 @@ pub(crate) fn build_pbr_pipeline(
     vert: vk::ShaderModule,
     frag: vk::ShaderModule,
     spec: PbrPipelineSpec,
+    skinned: bool,
 ) -> RenderResult<vk::Pipeline> {
     let stages = [
         vk::PipelineShaderStageCreateInfo::default()
@@ -202,21 +281,22 @@ pub(crate) fn build_pbr_pipeline(
     ];
 
     let (vert_binding, vert_attrs) = GpuMesh::vertex_input_descriptions();
-    let (inst_binding, inst_attrs) = GpuInstanceData::pbr_vertex_input_descriptions();
-    let bindings = [vert_binding, inst_binding];
-    let attrs = [
-        vert_attrs[0],
-        vert_attrs[1],
-        vert_attrs[2],
-        vert_attrs[3],
-        vert_attrs[4],
-        inst_attrs[0],
-        inst_attrs[1],
-        inst_attrs[2],
-        inst_attrs[3],
-        inst_attrs[4],
-        inst_attrs[5],
-    ];
+    let mut bindings = Vec::with_capacity(if skinned { 3 } else { 2 });
+    let mut attrs = Vec::with_capacity(if skinned { 14 } else { 11 });
+    bindings.push(vert_binding);
+    attrs.extend_from_slice(&vert_attrs);
+    if skinned {
+        let (skin_binding, skin_attrs) = skin_vertex_input_descriptions();
+        let (inst_binding, inst_attrs) = GpuInstanceData::pbr_skinned_vertex_input_descriptions();
+        bindings.push(skin_binding);
+        bindings.push(inst_binding);
+        attrs.extend_from_slice(&skin_attrs);
+        attrs.extend_from_slice(&inst_attrs);
+    } else {
+        let (inst_binding, inst_attrs) = GpuInstanceData::pbr_vertex_input_descriptions();
+        bindings.push(inst_binding);
+        attrs.extend_from_slice(&inst_attrs);
+    }
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
         .vertex_binding_descriptions(&bindings)
         .vertex_attribute_descriptions(&attrs);
@@ -311,22 +391,52 @@ pub(crate) fn build_shadow_pipeline(
     pipeline_cache: vk::PipelineCache,
     layout: vk::PipelineLayout,
 ) -> RenderResult<vk::Pipeline> {
-    let vert = create_shader_module(device, SHADOW_VERT_SPV)?;
+    build_shadow_pipeline_variant(device, pipeline_cache, layout, false)
+}
+
+pub(crate) fn build_skinned_shadow_pipeline(
+    device: &ash::Device,
+    pipeline_cache: vk::PipelineCache,
+    layout: vk::PipelineLayout,
+) -> RenderResult<vk::Pipeline> {
+    build_shadow_pipeline_variant(device, pipeline_cache, layout, true)
+}
+
+fn build_shadow_pipeline_variant(
+    device: &ash::Device,
+    pipeline_cache: vk::PipelineCache,
+    layout: vk::PipelineLayout,
+    skinned: bool,
+) -> RenderResult<vk::Pipeline> {
+    let spv = if skinned {
+        SHADOW_SKINNED_VERT_SPV
+    } else {
+        SHADOW_VERT_SPV
+    };
+    let vert = create_shader_module(device, spv)?;
     let stage = vk::PipelineShaderStageCreateInfo::default()
         .stage(vk::ShaderStageFlags::VERTEX)
         .module(vert)
         .name(c"main");
 
     let (vert_binding, vert_attrs) = GpuMesh::vertex_input_descriptions();
-    let (inst_binding, inst_attrs) = GpuInstanceData::shadow_vertex_input_descriptions();
-    let bindings = [vert_binding, inst_binding];
-    let attrs = [
-        vert_attrs[0],
-        inst_attrs[0],
-        inst_attrs[1],
-        inst_attrs[2],
-        inst_attrs[3],
-    ];
+    let mut bindings = Vec::with_capacity(if skinned { 3 } else { 2 });
+    let mut attrs = Vec::with_capacity(if skinned { 8 } else { 5 });
+    bindings.push(vert_binding);
+    attrs.push(vert_attrs[0]);
+    if skinned {
+        let (skin_binding, skin_attrs) = skin_vertex_input_descriptions();
+        let (inst_binding, inst_attrs) =
+            GpuInstanceData::shadow_skinned_vertex_input_descriptions();
+        bindings.push(skin_binding);
+        bindings.push(inst_binding);
+        attrs.extend_from_slice(&skin_attrs);
+        attrs.extend_from_slice(&inst_attrs);
+    } else {
+        let (inst_binding, inst_attrs) = GpuInstanceData::shadow_vertex_input_descriptions();
+        bindings.push(inst_binding);
+        attrs.extend_from_slice(&inst_attrs);
+    }
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
         .vertex_binding_descriptions(&bindings)
         .vertex_attribute_descriptions(&attrs);

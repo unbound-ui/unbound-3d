@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use serde::{Deserialize, Serialize};
-use unbound_3d_core::{Aabb, Bvh, BvhItem, Frustum, Mat4, transform_aabb};
+use unbound_3d_core::{Aabb, BoundsMode, Bvh, BvhItem, Frustum, Mat4, resolve_instance_world_bounds};
 
 /// 多网格资源池中的稳定网格逻辑标识。
 #[derive(
@@ -46,6 +46,10 @@ pub struct SceneInstance {
     pub cast_shadow: bool,
     /// 粗粒度显隐开关（`false` 时不计入本帧渲染提交）。
     pub visible: bool,
+    /// 可选全局 SSBO 骨骼矩阵池起始偏移索引（`Some(offset)` 时在蒙皮着色器中按 `offset + joint_idx` 采样）。
+    pub skin_palette_offset: Option<u32>,
+    /// 实例包围盒剔除模式（默认 `BoundsMode::ConservativeStatic { padding: 0.0 }`）。
+    pub bounds_mode: BoundsMode,
 }
 
 impl SceneInstance {
@@ -70,6 +74,8 @@ impl SceneInstance {
             material_params: [1.0, 0.0, 1.0, 0.0],
             cast_shadow: true,
             visible: true,
+            skin_palette_offset: None,
+            bounds_mode: BoundsMode::ConservativeStatic { padding: 0.0 },
         }
     }
 
@@ -103,6 +109,20 @@ impl SceneInstance {
     #[must_use]
     pub const fn with_visible(mut self, visible: bool) -> Self {
         self.visible = visible;
+        self
+    }
+
+    /// 设置实例在全局 SSBO 骨骼矩阵池中的起始矩阵偏移索引（多实例可共享同一偏移实现大群共享动画池）。
+    #[must_use]
+    pub const fn with_skin_palette_offset(mut self, offset: Option<u32>) -> Self {
+        self.skin_palette_offset = offset;
+        self
+    }
+
+    /// 设置实例的包围盒剔除模式（[`BoundsMode::ConservativeStatic`] / [`BoundsMode::PerJointUnion`] / [`BoundsMode::Disabled`]）。
+    #[must_use]
+    pub const fn with_bounds_mode(mut self, bounds_mode: BoundsMode) -> Self {
+        self.bounds_mode = bounds_mode;
         self
     }
 
@@ -156,7 +176,7 @@ impl SceneInstance {
                 sanitize_non_neg(self.material_params[0], 1.0),
                 sanitize_signed(self.material_params[1], 0.0),
                 sanitize_non_neg(self.material_params[2], 1.0),
-                0.0,
+                f32::from_bits(self.skin_palette_offset.unwrap_or(0)),
             ],
         }
     }
@@ -275,6 +295,98 @@ impl GpuInstanceData {
 
         (binding, attrs)
     }
+
+    /// 返回 PBR 蒙皮通道的 Binding 2 实例化顶点输入描述（locations 5..=10 与 location 13 `u32` 骨骼池偏移）。
+    pub fn pbr_skinned_vertex_input_descriptions() -> (
+        vk::VertexInputBindingDescription,
+        [vk::VertexInputAttributeDescription; 7],
+    ) {
+        let binding = vk::VertexInputBindingDescription::default()
+            .binding(2)
+            .stride(core::mem::size_of::<Self>() as u32)
+            .input_rate(vk::VertexInputRate::INSTANCE);
+
+        let attrs = [
+            vk::VertexInputAttributeDescription::default()
+                .binding(2)
+                .location(5)
+                .format(vk::Format::R32G32B32A32_SFLOAT)
+                .offset(core::mem::offset_of!(Self, model_col0) as u32),
+            vk::VertexInputAttributeDescription::default()
+                .binding(2)
+                .location(6)
+                .format(vk::Format::R32G32B32A32_SFLOAT)
+                .offset(core::mem::offset_of!(Self, model_col1) as u32),
+            vk::VertexInputAttributeDescription::default()
+                .binding(2)
+                .location(7)
+                .format(vk::Format::R32G32B32A32_SFLOAT)
+                .offset(core::mem::offset_of!(Self, model_col2) as u32),
+            vk::VertexInputAttributeDescription::default()
+                .binding(2)
+                .location(8)
+                .format(vk::Format::R32G32B32A32_SFLOAT)
+                .offset(core::mem::offset_of!(Self, model_col3) as u32),
+            vk::VertexInputAttributeDescription::default()
+                .binding(2)
+                .location(9)
+                .format(vk::Format::R32G32B32A32_SFLOAT)
+                .offset(core::mem::offset_of!(Self, color_tint) as u32),
+            vk::VertexInputAttributeDescription::default()
+                .binding(2)
+                .location(10)
+                .format(vk::Format::R32G32B32A32_SFLOAT)
+                .offset(core::mem::offset_of!(Self, material_params) as u32),
+            vk::VertexInputAttributeDescription::default()
+                .binding(2)
+                .location(13)
+                .format(vk::Format::R32_UINT)
+                .offset((core::mem::offset_of!(Self, material_params) + 12) as u32),
+        ];
+
+        (binding, attrs)
+    }
+
+    /// 返回阴影蒙皮通道的 Binding 2 实例化顶点输入描述（locations 5..=8 与 location 13 `u32` 骨骼池偏移）。
+    pub fn shadow_skinned_vertex_input_descriptions() -> (
+        vk::VertexInputBindingDescription,
+        [vk::VertexInputAttributeDescription; 5],
+    ) {
+        let binding = vk::VertexInputBindingDescription::default()
+            .binding(2)
+            .stride(core::mem::size_of::<Self>() as u32)
+            .input_rate(vk::VertexInputRate::INSTANCE);
+
+        let attrs = [
+            vk::VertexInputAttributeDescription::default()
+                .binding(2)
+                .location(5)
+                .format(vk::Format::R32G32B32A32_SFLOAT)
+                .offset(core::mem::offset_of!(Self, model_col0) as u32),
+            vk::VertexInputAttributeDescription::default()
+                .binding(2)
+                .location(6)
+                .format(vk::Format::R32G32B32A32_SFLOAT)
+                .offset(core::mem::offset_of!(Self, model_col1) as u32),
+            vk::VertexInputAttributeDescription::default()
+                .binding(2)
+                .location(7)
+                .format(vk::Format::R32G32B32A32_SFLOAT)
+                .offset(core::mem::offset_of!(Self, model_col2) as u32),
+            vk::VertexInputAttributeDescription::default()
+                .binding(2)
+                .location(8)
+                .format(vk::Format::R32G32B32A32_SFLOAT)
+                .offset(core::mem::offset_of!(Self, model_col3) as u32),
+            vk::VertexInputAttributeDescription::default()
+                .binding(2)
+                .location(13)
+                .format(vk::Format::R32_UINT)
+                .offset((core::mem::offset_of!(Self, material_params) + 12) as u32),
+        ];
+
+        (binding, attrs)
+    }
 }
 
 /// 单个同网格实例化绘制批次（对应 Instance Buffer 中一段连续区间）。
@@ -292,16 +404,23 @@ pub struct InstanceBatch {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ResolvedInstance {
     pub(crate) instance: SceneInstance,
-    pub(crate) world_bounds: Aabb,
+    /// `None` 表示 `BoundsMode::Disabled`（免剔除直通实例）。
+    pub(crate) world_bounds: Option<Aabb>,
 }
 
-/// 从原始场景实例列表与各网格局部包围盒映射构建解析列表与 SAH BVH。
+/// 从原始场景实例列表与各网格局部包围盒映射构建解析列表、SAH BVH 与免剔除槽位表。
+///
+/// 依据每个实例的 [`BoundsMode`] 分发：
+/// - `ConservativeStatic`：按保守 `padding` 扩展局部 AABB 后变换至世界空间入 BVH；
+/// - `PerJointUnion`：优先使用实时骨骼并集世界 AABB 入 BVH；
+/// - `Disabled`：不入 BVH，直接记入 `unbounded_slots`，在主视口与阴影视口均免剔除直通。
 pub(crate) fn build_scene_bvh(
     instances: &[SceneInstance],
     mesh_local_bounds: &BTreeMap<MeshId, Aabb>,
-) -> (Vec<ResolvedInstance>, Bvh) {
+) -> (Vec<ResolvedInstance>, Bvh, Vec<u32>) {
     let mut resolved = Vec::with_capacity(instances.len());
     let mut bvh_items = Vec::with_capacity(instances.len());
+    let mut unbounded_slots = Vec::new();
 
     for &inst in instances {
         if !inst.visible {
@@ -314,28 +433,37 @@ pub(crate) fn build_scene_bvh(
             continue;
         }
         let model = inst.model_mat4();
-        let world_bounds = transform_aabb(local_aabb, model);
-        if !world_bounds.is_valid() {
+        let slot = resolved.len() as u32;
+        if matches!(inst.bounds_mode, BoundsMode::Disabled) {
+            resolved.push(ResolvedInstance {
+                instance: inst,
+                world_bounds: None,
+            });
+            unbounded_slots.push(slot);
             continue;
         }
-        let slot = resolved.len() as u32;
+        let Some(world_bounds) = resolve_instance_world_bounds(inst.bounds_mode, local_aabb, model)
+        else {
+            continue;
+        };
         resolved.push(ResolvedInstance {
             instance: inst,
-            world_bounds,
+            world_bounds: Some(world_bounds),
         });
         bvh_items.push(BvhItem::new(slot, world_bounds));
     }
 
     let bvh = Bvh::build(&bvh_items);
-    (resolved, bvh)
+    (resolved, bvh, unbounded_slots)
 }
 
-/// 对指定视锥执行 BVH 剔除并按 `(MeshId, instance_id)` 确定性合批，输出连续 [`GpuInstanceData`] 与批次列表。
+/// 对指定视锥执行 BVH 剔除并合入 `BoundsMode::Disabled` 免剔除实例，再按 `(MeshId, instance_id)` 确定性合批。
 ///
 /// 返回 `(batches, visible_count, combined_visible_bounds)`。
 pub(crate) fn cull_and_batch_view(
     resolved: &[ResolvedInstance],
     bvh: &Bvh,
+    unbounded_slots: &[u32],
     frustum: &Frustum,
     shadow_only: bool,
     visible_slot_scratch: &mut Vec<u32>,
@@ -345,6 +473,7 @@ pub(crate) fn cull_and_batch_view(
     gpu_instances_out.clear();
 
     bvh.query_frustum(frustum, visible_slot_scratch);
+    visible_slot_scratch.extend_from_slice(unbounded_slots);
 
     if shadow_only {
         visible_slot_scratch.retain(|&slot| {
@@ -371,10 +500,12 @@ pub(crate) fn cull_and_batch_view(
         let entry = &resolved[slot as usize];
         let gpu_idx = gpu_instances_out.len() as u32;
         gpu_instances_out.push(entry.instance.to_gpu_instance());
-        visible_bounds = Some(match visible_bounds {
-            Some(acc) => acc.union(entry.world_bounds),
-            None => entry.world_bounds,
-        });
+        if let Some(wb) = entry.world_bounds {
+            visible_bounds = Some(match visible_bounds {
+                Some(acc) => acc.union(wb),
+                None => wb,
+            });
+        }
 
         if let Some(last) = batches.last_mut()
             && last.mesh_id == entry.instance.mesh_id
@@ -446,7 +577,8 @@ mod tests {
             ));
         }
 
-        let (resolved, bvh) = build_scene_bvh(&instances, &local_bounds);
+        let (resolved, bvh, unbounded) = build_scene_bvh(&instances, &local_bounds);
+        assert!(unbounded.is_empty());
         assert_eq!(resolved.len(), 1200);
 
         let main_vp =
@@ -459,6 +591,7 @@ mod tests {
         let (batches, visible, _) = cull_and_batch_view(
             &resolved,
             &bvh,
+            &unbounded,
             &main_frustum,
             false,
             &mut slot_scratch,
@@ -477,11 +610,93 @@ mod tests {
         let (_, shadow_visible, _) = cull_and_batch_view(
             &resolved,
             &bvh,
+            &unbounded,
             &shadow_frustum,
             true,
             &mut slot_scratch,
             &mut gpu_out,
         );
         assert!(shadow_visible > 0 && shadow_visible < visible);
+    }
+
+    #[test]
+    fn bounds_mode_three_states_integrate_with_per_view_and_per_shadow_culling() {
+        use unbound_3d_core::{BoundsMode, Mat3x4, compute_per_joint_union_aabb};
+
+        let mut local_bounds = BTreeMap::new();
+        let tight_box = Aabb::new([-0.2, -0.2, -0.2], [0.2, 0.2, 0.2]);
+        local_bounds.insert(MeshId(1), tight_box);
+
+        // 主视锥与阴影视锥均聚焦在原点附近 x ∈ [-1, 1]。
+        let main_vp = orthographic_rh_zo_glam(1.0, 1.0, 0.1, 10.0)
+            * look_at_rh_glam(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Y);
+        let main_frustum = Frustum::from_view_proj(main_vp);
+
+        let shadow_vp = orthographic_rh_zo_glam(1.0, 1.0, 0.1, 10.0)
+            * look_at_rh_glam(Vec3::new(0.0, 5.0, 0.01), Vec3::ZERO, Vec3::Y);
+        let shadow_frustum = Frustum::from_view_proj(shadow_vp);
+
+        // 4 个实例均置于 x = 2.0（默认静止包围盒位于主视锥与阴影视锥之外）：
+        // - id 0: ConservativeStatic { padding: 0.0 } -> 应被剔除；
+        // - id 1: ConservativeStatic { padding: 1.2 } -> 扩展后进入 [-1, 1]，主/阴影均可见；
+        // - id 2: PerJointUnion（骨骼向左延伸 -1.6m 进入视锥）-> 主/阴影均可见；
+        // - id 3: Disabled（置身极远端 x = 500.0 且 cast_shadow = false）-> 主视口必可见，阴影因 cast_shadow=false 不绘制。
+        let pose_mats = [
+            Mat3x4::IDENTITY,
+            Mat3x4::from_mat4(Mat4::from_translation(Vec3::new(-1.6, 0.0, 0.0))),
+        ];
+        let joint_bounds = [tight_box, tight_box];
+        let model_at_2 = Mat4::from_translation(Vec3::new(2.0, 0.0, 0.0));
+        let union_aabb = compute_per_joint_union_aabb(&pose_mats, &joint_bounds, model_at_2)
+            .expect("union aabb");
+
+        let instances = vec![
+            SceneInstance::new(0, MeshId(1), model_at_2)
+                .with_bounds_mode(BoundsMode::conservative_static(0.0)),
+            SceneInstance::new(1, MeshId(1), model_at_2)
+                .with_bounds_mode(BoundsMode::conservative_static(1.2))
+                .with_skin_palette_offset(Some(4)),
+            SceneInstance::new(2, MeshId(1), model_at_2)
+                .with_bounds_mode(BoundsMode::per_joint_union(union_aabb))
+                .with_skin_palette_offset(Some(8)),
+            SceneInstance::new(3, MeshId(1), Mat4::from_translation(Vec3::new(500.0, 0.0, 0.0)))
+                .with_bounds_mode(BoundsMode::disabled())
+                .with_cast_shadow(false)
+                .with_skin_palette_offset(Some(12)),
+        ];
+
+        let (resolved, bvh, unbounded) = build_scene_bvh(&instances, &local_bounds);
+        assert_eq!(resolved.len(), 4);
+        assert_eq!(unbounded.len(), 1);
+
+        let mut slots = Vec::new();
+        let mut gpu_out = Vec::new();
+        let (main_batches, main_vis, _) = cull_and_batch_view(
+            &resolved,
+            &bvh,
+            &unbounded,
+            &main_frustum,
+            false,
+            &mut slots,
+            &mut gpu_out,
+        );
+        // 主视口：id 1、id 2、id 3 可见，id 0 被剔除。
+        assert_eq!(main_vis, 3);
+        assert_eq!(main_batches.len(), 1);
+        assert_eq!(gpu_out[0].material_params[3].to_bits(), 4);
+        assert_eq!(gpu_out[1].material_params[3].to_bits(), 8);
+        assert_eq!(gpu_out[2].material_params[3].to_bits(), 12);
+
+        let (_, shadow_vis, _) = cull_and_batch_view(
+            &resolved,
+            &bvh,
+            &unbounded,
+            &shadow_frustum,
+            true,
+            &mut slots,
+            &mut gpu_out,
+        );
+        // 阴影视口：id 1、id 2 可见（id 0 被剔除，id 3 关闭了阴影投射）。
+        assert_eq!(shadow_vis, 2);
     }
 }
