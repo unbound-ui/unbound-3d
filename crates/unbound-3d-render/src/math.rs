@@ -11,6 +11,47 @@ pub type Mat4 = [[f32; 4]; 4];
 /// 投影与裁剪面尺度安全下限，覆盖微米级到公里级全尺度资产。
 pub const MIN_CLIP_SCALE: f32 = 1e-6;
 
+#[inline]
+fn sanitize_finite(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() { v } else { fallback }
+}
+
+#[inline]
+fn sanitize_vec3(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    [
+        sanitize_finite(v[0], fallback[0]),
+        sanitize_finite(v[1], fallback[1]),
+        sanitize_finite(v[2], fallback[2]),
+    ]
+}
+
+#[inline]
+fn sanitize_aspect(aspect: f32) -> f32 {
+    if aspect.is_finite() {
+        aspect.max(MIN_CLIP_SCALE)
+    } else {
+        1.0
+    }
+}
+
+#[inline]
+fn sanitize_fov_y(fov_y_rad: f32) -> f32 {
+    if fov_y_rad.is_finite() {
+        fov_y_rad.clamp(0.05, core::f32::consts::PI - 0.05)
+    } else {
+        core::f32::consts::FRAC_PI_4
+    }
+}
+
+#[inline]
+fn sanitize_half_height(half_height: f32) -> f32 {
+    if half_height.is_finite() {
+        half_height.max(MIN_CLIP_SCALE)
+    } else {
+        1.0
+    }
+}
+
 /// 三维向量点积。
 #[must_use]
 pub fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -76,10 +117,12 @@ pub fn sanitize_clip_range(near: f32, far: f32) -> (f32, f32) {
     (safe_near, safe_far)
 }
 
-/// 构建右手坐标系 LookAt 视图矩阵。
+/// 构建右手坐标系 LookAt 视图矩阵（自动消毒非有限输入，避免 `NaN`/`Inf` 污染矩阵）。
 #[must_use]
 pub fn look_at_rh(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> Mat4 {
-    let f = normalize3(sub3(target, eye), [0.0, 0.0, -1.0]);
+    let safe_eye = sanitize_vec3(eye, [0.0, 0.0, 3.0]);
+    let safe_target = sanitize_vec3(target, [0.0, 0.0, 0.0]);
+    let f = normalize3(sub3(safe_target, safe_eye), [0.0, 0.0, -1.0]);
     let up_n = normalize3(up, [0.0, 1.0, 0.0]);
     let s = normalize3(cross3(f, up_n), [1.0, 0.0, 0.0]);
     let u = cross3(s, f);
@@ -88,7 +131,12 @@ pub fn look_at_rh(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> Mat4 {
         [s[0], u[0], -f[0], 0.0],
         [s[1], u[1], -f[1], 0.0],
         [s[2], u[2], -f[2], 0.0],
-        [-dot3(s, eye), -dot3(u, eye), dot3(f, eye), 1.0],
+        [
+            -dot3(s, safe_eye),
+            -dot3(u, safe_eye),
+            dot3(f, safe_eye),
+            1.0,
+        ],
     ]
 }
 
@@ -97,11 +145,9 @@ pub fn look_at_rh(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> Mat4 {
 /// 配合 Vulkan 负视口高度（`height = -h`）使用，使世界 `+Y` 映射至图像顶部且保持逆时针正面绕序。
 #[must_use]
 pub fn perspective_rh_zo(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
-    let safe_aspect = aspect.max(MIN_CLIP_SCALE);
+    let safe_aspect = sanitize_aspect(aspect);
     let (safe_near, safe_far) = sanitize_clip_range(near, far);
-    let f = (fov_y_rad.clamp(0.05, core::f32::consts::PI - 0.05) * 0.5)
-        .tan()
-        .recip();
+    let f = (sanitize_fov_y(fov_y_rad) * 0.5).tan().recip();
     let k = safe_far / (safe_near - safe_far);
 
     [
@@ -118,11 +164,9 @@ pub fn perspective_rh_zo(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Ma
 /// 消除微尺度近裁剪面与高纵深比下的远处深度精度坍塌。
 #[must_use]
 pub fn perspective_rh_zo_reverse_z(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
-    let safe_aspect = aspect.max(MIN_CLIP_SCALE);
+    let safe_aspect = sanitize_aspect(aspect);
     let (safe_near, safe_far) = sanitize_clip_range(near, far);
-    let f = (fov_y_rad.clamp(0.05, core::f32::consts::PI - 0.05) * 0.5)
-        .tan()
-        .recip();
+    let f = (sanitize_fov_y(fov_y_rad) * 0.5).tan().recip();
     let c22 = safe_near / (safe_far - safe_near);
     let c32 = safe_far * c22;
 
@@ -139,8 +183,8 @@ pub fn perspective_rh_zo_reverse_z(fov_y_rad: f32, aspect: f32, near: f32, far: 
 /// 定向光阴影贴图因正交深度天然线性，维持标准 `[0, 1]` 约定使用此函数。
 #[must_use]
 pub fn orthographic_rh_zo(half_height: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
-    let h = half_height.max(MIN_CLIP_SCALE);
-    let w = h * aspect.max(MIN_CLIP_SCALE);
+    let h = sanitize_half_height(half_height);
+    let w = (h * sanitize_aspect(aspect)).max(MIN_CLIP_SCALE);
     let (safe_near, safe_far) = sanitize_clip_range(near, far);
     let inv_z = 1.0 / (safe_near - safe_far);
 
@@ -155,8 +199,8 @@ pub fn orthographic_rh_zo(half_height: f32, aspect: f32, near: f32, far: f32) ->
 /// 构建右手坐标系、Reverse-Z 深度范围 `[1, 0]`（`near -> 1.0, far -> 0.0`）的正交投影矩阵。
 #[must_use]
 pub fn orthographic_rh_zo_reverse_z(half_height: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
-    let h = half_height.max(MIN_CLIP_SCALE);
-    let w = h * aspect.max(MIN_CLIP_SCALE);
+    let h = sanitize_half_height(half_height);
+    let w = (h * sanitize_aspect(aspect)).max(MIN_CLIP_SCALE);
     let (safe_near, safe_far) = sanitize_clip_range(near, far);
     let inv_z = 1.0 / (safe_far - safe_near);
 
@@ -173,15 +217,19 @@ pub fn orthographic_rh_zo_reverse_z(half_height: f32, aspect: f32, near: f32, fa
 /// 与 `shaders/pbr.frag.slang` 中 `DebugShadingMode::Depth` 的反演公式严格同构。
 #[must_use]
 pub fn linearize_reverse_z_depth(ndc_z: f32, near: f32, far: f32) -> f32 {
-    let d = ndc_z.clamp(0.0, 1.0);
+    let d = if ndc_z.is_finite() {
+        ndc_z.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let (near_p, far_p) = sanitize_clip_range(near, far);
     let denom = (near_p + d * (far_p - near_p)).max(1e-12);
     (near_p * far_p) / denom
 }
 
-/// 根据相机状态与视口宽高比计算主渲染通道的 Reverse-Z `proj * view` 矩阵。
+/// 单次构建主渲染通道的 `(view, proj * view)`，避免热路径重复调用 [`look_at_rh`]。
 #[must_use]
-pub fn camera_view_proj(camera: &CameraState, aspect: f32) -> Mat4 {
+pub(crate) fn camera_view_and_proj(camera: &CameraState, aspect: f32) -> (Mat4, Mat4) {
     let view = look_at_rh(camera.position, camera.target, camera.up);
     let proj = match camera.projection {
         CameraProjection::Perspective { fov_y_rad } => {
@@ -191,7 +239,13 @@ pub fn camera_view_proj(camera: &CameraState, aspect: f32) -> Mat4 {
             orthographic_rh_zo_reverse_z(half_height, aspect, camera.near, camera.far)
         }
     };
-    mul_mat4(proj, view)
+    (view, mul_mat4(proj, view))
+}
+
+/// 根据相机状态与视口宽高比计算主渲染通道的 Reverse-Z `proj * view` 矩阵。
+#[must_use]
+pub fn camera_view_proj(camera: &CameraState, aspect: f32) -> Mat4 {
+    camera_view_and_proj(camera, aspect).1
 }
 
 #[cfg(test)]
@@ -311,5 +365,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn projection_and_view_matrices_sanitize_nan_and_inf_inputs() {
+        let matrices = [
+            super::look_at_rh(
+                [f32::NAN, f32::INFINITY, 1.0],
+                [0.0, f32::NEG_INFINITY, 0.0],
+                [f32::NAN, 1.0, 0.0],
+            ),
+            super::perspective_rh_zo(f32::NAN, f32::NAN, f32::NAN, f32::INFINITY),
+            perspective_rh_zo_reverse_z(f32::INFINITY, f32::INFINITY, -1.0, f32::NAN),
+            orthographic_rh_zo(f32::NAN, f32::INFINITY, f32::NAN, f32::NAN),
+            orthographic_rh_zo_reverse_z(f32::INFINITY, f32::NAN, 0.0, -5.0),
+        ];
+
+        for (idx, m) in matrices.iter().enumerate() {
+            assert!(
+                m.iter().flatten().all(|v| v.is_finite()),
+                "matrix {idx} contains non-finite element: {m:?}"
+            );
+        }
+
+        let depth = linearize_reverse_z_depth(f32::NAN, f32::NAN, f32::INFINITY);
+        assert!(depth.is_finite() && depth > 0.0);
     }
 }

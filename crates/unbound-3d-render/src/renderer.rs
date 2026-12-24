@@ -18,7 +18,10 @@ use crate::helpers::{
     GroundGridConfig, LineVertex, UpAxis, append_aabb_wireframe, append_ground_grid,
 };
 use crate::ibl::ProceduralIblResources;
-use crate::math::{Mat4, camera_view_proj, look_at_rh, mul_mat4, normalize3, orthographic_rh_zo};
+use crate::math::{
+    Mat4, camera_view_and_proj, look_at_rh, mul_mat4, normalize3, orthographic_rh_zo,
+    sanitize_clip_range,
+};
 use crate::mesh_gpu::GpuMesh;
 use crate::pipeline::{
     PbrPipelineSet, TonemapPipelineKey, build_shadow_pipeline, build_tonemap_pipeline,
@@ -865,9 +868,17 @@ impl PbrRenderer {
             ));
         }
 
-        let scale = input.render_scale.clamp(0.25, 2.0);
-        let hdr_w = ((input.target_width as f32) * scale).round().max(1.0) as u32;
-        let hdr_h = ((input.target_height as f32) * scale).round().max(1.0) as u32;
+        let scale = sanitize_render_scale(input.render_scale);
+        let max_dim = self
+            .ctx
+            .device_properties
+            .limits
+            .max_image_dimension2_d
+            .max(1);
+        let hdr_w = (((input.target_width as f64) * (scale as f64)).round() as u64)
+            .clamp(1, max_dim as u64) as u32;
+        let hdr_h = (((input.target_height as f64) * (scale as f64)).round() as u64)
+            .clamp(1, max_dim as u64) as u32;
         let samples = self.ctx.resolve_msaa_samples(input.requested_msaa);
 
         let shadow_cfg = input.quality_tier.shadow_settings();
@@ -898,19 +909,19 @@ impl PbrRenderer {
         // 仅在辅助线框配置或网格包围盒变化时重新生成并上传 line_vbo（稳态帧零分配、零上传）。
         let line_vertex_count = self.ensure_helper_lines(input)?;
 
-        // 更新 FrameUniform。
+        // 更新 FrameUniform（单次构建 view 与 view_proj，消除重复 look_at_rh 计算）。
         let aspect = (hdr_w as f32) / (hdr_h as f32);
-        let view = look_at_rh(input.camera.position, input.camera.target, input.camera.up);
-        let view_proj = camera_view_proj(&input.camera, aspect);
+        let (view, view_proj) = camera_view_and_proj(&input.camera, aspect);
         let light_dir = normalize3(input.lighting.key_light_direction, [0.55, 0.78, 0.55]);
         let scene_aabb = self
             .mesh
             .as_ref()
             .and_then(GpuMesh::bounds)
+            .filter(Aabb::is_valid)
             .unwrap_or_else(|| Aabb::new([-1.5, -1.5, -1.5], [1.5, 1.5, 1.5]));
         let light_view_proj = compute_light_view_proj(scene_aabb, light_dir);
 
-        let (env_intensity, env_rotation) = match input.lighting.environment {
+        let (raw_env_intensity, raw_env_rotation) = match input.lighting.environment {
             EnvironmentSource::ProceduralStudio {
                 intensity,
                 rotation_rad,
@@ -921,6 +932,21 @@ impl PbrRenderer {
                 ..
             } => (intensity, rotation_rad),
         };
+        let env_intensity = sanitize_non_negative(raw_env_intensity, 1.0);
+        let env_rotation = sanitize_finite(raw_env_rotation, 0.0);
+        let exposure = sanitize_non_negative(input.lighting.exposure, 1.0);
+        let key_light_intensity = sanitize_non_negative(input.lighting.key_light_intensity, 0.0);
+        let key_light_color = [
+            sanitize_non_negative(input.lighting.key_light_color[0], 1.0),
+            sanitize_non_negative(input.lighting.key_light_color[1], 1.0),
+            sanitize_non_negative(input.lighting.key_light_color[2], 1.0),
+        ];
+        let camera_pos = [
+            sanitize_finite(input.camera.position[0], 0.0),
+            sanitize_finite(input.camera.position[1], 0.0),
+            sanitize_finite(input.camera.position[2], 3.0),
+        ];
+        let (safe_near, safe_far) = sanitize_clip_range(input.camera.near, input.camera.far);
         let is_ortho = matches!(
             input.camera.projection,
             CameraProjection::Orthographic { .. }
@@ -965,29 +991,24 @@ impl PbrRenderer {
             view_proj,
             view,
             light_view_proj,
-            camera_pos_exposure: [
-                input.camera.position[0],
-                input.camera.position[1],
-                input.camera.position[2],
-                input.lighting.exposure,
-            ],
+            camera_pos_exposure: [camera_pos[0], camera_pos[1], camera_pos[2], exposure],
             light_dir_intensity: [
                 light_dir[0],
                 light_dir[1],
                 light_dir[2],
-                input.lighting.key_light_intensity,
+                key_light_intensity,
             ],
             light_color_env_intensity: [
-                input.lighting.key_light_color[0],
-                input.lighting.key_light_color[1],
-                input.lighting.key_light_color[2],
+                key_light_color[0],
+                key_light_color[1],
+                key_light_color[2],
                 env_intensity,
             ],
             env_params: [
                 env_rotation,
                 input.debug_mode.shader_mode_id() as f32,
-                input.camera.near,
-                input.camera.far,
+                safe_near,
+                safe_far,
             ],
             shadow_params: [
                 if shadow_active { 1.0 } else { 0.0 },
@@ -1006,7 +1027,9 @@ impl PbrRenderer {
         self.record_shadow_pass(cmd, shadow_active);
 
         // Pass 2：主线性 HDR PBR / 调试着色 / 辅助线框 Pass。
-        let targets = self.hdr_targets.as_ref().expect("hdr targets ensured");
+        let targets = self.hdr_targets.as_ref().ok_or_else(|| {
+            RenderError::InvalidInput("HDR render targets failed to initialize".to_owned())
+        })?;
 
         let mut hdr_barriers = [ImageBarrierDesc {
             image: targets.resolved_color.image,
@@ -1052,9 +1075,15 @@ impl PbrRenderer {
         };
         cmd_transition_images(&self.ctx.device, cmd, &hdr_barriers[..barrier_count]);
 
+        let safe_clear_color = [
+            sanitize_non_negative(input.clear_color[0], 0.0),
+            sanitize_non_negative(input.clear_color[1], 0.0),
+            sanitize_non_negative(input.clear_color[2], 0.0),
+            sanitize_unit(input.clear_color[3], 1.0),
+        ];
         let clear_color = vk::ClearValue {
             color: vk::ClearColorValue {
-                float32: input.clear_color,
+                float32: safe_clear_color,
             },
         };
         let clear_depth = vk::ClearValue {
@@ -1236,6 +1265,12 @@ impl PbrRenderer {
                 "pre_render must be called before record_tonemap_pass".to_owned(),
             ));
         }
+        if target_extent.width == 0 || target_extent.height == 0 {
+            return Err(RenderError::InvalidInput(
+                "tonemap target extent must be non-zero".to_owned(),
+            ));
+        }
+        let safe_exposure = sanitize_non_negative(exposure, 1.0);
 
         let color_attachment = vk::RenderingAttachmentInfo::default()
             .image_view(target_view)
@@ -1282,7 +1317,7 @@ impl PbrRenderer {
                 self.tonemap_pipeline_layout,
                 vk::ShaderStageFlags::FRAGMENT,
                 0,
-                bytemuck::bytes_of(&exposure),
+                bytemuck::bytes_of(&safe_exposure),
             );
             self.ctx.device.cmd_draw(cmd, 3, 1, 0, 0);
             self.ctx.device.cmd_end_rendering(cmd);
@@ -1309,6 +1344,12 @@ impl PbrRenderer {
                 "pre_render must be called before record_tonemap_draw_in_active_pass".to_owned(),
             ));
         }
+        if target_extent.width == 0 || target_extent.height == 0 {
+            return Err(RenderError::InvalidInput(
+                "tonemap target extent must be non-zero".to_owned(),
+            ));
+        }
+        let safe_exposure = sanitize_non_negative(exposure, 1.0);
         let pipeline = self.ensure_host_tonemap_pipeline(color_format, depth_format, samples)?;
         let render_area = vk::Rect2D {
             offset: vk::Offset2D { x: 0, y: 0 },
@@ -1341,7 +1382,7 @@ impl PbrRenderer {
                 self.tonemap_pipeline_layout,
                 vk::ShaderStageFlags::FRAGMENT,
                 0,
-                bytemuck::bytes_of(&exposure),
+                bytemuck::bytes_of(&safe_exposure),
             );
             self.ctx.device.cmd_draw(cmd, 3, 1, 0, 0);
         }
@@ -1606,7 +1647,9 @@ impl PbrRenderer {
             append_aabb_wireframe(&mut self.helper_lines_scratch, aabb, [1.0, 0.82, 0.12, 1.0]);
         }
 
-        let vertex_count = self.helper_lines_scratch.len() as u32;
+        let vertex_count = u32::try_from(self.helper_lines_scratch.len()).map_err(|_| {
+            RenderError::InvalidInput("helper line vertex count exceeds u32::MAX".to_owned())
+        })?;
         if vertex_count > 0 {
             let needed =
                 std::mem::size_of_val(self.helper_lines_scratch.as_slice()) as vk::DeviceSize;
@@ -1623,10 +1666,9 @@ impl PbrRenderer {
                 }
             }
             let bytes: &[u8] = bytemuck::cast_slice(&self.helper_lines_scratch);
-            self.line_vbo
-                .as_ref()
-                .expect("line vbo ensured")
-                .write_bytes(&self.ctx.device, bytes)?;
+            if let Some(line_vbo) = self.line_vbo.as_ref() {
+                line_vbo.write_bytes(&self.ctx.device, bytes)?;
+            }
             self.helper_lines_upload_count = self.helper_lines_upload_count.saturating_add(1);
         }
 
@@ -1686,16 +1728,11 @@ impl PbrRenderer {
         }
 
         let new_targets = HdrTargets::create(&self.ctx, width, height, samples)?;
+        let resolved_view = new_targets.resolved_color.view;
         if let Some(old) = self.hdr_targets.replace(new_targets) {
             self.retire_or_destroy(RetiredGpuResource::HdrTargets(old));
         }
 
-        let resolved_view = self
-            .hdr_targets
-            .as_ref()
-            .expect("hdr targets present")
-            .resolved_color
-            .view;
         let img_info = vk::DescriptorImageInfo::default()
             .sampler(self.hdr_sampler)
             .image_view(resolved_view)
@@ -1752,8 +1789,19 @@ impl PbrRenderer {
             .min_uniform_buffer_offset_alignment
             .max(16) as usize;
         let mat_size = core::mem::size_of::<MaterialUniform>();
-        let stride = mat_size.div_ceil(min_align) * min_align;
-        let total_bytes = (stride * count) as vk::DeviceSize;
+        let stride = mat_size
+            .div_ceil(min_align)
+            .checked_mul(min_align)
+            .ok_or_else(|| RenderError::InvalidInput("material UBO stride overflow".to_owned()))?;
+        let cpu_byte_len = stride.checked_mul(count).ok_or_else(|| {
+            RenderError::InvalidInput("material UBO buffer size overflow".to_owned())
+        })?;
+        let total_bytes = cpu_byte_len as vk::DeviceSize;
+        let count_u32 = u32::try_from(count)
+            .map_err(|_| RenderError::InvalidInput("material count exceeds u32::MAX".to_owned()))?;
+        let sampler_desc_count = count_u32.checked_mul(4).ok_or_else(|| {
+            RenderError::InvalidInput("material sampler descriptor count overflow".to_owned())
+        })?;
 
         let ubo_buffer = GpuBuffer::new(
             &self.ctx,
@@ -1762,20 +1810,20 @@ impl PbrRenderer {
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
         )?;
 
-        let mut cpu_ubo = vec![0_u8; stride * count];
+        let mut cpu_ubo = vec![0_u8; cpu_byte_len];
 
         let pool_sizes = [
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::UNIFORM_BUFFER)
-                .descriptor_count(count as u32),
+                .descriptor_count(count_u32),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count((count * 4) as u32),
+                .descriptor_count(sampler_desc_count),
         ];
         let pool = unsafe {
             self.ctx.device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(count as u32)
+                    .max_sets(count_u32)
                     .pool_sizes(&pool_sizes),
                 None,
             )?
@@ -1800,23 +1848,42 @@ impl PbrRenderer {
                 self.textures.resolve_slot(mat.emissive_texture, false);
 
             let alpha_cutoff = match mat.alpha_mode {
-                AlphaMode::Mask { cutoff } => cutoff.clamp(0.0, 1.0),
+                AlphaMode::Mask { cutoff } => {
+                    if cutoff.is_finite() {
+                        cutoff.clamp(0.0, 1.0)
+                    } else {
+                        0.5
+                    }
+                }
                 AlphaMode::Opaque | AlphaMode::Blend => -1.0,
             };
 
             let ubo = MaterialUniform {
-                base_color: mat.base_color,
+                base_color: [
+                    sanitize_non_negative(mat.base_color[0], 1.0),
+                    sanitize_non_negative(mat.base_color[1], 1.0),
+                    sanitize_non_negative(mat.base_color[2], 1.0),
+                    if mat.base_color[3].is_finite() {
+                        mat.base_color[3].clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    },
+                ],
                 emissive_strength: [
-                    mat.emissive[0],
-                    mat.emissive[1],
-                    mat.emissive[2],
-                    mat.emissive_strength.max(0.0),
+                    sanitize_non_negative(mat.emissive[0], 0.0),
+                    sanitize_non_negative(mat.emissive[1], 0.0),
+                    sanitize_non_negative(mat.emissive[2], 0.0),
+                    sanitize_non_negative(mat.emissive_strength, 1.0),
                 ],
                 pbr_params: [
                     mat.clamped_metallic(),
                     mat.clamped_roughness(),
-                    mat.normal_scale,
-                    mat.occlusion_strength.clamp(0.0, 1.0),
+                    sanitize_finite(mat.normal_scale, 1.0),
+                    if mat.occlusion_strength.is_finite() {
+                        mat.occlusion_strength.clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    },
                 ],
                 alpha_flags: [
                     alpha_cutoff,
@@ -1951,16 +2018,45 @@ fn write_frame_descriptor_set(
     unsafe { device.update_descriptor_sets(&writes, &[]) };
 }
 
+#[inline]
+fn sanitize_finite(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() { v } else { fallback }
+}
+
+#[inline]
+fn sanitize_non_negative(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() { v.max(0.0) } else { fallback }
+}
+
+#[inline]
+fn sanitize_render_scale(scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.clamp(0.25, 2.0)
+    } else {
+        1.0
+    }
+}
+
 /// 按场景包围球半径动态计算定向光阴影法线偏移，避免微尺度模型偏移超过自身尺寸。
 fn compute_shadow_normal_bias(bounds: Aabb) -> f32 {
-    let radius = bounds.radius().max(1e-5);
+    let raw_radius = if bounds.is_valid() {
+        bounds.radius()
+    } else {
+        1.5
+    };
+    let radius = sanitize_finite(raw_radius, 1.5).max(1e-5);
     (radius * 0.008).clamp(1e-6, 0.05)
 }
 
 /// 构建定向光标准 `[0, 1]` 正交阴影视图投影矩阵（解除大尺度半径与近平面硬地板）。
 fn compute_light_view_proj(bounds: Aabb, light_dir: [f32; 3]) -> Mat4 {
-    let center = bounds.center();
-    let radius = bounds.radius().max(1e-5);
+    let safe_bounds = if bounds.is_valid() {
+        bounds
+    } else {
+        Aabb::new([-1.5, -1.5, -1.5], [1.5, 1.5, 1.5])
+    };
+    let center = safe_bounds.center();
+    let radius = sanitize_finite(safe_bounds.radius(), 1.5).max(1e-5);
     let dir = normalize3(light_dir, [0.55, 0.78, 0.55]);
     let eye = [
         center[0] + dir[0] * radius * 2.5,
@@ -2021,12 +2117,18 @@ unsafe fn draw_submeshes(
     let mut bound_cull: Option<vk::CullModeFlags> = None;
     let mut bound_material_idx: Option<usize> = None;
 
+    let Some(max_mat_idx) = mat_table.sets.len().checked_sub(1) else {
+        return;
+    };
+
     for &sub_idx in order {
-        let sub = &mesh.submeshes()[sub_idx];
+        let Some(sub) = mesh.submeshes().get(sub_idx) else {
+            continue;
+        };
         if sub.index_count == 0 {
             continue;
         }
-        let mat_idx = sub.material_index.min(mat_table.sets.len() - 1);
+        let mat_idx = sub.material_index.min(max_mat_idx);
         let mat = mesh.materials().get(mat_idx).copied().unwrap_or_default();
         let is_blend = matches!(mat.alpha_mode, AlphaMode::Blend);
 
@@ -2153,5 +2255,25 @@ mod tests {
             (b_huge - 0.05).abs() < 1e-6,
             "huge normal_bias expected clamped at 0.05, got {b_huge}"
         );
+    }
+
+    #[test]
+    fn compute_shadow_helpers_recover_from_non_finite_aabb() {
+        let bad = Aabb::new([f32::NAN, -1.0, 0.0], [1.0, f32::INFINITY, 1.0]);
+        let bias = compute_shadow_normal_bias(bad);
+        assert!(bias.is_finite() && (1e-6..=0.05).contains(&bias));
+
+        let light_vp = compute_light_view_proj(bad, [f32::NAN, f32::INFINITY, 0.0]);
+        assert!(light_vp.iter().flatten().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn sanitize_render_scale_and_non_negative_reject_nan_and_inf() {
+        assert_eq!(super::sanitize_render_scale(f32::NAN), 1.0);
+        assert_eq!(super::sanitize_render_scale(f32::INFINITY), 1.0);
+        assert_eq!(super::sanitize_render_scale(0.1), 0.25);
+        assert_eq!(super::sanitize_render_scale(4.0), 2.0);
+        assert_eq!(super::sanitize_non_negative(f32::NAN, 1.0), 1.0);
+        assert_eq!(super::sanitize_non_negative(-3.0, 1.0), 0.0);
     }
 }

@@ -17,6 +17,29 @@ const MIN_SCALE_FLOOR: f32 = 1e-6;
 /// 轨道相机非有限或非正距离时的默认回退视距。
 const FALLBACK_DISTANCE: f32 = 3.5;
 
+#[inline]
+fn sanitize_finite(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() { v } else { fallback }
+}
+
+#[inline]
+fn sanitize_vec3(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    [
+        sanitize_finite(v[0], fallback[0]),
+        sanitize_finite(v[1], fallback[1]),
+        sanitize_finite(v[2], fallback[2]),
+    ]
+}
+
+#[inline]
+fn sanitize_positive_distance(distance: f32) -> f32 {
+    if distance.is_finite() && distance > 0.0 {
+        distance.max(MIN_SCALE_FLOOR)
+    } else {
+        FALLBACK_DISTANCE
+    }
+}
+
 /// 世界坐标系上轴约定（用于轨道相机、预设视角、方向球与地面网格平面）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum UpAxis {
@@ -356,10 +379,15 @@ impl OrbitCamera {
         if !delta[0].is_finite() || !delta[1].is_finite() || !sensitivity.is_finite() {
             return;
         }
-        self.orbit_yaw += delta[0] * sensitivity;
+        let base_yaw = sanitize_finite(self.orbit_yaw, 0.0);
+        let next_yaw = base_yaw + delta[0] * sensitivity;
+        if next_yaw.is_finite() {
+            self.orbit_yaw = next_yaw;
+        }
+        let base_pitch = sanitize_finite(self.orbit_pitch, 0.0);
         self.orbit_pitch = self
             .constraints
-            .clamp_pitch(self.orbit_pitch + delta[1] * sensitivity);
+            .clamp_pitch(base_pitch + delta[1] * sensitivity);
     }
 
     /// 沿当前相机视图平面的右向量与上向量平移观察目标点。
@@ -368,16 +396,21 @@ impl OrbitCamera {
             return;
         }
         let (right, up, _) = self.basis_vectors();
-        let scale = if self.distance.is_finite() {
-            self.distance.max(MIN_SCALE_FLOOR)
-        } else {
-            FALLBACK_DISTANCE
-        };
+        let scale = sanitize_positive_distance(self.distance);
         let rx = dx * scale;
         let ry = dy * scale;
-        self.target[0] += right[0] * rx + up[0] * ry;
-        self.target[1] += right[1] * rx + up[1] * ry;
-        self.target[2] += right[2] * rx + up[2] * ry;
+        if !rx.is_finite() || !ry.is_finite() {
+            return;
+        }
+        let base = sanitize_vec3(self.target, [0.0, 0.0, 0.0]);
+        let next = [
+            base[0] + right[0] * rx + up[0] * ry,
+            base[1] + right[1] * rx + up[1] * ry,
+            base[2] + right[2] * rx + up[2] * ry,
+        ];
+        if next.iter().all(|v| v.is_finite()) {
+            self.target = next;
+        }
     }
 
     /// 按倍率 `zoom_factor` 缩放相机距离（自动按约束钳制）。
@@ -385,17 +418,20 @@ impl OrbitCamera {
         if !zoom_factor.is_finite() || zoom_factor <= 0.0 {
             return;
         }
-        self.distance = self.constraints.clamp_distance(self.distance * zoom_factor);
+        let base_dist = sanitize_positive_distance(self.distance);
+        self.distance = self.constraints.clamp_distance(base_dist * zoom_factor);
     }
 
     /// 计算相机在世界空间中的眼点位置（自动遵循 `self.up_axis`）。
     #[must_use]
     pub fn eye_position(&self) -> [f32; 3] {
         let (_, _, forward) = self.basis_vectors();
+        let target = sanitize_vec3(self.target, [0.0, 0.0, 0.0]);
+        let distance = sanitize_positive_distance(self.distance);
         [
-            self.target[0] - forward[0] * self.distance,
-            self.target[1] - forward[1] * self.distance,
-            self.target[2] - forward[2] * self.distance,
+            target[0] - forward[0] * distance,
+            target[1] - forward[1] * distance,
+            target[2] - forward[2] * distance,
         ]
     }
 
@@ -422,25 +458,43 @@ impl OrbitCamera {
         let lo = [min[0].min(max[0]), min[1].min(max[1]), min[2].min(max[2])];
         let hi = [min[0].max(max[0]), min[1].max(max[1]), min[2].max(max[2])];
         let center = [
-            (lo[0] + hi[0]) * 0.5,
-            (lo[1] + hi[1]) * 0.5,
-            (lo[2] + hi[2]) * 0.5,
+            lo[0] * 0.5 + hi[0] * 0.5,
+            lo[1] * 0.5 + hi[1] * 0.5,
+            lo[2] * 0.5 + hi[2] * 0.5,
         ];
-        let dx = hi[0] - lo[0];
-        let dy = hi[1] - lo[1];
-        let dz = hi[2] - lo[2];
-        let radius = 0.5 * (dx * dx + dy * dy + dz * dz).sqrt();
+        // 使用缩放欧氏范数计算半对角线长度，避免极大有限包围盒平方溢出为 Inf。
+        let hx = (hi[0] * 0.5 - lo[0] * 0.5).max(0.0);
+        let hy = (hi[1] * 0.5 - lo[1] * 0.5).max(0.0);
+        let hz = (hi[2] * 0.5 - lo[2] * 0.5).max(0.0);
+        let max_c = hx.max(hy).max(hz);
+        let radius = if max_c > 0.0 && max_c.is_finite() {
+            let sx = hx / max_c;
+            let sy = hy / max_c;
+            let sz = hz / max_c;
+            max_c * (sx * sx + sy * sy + sz * sz).sqrt()
+        } else {
+            0.0
+        };
         let safe_radius = if radius.is_finite() && radius >= MIN_SCALE_FLOOR {
             radius
         } else {
             1.0
         };
         let min_distance = (safe_radius * 0.02).max(MIN_SCALE_FLOOR);
-        let max_distance = (safe_radius * 100.0).max(min_distance * 1000.0);
+        let raw_max = safe_radius * 100.0;
+        let max_distance = if raw_max.is_finite() {
+            raw_max.max(min_distance * 1000.0)
+        } else {
+            f32::MAX * 0.25
+        };
         self.scene_radius = Some(safe_radius);
         self.constraints.min_distance = min_distance;
         self.constraints.max_distance = max_distance;
-        let half_fov = (self.fov_y_rad * 0.5).clamp(0.05, 1.5);
+        let half_fov = if self.fov_y_rad.is_finite() {
+            (self.fov_y_rad * 0.5).clamp(0.05, 1.5)
+        } else {
+            core::f32::consts::FRAC_PI_4 * 0.5
+        };
         let fit_distance = (safe_radius / half_fov.sin()) * 1.15;
         self.target = center;
         self.distance = self.constraints.clamp_distance(fit_distance);
@@ -458,6 +512,12 @@ impl OrbitCamera {
     pub fn interpolate_preset(&mut self, preset: ViewPreset, t: f32) -> bool {
         let (target_yaw, raw_target_pitch) = preset.yaw_pitch_for_axis(self.up_axis);
         let target_pitch = self.constraints.clamp_pitch(raw_target_pitch);
+        // 若当前角度已被非有限值污染，直接对齐目标预设避免插值永不收敛。
+        if !self.orbit_yaw.is_finite() || !self.orbit_pitch.is_finite() {
+            self.orbit_yaw = target_yaw;
+            self.orbit_pitch = target_pitch;
+            return false;
+        }
         let alpha = if t.is_finite() {
             t.clamp(0.0, 1.0)
         } else {
@@ -489,10 +549,10 @@ impl OrbitCamera {
     /// 返回相机在世界空间中的右手正交基 `(right, up, forward)`。
     #[must_use]
     pub fn basis_vectors(&self) -> ([f32; 3], [f32; 3], [f32; 3]) {
-        let cp = self.orbit_pitch.cos();
-        let sp = self.orbit_pitch.sin();
-        let cy = self.orbit_yaw.cos();
-        let sy = self.orbit_yaw.sin();
+        let pitch = sanitize_finite(self.orbit_pitch, 0.0);
+        let yaw = sanitize_finite(self.orbit_yaw, 0.0);
+        let (sp, cp) = pitch.sin_cos();
+        let (sy, cy) = yaw.sin_cos();
         match self.up_axis {
             UpAxis::YUp => {
                 let right = [cy, 0.0, -sy];
@@ -512,8 +572,15 @@ impl OrbitCamera {
     /// 计算列主序右手系视图矩阵（`mat4`）。
     #[must_use]
     pub fn view_matrix(&self) -> [[f32; 4]; 4] {
-        let eye = self.eye_position();
+        // 单次计算正交基并直接推导眼点，消除重复三角函数求值。
         let (s, u, f) = self.basis_vectors();
+        let target = sanitize_vec3(self.target, [0.0, 0.0, 0.0]);
+        let distance = sanitize_positive_distance(self.distance);
+        let eye = [
+            target[0] - f[0] * distance,
+            target[1] - f[1] * distance,
+            target[2] - f[2] * distance,
+        ];
         [
             [s[0], u[0], -f[0], 0.0],
             [s[1], u[1], -f[1], 0.0],
@@ -530,7 +597,15 @@ impl OrbitCamera {
     /// 转换为供 `unbound-3d-render` 消费的渲染相机快照 [`CameraState`]（唯一权威转换入口）。
     #[must_use]
     pub fn to_camera_state(&self) -> CameraState {
-        let (_, up, _) = self.basis_vectors();
+        // 单次计算正交基并复用于 `position` 与 `up`，避免重复调用 `basis_vectors`。
+        let (_, up, forward) = self.basis_vectors();
+        let target = sanitize_vec3(self.target, [0.0, 0.0, 0.0]);
+        let safe_dist = sanitize_positive_distance(self.distance);
+        let position = [
+            target[0] - forward[0] * safe_dist,
+            target[1] - forward[1] * safe_dist,
+            target[2] - forward[2] * safe_dist,
+        ];
         let fov_y = if self.fov_y_rad.is_finite() {
             self.fov_y_rad.clamp(0.05, core::f32::consts::PI - 0.05)
         } else {
@@ -539,20 +614,13 @@ impl OrbitCamera {
         let (near, far) = self.effective_clip_planes();
         let projection = match self.projection {
             ProjectionMode::Perspective => CameraProjection::Perspective { fov_y_rad: fov_y },
-            ProjectionMode::Orthographic => {
-                let safe_dist = if self.distance.is_finite() && self.distance > 0.0 {
-                    self.distance.max(MIN_SCALE_FLOOR)
-                } else {
-                    FALLBACK_DISTANCE
-                };
-                CameraProjection::Orthographic {
-                    half_height: (safe_dist * (fov_y * 0.5).tan()).max(MIN_SCALE_FLOOR),
-                }
-            }
+            ProjectionMode::Orthographic => CameraProjection::Orthographic {
+                half_height: (safe_dist * (fov_y * 0.5).tan()).max(MIN_SCALE_FLOOR),
+            },
         };
         CameraState {
-            position: self.eye_position(),
-            target: self.target,
+            position,
+            target,
             up,
             near,
             far,
@@ -946,5 +1014,61 @@ mod tests {
         let (inv_near, inv_far) = inv_cam.effective_clip_planes();
         assert!((inv_near - 10.0).abs() < 1e-6);
         assert!((inv_far - (10.0 * 1.01 + 1e-6)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn non_finite_camera_fields_never_poison_basis_view_or_camera_state() {
+        let cam = OrbitCamera {
+            orbit_yaw: f32::NAN,
+            orbit_pitch: f32::INFINITY,
+            distance: f32::NAN,
+            target: [f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
+            fov_y_rad: f32::NAN,
+            ..OrbitCamera::default()
+        };
+
+        let (r, u, f) = cam.basis_vectors();
+        assert!(r.iter().all(|v| v.is_finite()));
+        assert!(u.iter().all(|v| v.is_finite()));
+        assert!(f.iter().all(|v| v.is_finite()));
+
+        let eye = cam.eye_position();
+        assert!(eye.iter().all(|v| v.is_finite()));
+
+        let view = cam.view_matrix();
+        assert!(view.iter().flatten().all(|v| v.is_finite()));
+
+        let state = cam.to_camera_state();
+        assert!(state.position.iter().all(|v| v.is_finite()));
+        assert!(state.target.iter().all(|v| v.is_finite()));
+        assert!(state.up.iter().all(|v| v.is_finite()));
+        assert!(state.near.is_finite() && state.far.is_finite() && state.far > state.near);
+    }
+
+    #[test]
+    fn focus_bounds_handles_nan_fov_and_extreme_large_bounds_without_overflow() {
+        let mut cam = OrbitCamera {
+            fov_y_rad: f32::NAN,
+            ..OrbitCamera::default()
+        };
+        let huge = 1.0e20_f32;
+        cam.focus_bounds([-huge, -huge, -huge], [huge, huge, huge]);
+
+        assert!(cam.target.iter().all(|v| v.is_finite()));
+        assert!(cam.distance.is_finite() && cam.distance > 0.0);
+        assert!(cam.scene_radius.is_some_and(|r| r.is_finite() && r > huge));
+    }
+
+    #[test]
+    fn interpolate_preset_recovers_from_non_finite_yaw_pitch() {
+        let mut cam = OrbitCamera {
+            orbit_yaw: f32::NAN,
+            orbit_pitch: f32::NEG_INFINITY,
+            ..OrbitCamera::default()
+        };
+        let still_active = cam.interpolate_preset(ViewPreset::Top, 0.25);
+        assert!(!still_active);
+        assert!(cam.orbit_yaw.is_finite());
+        assert!(cam.orbit_pitch.is_finite());
     }
 }

@@ -130,6 +130,11 @@ pub fn generate_tangents(vertices: &mut [PbrVertex], indices: &[u32]) {
         let sdir = scale3(sub3(scale3(e1, dv2), scale3(e2, dv1)), inv_det);
         let tdir = scale3(sub3(scale3(e2, du1), scale3(e1, du2)), inv_det);
 
+        // 跳过产生非有限切线/副切线的退化或极端三角形，避免污染共享顶点的累加器。
+        if !sdir.iter().all(|v| v.is_finite()) || !tdir.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+
         tan1[i0] = add3(tan1[i0], sdir);
         tan1[i1] = add3(tan1[i1], sdir);
         tan1[i2] = add3(tan1[i2], sdir);
@@ -152,6 +157,45 @@ pub fn generate_tangents(vertices: &mut [PbrVertex], indices: &[u32]) {
             vertex.tangent = [unit_t[0], unit_t[1], unit_t[2], handedness];
         } else {
             vertex.tangent = fallback_tangent_for_normal(n);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::generate_tangents;
+    use crate::vertex::PbrVertex;
+
+    #[test]
+    fn generate_tangents_isolates_non_finite_and_overflow_triangles() {
+        let mut vertices = vec![
+            PbrVertex::new([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]).with_uv0([0.0, 0.0]),
+            PbrVertex::new([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]).with_uv0([1.0, 0.0]),
+            PbrVertex::new([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]).with_uv0([0.0, 1.0]),
+            PbrVertex::new([f32::NAN, 0.0, 0.0], [0.0, 0.0, 1.0]).with_uv0([0.5, 0.5]),
+            PbrVertex::new([1e38, 0.0, 0.0], [0.0, 0.0, 1.0]).with_uv0([1e-6, 0.0]),
+        ];
+        // 三角形 0 有效；三角形 1 含 NaN 顶点并与顶点 0/1 共享；三角形 2 会触发 inv_det 溢出。
+        let indices = [0, 1, 2, 0, 1, 3, 0, 2, 4];
+
+        generate_tangents(&mut vertices, &indices);
+
+        for (idx, v) in vertices.iter().enumerate() {
+            assert!(
+                v.tangent.iter().all(|c| c.is_finite()),
+                "vertex {idx} tangent must remain finite: {:?}",
+                v.tangent
+            );
+            let len = (v.tangent[0].powi(2) + v.tangent[1].powi(2) + v.tangent[2].powi(2)).sqrt();
+            assert!(
+                (len - 1.0).abs() < 1e-4,
+                "vertex {idx} tangent must be unit length, got {len}"
+            );
+            assert!(
+                (v.tangent[3].abs() - 1.0).abs() < 1e-6,
+                "vertex {idx} handedness must be +/-1, got {}",
+                v.tangent[3]
+            );
         }
     }
 }

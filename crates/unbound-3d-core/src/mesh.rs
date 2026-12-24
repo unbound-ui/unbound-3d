@@ -65,31 +65,62 @@ impl Aabb {
         found.then_some(Self { min, max })
     }
 
-    /// 返回包围盒中心点。
+    /// 返回包围盒中心点（采用防溢出中点公式，避免极大有限坐标相加溢出为 `Inf`）。
     #[must_use]
     pub fn center(&self) -> [f32; 3] {
+        let mid = |lo: f32, hi: f32| {
+            if lo.is_finite() && hi.is_finite() {
+                0.5 * lo + 0.5 * hi
+            } else {
+                0.0
+            }
+        };
         [
-            0.5 * (self.min[0] + self.max[0]),
-            0.5 * (self.min[1] + self.max[1]),
-            0.5 * (self.min[2] + self.max[2]),
+            mid(self.min[0], self.max[0]),
+            mid(self.min[1], self.max[1]),
+            mid(self.min[2], self.max[2]),
         ]
     }
 
-    /// 返回包围盒各轴全长 `[size_x, size_y, size_z]`。
+    /// 返回包围盒各轴全长 `[size_x, size_y, size_z]`（非有限角点分量回退为 `0.0`）。
     #[must_use]
     pub fn extents(&self) -> [f32; 3] {
+        let span = |lo: f32, hi: f32| {
+            if lo.is_finite() && hi.is_finite() {
+                let diff = hi - lo;
+                if diff.is_finite() { diff.max(0.0) } else { 0.0 }
+            } else {
+                0.0
+            }
+        };
         [
-            (self.max[0] - self.min[0]).max(0.0),
-            (self.max[1] - self.min[1]).max(0.0),
-            (self.max[2] - self.min[2]).max(0.0),
+            span(self.min[0], self.max[0]),
+            span(self.min[1], self.max[1]),
+            span(self.min[2], self.max[2]),
         ]
     }
 
-    /// 返回包围盒外接球半径。
+    /// 返回包围盒外接球半径（采用缩放防溢出欧氏范数，避免大尺度坐标平方溢出为 `Inf`）。
     #[must_use]
     pub fn radius(&self) -> f32 {
-        let e = self.extents();
-        0.5 * (e[0] * e[0] + e[1] * e[1] + e[2] * e[2]).sqrt()
+        let half_span = |lo: f32, hi: f32| {
+            if lo.is_finite() && hi.is_finite() {
+                (0.5 * hi - 0.5 * lo).max(0.0)
+            } else {
+                0.0
+            }
+        };
+        let hx = half_span(self.min[0], self.max[0]);
+        let hy = half_span(self.min[1], self.max[1]);
+        let hz = half_span(self.min[2], self.max[2]);
+        let max_c = hx.max(hy).max(hz);
+        if max_c <= 0.0 || !max_c.is_finite() {
+            return 0.0;
+        }
+        let sx = hx / max_c;
+        let sy = hy / max_c;
+        let sz = hz / max_c;
+        max_c * (sx * sx + sy * sy + sz * sz).sqrt()
     }
 
     /// 合并两个包围盒并返回新的并集包围盒。
@@ -204,6 +235,26 @@ impl MeshData {
     pub fn sort_submesh_indices_into(&self, camera_position: [f32; 3], out: &mut Vec<usize>) {
         out.clear();
         out.extend(0..self.submeshes.len());
+        if self.submeshes.len() <= 1 {
+            return;
+        }
+        let safe_cam = [
+            if camera_position[0].is_finite() {
+                camera_position[0]
+            } else {
+                0.0
+            },
+            if camera_position[1].is_finite() {
+                camera_position[1]
+            } else {
+                0.0
+            },
+            if camera_position[2].is_finite() {
+                camera_position[2]
+            } else {
+                0.0
+            },
+        ];
         let fallback_center = self.bounds.map_or([0.0, 0.0, 0.0], |b| b.center());
 
         out.sort_by(|&a, &b| {
@@ -226,8 +277,8 @@ impl MeshData {
             if matches!(mode_a, AlphaMode::Blend) {
                 let center_a = sub_a.bounds.map_or(fallback_center, |bb| bb.center());
                 let center_b = sub_b.bounds.map_or(fallback_center, |bb| bb.center());
-                let dist_a = dist_sq(camera_position, center_a);
-                let dist_b = dist_sq(camera_position, center_b);
+                let dist_a = dist_sq(safe_cam, center_a);
+                let dist_b = dist_sq(safe_cam, center_b);
                 // 透明物体按从远到近（降序）排序，保证混合层级正确。
                 return dist_b.total_cmp(&dist_a).then_with(|| a.cmp(&b));
             }
@@ -369,7 +420,8 @@ impl SimpleMeshUpload {
         }
 
         let bounds = Aabb::from_vertices(&vertices);
-        let submesh = Submesh::new(0, self.indices.len() as u32, 0).with_bounds(bounds);
+        let index_count = u32::try_from(self.indices.len()).unwrap_or(u32::MAX);
+        let submesh = Submesh::new(0, index_count, 0).with_bounds(bounds);
         let material = self.material.unwrap_or_default();
 
         Ok(MeshData {
@@ -379,5 +431,34 @@ impl SimpleMeshUpload {
             materials: vec![material],
             bounds,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Aabb;
+
+    #[test]
+    fn aabb_center_and_radius_avoid_overflow_on_large_finite_bounds() {
+        let large = 1.0e20_f32;
+        let aabb = Aabb::new([-large, -large, -large], [large, large, large]);
+        let center = aabb.center();
+        let radius = aabb.radius();
+
+        assert!(center.iter().all(|v| v.is_finite()));
+        assert!(radius.is_finite() && radius > large);
+
+        let high = Aabb::new([2.0e38, 2.0e38, 2.0e38], [3.0e38, 3.0e38, 3.0e38]);
+        assert!(high.center().iter().all(|v| v.is_finite()));
+        assert!(high.radius().is_finite());
+    }
+
+    #[test]
+    fn aabb_extents_and_center_sanitize_non_finite_corners() {
+        let bad = Aabb::new([f32::NAN, -1.0, f32::NEG_INFINITY], [1.0, 2.0, 3.0]);
+        assert!(!bad.is_valid());
+        assert_eq!(bad.extents(), [0.0, 3.0, 0.0]);
+        assert!(bad.center().iter().all(|v| v.is_finite()));
+        assert!(bad.radius().is_finite());
     }
 }
