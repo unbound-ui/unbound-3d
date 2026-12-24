@@ -122,13 +122,18 @@ pub struct UpdateUiProjection {
     pub is_managed_readonly: bool,
 }
 
+/// 外部链接最大允许长度，防止异常长参数引发系统命令行截断或资源滥用。
+const MAX_EXTERNAL_URL_LEN: usize = 2048;
+
 /// 3D Showcase 主壳层持有的自更新控制器（同时桥接统一设置中心 `Updates` / `Network`）。
 #[derive(Clone)]
 pub struct ShowcaseUpdater {
-    runtime: Arc<AppUpdaterRuntime>,
-    bridge: UpdateSettingsBridge,
+    runtime: Option<Arc<AppUpdaterRuntime>>,
+    bridge: Option<UpdateSettingsBridge>,
     startup_auto_check_enabled: bool,
     exit_handoff_dispatched: Arc<AtomicBool>,
+    /// 标记是否发生过待同步的更新器动作或后台任务，用于静止态 `Tick` 零分配短路。
+    activity_pending: Arc<AtomicBool>,
     last_error_note: Option<String>,
     deferred_restart_version: Option<String>,
     banner_dismissed: bool,
@@ -149,11 +154,12 @@ impl ShowcaseUpdater {
     }
 
     /// 使用默认生产后端构造实时更新控制器（默认禁用启动自动检查以保护无头测试）。
+    ///
+    /// 若底层运行时初始化异常，自动安全降级为离线只读态，绝不 panic。
     #[must_use]
     pub fn new_default() -> Self {
         let config = Self::default_config();
-        let runtime = AppUpdaterRuntime::new(config).unwrap_or_else(|_| {
-            // 兜底最小配置仅涉及内存状态初始化，确保构造路径永不失败。
+        let init_result = AppUpdaterRuntime::new(config).or_else(|_| {
             let fallback = AppUpdaterConfig::new(
                 SHOWCASE_3D_RELEASE_REPO,
                 SHOWCASE_3D_APP_NAME,
@@ -161,18 +167,36 @@ impl ShowcaseUpdater {
                 SHOWCASE_3D_EXTERNAL_UPDATER_BIN,
             )
             .with_ed25519_public_key_hex(option_env!("UNBOUND_RELEASE_ED25519_PUBLIC_KEY_HEX"));
-            AppUpdaterRuntime::new(fallback).expect("fallback AppUpdaterRuntime must initialize")
+            AppUpdaterRuntime::new(fallback)
         });
-        let runtime = Arc::new(runtime);
-        let bridge = UpdateSettingsBridge::new(Arc::clone(&runtime));
-        Self {
-            runtime,
-            bridge,
-            startup_auto_check_enabled: false,
-            exit_handoff_dispatched: Arc::new(AtomicBool::new(false)),
-            last_error_note: None,
-            deferred_restart_version: None,
-            banner_dismissed: false,
+        match init_result {
+            Ok(runtime) => {
+                let runtime = Arc::new(runtime);
+                let bridge = UpdateSettingsBridge::new(Arc::clone(&runtime));
+                Self {
+                    runtime: Some(runtime),
+                    bridge: Some(bridge),
+                    startup_auto_check_enabled: false,
+                    exit_handoff_dispatched: Arc::new(AtomicBool::new(false)),
+                    activity_pending: Arc::new(AtomicBool::new(false)),
+                    last_error_note: None,
+                    deferred_restart_version: None,
+                    banner_dismissed: false,
+                }
+            }
+            Err(err) => {
+                eprintln!("unbound-3d-sandbox: updater runtime disabled after init error: {err}");
+                Self {
+                    runtime: None,
+                    bridge: None,
+                    startup_auto_check_enabled: false,
+                    exit_handoff_dispatched: Arc::new(AtomicBool::new(false)),
+                    activity_pending: Arc::new(AtomicBool::new(false)),
+                    last_error_note: Some(format!("Updater unavailable: {err}")),
+                    deferred_restart_version: None,
+                    banner_dismissed: true,
+                }
+            }
         }
     }
 
@@ -184,10 +208,11 @@ impl ShowcaseUpdater {
         let runtime = Arc::new(AppUpdaterRuntime::with_backend(config, backend)?);
         let bridge = UpdateSettingsBridge::new(Arc::clone(&runtime));
         Ok(Self {
-            runtime,
-            bridge,
+            runtime: Some(runtime),
+            bridge: Some(bridge),
             startup_auto_check_enabled: false,
             exit_handoff_dispatched: Arc::new(AtomicBool::new(false)),
+            activity_pending: Arc::new(AtomicBool::new(false)),
             last_error_note: None,
             deferred_restart_version: None,
             banner_dismissed: false,
@@ -201,21 +226,28 @@ impl ShowcaseUpdater {
         self
     }
 
-    /// 返回底层 [`AppUpdaterRuntime`] 引用。
+    /// 返回底层 [`AppUpdaterRuntime`] 引用（初始化失败降级态返回 `None`）。
     #[must_use]
-    pub fn runtime(&self) -> &Arc<AppUpdaterRuntime> {
-        &self.runtime
+    pub fn runtime(&self) -> Option<&Arc<AppUpdaterRuntime>> {
+        self.runtime.as_ref()
     }
 
-    /// 返回面向 `unbound-settings` 的 [`UpdateSettingsBridge`] 引用。
+    /// 返回面向 `unbound-settings` 的 [`UpdateSettingsBridge`] 引用（降级态返回 `None`）。
     #[must_use]
-    pub fn bridge(&self) -> &UpdateSettingsBridge {
-        &self.bridge
+    pub fn bridge(&self) -> Option<&UpdateSettingsBridge> {
+        self.bridge.as_ref()
+    }
+
+    /// 标记存在待同步的更新状态变化，促使下一次 `Tick` 刷新投影。
+    pub fn mark_activity_pending(&self) {
+        self.activity_pending.store(true, Ordering::Release);
     }
 
     /// 将当前更新与网络状态同步至统一设置中心 [`SettingsViewState`]。
     pub fn sync_to_settings(&self, view_state: &mut SettingsViewState) {
-        self.bridge.sync(view_state);
+        if let Some(bridge) = &self.bridge {
+            bridge.sync(view_state);
+        }
     }
 
     /// 将设置中心的 `Update*` / `Network*` 事件委派给 [`UpdateSettingsBridge`]。
@@ -225,34 +257,81 @@ impl ShowcaseUpdater {
         store: &mut SettingsStore,
         view_state: &mut SettingsViewState,
     ) -> BridgeEventOutcome {
-        self.bridge.handle_event(event, store, view_state)
+        let Some(bridge) = &self.bridge else {
+            return BridgeEventOutcome::Ignored;
+        };
+        let outcome = bridge.handle_event(event, store, view_state);
+        if !matches!(outcome, BridgeEventOutcome::Ignored) {
+            self.mark_activity_pending();
+        }
+        outcome
     }
 
     /// 在应用初始化阶段按开关幂等触发启动 `auto_check`。
     pub fn on_startup(&self) -> bool {
-        if self.startup_auto_check_enabled {
-            self.runtime.maybe_trigger_startup_auto_check()
-        } else {
-            false
+        if !self.startup_auto_check_enabled {
+            return false;
         }
+        let Some(runtime) = &self.runtime else {
+            return false;
+        };
+        let triggered = runtime.maybe_trigger_startup_auto_check();
+        if triggered {
+            self.mark_activity_pending();
+        }
+        triggered
     }
 
     /// 返回后台检查或下载任务是否仍在运行（决定 Tick 是否需要轮询刷新）。
     #[must_use]
     pub fn is_busy(&self) -> bool {
-        self.runtime.coordinator().is_busy()
+        self.runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.coordinator().is_busy())
     }
 
     /// 获取当前 [`UpdateBannerSnapshot`]。
     #[must_use]
     pub fn banner_snapshot(&self) -> UpdateBannerSnapshot {
-        self.runtime.banner_snapshot()
+        self.runtime
+            .as_ref()
+            .map_or(UpdateBannerSnapshot::Hidden, |runtime| {
+                runtime.banner_snapshot()
+            })
     }
 
     /// 获取当前 [`UpdateStatusBadgeSnapshot`]。
     #[must_use]
     pub fn badge_snapshot(&self) -> UpdateStatusBadgeSnapshot {
-        self.runtime.badge_snapshot()
+        self.runtime
+            .as_ref()
+            .map_or(UpdateStatusBadgeSnapshot::None, |runtime| {
+                runtime.badge_snapshot()
+            })
+    }
+
+    /// 仅在后台忙碌、语种变更或存在待处理更新活动时重新计算侧边栏投影；静止态零分配短路。
+    pub fn sync_ui_projection_if_changed(
+        &self,
+        current: &mut UpdateUiProjection,
+        last_locale: &mut Locale,
+        locale: Locale,
+    ) -> bool {
+        let busy = self.is_busy();
+        if !busy && *last_locale == locale && !self.activity_pending.load(Ordering::Acquire) {
+            return false;
+        }
+        let next = self.ui_projection_for_locale(locale);
+        *last_locale = locale;
+        if !busy {
+            self.activity_pending.store(false, Ordering::Release);
+        }
+        if next != *current {
+            *current = next;
+            true
+        } else {
+            false
+        }
     }
 
     /// 将当前更新快照映射为标题栏 [`UpdateStatusBadgeState`]。
@@ -290,7 +369,7 @@ impl ShowcaseUpdater {
     /// 生成面向侧边栏更新区的指定语种只读文案与按钮投影。
     #[must_use]
     pub fn ui_projection_for_locale(&self, locale: Locale) -> UpdateUiProjection {
-        let snapshot = self.runtime.banner_snapshot();
+        let snapshot = self.banner_snapshot();
         project_banner_snapshot(
             &snapshot,
             self.is_busy(),
@@ -311,19 +390,28 @@ impl ShowcaseUpdater {
                 self.last_error_note = None;
                 self.deferred_restart_version = None;
                 self.banner_dismissed = false;
-                let _ = self.runtime.check_for_updates();
+                if let Some(runtime) = &self.runtime {
+                    let _ = runtime.check_for_updates();
+                }
+                self.mark_activity_pending();
                 UpdateActionOutcome::Dispatched
             }
             UpdateActionKind::CancelCheck | UpdateActionKind::CancelDownload => {
                 self.last_error_note = None;
-                let _ = self.runtime.cancel_active();
+                if let Some(runtime) = &self.runtime {
+                    let _ = runtime.cancel_active();
+                }
+                self.mark_activity_pending();
                 UpdateActionOutcome::Dispatched
             }
             UpdateActionKind::Download => {
                 self.last_error_note = None;
                 self.deferred_restart_version = None;
                 self.banner_dismissed = false;
-                let _ = self.runtime.download_update();
+                if let Some(runtime) = &self.runtime {
+                    let _ = runtime.download_update();
+                }
+                self.mark_activity_pending();
                 UpdateActionOutcome::Dispatched
             }
             UpdateActionKind::OpenReleases => {
@@ -331,19 +419,29 @@ impl ShowcaseUpdater {
                 UpdateActionOutcome::Dispatched
             }
             UpdateActionKind::Pause => {
-                let _ = self.runtime.pause_download();
+                if let Some(runtime) = &self.runtime {
+                    let _ = runtime.pause_download();
+                }
+                self.mark_activity_pending();
                 UpdateActionOutcome::Dispatched
             }
             UpdateActionKind::Resume => {
                 self.last_error_note = None;
                 self.banner_dismissed = false;
-                let _ = self.runtime.resume_download();
+                if let Some(runtime) = &self.runtime {
+                    let _ = runtime.resume_download();
+                }
+                self.mark_activity_pending();
                 UpdateActionOutcome::Dispatched
             }
             UpdateActionKind::RestartNow => {
                 self.last_error_note = None;
                 self.deferred_restart_version = None;
-                match self.runtime.commit_and_restart() {
+                self.mark_activity_pending();
+                let Some(runtime) = &self.runtime else {
+                    return UpdateActionOutcome::None;
+                };
+                match runtime.commit_and_restart() {
                     Ok(plan) => UpdateActionOutcome::RequestAppExit(plan),
                     Err(err) => {
                         let strings = SandboxStrings::for_locale(global_locale());
@@ -354,10 +452,11 @@ impl ShowcaseUpdater {
             }
             UpdateActionKind::RemindLater => {
                 if let UpdateBannerSnapshot::ReadyToRestart { target_version, .. } =
-                    self.runtime.banner_snapshot()
+                    self.banner_snapshot()
                 {
                     self.deferred_restart_version = Some(format_version_tag(&target_version));
                     self.banner_dismissed = true;
+                    self.mark_activity_pending();
                     UpdateActionOutcome::Dispatched
                 } else {
                     UpdateActionOutcome::None
@@ -367,6 +466,7 @@ impl ShowcaseUpdater {
                 self.last_error_note = None;
                 self.deferred_restart_version = None;
                 self.banner_dismissed = true;
+                self.mark_activity_pending();
                 UpdateActionOutcome::Dispatched
             }
         }
@@ -402,7 +502,10 @@ impl ShowcaseUpdater {
         if self.exit_handoff_dispatched.swap(true, Ordering::AcqRel) {
             return Ok(None);
         }
-        self.runtime.on_exit()
+        let Some(runtime) = self.runtime.as_ref() else {
+            return Ok(None);
+        };
+        runtime.on_exit()
     }
 }
 
@@ -415,7 +518,7 @@ pub fn map_badge_snapshot(snapshot: &UpdateStatusBadgeSnapshot) -> UpdateStatusB
         UpdateStatusBadgeSnapshot::Progress {
             progress_percent, ..
         } => UpdateStatusBadgeState::Downloading {
-            progress: progress_percent.map(|p| f32::from(p) / 100.0),
+            progress: progress_percent.map(|p| f32::from(p.min(100)) / 100.0),
             phase: 0.0,
         },
         UpdateStatusBadgeSnapshot::ReadyToRestart { .. } => UpdateStatusBadgeState::ReadyToRestart,
@@ -443,7 +546,7 @@ pub fn map_banner_snapshot_to_widget(snapshot: &UpdateBannerSnapshot) -> Option<
             ..
         } => Some(UpdateBannerState::Downloading {
             version: format_version_tag(target_version),
-            progress: progress_percent.map(|p| f32::from(p) / 100.0),
+            progress: progress_percent.map(|p| f32::from(p.min(100)) / 100.0),
             detail: (!stage_detail.is_empty()).then(|| stage_detail.clone()),
         }),
         UpdateBannerSnapshot::ReadyToRestart { target_version, .. } => {
@@ -463,38 +566,75 @@ pub fn releases_page_url() -> String {
     format!("https://github.com/{SHOWCASE_3D_RELEASE_REPO}/releases")
 }
 
-/// 使用系统默认浏览器打开指定外部链接（仅允许 http/https）。
-pub fn open_external_url(url: &str) {
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
-        return;
+/// 校验允许交给系统浏览器打开的外部链接：
+/// 仅允许 `http://` 或 `https://`，拒绝空白/控制字符、空主机、超长 URL 以及 Windows shell 元字符注入。
+#[must_use]
+pub fn validate_external_url(url: &str) -> Option<&str> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_EXTERNAL_URL_LEN {
+        return None;
     }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))?;
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') {
+        return None;
+    }
+    if trimmed.chars().any(|ch| {
+        ch.is_control()
+            || ch.is_whitespace()
+            || matches!(
+                ch,
+                '"' | '\'' | '`' | '<' | '>' | '|' | '&' | '^' | ';' | '\\' | '\0'
+            )
+    }) {
+        return None;
+    }
+    Some(trimmed)
+}
+
+/// 使用系统默认浏览器打开指定外部链接（仅允许通过安全校验的 http/https 链接）。
+pub fn open_external_url(url: &str) {
+    let Some(safe_url) = validate_external_url(url) else {
+        return;
+    };
     #[cfg(target_os = "windows")]
     {
-        let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+        let _ = Command::new("cmd")
+            .args(["/C", "start", "", safe_url])
+            .spawn();
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = Command::new("open").arg(url).spawn();
+        let _ = Command::new("open").arg(safe_url).spawn();
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let _ = Command::new("xdg-open").arg(url).spawn();
+        let _ = Command::new("xdg-open").arg(safe_url).spawn();
     }
 }
 
 fn format_version_tag(raw: &str) -> String {
-    if raw.starts_with('v') || raw.starts_with('V') {
-        raw.to_owned()
+    let cleaned: String = raw.trim().chars().filter(|ch| !ch.is_control()).collect();
+    if cleaned.is_empty() {
+        return String::from("v0.0.0");
+    }
+    if cleaned.starts_with('v') || cleaned.starts_with('V') {
+        cleaned
     } else {
-        format!("v{raw}")
+        format!("v{cleaned}")
     }
 }
 
 fn format_compact_bytes(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
     let value = bytes as f64;
-    if value >= MIB {
+    if value >= GIB {
+        format!("{:.2} GiB", value / GIB)
+    } else if value >= MIB {
         format!("{:.1} MiB", value / MIB)
     } else if value >= KIB {
         format!("{:.0} KiB", value / KIB)
@@ -642,7 +782,7 @@ fn project_banner_snapshot(
                 secondary_action: None,
                 cancel_label: Some(String::from(strings.updater_btn_cancel)),
                 cancel_action: Some(UpdateActionKind::CancelDownload),
-                progress_percent: *progress_percent,
+                progress_percent: progress_percent.map(|p| p.min(100)),
                 is_managed_readonly: false,
             }
         }
@@ -984,5 +1124,72 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn validate_external_url_blocks_injection_and_invalid_schemes() {
+        assert_eq!(
+            super::validate_external_url("https://github.com/unbound-ui/unbound-3d/releases"),
+            Some("https://github.com/unbound-ui/unbound-3d/releases")
+        );
+        assert_eq!(
+            super::validate_external_url("  http://example.com/path?a=1  "),
+            Some("http://example.com/path?a=1")
+        );
+        assert!(super::validate_external_url("").is_none());
+        assert!(super::validate_external_url("file:///etc/passwd").is_none());
+        assert!(super::validate_external_url("javascript:alert(1)").is_none());
+        assert!(super::validate_external_url("https://").is_none());
+        assert!(super::validate_external_url("https://example.com/a&calc.exe").is_none());
+        assert!(super::validate_external_url("https://example.com/a|whoami").is_none());
+        assert!(super::validate_external_url("https://example.com/a b").is_none());
+        assert!(super::validate_external_url("https://example.com/\nfoo").is_none());
+        let oversized = format!("https://example.com/{}", "a".repeat(2049));
+        assert!(super::validate_external_url(&oversized).is_none());
+    }
+
+    #[test]
+    fn progress_percent_clamps_and_idle_projection_short_circuits() {
+        let badge = map_badge_snapshot(&UpdateStatusBadgeSnapshot::Progress {
+            progress_percent: Some(250),
+            paused: false,
+        });
+        assert_eq!(
+            badge,
+            UpdateStatusBadgeState::Downloading {
+                progress: Some(1.0),
+                phase: 0.0,
+            }
+        );
+
+        let downloading = UpdateBannerSnapshot::Downloading {
+            target_version: String::from(" 0.2.0\n"),
+            progress_percent: Some(250),
+            paused: false,
+            stage_detail: String::from("downloading"),
+        };
+        let widget = map_banner_snapshot_to_widget(&downloading);
+        assert_eq!(
+            widget,
+            Some(UpdateBannerState::Downloading {
+                version: String::from("v0.2.0"),
+                progress: Some(1.0),
+                detail: Some(String::from("downloading")),
+            })
+        );
+        let projected =
+            project_banner_snapshot(&downloading, false, "0.1.0", None, None, Locale::EnUs);
+        assert_eq!(projected.progress_percent, Some(100));
+
+        let updater = ShowcaseUpdater::new_default();
+        let mut cached = updater.ui_projection_for_locale(Locale::EnUs);
+        let mut last_locale = Locale::EnUs;
+        assert!(!updater.sync_ui_projection_if_changed(
+            &mut cached,
+            &mut last_locale,
+            Locale::EnUs
+        ));
+        assert!(updater.sync_ui_projection_if_changed(&mut cached, &mut last_locale, Locale::ZhCn));
+        assert_eq!(last_locale, Locale::ZhCn);
     }
 }

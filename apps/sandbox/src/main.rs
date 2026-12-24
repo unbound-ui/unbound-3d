@@ -12,17 +12,23 @@ use unbound_app::ctl::maybe_run_ctl_for;
 use unbound_app::prelude::{SurfaceAlpha, WindowBackdropMaterial, WindowConfig, run_windowed};
 use unbound_ui::crash::{CrashPreset, CrashRuntime};
 
+/// 从环境变量解析非空绝对路径，防止空字符串或相对路径污染当前工作目录。
+fn env_non_empty_abs_path(var: &str) -> Option<PathBuf> {
+    std::env::var_os(var)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
 /// 解析跨平台默认崩溃日志目录（Windows：`%LOCALAPPDATA%`/`%APPDATA%`，Linux：`$XDG_STATE_HOME`/`~/.local/state`）。
 fn default_crash_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("APPDATA"))
-        .map(PathBuf::from)
+    let base = env_non_empty_abs_path("LOCALAPPDATA")
+        .or_else(|| env_non_empty_abs_path("APPDATA"))
         .unwrap_or_else(std::env::temp_dir);
     #[cfg(not(target_os = "windows"))]
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+    let base = env_non_empty_abs_path("XDG_STATE_HOME")
+        .or_else(|| env_non_empty_abs_path("HOME").map(|h| h.join(".local/state")))
         .unwrap_or_else(std::env::temp_dir);
     base.join("unbound-3d-showcase").join("crashes")
 }

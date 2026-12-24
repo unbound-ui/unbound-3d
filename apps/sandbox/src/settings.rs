@@ -92,7 +92,17 @@ impl ShowcaseSettings {
     /// 使用平台配置目录文件持久化构造设置中心（窗口化生产入口使用）。
     #[must_use]
     pub fn new_persistent() -> Self {
-        let path = default_settings_file_path();
+        Self::new_from_path(default_settings_file_path())
+    }
+
+    /// 从指定配置文件路径加载设置中心；当文件缺失、不可读或反序列化失败时安全回退默认配置。
+    #[must_use]
+    pub fn new_from_path(path: PathBuf) -> Self {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
         let pipeline = MigrationPipeline::new(1);
         let mut controller = match SettingsController::load_from_file(
             FileSettingsPersistence::new(&path),
@@ -100,7 +110,11 @@ impl ShowcaseSettings {
             DebounceConfig::default(),
         ) {
             Ok((controller, _)) => controller,
-            Err(_) => {
+            Err(err) => {
+                eprintln!(
+                    "unbound-3d-sandbox: settings load fallback to defaults ({}): {err}",
+                    path.display()
+                );
                 let fallback_backend = Arc::new(FileSettingsPersistence::new(&path));
                 SettingsController::new(SettingsStore::default(), fallback_backend)
             }
@@ -187,7 +201,10 @@ impl ShowcaseSettings {
     pub fn cycle_locale(&mut self, ctx: &mut AppContext) -> Locale {
         let current = self.locale();
         let idx = Locale::ALL.iter().position(|&l| l == current).unwrap_or(0);
-        let next = Locale::ALL[(idx + 1) % Locale::ALL.len()];
+        let next = Locale::ALL
+            .get((idx + 1) % Locale::ALL.len())
+            .copied()
+            .unwrap_or(Locale::EnUs);
         self.set_locale(next, ctx);
         next
     }
@@ -264,18 +281,45 @@ pub const fn locale_bcp47_tag(locale: Locale) -> &'static str {
     }
 }
 
-/// 将 BCP-47 语种标签解析为内置 7 语种（未知标签回退至 `Locale::EnUs`）。
+/// 将 BCP-47 语种标签解析为内置 7 语种（零堆分配，未知标签回退至 `Locale::EnUs`）。
 #[must_use]
 pub fn parse_locale_tag(tag: &str) -> Locale {
-    let normalized = tag.trim().to_ascii_lowercase();
-    match normalized.as_str() {
-        "zh-cn" | "zh-hans" | "zh" => Locale::ZhCn,
-        "zh-tw" | "zh-hant" | "zh-hk" => Locale::ZhTw,
-        "ja-jp" | "ja" => Locale::JaJp,
-        "ko-kr" | "ko" => Locale::KoKr,
-        "de-de" | "de" => Locale::DeDe,
-        "fr-fr" | "fr" => Locale::FrFr,
-        _ => Locale::EnUs,
+    let trimmed = tag.trim();
+    if trimmed.eq_ignore_ascii_case("zh-cn")
+        || trimmed.eq_ignore_ascii_case("zh_cn")
+        || trimmed.eq_ignore_ascii_case("zh-hans")
+        || trimmed.eq_ignore_ascii_case("zh")
+    {
+        Locale::ZhCn
+    } else if trimmed.eq_ignore_ascii_case("zh-tw")
+        || trimmed.eq_ignore_ascii_case("zh_tw")
+        || trimmed.eq_ignore_ascii_case("zh-hant")
+        || trimmed.eq_ignore_ascii_case("zh-hk")
+        || trimmed.eq_ignore_ascii_case("zh_hk")
+    {
+        Locale::ZhTw
+    } else if trimmed.eq_ignore_ascii_case("ja-jp")
+        || trimmed.eq_ignore_ascii_case("ja_jp")
+        || trimmed.eq_ignore_ascii_case("ja")
+    {
+        Locale::JaJp
+    } else if trimmed.eq_ignore_ascii_case("ko-kr")
+        || trimmed.eq_ignore_ascii_case("ko_kr")
+        || trimmed.eq_ignore_ascii_case("ko")
+    {
+        Locale::KoKr
+    } else if trimmed.eq_ignore_ascii_case("de-de")
+        || trimmed.eq_ignore_ascii_case("de_de")
+        || trimmed.eq_ignore_ascii_case("de")
+    {
+        Locale::DeDe
+    } else if trimmed.eq_ignore_ascii_case("fr-fr")
+        || trimmed.eq_ignore_ascii_case("fr_fr")
+        || trimmed.eq_ignore_ascii_case("fr")
+    {
+        Locale::FrFr
+    } else {
+        Locale::EnUs
     }
 }
 
@@ -296,18 +340,30 @@ pub const fn resolve_theme_kind(pref: ThemePreference, system_dark: bool) -> The
     }
 }
 
+/// 从环境变量解析非空绝对路径，防止空字符串或相对路径污染当前工作目录。
+fn env_non_empty_abs_path(var: &str) -> Option<PathBuf> {
+    std::env::var_os(var)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
+/// 依据候选基础目录与回退目录组装设置文件路径（拒绝空路径与相对路径）。
+fn resolve_settings_file_path(primary: Option<PathBuf>, fallback_base: PathBuf) -> PathBuf {
+    let base = primary
+        .filter(|path| !path.as_os_str().is_empty() && path.is_absolute())
+        .unwrap_or(fallback_base);
+    base.join("unbound-3d-showcase").join("settings.toml")
+}
+
 /// 解析平台默认设置文件路径（`~/.config/unbound-3d-showcase/settings.toml` 等）。
 fn default_settings_file_path() -> PathBuf {
     #[cfg(target_os = "windows")]
-    let base = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+    let primary = env_non_empty_abs_path("APPDATA");
     #[cfg(not(target_os = "windows"))]
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("unbound-3d-showcase").join("settings.toml")
+    let primary = env_non_empty_abs_path("XDG_CONFIG_HOME")
+        .or_else(|| env_non_empty_abs_path("HOME").map(|h| h.join(".config")));
+    resolve_settings_file_path(primary, std::env::temp_dir())
 }
 
 /// 3D 视口自定义设置模块渲染钩子（实现 [`SettingsRenderHooks`]）。
@@ -501,5 +557,62 @@ mod tests {
 
         settings.set_locale(Locale::EnUs, &mut ctx);
         assert_eq!(settings.locale(), Locale::EnUs);
+    }
+
+    #[test]
+    fn parse_locale_tag_handles_case_whitespace_underscores_and_unknown() {
+        assert_eq!(parse_locale_tag("  ZH-cn  "), Locale::ZhCn);
+        assert_eq!(parse_locale_tag("zh_CN"), Locale::ZhCn);
+        assert_eq!(parse_locale_tag("zh_TW"), Locale::ZhTw);
+        assert_eq!(parse_locale_tag("JA_jp"), Locale::JaJp);
+        assert_eq!(parse_locale_tag("ko-KR"), Locale::KoKr);
+        assert_eq!(parse_locale_tag("DE"), Locale::DeDe);
+        assert_eq!(parse_locale_tag("fr_FR"), Locale::FrFr);
+        assert_eq!(parse_locale_tag(""), Locale::EnUs);
+        assert_eq!(parse_locale_tag("unknown-XX"), Locale::EnUs);
+    }
+
+    #[test]
+    fn resolve_settings_file_path_rejects_empty_and_relative_env_paths() {
+        let fallback = std::env::temp_dir();
+        let from_empty = resolve_settings_file_path(Some(PathBuf::new()), fallback.clone());
+        assert_eq!(
+            from_empty,
+            fallback.join("unbound-3d-showcase").join("settings.toml")
+        );
+
+        let from_relative =
+            resolve_settings_file_path(Some(PathBuf::from("relative/config")), fallback.clone());
+        assert_eq!(
+            from_relative,
+            fallback.join("unbound-3d-showcase").join("settings.toml")
+        );
+    }
+
+    #[test]
+    fn corrupt_settings_file_falls_back_gracefully_without_panicking() {
+        let unique = format!(
+            "u3d-sandbox-corrupt-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        let dir = std::env::temp_dir().join(unique);
+        let _ = std::fs::create_dir_all(&dir);
+        let corrupt_file = dir.join("settings.toml");
+        let _ = std::fs::write(&corrupt_file, "[[[not valid toml = ???\0\n");
+
+        let settings = ShowcaseSettings::new_from_path(corrupt_file);
+        assert_eq!(settings.locale(), Locale::EnUs);
+        assert!(
+            settings
+                .controller()
+                .registry()
+                .modules()
+                .iter()
+                .any(|m| m.id == SettingsModuleId::Custom(SETTINGS_MODULE_VIEWPORT_3D.to_owned()))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -73,14 +73,24 @@ impl GeometryPreset {
     }
 }
 
+/// 程序化纹理最大允许边长，避免异常参数引发整数溢出或 OOM。
+const MAX_PROCEDURAL_TEXTURE_SIZE: u32 = 2048;
+
 /// 向宿主控制器上传官方 Showcase 所需的全部程序化 PBR 与 MatCap 贴图。
 pub fn upload_showcase_textures(host: &Viewport3DHostController) {
-    host.upload_texture(TEX_BASE_COLOR, build_albedo_texture(64));
-    host.upload_texture(TEX_NORMAL, build_normal_texture(64));
-    host.upload_texture(TEX_ORM, build_orm_texture(64));
-    host.upload_texture(TEX_EMISSIVE, build_emissive_texture(64));
-    host.upload_texture(TEX_MASK_ALBEDO, build_mask_texture(64));
-    host.upload_texture(TEX_MATCAP, build_matcap_texture(64));
+    let textures = [
+        (TEX_BASE_COLOR, build_albedo_texture(64)),
+        (TEX_NORMAL, build_normal_texture(64)),
+        (TEX_ORM, build_orm_texture(64)),
+        (TEX_EMISSIVE, build_emissive_texture(64)),
+        (TEX_MASK_ALBEDO, build_mask_texture(64)),
+        (TEX_MATCAP, build_matcap_texture(64)),
+    ];
+    for (id, tex) in textures {
+        if let Some(tex) = tex {
+            host.upload_texture(id, tex);
+        }
+    }
 }
 
 /// 根据指定预设构造包含 `Opaque` + `Mask` + `Blend` 三子网格的完整 PBR 展示场景。
@@ -88,28 +98,34 @@ pub fn upload_showcase_textures(host: &Viewport3DHostController) {
 pub fn build_preset_scene(preset: GeometryPreset) -> MeshData {
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
-    let mut submeshes = Vec::new();
+    let mut submeshes = Vec::with_capacity(3);
 
     // 子网格 0（Opaque）：主展品几何体。
-    let hero_offset = indices.len() as u32;
+    let hero_offset = u32::try_from(indices.len()).unwrap_or(u32::MAX);
     match preset {
         GeometryPreset::TorusKnot => append_torus_knot(&mut vertices, &mut indices, 96, 18),
         GeometryPreset::UvSphere => append_uv_sphere(&mut vertices, &mut indices, 0.92, 24, 36),
         GeometryPreset::BeveledCube => append_beveled_cube(&mut vertices, &mut indices, 0.78, 0.14),
     }
-    let hero_count = (indices.len() as u32) - hero_offset;
+    let hero_count = u32::try_from(indices.len())
+        .unwrap_or(u32::MAX)
+        .saturating_sub(hero_offset);
     submeshes.push(Submesh::new(hero_offset, hero_count, 0));
 
     // 子网格 1（Mask）：赤道镂空装饰环（演示 AlphaMode::Mask 裁剪与双面光栅化）。
-    let mask_offset = indices.len() as u32;
+    let mask_offset = u32::try_from(indices.len()).unwrap_or(u32::MAX);
     append_cylindrical_band(&mut vertices, &mut indices, 1.32, 0.26, 36, 0.0);
-    let mask_count = (indices.len() as u32) - mask_offset;
+    let mask_count = u32::try_from(indices.len())
+        .unwrap_or(u32::MAX)
+        .saturating_sub(mask_offset);
     submeshes.push(Submesh::new(mask_offset, mask_count, 1));
 
     // 子网格 2（Blend）：外层半透明光环（演示 AlphaMode::Blend 透明排序）。
-    let blend_offset = indices.len() as u32;
+    let blend_offset = u32::try_from(indices.len()).unwrap_or(u32::MAX);
     append_torus_ring(&mut vertices, &mut indices, 1.54, 0.08, 36, 12);
-    let blend_count = (indices.len() as u32) - blend_offset;
+    let blend_count = u32::try_from(indices.len())
+        .unwrap_or(u32::MAX)
+        .saturating_sub(blend_offset);
     submeshes.push(Submesh::new(blend_offset, blend_count, 2));
 
     generate_tangents(&mut vertices, &indices);
@@ -163,8 +179,11 @@ pub fn build_preset_scene(preset: GeometryPreset) -> MeshData {
 }
 
 fn normalize3(v: [f32; 3]) -> [f32; 3] {
+    if !v[0].is_finite() || !v[1].is_finite() || !v[2].is_finite() {
+        return [0.0, 1.0, 0.0];
+    }
     let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    if len > 1e-6 {
+    if len.is_finite() && len > 1e-6 {
         [v[0] / len, v[1] / len, v[2] / len]
     } else {
         [0.0, 1.0, 0.0]
@@ -196,7 +215,11 @@ fn append_torus_knot(
     tubular_segments: u32,
     radial_segments: u32,
 ) {
-    let base_vertex = vertices.len() as u32;
+    let tubular_segments = tubular_segments.max(1);
+    let radial_segments = radial_segments.max(1);
+    let base_vertex = u32::try_from(vertices.len()).unwrap_or(u32::MAX);
+    vertices.reserve(((tubular_segments + 1) * (radial_segments + 1)) as usize);
+    indices.reserve((tubular_segments * radial_segments * 6) as usize);
     let tube_radius = 0.21_f32;
     let eps = 1e-3_f32;
 
@@ -258,7 +281,11 @@ fn append_uv_sphere(
     stacks: u32,
     slices: u32,
 ) {
-    let base_vertex = vertices.len() as u32;
+    let stacks = stacks.max(1);
+    let slices = slices.max(1);
+    let base_vertex = u32::try_from(vertices.len()).unwrap_or(u32::MAX);
+    vertices.reserve(((stacks + 1) * (slices + 1)) as usize);
+    indices.reserve((stacks * slices * 6) as usize);
     for i in 0..=stacks {
         let v = (i as f32) / (stacks as f32);
         let phi = v * PI;
@@ -369,7 +396,10 @@ fn append_cylindrical_band(
     segments: u32,
     y_center: f32,
 ) {
-    let base_vertex = vertices.len() as u32;
+    let segments = segments.max(1);
+    let base_vertex = u32::try_from(vertices.len()).unwrap_or(u32::MAX);
+    vertices.reserve(((segments + 1) * 2) as usize);
+    indices.reserve((segments * 6) as usize);
     let half_h = height * 0.5;
     for i in 0..=segments {
         let u = (i as f32) / (segments as f32);
@@ -405,7 +435,11 @@ fn append_torus_ring(
     major_seg: u32,
     minor_seg: u32,
 ) {
-    let base_vertex = vertices.len() as u32;
+    let major_seg = major_seg.max(1);
+    let minor_seg = minor_seg.max(1);
+    let base_vertex = u32::try_from(vertices.len()).unwrap_or(u32::MAX);
+    vertices.reserve(((major_seg + 1) * (minor_seg + 1)) as usize);
+    indices.reserve((major_seg * minor_seg * 6) as usize);
     for i in 0..=major_seg {
         let u = (i as f32) / (major_seg as f32);
         let theta = u * 2.0 * PI;
@@ -442,8 +476,18 @@ fn append_torus_ring(
     }
 }
 
-fn build_albedo_texture(size: u32) -> TextureRgba8 {
-    let mut pixels = vec![0_u8; (size * size * 4) as usize];
+/// 将程序化纹理边长夹紧到安全范围并计算 RGBA8 字节容量（防除零与整数溢出）。
+fn allocate_rgba8_pixels(raw_size: u32) -> Option<(u32, Vec<u8>)> {
+    let size = raw_size.clamp(1, MAX_PROCEDURAL_TEXTURE_SIZE);
+    let byte_len = usize::try_from(size)
+        .ok()?
+        .checked_mul(usize::try_from(size).ok()?)?
+        .checked_mul(4)?;
+    Some((size, vec![0_u8; byte_len]))
+}
+
+fn build_albedo_texture(size: u32) -> Option<TextureRgba8> {
+    let (size, mut pixels) = allocate_rgba8_pixels(size)?;
     for y in 0..size {
         for x in 0..size {
             let idx = ((y * size + x) * 4) as usize;
@@ -455,11 +499,11 @@ fn build_albedo_texture(size: u32) -> TextureRgba8 {
             }
         }
     }
-    TextureRgba8::new(size, size, pixels).expect("valid albedo texture")
+    TextureRgba8::new(size, size, pixels).ok()
 }
 
-fn build_normal_texture(size: u32) -> TextureRgba8 {
-    let mut pixels = vec![0_u8; (size * size * 4) as usize];
+fn build_normal_texture(size: u32) -> Option<TextureRgba8> {
+    let (size, mut pixels) = allocate_rgba8_pixels(size)?;
     for y in 0..size {
         let v = (y as f32) / (size as f32);
         for x in 0..size {
@@ -474,12 +518,12 @@ fn build_normal_texture(size: u32) -> TextureRgba8 {
             pixels[idx + 3] = 255;
         }
     }
-    TextureRgba8::new(size, size, pixels).expect("valid normal texture")
+    TextureRgba8::new(size, size, pixels).ok()
 }
 
-fn build_orm_texture(size: u32) -> TextureRgba8 {
+fn build_orm_texture(size: u32) -> Option<TextureRgba8> {
     // R = AO, G = Roughness, B = Metallic（严格线性空间）。
-    let mut pixels = vec![0_u8; (size * size * 4) as usize];
+    let (size, mut pixels) = allocate_rgba8_pixels(size)?;
     for y in 0..size {
         let v = (y as f32) / (size as f32);
         for x in 0..size {
@@ -495,11 +539,11 @@ fn build_orm_texture(size: u32) -> TextureRgba8 {
             pixels[idx + 3] = 255;
         }
     }
-    TextureRgba8::new(size, size, pixels).expect("valid ORM texture")
+    TextureRgba8::new(size, size, pixels).ok()
 }
 
-fn build_emissive_texture(size: u32) -> TextureRgba8 {
-    let mut pixels = vec![0_u8; (size * size * 4) as usize];
+fn build_emissive_texture(size: u32) -> Option<TextureRgba8> {
+    let (size, mut pixels) = allocate_rgba8_pixels(size)?;
     for y in 0..size {
         for x in 0..size {
             let idx = ((y * size + x) * 4) as usize;
@@ -511,11 +555,11 @@ fn build_emissive_texture(size: u32) -> TextureRgba8 {
             }
         }
     }
-    TextureRgba8::new(size, size, pixels).expect("valid emissive texture")
+    TextureRgba8::new(size, size, pixels).ok()
 }
 
-fn build_mask_texture(size: u32) -> TextureRgba8 {
-    let mut pixels = vec![0_u8; (size * size * 4) as usize];
+fn build_mask_texture(size: u32) -> Option<TextureRgba8> {
+    let (size, mut pixels) = allocate_rgba8_pixels(size)?;
     for y in 0..size {
         let v = (y as f32) / (size as f32);
         for x in 0..size {
@@ -528,11 +572,11 @@ fn build_mask_texture(size: u32) -> TextureRgba8 {
             pixels[idx..idx + 4].copy_from_slice(&[235, 138, 62, alpha]);
         }
     }
-    TextureRgba8::new(size, size, pixels).expect("valid mask texture")
+    TextureRgba8::new(size, size, pixels).ok()
 }
 
-fn build_matcap_texture(size: u32) -> TextureRgba8 {
-    let mut pixels = vec![0_u8; (size * size * 4) as usize];
+fn build_matcap_texture(size: u32) -> Option<TextureRgba8> {
+    let (size, mut pixels) = allocate_rgba8_pixels(size)?;
     let key_dir = normalize3([0.45, 0.62, 0.64]);
     let rim_dir = normalize3([-0.65, 0.25, 0.71]);
     for y in 0..size {
@@ -557,7 +601,7 @@ fn build_matcap_texture(size: u32) -> TextureRgba8 {
             pixels[idx + 3] = 255;
         }
     }
-    TextureRgba8::new(size, size, pixels).expect("valid matcap texture")
+    TextureRgba8::new(size, size, pixels).ok()
 }
 
 /// 导航预设切换结果（供壳层在不静默覆盖自定义偏好的前提下更新状态与通知）。
@@ -575,17 +619,22 @@ pub struct NavPresetSwitchOutcome {
     pub notice: Option<crate::i18n::NoticeDescriptor>,
 }
 
-/// 检测给定导航配置是否偏离默认的高级参数（忽略 `preset` 字段本身）。
+#[inline]
+fn float_differs(a: f32, b: f32) -> bool {
+    !a.is_finite() || !b.is_finite() || (a - b).abs() > f32::EPSILON
+}
+
+/// 检测给定导航配置是否偏离默认的高级参数（忽略 `preset` 字段本身，且显式捕获非有限值）。
 #[must_use]
 pub fn has_custom_nav_params(config: &unbound_3d_ui::Viewport3DNavigationConfig) -> bool {
     let baseline = unbound_3d_ui::Viewport3DNavigationConfig::default();
     let drs_diff = config.adaptive_resolution != baseline.adaptive_resolution;
-    (config.orbit_sensitivity - baseline.orbit_sensitivity).abs() > f32::EPSILON
-        || (config.pan_sensitivity - baseline.pan_sensitivity).abs() > f32::EPSILON
-        || (config.zoom_sensitivity - baseline.zoom_sensitivity).abs() > f32::EPSILON
+    float_differs(config.orbit_sensitivity, baseline.orbit_sensitivity)
+        || float_differs(config.pan_sensitivity, baseline.pan_sensitivity)
+        || float_differs(config.zoom_sensitivity, baseline.zoom_sensitivity)
         || config.invert_y != baseline.invert_y
         || config.inertia_enabled != baseline.inertia_enabled
-        || (config.inertia_damping - baseline.inertia_damping).abs() > f32::EPSILON
+        || float_differs(config.inertia_damping, baseline.inertia_damping)
         || drs_diff
 }
 
@@ -757,6 +806,49 @@ mod nav_preset_tests {
                 NoticeDescriptor::NavPresetRestoredDefaults {
                     preset: Viewport3DNavigationPreset::Blender,
                 }
+            );
+        }
+    }
+
+    #[test]
+    fn procedural_builders_and_nav_checks_handle_degenerate_and_non_finite_inputs() {
+        assert_eq!(super::normalize3([0.0, 0.0, 0.0]), [0.0, 1.0, 0.0]);
+        assert_eq!(super::normalize3([f32::NAN, 1.0, 0.0]), [0.0, 1.0, 0.0]);
+        assert_eq!(
+            super::normalize3([f32::INFINITY, 0.0, 0.0]),
+            [0.0, 1.0, 0.0]
+        );
+
+        // 零边长纹理应被夹紧至 1x1 而非除零或 panic。
+        let zero_tex = super::build_albedo_texture(0);
+        assert!(zero_tex.is_some());
+        assert!(super::build_normal_texture(0).is_some());
+        assert!(super::build_orm_texture(0).is_some());
+        assert!(super::build_emissive_texture(0).is_some());
+        assert!(super::build_mask_texture(0).is_some());
+        assert!(super::build_matcap_texture(0).is_some());
+
+        // 非有限导航灵敏度必须被识别为偏离默认配置（防止 NaN 逃逸）。
+        let nan_cfg = Viewport3DNavigationConfig {
+            orbit_sensitivity: f32::NAN,
+            ..Viewport3DNavigationConfig::default()
+        };
+        assert!(has_custom_nav_params(&nan_cfg));
+
+        // 全部内置几何体预设顶点与法线必须保持有限值，索引不越界。
+        for preset in super::GeometryPreset::ALL {
+            let mesh = super::build_preset_scene(preset);
+            let vertex_len = mesh.vertices.len();
+            assert!(
+                mesh.vertices.iter().all(|v| {
+                    v.position.iter().all(|c| c.is_finite())
+                        && v.normal.iter().all(|c| c.is_finite())
+                }),
+                "preset {preset:?} produced non-finite vertex attributes"
+            );
+            assert!(
+                mesh.indices.iter().all(|&idx| (idx as usize) < vertex_len),
+                "preset {preset:?} contains out-of-bounds index"
             );
         }
     }

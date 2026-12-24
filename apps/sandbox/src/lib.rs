@@ -192,6 +192,8 @@ const TOP_BAR_Y_PX: f32 = 12.0;
 const SHADING_POPUP_Y_PX: f32 = 54.0;
 const INSPECTOR_TOP_Y_PX: f32 = 56.0;
 const NOTICE_BOTTOM_Y_OFFSET_PX: f32 = 64.0;
+const MAX_WINDOW_DIM_PX: f32 = 16_384.0;
+const MAX_ANIM_DT_SECS: f32 = 0.1;
 
 /// 主窗口当前激活的内容视图（3D 主视口或统一设置中心）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,16 +215,64 @@ pub enum InspectorTab {
     SceneUpdates,
 }
 
-/// 按包围盒包围球半径比例计算地面网格高程偏移（覆盖微米级至超大尺度）。
+#[inline]
+fn is_finite_vec2(pos: Vec2) -> bool {
+    pos.x.is_finite() && pos.y.is_finite()
+}
+
+/// 校验并夹紧窗口逻辑尺寸，拦截最小化 `(0, 0)`、负值与非有限值。
+#[inline]
+fn sanitize_window_size(size: Vec2) -> Option<Vec2> {
+    if !is_finite_vec2(size) || size.x < 1.0 || size.y < 1.0 {
+        return None;
+    }
+    Some(Vec2::new(
+        size.x.clamp(1.0, MAX_WINDOW_DIM_PX),
+        size.y.clamp(1.0, MAX_WINDOW_DIM_PX),
+    ))
+}
+
+/// 按包围盒包围球半径比例计算地面网格高程偏移（覆盖微米级至超大尺度，拦截非有限值与平方溢出）。
 fn compute_ground_elevation(min: [f32; 3], max: [f32; 3], up_axis: UpAxis) -> f32 {
-    let dx = max[0] - min[0];
-    let dy = max[1] - min[1];
-    let dz = max[2] - min[2];
+    if !min.iter().all(|v| v.is_finite()) || !max.iter().all(|v| v.is_finite()) {
+        return 0.0;
+    }
+    let dx = f64::from(max[0]) - f64::from(min[0]);
+    let dy = f64::from(max[1]) - f64::from(min[1]);
+    let dz = f64::from(max[2]) - f64::from(min[2]);
     let bounds_radius = 0.5 * (dx * dx + dy * dy + dz * dz).sqrt();
     let offset = (bounds_radius * 0.02).max(1e-6);
-    match up_axis {
-        UpAxis::YUp => min[1] - offset,
-        UpAxis::ZUp => min[2] - offset,
+    let base = match up_axis {
+        UpAxis::YUp => f64::from(min[1].min(max[1])),
+        UpAxis::ZUp => f64::from(min[2].min(max[2])),
+    };
+    let elev = (base - offset) as f32;
+    if elev.is_finite() { elev } else { 0.0 }
+}
+
+/// 返回指定画质档位的静态英文标识（消除每帧 `format!("{:?}")` 堆分配）。
+const fn quality_tier_label(tier: RenderQualityTier) -> &'static str {
+    match tier {
+        RenderQualityTier::Preview => "Preview",
+        RenderQualityTier::Studio => "Studio",
+        RenderQualityTier::Ultra => "Ultra",
+    }
+}
+
+/// 返回指定世界坐标系上轴的静态英文标识（消除每帧 `format!("{:?}")` 堆分配）。
+const fn up_axis_label(axis: UpAxis) -> &'static str {
+    match axis {
+        UpAxis::YUp => "YUp",
+        UpAxis::ZUp => "ZUp",
+    }
+}
+
+/// 返回指定面剔除模式的静态英文标识（消除每帧 `format!("{:?}")` 堆分配）。
+const fn cull_mode_label(mode: CullMode) -> &'static str {
+    match mode {
+        CullMode::Back => "Back",
+        CullMode::Front => "Front",
+        CullMode::None => "None",
     }
 }
 
@@ -308,6 +358,8 @@ pub struct ShowcaseState {
     active_light_pad_drag: Option<LightDirectionPadPart>,
     /// 侧边栏更新区最近一次投影快照（用于仅在状态变化时触发重绘）。
     pub update_ui: UpdateUiProjection,
+    /// 最近一次同步 `update_ui` 时使用的界面语种（用于静止态 `Tick` 零分配短路）。
+    last_update_ui_locale: unbound_i18n::Locale,
 }
 
 impl ShowcaseState {
@@ -377,8 +429,8 @@ impl ShowcaseState {
         let mesh = build_preset_scene(preset);
         self.base_positions = mesh.vertices.iter().map(|v| v.position).collect();
         self.base_normals = mesh.vertices.iter().map(|v| v.normal).collect();
-        self.vertex_count = mesh.vertices.len() as u32;
-        self.triangle_count = (mesh.indices.len() / 3) as u32;
+        self.vertex_count = u32::try_from(mesh.vertices.len()).unwrap_or(u32::MAX);
+        self.triangle_count = u32::try_from(mesh.indices.len() / 3).unwrap_or(u32::MAX);
         if let Some(bounds) = mesh.bounds {
             self.viewport.set_bounds(Some((bounds.min, bounds.max)));
             self.viewport.display.ground_elevation =
@@ -401,7 +453,13 @@ impl ShowcaseState {
 
     /// 检查当前裁剪面状态并在手动裁剪模式下刷新内联告警（BG-10，禁止双通道重复 Toast）。
     fn refresh_clip_clamp_warning(&mut self, near_was: f32, far_was: f32) {
+        if !near_was.is_finite() || !far_was.is_finite() {
+            return;
+        }
         let (near_now, far_now) = self.viewport.camera.effective_clip_planes();
+        if !near_now.is_finite() || !far_now.is_finite() {
+            return;
+        }
         let near_clamped = (near_now - near_was).abs() > 1e-5 && near_was >= far_was;
         let far_clamped = (far_now - far_was).abs() > 1e-5 && far_was <= near_was;
         if near_clamped {
@@ -426,25 +484,30 @@ impl ShowcaseState {
     }
 
     fn step_vertex_animation(&mut self, dt: f32, host: &Viewport3DHostController) -> bool {
-        if !self.animate_vertices || !dt.is_finite() || dt <= 0.0 || self.base_positions.is_empty()
-        {
+        let count = self.base_positions.len().min(self.base_normals.len());
+        if !self.animate_vertices || !dt.is_finite() || dt <= 0.0 || count == 0 {
             return false;
         }
-        self.anim_phase += dt * 1.8;
+        let clamped_dt = dt.min(MAX_ANIM_DT_SECS);
+        let next_phase = (self.anim_phase + clamped_dt * 1.8).rem_euclid(std::f32::consts::TAU);
+        self.anim_phase = if next_phase.is_finite() {
+            next_phase
+        } else {
+            0.0
+        };
         let pulse = 1.0 + 0.07 * self.anim_phase.sin();
-        let animated: Vec<[f32; 3]> = self
-            .base_positions
+        let mut animated = Vec::with_capacity(count);
+        for (p, n) in self.base_positions[..count]
             .iter()
-            .zip(self.base_normals.iter())
-            .map(|(p, n)| {
-                let wave = 0.035 * (p[1] * 4.0 + self.anim_phase).sin();
-                [
-                    p[0] * pulse + n[0] * wave,
-                    p[1] + n[1] * wave,
-                    p[2] * pulse + n[2] * wave,
-                ]
-            })
-            .collect();
+            .zip(&self.base_normals[..count])
+        {
+            let wave = 0.035 * (p[1] * 4.0 + self.anim_phase).sin();
+            animated.push([
+                p[0] * pulse + n[0] * wave,
+                p[1] + n[1] * wave,
+                p[2] * pulse + n[2] * wave,
+            ]);
+        }
         host.update_frame_vertices(FrameVertexUpdate::new(animated));
         true
     }
@@ -533,14 +596,19 @@ impl ShowcaseApp {
 
     fn cycle_debug_mode(&self, state: &mut ShowcaseState, step: isize) {
         let len = DebugShadingMode::ALL.len() as isize;
+        if len == 0 {
+            return;
+        }
         let current = DebugShadingMode::ALL
             .iter()
             .position(|&m| m == state.viewport.shading_mode)
             .unwrap_or(0) as isize;
-        let next = (current + step).rem_euclid(len) as usize;
-        let mode = DebugShadingMode::ALL[next];
-        let _ = state.viewport.apply_event(&shading_select_event(mode));
-        state.sync_all_to_host(&self.host);
+        let step_mod = step.rem_euclid(len);
+        let next = (current + step_mod).rem_euclid(len) as usize;
+        if let Some(&mode) = DebugShadingMode::ALL.get(next) {
+            let _ = state.viewport.apply_event(&shading_select_event(mode));
+            state.sync_all_to_host(&self.host);
+        }
     }
 
     fn switch_nav_preset(&self, state: &mut ShowcaseState, target: Viewport3DNavigationPreset) {
@@ -579,8 +647,9 @@ impl ShowcaseApp {
                 true
             }
             TitleBarAction::CycleLocale => {
-                let _ = state.settings.cycle_locale(ctx);
-                state.update_ui = self.updater.ui_projection();
+                let next_locale = state.settings.cycle_locale(ctx);
+                state.update_ui = self.updater.ui_projection_for_locale(next_locale);
+                state.last_update_ui_locale = next_locale;
                 true
             }
             TitleBarAction::ToggleSettings => {
@@ -661,7 +730,8 @@ impl ShowcaseApp {
 
     fn handle_button_click(&mut self, state: &mut ShowcaseState, node: u64) -> bool {
         // 顶部 12 种调试着色模式直选弹层（BG-05）。
-        if (BTN_SHADING_DIRECT_BASE..BTN_SHADING_DIRECT_BASE + 12).contains(&node) {
+        let shading_end = BTN_SHADING_DIRECT_BASE + DebugShadingMode::ALL.len() as u64;
+        if (BTN_SHADING_DIRECT_BASE..shading_end).contains(&node) {
             let idx = (node - BTN_SHADING_DIRECT_BASE) as usize;
             if let Some(&mode) = DebugShadingMode::ALL.get(idx) {
                 let _ = state.viewport.apply_event(&shading_select_event(mode));
@@ -1098,14 +1168,14 @@ impl ShowcaseApp {
                 );
             }
             InspectorTab::SceneUpdates => {
-                // 诊断读数。
+                // 诊断读数（使用静态标签消除每帧 format!("{:?}") 堆分配）。
                 let diag = self.host.diagnostics();
                 col.text_muted(
                     NODE_DIAG_LINE_1,
                     strings.fmt_diag_line_1(
                         state.shading_label(),
                         diag.last_shadow_resolution,
-                        format!("{:?}", state.quality_tier),
+                        quality_tier_label(state.quality_tier),
                     ),
                     12.0,
                 );
@@ -1113,7 +1183,7 @@ impl ShowcaseApp {
                     NODE_DIAG_LINE_2,
                     strings.fmt_diag_line_2(
                         diag.rendered_frames,
-                        format!("{:?}", state.viewport.up_axis()),
+                        up_axis_label(state.viewport.up_axis()),
                         diag.last_vram_bytes / 1024,
                     ),
                     12.0,
@@ -1128,14 +1198,14 @@ impl ShowcaseApp {
                 if state.update_ui.phase == UpdateUiPhase::Failed {
                     col.text_wrap_colored(
                         NODE_UPDATE_STATUS,
-                        state.update_ui.status_line.clone(),
+                        state.update_ui.status_line.as_str(),
                         status_style.clone(),
                         Token::ERROR,
                     );
                 } else {
                     col.text_muted_wrap(
                         NODE_UPDATE_STATUS,
-                        state.update_ui.status_line.clone(),
+                        state.update_ui.status_line.as_str(),
                         status_style.clone(),
                     );
                 }
@@ -1143,7 +1213,7 @@ impl ShowcaseApp {
                     if state.update_ui.phase != UpdateUiPhase::Checking {
                         row.button(
                             BTN_UPDATE_PRIMARY,
-                            ButtonDesc::new(Rect::ZERO, state.update_ui.primary_label.clone())
+                            ButtonDesc::new(Rect::ZERO, state.update_ui.primary_label.as_str())
                                 .compact()
                                 .with_variant(ButtonVariant::Primary),
                         );
@@ -1151,7 +1221,7 @@ impl ShowcaseApp {
                     if let Some(secondary) = &state.update_ui.secondary_label {
                         row.button(
                             BTN_UPDATE_SECONDARY,
-                            ButtonDesc::new(Rect::ZERO, secondary.clone())
+                            ButtonDesc::new(Rect::ZERO, secondary.as_str())
                                 .compact()
                                 .with_variant(ButtonVariant::Secondary),
                         );
@@ -1159,7 +1229,7 @@ impl ShowcaseApp {
                     if let Some(cancel) = &state.update_ui.cancel_label {
                         row.button(
                             BTN_UPDATE_CANCEL,
-                            ButtonDesc::new(Rect::ZERO, cancel.clone())
+                            ButtonDesc::new(Rect::ZERO, cancel.as_str())
                                 .compact()
                                 .with_variant(ButtonVariant::Subtle),
                         );
@@ -1261,7 +1331,7 @@ impl ShowcaseApp {
                         BTN_CYCLE_CULL,
                         ButtonDesc::new(
                             Rect::ZERO,
-                            strings.fmt_btn_cull_mode(format!("{:?}", state.cull_mode)),
+                            strings.fmt_btn_cull_mode(cull_mode_label(state.cull_mode)),
                         )
                         .compact(),
                     );
@@ -1371,6 +1441,9 @@ fn shape_with_text_ctx(
     origin: Vec2,
     font_size: f32,
 ) -> Vec<GlyphQuad> {
+    if !is_finite_vec2(origin) || !font_size.is_finite() || font_size <= 0.0 {
+        return Vec::new();
+    }
     text_ctx.shape_line(
         text,
         Rect::new(origin.x, origin.y, 1024.0, (font_size * 1.6).max(16.0)),
@@ -1427,6 +1500,7 @@ impl Application for ShowcaseApp {
         );
         let controller = Viewport3DController::with_bindings(SHOWCASE_VIEWPORT_ID, bindings);
 
+        let initial_locale = settings.locale();
         let mut state = ShowcaseState {
             active_view: ActiveView::Viewport,
             settings,
@@ -1459,12 +1533,13 @@ impl Application for ShowcaseApp {
             last_light_pad_rect: Rc::new(Cell::new(Rect::ZERO)),
             active_inspector_drag: None,
             active_light_pad_drag: None,
-            update_ui: self.updater.ui_projection(),
+            update_ui: self.updater.ui_projection_for_locale(initial_locale),
+            last_update_ui_locale: initial_locale,
         };
         let _ = self.updater.on_startup();
         self.updater
             .sync_to_settings(state.settings.controller_mut().view_state_mut());
-        state.update_ui = self.updater.ui_projection();
+        state.update_ui = self.updater.ui_projection_for_locale(initial_locale);
         state.load_preset(GeometryPreset::TorusKnot, &self.host);
         state
     }
@@ -1496,10 +1571,13 @@ impl Application for ShowcaseApp {
             {
                 changed = true;
             }
-            let next_update_ui = self.updater.ui_projection();
-            let update_ui_changed = next_update_ui != state.update_ui;
+            let locale = state.settings.locale();
+            let update_ui_changed = self.updater.sync_ui_projection_if_changed(
+                &mut state.update_ui,
+                &mut state.last_update_ui_locale,
+                locale,
+            );
             if update_ui_changed {
-                state.update_ui = next_update_ui;
                 self.updater
                     .sync_to_settings(state.settings.controller_mut().view_state_mut());
             }
@@ -1516,14 +1594,17 @@ impl Application for ShowcaseApp {
         }
 
         let mut changed = false;
+        let mut host_dirty = false;
+        let mut click_consumed = false;
 
         // 2. 响应窗口尺寸、标题栏、设置中心与 3D 视口事件。
         match &event {
             AppEvent::Resize { size } => {
-                if (state.last_window_size.x - size.x).abs() > 0.5
-                    || (state.last_window_size.y - size.y).abs() > 0.5
+                if let Some(valid_size) = sanitize_window_size(*size)
+                    && ((state.last_window_size.x - valid_size.x).abs() > 0.5
+                        || (state.last_window_size.y - valid_size.y).abs() > 0.5)
                 {
-                    state.last_window_size = *size;
+                    state.last_window_size = valid_size;
                     changed = true;
                 }
             }
@@ -1532,7 +1613,7 @@ impl Application for ShowcaseApp {
                 target: Some(hit_node),
                 button: PointerButton::Left,
                 ..
-            } if state.active_view == ActiveView::Viewport => {
+            } if state.active_view == ActiveView::Viewport && is_finite_vec2(*pos) => {
                 if let Some(part) =
                     CameraInspectorPart::from_hit_node(NODE_CAMERA_INSPECTOR, *hit_node)
                     && part.is_slider_track()
@@ -1546,6 +1627,7 @@ impl Application for ShowcaseApp {
                     {
                         state.refresh_clip_clamp_warning(prev_near, prev_far);
                         changed = true;
+                        host_dirty = true;
                     }
                     state.active_inspector_drag = Some(part);
                     ctx.request_capture(NODE_CAMERA_INSPECTOR);
@@ -1562,12 +1644,15 @@ impl Application for ShowcaseApp {
                         && state.viewport.apply_event(&ev)
                     {
                         changed = true;
+                        host_dirty = true;
                     }
                     state.active_light_pad_drag = Some(part);
                     ctx.request_capture(NODE_LIGHT_PAD);
                 }
             }
-            AppEvent::PointerMove { pos, .. } if state.active_view == ActiveView::Viewport => {
+            AppEvent::PointerMove { pos, .. }
+                if state.active_view == ActiveView::Viewport && is_finite_vec2(*pos) =>
+            {
                 if let Some(part) = state.active_inspector_drag {
                     let (prev_near, prev_far) = state.viewport.camera.effective_clip_planes();
                     let rect = state.last_camera_inspector_rect.get();
@@ -1577,6 +1662,7 @@ impl Application for ShowcaseApp {
                     {
                         state.refresh_clip_clamp_warning(prev_near, prev_far);
                         changed = true;
+                        host_dirty = true;
                     }
                 }
                 if let Some(part) = state.active_light_pad_drag {
@@ -1589,6 +1675,7 @@ impl Application for ShowcaseApp {
                         && state.viewport.apply_event(&ev)
                     {
                         changed = true;
+                        host_dirty = true;
                     }
                 }
             }
@@ -1604,21 +1691,21 @@ impl Application for ShowcaseApp {
                     ctx.release_capture();
                 }
             }
-            AppEvent::Click { node, pos, .. } => {
+            AppEvent::Click { node, pos, .. } if is_finite_vec2(*pos) => {
                 if let Some(tb_action) = TitleBarAction::from_node(*node) {
+                    click_consumed = true;
                     if self.handle_title_bar_action(state, tb_action, ctx) {
                         changed = true;
                     }
                 } else if *node == NODE_GLOBAL_UPDATE_BANNER {
+                    click_consumed = true;
                     if let Some(banner_state) = self.updater.global_banner_state() {
                         let banner_rect =
                             Rect::new(0.0, TITLE_BAR_HEIGHT, state.last_window_size.x, 40.0);
-                        if let Some(action) = hit_test_global_update_banner(
-                            banner_rect,
-                            &banner_state,
-                            state.settings.locale(),
-                            *pos,
-                        ) {
+                        let locale = state.settings.locale();
+                        if let Some(action) =
+                            hit_test_global_update_banner(banner_rect, &banner_state, locale, *pos)
+                        {
                             match action {
                                 UpdateBannerAction::Primary => {
                                     if matches!(
@@ -1635,11 +1722,13 @@ impl Application for ShowcaseApp {
                                     self.updater.dismiss_banner();
                                 }
                             }
-                            state.update_ui = self.updater.ui_projection();
+                            state.update_ui = self.updater.ui_projection_for_locale(locale);
+                            state.last_update_ui_locale = locale;
                             changed = true;
                         }
                     }
                 } else if state.active_view == ActiveView::Settings {
+                    click_consumed = true;
                     if self.handle_settings_viewport_button(state, *node) {
                         changed = true;
                     } else {
@@ -1669,23 +1758,31 @@ impl Application for ShowcaseApp {
                                 _ => {}
                             }
                             state.settings.apply_to_context(ctx);
-                            state.update_ui = self.updater.ui_projection();
+                            let locale = state.settings.locale();
+                            state.update_ui = self.updater.ui_projection_for_locale(locale);
+                            state.last_update_ui_locale = locale;
                             changed = true;
                         }
                     }
                 } else if *node == BTN_UPDATE_PRIMARY {
+                    click_consumed = true;
                     if matches!(
                         self.updater.handle_primary_click(),
                         UpdateActionOutcome::RequestAppExit(_)
                     ) {
                         ctx.exit_app();
                     }
-                    state.update_ui = self.updater.ui_projection();
+                    let locale = state.settings.locale();
+                    state.update_ui = self.updater.ui_projection_for_locale(locale);
+                    state.last_update_ui_locale = locale;
                     changed = true;
                 } else if *node == BTN_UPDATE_SECONDARY {
+                    click_consumed = true;
                     let prev_phase = state.update_ui.phase;
                     let _ = self.updater.handle_secondary_click();
-                    state.update_ui = self.updater.ui_projection();
+                    let locale = state.settings.locale();
+                    state.update_ui = self.updater.ui_projection_for_locale(locale);
+                    state.last_update_ui_locale = locale;
                     if prev_phase == UpdateUiPhase::ReadyToRestart
                         && let Some(tag) = self.updater.deferred_restart_version()
                     {
@@ -1697,12 +1794,16 @@ impl Application for ShowcaseApp {
                     }
                     changed = true;
                 } else if *node == BTN_UPDATE_CANCEL {
+                    click_consumed = true;
                     if let Some(action) = state.update_ui.cancel_action {
                         let _ = self.updater.handle_action(action);
-                        state.update_ui = self.updater.ui_projection();
+                        let locale = state.settings.locale();
+                        state.update_ui = self.updater.ui_projection_for_locale(locale);
+                        state.last_update_ui_locale = locale;
                         changed = true;
                     }
                 } else if self.handle_button_click(state, *node) {
+                    click_consumed = true;
                     changed = true;
                 } else if let Some(ev) = camera_inspector_event_for_hit(
                     NODE_CAMERA_INSPECTOR,
@@ -1711,10 +1812,12 @@ impl Application for ShowcaseApp {
                     state.last_camera_inspector_rect.get(),
                     &state.viewport.camera,
                 ) {
+                    click_consumed = true;
                     let (prev_near, prev_far) = state.viewport.camera.effective_clip_planes();
                     if state.viewport.apply_event(&ev) {
                         state.refresh_clip_clamp_warning(prev_near, prev_far);
                         changed = true;
+                        host_dirty = true;
                     }
                 } else {
                     let pad_desc = LightDirectionPad3DDesc::from_lighting(
@@ -1727,9 +1830,12 @@ impl Application for ShowcaseApp {
                         *pos,
                         state.last_light_pad_rect.get(),
                         &pad_desc,
-                    ) && state.viewport.apply_event(&ev)
-                    {
-                        changed = true;
+                    ) {
+                        click_consumed = true;
+                        if state.viewport.apply_event(&ev) {
+                            changed = true;
+                            host_dirty = true;
+                        }
                     }
                 }
             }
@@ -1759,6 +1865,7 @@ impl Application for ShowcaseApp {
                             ctx.release_capture();
                             state.active_notice.show(NoticeDescriptor::GestureCancelled);
                             changed = true;
+                            host_dirty = true;
                         }
                         EscapeOutcome::DismissOverlay => {
                             if state.dismiss_top_overlay() {
@@ -1790,6 +1897,7 @@ impl Application for ShowcaseApp {
                                 _ => {}
                             }
                             changed = true;
+                            host_dirty = true;
                         }
                     } else if !modifiers.ctrl && !modifiers.alt && !modifiers.meta {
                         match key {
@@ -1830,18 +1938,31 @@ impl Application for ShowcaseApp {
             _ => {}
         }
 
-        // 3. 将 3D 视口下的非键盘通用事件委派给 Viewport3DController。
+        // 3. 将 3D 视口下的非键盘、未被浮层消费且坐标有效的通用事件委派给 Viewport3DController。
+        let non_finite_pointer = matches!(
+            &event,
+            AppEvent::PointerDown { pos, .. }
+                | AppEvent::PointerMove { pos, .. }
+                | AppEvent::PointerUp { pos, .. }
+                | AppEvent::Click { pos, .. }
+                if !is_finite_vec2(*pos)
+        );
         if state.active_view == ActiveView::Viewport
             && !matches!(event, AppEvent::Key { .. })
+            && !click_consumed
+            && !non_finite_pointer
             && state
                 .controller
                 .handle_app_event(&event, &mut state.viewport, ctx)
         {
             changed = true;
+            host_dirty = true;
         }
 
-        if changed {
+        if host_dirty {
             state.sync_all_to_host(&self.host);
+        }
+        if changed {
             EventOutcome::new(DirtyFlags::ALL)
         } else {
             EventOutcome::new(DirtyFlags::NONE)
@@ -1948,7 +2069,15 @@ impl Application for ShowcaseApp {
                     let scale_unit_label = strings.scale_unit_label();
                     let bounds_size =
                         state.viewport.bounds.map_or([0.0, 0.0, 0.0], |(min, max)| {
-                            [max[0] - min[0], max[1] - min[1], max[2] - min[2]]
+                            let axis = |a: f32, b: f32| {
+                                let d = (b - a).abs();
+                                if d.is_finite() { d } else { 0.0 }
+                            };
+                            [
+                                axis(min[0], max[0]),
+                                axis(min[1], max[1]),
+                                axis(min[2], max[2]),
+                            ]
                         });
                     let stats_data = Viewport3DStatsData::new()
                         .with_counts(state.vertex_count, state.triangle_count)
@@ -2617,5 +2746,99 @@ mod tests {
             &mut ctx,
         );
         assert_eq!(state.viewport.shading_mode, DebugShadingMode::Normals);
+    }
+
+    #[test]
+    fn showcase_rejects_non_finite_and_degenerate_resize_pointer_and_dt_inputs() {
+        let mut app = ShowcaseApp::new();
+        let mut ctx = AppContext::new(Vec2::new(1280.0, 800.0));
+        let mut state = app.init(&mut ctx);
+        let original_size = state.last_window_size;
+
+        // 最小化 (0,0)、负尺寸、NaN 与 Inf 尺寸不得污染 last_window_size 且不触发无效重绘。
+        for bad_size in [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(-320.0, 720.0),
+            Vec2::new(f32::NAN, 800.0),
+            Vec2::new(1280.0, f32::INFINITY),
+        ] {
+            let outcome = app.reduce(&mut state, AppEvent::Resize { size: bad_size }, &mut ctx);
+            assert_eq!(outcome.dirty, DirtyFlags::NONE);
+            assert_eq!(state.last_window_size, original_size);
+        }
+
+        // 超大尺寸应被夹紧到安全上限 MAX_WINDOW_DIM_PX。
+        let clamped_outcome = app.reduce(
+            &mut state,
+            AppEvent::Resize {
+                size: Vec2::new(99_999.0, 88_888.0),
+            },
+            &mut ctx,
+        );
+        assert_eq!(clamped_outcome.dirty, DirtyFlags::ALL);
+        assert_eq!(
+            state.last_window_size,
+            Vec2::new(MAX_WINDOW_DIM_PX, MAX_WINDOW_DIM_PX)
+        );
+
+        // 非有限指针坐标不得触发重绘或污染相机。
+        let cam_before = state.viewport.camera;
+        for ev in [
+            AppEvent::PointerDown {
+                pos: Vec2::new(f32::NAN, 100.0),
+                button: PointerButton::Left,
+                click_count: 1,
+                target: Some(NODE_VIEWPORT),
+            },
+            AppEvent::PointerMove {
+                pos: Vec2::new(f32::INFINITY, 100.0),
+                hovered: Some(NODE_VIEWPORT),
+            },
+            AppEvent::Click {
+                node: NODE_VIEWPORT,
+                pos: Vec2::new(100.0, f32::NEG_INFINITY),
+                count: 1,
+            },
+        ] {
+            let outcome = app.reduce(&mut state, ev, &mut ctx);
+            assert_eq!(outcome.dirty, DirtyFlags::NONE);
+        }
+        assert_eq!(state.viewport.camera, cam_before);
+
+        // 顶点动画在极端 dt（NaN / Inf / 负值 / 休眠恢复超大值）下必须安全夹紧并归一化相位。
+        app.set_animate_vertices(&mut state, true);
+        for invalid_dt in [f32::NAN, f32::INFINITY, -1.0, 0.0] {
+            let outcome = app.reduce(&mut state, AppEvent::Tick { dt: invalid_dt }, &mut ctx);
+            assert_eq!(outcome.dirty, DirtyFlags::NONE);
+            assert_eq!(state.anim_phase, 0.0);
+        }
+        let wake_outcome = app.reduce(&mut state, AppEvent::Tick { dt: 3600.0 }, &mut ctx);
+        assert_eq!(wake_outcome.dirty, DirtyFlags::PAINT);
+        assert!(state.anim_phase.is_finite());
+        assert!(state.anim_phase > 0.0 && state.anim_phase < std::f32::consts::TAU);
+        assert!((state.anim_phase - MAX_ANIM_DT_SECS * 1.8).abs() < 1e-5);
+    }
+
+    #[test]
+    fn showcase_ground_elevation_and_debug_mode_cycle_resist_overflow_and_nan() {
+        assert_eq!(
+            compute_ground_elevation([f32::NAN, 0.0, 0.0], [1.0, 1.0, 1.0], UpAxis::YUp),
+            0.0
+        );
+        assert_eq!(
+            compute_ground_elevation([0.0, 0.0, 0.0], [f32::INFINITY, 1.0, 1.0], UpAxis::ZUp),
+            0.0
+        );
+        // 超大坐标下 f64 半径计算不应溢出成 NaN/Inf。
+        let huge = compute_ground_elevation([-1e20, -1e20, -1e20], [1e20, 1e20, 1e20], UpAxis::YUp);
+        assert!(huge.is_finite() && huge < -1e20);
+
+        // 极端步长循环着色模式不得发生整数溢出。
+        let mut app = ShowcaseApp::new();
+        let mut ctx = AppContext::new(Vec2::new(1280.0, 800.0));
+        let mut state = app.init(&mut ctx);
+        app.cycle_debug_mode(&mut state, isize::MAX);
+        app.cycle_debug_mode(&mut state, isize::MIN);
+        assert!(DebugShadingMode::ALL.contains(&state.viewport.shading_mode));
     }
 }
