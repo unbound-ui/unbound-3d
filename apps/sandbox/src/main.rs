@@ -5,20 +5,40 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::path::PathBuf;
+
 use unbound_3d_sandbox::ShowcaseApp;
 use unbound_app::ctl::maybe_run_ctl_for;
 use unbound_app::prelude::{SurfaceAlpha, WindowBackdropMaterial, WindowConfig, run_windowed};
-use unbound_app::{CrashReportConfig, install_panic_hook};
+use unbound_ui::crash::{CrashPreset, CrashRuntime};
+
+/// 解析跨平台默认崩溃日志目录（Windows：`%LOCALAPPDATA%`/`%APPDATA%`，Linux：`$XDG_STATE_HOME`/`~/.local/state`）。
+fn default_crash_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    let base = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("APPDATA"))
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    #[cfg(not(target_os = "windows"))]
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("unbound-3d-showcase").join("crashes")
+}
 
 fn main() {
     if let Some(exit_code) = maybe_run_ctl_for("unbound-3d-showcase") {
         std::process::exit(exit_code);
     }
 
-    install_panic_hook(CrashReportConfig::new(
-        "unbound-3d-showcase",
-        env!("CARGO_PKG_VERSION"),
-    ));
+    let crash_dir = default_crash_dir();
+    let _ = std::fs::create_dir_all(&crash_dir);
+    let _crash_runtime = CrashRuntime::builder("unbound-3d-showcase", crash_dir)
+        .app_version(env!("CARGO_PKG_VERSION"))
+        .preset(CrashPreset::DesktopApp)
+        .issue_url("https://github.com/unbound-ui/unbound-3d/issues/new")
+        .install();
 
     let strings =
         unbound_3d_sandbox::i18n::SandboxStrings::for_locale(unbound_i18n::global_locale());
