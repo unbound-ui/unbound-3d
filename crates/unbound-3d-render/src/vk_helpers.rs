@@ -111,7 +111,17 @@ impl DeviceContext {
     }
 }
 
-/// 带显存占用统计的 Vulkan 缓冲区封装。
+/// 跨线程安全的持久映射主机可见指针包装。
+#[derive(Clone, Copy)]
+struct MappedPtr(std::ptr::NonNull<u8>);
+
+// SAFETY: Vulkan `HOST_VISIBLE | HOST_COHERENT` 持久映射地址在释放前保持有效，
+// 并发访问由调用方的 `&mut` 或外部同步机制保证。
+unsafe impl Send for MappedPtr {}
+// SAFETY: 同上。
+unsafe impl Sync for MappedPtr {}
+
+/// 带显存占用统计与持久映射支持的 Vulkan 缓冲区封装。
 pub struct GpuBuffer {
     /// Vulkan 缓冲句柄。
     pub buffer: vk::Buffer,
@@ -119,10 +129,12 @@ pub struct GpuBuffer {
     pub memory: vk::DeviceMemory,
     /// 实际分配字节数。
     pub size: vk::DeviceSize,
+    /// `HOST_VISIBLE` 缓冲创建时建立的持久映射指针，消除逐帧 `map_memory`/`unmap_memory` 开销。
+    mapped: Option<MappedPtr>,
 }
 
 impl GpuBuffer {
-    /// 创建并分配 Vulkan 缓冲区。
+    /// 创建并分配 Vulkan 缓冲区；当包含 `HOST_VISIBLE` 标志时自动建立持久映射。
     pub fn new(
         ctx: &DeviceContext,
         size: vk::DeviceSize,
@@ -164,14 +176,39 @@ impl GpuBuffer {
             return Err(err.into());
         }
 
+        let mapped = if properties.contains(vk::MemoryPropertyFlags::HOST_VISIBLE) {
+            match unsafe {
+                ctx.device
+                    .map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+            } {
+                Ok(ptr) => std::ptr::NonNull::new(ptr.cast::<u8>()).map(MappedPtr),
+                Err(err) => {
+                    unsafe {
+                        ctx.device.free_memory(memory, None);
+                        ctx.device.destroy_buffer(buffer, None);
+                    }
+                    return Err(err.into());
+                }
+            }
+        } else {
+            None
+        };
+
         Ok(Self {
             buffer,
             memory,
             size: req.size,
+            mapped,
         })
     }
 
-    /// 将字节切片写入 `HOST_VISIBLE | HOST_COHERENT` 缓冲区。
+    /// 返回当前缓冲是否处于持久映射状态。
+    #[must_use]
+    pub const fn is_persistently_mapped(&self) -> bool {
+        self.mapped.is_some()
+    }
+
+    /// 将字节切片写入 `HOST_VISIBLE | HOST_COHERENT` 缓冲区（优先复用持久映射指针）。
     pub fn write_bytes(&self, device: &ash::Device, data: &[u8]) -> RenderResult<()> {
         if data.is_empty() {
             return Ok(());
@@ -183,6 +220,12 @@ impl GpuBuffer {
                 self.size
             )));
         }
+        if let Some(mapped) = self.mapped {
+            unsafe {
+                std::ptr::copy_nonoverlapping(data.as_ptr(), mapped.0.as_ptr(), data.len());
+            }
+            return Ok(());
+        }
         unsafe {
             let ptr = device.map_memory(self.memory, 0, byte_len, vk::MemoryMapFlags::empty())?;
             std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.cast::<u8>(), data.len());
@@ -191,7 +234,7 @@ impl GpuBuffer {
         Ok(())
     }
 
-    /// 从 `HOST_VISIBLE | HOST_COHERENT` 缓冲区读回指定字节数。
+    /// 从 `HOST_VISIBLE | HOST_COHERENT` 缓冲区读回指定字节数（优先复用持久映射指针）。
     pub fn read_bytes(&self, device: &ash::Device, len: usize) -> RenderResult<Vec<u8>> {
         let byte_len = len as vk::DeviceSize;
         if byte_len > self.size {
@@ -204,6 +247,12 @@ impl GpuBuffer {
         if len == 0 {
             return Ok(out);
         }
+        if let Some(mapped) = self.mapped {
+            unsafe {
+                std::ptr::copy_nonoverlapping(mapped.0.as_ptr(), out.as_mut_ptr(), len);
+            }
+            return Ok(out);
+        }
         unsafe {
             let ptr = device.map_memory(self.memory, 0, byte_len, vk::MemoryMapFlags::empty())?;
             std::ptr::copy_nonoverlapping(ptr.cast::<u8>(), out.as_mut_ptr(), len);
@@ -212,9 +261,12 @@ impl GpuBuffer {
         Ok(out)
     }
 
-    /// 显式释放缓冲与设备内存。
+    /// 显式释放缓冲与设备内存（若存在持久映射则先解除映射）。
     pub fn destroy(&mut self, device: &ash::Device) {
         unsafe {
+            if self.mapped.take().is_some() && self.memory != vk::DeviceMemory::null() {
+                device.unmap_memory(self.memory);
+            }
             if self.buffer != vk::Buffer::null() {
                 device.destroy_buffer(self.buffer, None);
                 self.buffer = vk::Buffer::null();
@@ -407,9 +459,9 @@ pub struct ImageBarrierDesc {
     pub array_layers: u32,
 }
 
-/// 录制单条 Vulkan 1.3 `cmd_pipeline_barrier2` 图像布局转换屏障。
-pub fn cmd_transition_image(device: &ash::Device, cmd: vk::CommandBuffer, desc: ImageBarrierDesc) {
-    let barrier = vk::ImageMemoryBarrier2::default()
+#[inline]
+fn build_image_memory_barrier2(desc: ImageBarrierDesc) -> vk::ImageMemoryBarrier2<'static> {
+    vk::ImageMemoryBarrier2::default()
         .src_stage_mask(desc.src_stage)
         .src_access_mask(desc.src_access)
         .dst_stage_mask(desc.dst_stage)
@@ -425,9 +477,45 @@ pub fn cmd_transition_image(device: &ash::Device, cmd: vk::CommandBuffer, desc: 
             level_count: desc.mip_levels.max(1),
             base_array_layer: 0,
             layer_count: desc.array_layers.max(1),
-        });
+        })
+}
+
+/// 录制单条 Vulkan 1.3 `cmd_pipeline_barrier2` 图像布局转换屏障。
+pub fn cmd_transition_image(device: &ash::Device, cmd: vk::CommandBuffer, desc: ImageBarrierDesc) {
+    let barrier = build_image_memory_barrier2(desc);
     let dep_info =
         vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&barrier));
+    unsafe {
+        device.cmd_pipeline_barrier2(cmd, &dep_info);
+    }
+}
+
+/// 合批录制多条 Vulkan 1.3 `cmd_pipeline_barrier2` 图像布局转换屏障（`<= 4` 条时零堆分配）。
+pub fn cmd_transition_images(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    descs: &[ImageBarrierDesc],
+) {
+    if descs.is_empty() {
+        return;
+    }
+    if descs.len() <= 4 {
+        let mut stack = [vk::ImageMemoryBarrier2::default(); 4];
+        for (slot, &desc) in stack.iter_mut().zip(descs.iter()) {
+            *slot = build_image_memory_barrier2(desc);
+        }
+        let dep_info = vk::DependencyInfo::default().image_memory_barriers(&stack[..descs.len()]);
+        unsafe {
+            device.cmd_pipeline_barrier2(cmd, &dep_info);
+        }
+        return;
+    }
+    let barriers: Vec<vk::ImageMemoryBarrier2<'static>> = descs
+        .iter()
+        .copied()
+        .map(build_image_memory_barrier2)
+        .collect();
+    let dep_info = vk::DependencyInfo::default().image_memory_barriers(&barriers);
     unsafe {
         device.cmd_pipeline_barrier2(cmd, &dep_info);
     }

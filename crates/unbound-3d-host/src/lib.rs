@@ -50,14 +50,14 @@ pub struct HostDiagnosticsSnapshot {
 
 #[derive(Clone)]
 struct ShadowTextureEntry {
-    data: TextureRgba8,
+    data: Arc<TextureRgba8>,
     revision: u64,
 }
 
 struct HostSceneState {
     mesh: Option<MeshData>,
     mesh_revision: u64,
-    latest_vertex_update: Option<FrameVertexUpdate>,
+    latest_vertex_update: Option<Arc<FrameVertexUpdate>>,
     vertex_revision: u64,
     textures: BTreeMap<u32, ShadowTextureEntry>,
     texture_revision_seq: u64,
@@ -81,6 +81,13 @@ struct HostSceneState {
     roughness_override: Option<f32>,
     metallic_override: Option<f32>,
     diagnostics: HostDiagnosticsSnapshot,
+    last_error: Option<String>,
+}
+
+fn lock_state(state: &Mutex<HostSceneState>) -> std::sync::MutexGuard<'_, HostSceneState> {
+    state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl Default for HostSceneState {
@@ -112,6 +119,7 @@ impl Default for HostSceneState {
             roughness_override: None,
             metallic_override: None,
             diagnostics: HostDiagnosticsSnapshot::default(),
+            last_error: None,
         }
     }
 }
@@ -169,7 +177,7 @@ impl Viewport3DHostController {
 
     /// 提交或替换当前视口渲染的完整 PBR 网格（同时存入 CPU 影子状态以支持设备丢失重建）。
     pub fn set_mesh(&self, mesh: MeshData) {
-        let mut state = self.state.lock().expect("host scene lock poisoned");
+        let mut state = lock_state(&self.state);
         state.mesh = Some(mesh);
         state.mesh_revision = state.mesh_revision.wrapping_add(1);
         state.latest_vertex_update = None;
@@ -177,7 +185,7 @@ impl Viewport3DHostController {
 
     /// 清空当前视口网格。
     pub fn clear_mesh(&self) {
-        let mut state = self.state.lock().expect("host scene lock poisoned");
+        let mut state = lock_state(&self.state);
         state.mesh = None;
         state.mesh_revision = state.mesh_revision.wrapping_add(1);
         state.latest_vertex_update = None;
@@ -185,20 +193,20 @@ impl Viewport3DHostController {
 
     /// 提交帧间动画顶点热更新（零重建 IBO，轮转 `vbo_ring`；同时保留最新帧快照供设备丢失重放）。
     pub fn update_frame_vertices(&self, update: FrameVertexUpdate) {
-        let mut state = self.state.lock().expect("host scene lock poisoned");
-        state.latest_vertex_update = Some(update);
+        let mut state = lock_state(&self.state);
+        state.latest_vertex_update = Some(Arc::new(update));
         state.vertex_revision = state.vertex_revision.wrapping_add(1);
     }
 
     /// 提交或替换指定逻辑 ID 的 RGBA8 纹理（可用于 PBR 贴图槽或单槽 `MatCap`）。
     pub fn upload_texture(&self, texture_id: u32, texture: TextureRgba8) {
-        let mut state = self.state.lock().expect("host scene lock poisoned");
+        let mut state = lock_state(&self.state);
         state.texture_revision_seq = state.texture_revision_seq.wrapping_add(1);
         let rev = state.texture_revision_seq;
         state.textures.insert(
             texture_id,
             ShadowTextureEntry {
-                data: texture,
+                data: Arc::new(texture),
                 revision: rev,
             },
         );
@@ -206,49 +214,49 @@ impl Viewport3DHostController {
 
     /// 设置光照、环境与曝光配置。
     pub fn set_lighting(&self, lighting: LightingConfig) {
-        let mut state = self.state.lock().expect("host scene lock poisoned");
+        let mut state = lock_state(&self.state);
         state.lighting = lighting;
     }
 
     /// 设置渲染画质档位（控制阴影分辨率与默认 MSAA 档位）。
     pub fn set_quality_tier(&self, tier: RenderQualityTier) {
-        let mut state = self.state.lock().expect("host scene lock poisoned");
+        let mut state = lock_state(&self.state);
         state.quality_tier = tier;
     }
 
     /// 开关单向主光阴影贴图。
     pub fn set_shadows_enabled(&self, enabled: bool) {
-        let mut state = self.state.lock().expect("host scene lock poisoned");
+        let mut state = lock_state(&self.state);
         state.shadows_enabled = enabled;
     }
 
     /// 切换调试着色模式（全 11 种诊断模式 + `MatCap`）。
     pub fn set_debug_mode(&self, mode: DebugShadingMode) {
-        let mut state = self.state.lock().expect("host scene lock poisoned");
+        let mut state = lock_state(&self.state);
         state.debug_mode = mode;
     }
 
     /// 设置动态面剔除模式。
     pub fn set_cull_mode(&self, mode: CullMode) {
-        let mut state = self.state.lock().expect("host scene lock poisoned");
+        let mut state = lock_state(&self.state);
         state.cull_mode = mode;
     }
 
     /// 设置动态正面绕序约定。
     pub fn set_front_face(&self, face: FrontFace) {
-        let mut state = self.state.lock().expect("host scene lock poisoned");
+        let mut state = lock_state(&self.state);
         state.front_face = face;
     }
 
     /// 绑定或清空单槽 `MatCap` 纹理逻辑 ID（`None` 时使用内置程序化陶瓷球面 MatCap）。
     pub fn set_matcap_texture_id(&self, texture_id: Option<u32>) {
-        let mut state = self.state.lock().expect("host scene lock poisoned");
+        let mut state = lock_state(&self.state);
         state.matcap_texture_id = texture_id;
     }
 
     /// 配置世界地面参考网格显隐、上轴方向与高程。
     pub fn set_ground_grid(&self, visible: bool, up_axis: UpAxis, elevation: f32) {
-        let mut state = self.state.lock().expect("host scene lock poisoned");
+        let mut state = lock_state(&self.state);
         state.show_ground_grid = visible;
         state.up_axis = up_axis;
         state.ground_elevation = elevation;
@@ -256,47 +264,44 @@ impl Viewport3DHostController {
 
     /// 开关模型 AABB 包围盒框线叠加。
     pub fn set_aabb_bounds(&self, visible: bool) {
-        let mut state = self.state.lock().expect("host scene lock poisoned");
+        let mut state = lock_state(&self.state);
         state.show_aabb_bounds = visible;
     }
 
     /// 设置 HDR 离屏背景清屏颜色（线性 RGBA）。
     pub fn set_clear_color(&self, clear_color: [f32; 4]) {
-        let mut state = self.state.lock().expect("host scene lock poisoned");
+        let mut state = lock_state(&self.state);
         state.clear_color = clear_color;
     }
 
     /// 显式设置渲染相机状态快照（`None` 时回退至默认 [`CameraState`]）。
     pub fn set_camera(&self, camera: Option<CameraState>) {
-        let mut state = self.state.lock().expect("host scene lock poisoned");
+        let mut state = lock_state(&self.state);
         state.camera_override = camera;
     }
 
     /// 从 [`OrbitCamera`] 单一事实源直接同步渲染相机快照与世界坐标系上轴。
     pub fn set_orbit_camera(&self, camera: &OrbitCamera) {
-        let mut state = self.state.lock().expect("host scene lock poisoned");
+        let mut state = lock_state(&self.state);
         state.camera_override = Some(camera.to_camera_state());
         state.up_axis = camera.up_axis;
     }
 
     /// 显式覆盖内部 HDR 渲染缩放系数（`None` 时默认使用 `1.0`，不再回退读取宿主 `ViewportRenderPassDesc::render_scale`）。
     pub fn set_render_scale(&self, scale: Option<f32>) {
-        let mut state = self.state.lock().expect("host scene lock poisoned");
+        let mut state = lock_state(&self.state);
         state.render_scale_override = scale;
     }
 
     /// 显式覆盖期望的 MSAA 采样数（`1` 或 `4`；`None` 时跟随画质档位默认采样数）。
     pub fn set_requested_msaa(&self, samples: Option<u32>) {
-        let mut state = self.state.lock().expect("host scene lock poisoned");
+        let mut state = lock_state(&self.state);
         state.requested_msaa_override = samples;
     }
 
     /// 设置线框高亮颜色（线性 RGBA，同步至 `Wireframe` 与 `SolidWithWireframe` 管线）。
     pub fn set_wireframe_color(&self, color: [f32; 4]) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = lock_state(&self.state);
         state.wireframe_color = color.map(|c| {
             if c.is_finite() {
                 c.clamp(0.0, 1.0)
@@ -308,10 +313,7 @@ impl Viewport3DHostController {
 
     /// 设置线框叠加不透明度（自动钳制至 `0.0..=1.0`）。
     pub fn set_wireframe_opacity(&self, opacity: f32) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = lock_state(&self.state);
         state.wireframe_opacity = if opacity.is_finite() {
             opacity.clamp(0.0, 1.0)
         } else {
@@ -321,10 +323,7 @@ impl Viewport3DHostController {
 
     /// 设置或清除全局 PBR 粗糙度调试覆盖（`None` 回退网格原生材质，`Some(r)` 钳制至 `0.04..=1.0`）。
     pub fn set_roughness_override(&self, roughness: Option<f32>) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = lock_state(&self.state);
         state.roughness_override = roughness
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(0.04, 1.0));
@@ -332,10 +331,7 @@ impl Viewport3DHostController {
 
     /// 设置或清除全局 PBR 金属度调试覆盖（`None` 回退网格原生材质，`Some(m)` 钳制至 `0.0..=1.0`）。
     pub fn set_metallic_override(&self, metallic: Option<f32>) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = lock_state(&self.state);
         state.metallic_override = metallic
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(0.0, 1.0));
@@ -371,10 +367,18 @@ impl Viewport3DHostController {
     /// 读取当前桥接诊断快照（含 attach/detach 次数、已渲染帧数与最新显存统计）。
     #[must_use]
     pub fn diagnostics(&self) -> HostDiagnosticsSnapshot {
-        self.state
-            .lock()
-            .expect("host scene lock poisoned")
-            .diagnostics
+        lock_state(&self.state).diagnostics
+    }
+
+    /// 读取最近一次在 `pre_render` 或 `record_pass` 中捕获的渲染或上传错误（无错误时返回 `None`）。
+    #[must_use]
+    pub fn last_error(&self) -> Option<String> {
+        lock_state(&self.state).last_error.clone()
+    }
+
+    /// 清空已记录的最近一次桥接错误。
+    pub fn clear_last_error(&self) {
+        lock_state(&self.state).last_error = None;
     }
 }
 
@@ -415,7 +419,7 @@ impl CustomViewportPass for Unbound3DViewportPass {
         let mut desc = ViewportRenderPassDesc::new(self.viewport_id);
         desc.color_space = ViewportColorSpace::SrgbEncodedUnorm8;
         desc.target_mode = RenderTargetMode::HostManaged;
-        let state = self.state.lock().expect("host scene lock poisoned");
+        let state = lock_state(&self.state);
         desc.clear_color = state.clear_color;
         desc
     }
@@ -451,19 +455,19 @@ impl CustomViewportPass for Unbound3DViewportPass {
         )
         .map_err(map_render_error)?;
 
-        // 从 CPU 影子状态提取快照，避免持锁期间执行 Vulkan 上传。
+        // 从 CPU 影子状态提取零拷贝纹理/顶点句柄快照，避免持锁期间执行 Vulkan 上传或大缓冲深拷贝。
         let (textures_snapshot, mesh_snapshot, mesh_rev, vert_snapshot, vert_rev) = {
-            let state = self.state.lock().expect("host scene lock poisoned");
-            let textures: Vec<(u32, u64, TextureRgba8)> = state
+            let state = lock_state(&self.state);
+            let textures: Vec<(u32, u64, Arc<TextureRgba8>)> = state
                 .textures
                 .iter()
-                .map(|(&id, entry)| (id, entry.revision, entry.data.clone()))
+                .map(|(&id, entry)| (id, entry.revision, Arc::clone(&entry.data)))
                 .collect();
             (
                 textures,
                 state.mesh.clone(),
                 state.mesh_revision,
-                state.latest_vertex_update.clone(),
+                state.latest_vertex_update.as_ref().map(Arc::clone),
                 state.vertex_revision,
             )
         };
@@ -498,9 +502,10 @@ impl CustomViewportPass for Unbound3DViewportPass {
         let vram = renderer.vram_bytes();
         self.renderer = Some(renderer);
 
-        let mut state = self.state.lock().expect("host scene lock poisoned");
+        let mut state = lock_state(&self.state);
         state.diagnostics.attach_count = state.diagnostics.attach_count.saturating_add(1);
         state.diagnostics.last_vram_bytes = vram;
+        state.last_error = None;
         Ok(())
     }
 
@@ -512,7 +517,7 @@ impl CustomViewportPass for Unbound3DViewportPass {
         self.synced_vertex_revision = 0;
         self.synced_texture_revisions.clear();
 
-        let mut state = self.state.lock().expect("host scene lock poisoned");
+        let mut state = lock_state(&self.state);
         state.diagnostics.detach_count = state.diagnostics.detach_count.saturating_add(1);
         state.diagnostics.last_vram_bytes = 0;
     }
@@ -532,11 +537,11 @@ impl CustomViewportPass for Unbound3DViewportPass {
         renderer.set_frame_generation(ctx.frame.frame_index, ctx.frame.completed_generation);
 
         let (pending_textures, pending_mesh, mesh_rev, pending_vertices, vert_rev, render_input) = {
-            let state = self.state.lock().expect("host scene lock poisoned");
+            let state = lock_state(&self.state);
             let mut textures = Vec::new();
             for (&tex_id, entry) in &state.textures {
                 if self.synced_texture_revisions.get(&tex_id).copied() != Some(entry.revision) {
-                    textures.push((tex_id, entry.revision, entry.data.clone()));
+                    textures.push((tex_id, entry.revision, Arc::clone(&entry.data)));
                 }
             }
             let mesh_change = if state.mesh_revision != self.synced_mesh_revision {
@@ -545,7 +550,7 @@ impl CustomViewportPass for Unbound3DViewportPass {
                 None
             };
             let vert_change = if state.vertex_revision != self.synced_vertex_revision {
-                state.latest_vertex_update.clone()
+                state.latest_vertex_update.as_ref().map(Arc::clone)
             } else {
                 None
             };
@@ -592,22 +597,29 @@ impl CustomViewportPass for Unbound3DViewportPass {
             )
         };
 
+        let mut frame_error: Option<String> = None;
+
         for (tex_id, tex_rev, tex_data) in pending_textures {
-            if renderer
-                .upload_texture_on_cmd(ctx.cmd, tex_id, &tex_data)
-                .is_ok()
-            {
-                self.synced_texture_revisions.insert(tex_id, tex_rev);
+            match renderer.upload_texture_on_cmd(ctx.cmd, tex_id, &tex_data) {
+                Ok(()) => {
+                    self.synced_texture_revisions.insert(tex_id, tex_rev);
+                }
+                Err(err) => {
+                    frame_error = Some(format!("texture upload ({tex_id}) failed: {err}"));
+                }
             }
         }
 
         if let Some(maybe_mesh) = pending_mesh {
             match maybe_mesh {
-                Some(mesh) => {
-                    if renderer.upload_mesh(mesh).is_ok() {
+                Some(mesh) => match renderer.upload_mesh(mesh) {
+                    Ok(()) => {
                         self.synced_mesh_revision = mesh_rev;
                     }
-                }
+                    Err(err) => {
+                        frame_error = Some(format!("mesh upload failed: {err}"));
+                    }
+                },
                 None => {
                     renderer.clear_mesh();
                     self.synced_mesh_revision = mesh_rev;
@@ -615,21 +627,35 @@ impl CustomViewportPass for Unbound3DViewportPass {
             }
         }
 
-        if let Some(update) = pending_vertices
-            && renderer.update_frame_vertices(&update).is_ok()
-        {
-            self.synced_vertex_revision = vert_rev;
+        if let Some(update) = pending_vertices {
+            match renderer.update_frame_vertices(&update) {
+                Ok(_) => {
+                    self.synced_vertex_revision = vert_rev;
+                }
+                Err(err) => {
+                    frame_error = Some(format!("frame vertex update failed: {err}"));
+                }
+            }
         }
 
         self.last_exposure = render_input.lighting.exposure;
-        if renderer.pre_render(ctx.cmd, &render_input).is_ok() {
-            let vram = renderer.vram_bytes();
-            let shadow_res = renderer.shadow_map_resolution();
-            let hdr_extent = renderer.hdr_extent();
-            let mut state = self.state.lock().expect("host scene lock poisoned");
-            state.diagnostics.last_vram_bytes = vram;
-            state.diagnostics.last_shadow_resolution = shadow_res;
-            state.diagnostics.last_hdr_extent = hdr_extent;
+        match renderer.pre_render(ctx.cmd, &render_input) {
+            Ok(()) => {
+                let vram = renderer.vram_bytes();
+                let shadow_res = renderer.shadow_map_resolution();
+                let hdr_extent = renderer.hdr_extent();
+                let mut state = lock_state(&self.state);
+                state.diagnostics.last_vram_bytes = vram;
+                state.diagnostics.last_shadow_resolution = shadow_res;
+                state.diagnostics.last_hdr_extent = hdr_extent;
+                if let Some(err) = frame_error {
+                    state.last_error = Some(err);
+                }
+            }
+            Err(err) => {
+                let mut state = lock_state(&self.state);
+                state.last_error = Some(format!("pre_render failed: {err}"));
+            }
         }
     }
 
@@ -645,17 +671,23 @@ impl CustomViewportPass for Unbound3DViewportPass {
             width: ctx.extent.0,
             height: ctx.extent.1,
         };
-        let draw_res = renderer.record_tonemap_draw_in_active_pass(
+        match renderer.record_tonemap_draw_in_active_pass(
             ctx.cmd,
             ctx.color_format,
             ctx.depth_format,
             ctx.sample_count.vk_sample_count(),
             extent,
             self.last_exposure,
-        );
-        if draw_res.is_ok() {
-            let mut state = self.state.lock().expect("host scene lock poisoned");
-            state.diagnostics.rendered_frames = state.diagnostics.rendered_frames.saturating_add(1);
+        ) {
+            Ok(()) => {
+                let mut state = lock_state(&self.state);
+                state.diagnostics.rendered_frames =
+                    state.diagnostics.rendered_frames.saturating_add(1);
+            }
+            Err(err) => {
+                let mut state = lock_state(&self.state);
+                state.last_error = Some(format!("record_pass failed: {err}"));
+            }
         }
     }
 }
@@ -720,5 +752,35 @@ mod tests {
             snap.projection,
             CameraProjection::Orthographic { half_height } if half_height > 0.1
         ));
+    }
+
+    #[test]
+    fn host_controller_tracks_and_clears_last_error_without_poison_panic() {
+        let controller = Viewport3DHostController::new(ViewportId::new(42));
+        assert_eq!(controller.last_error(), None);
+
+        {
+            let mut state = lock_state(&controller.state);
+            state.last_error = Some("simulated upload failure".to_owned());
+        }
+        assert_eq!(
+            controller.last_error().as_deref(),
+            Some("simulated upload failure")
+        );
+
+        controller.clear_last_error();
+        assert_eq!(controller.last_error(), None);
+
+        // 模拟其他线程持锁 panic 导致 Mutex 中毒后，控制器读写仍应平滑恢复而非级联 panic。
+        let shared = Arc::clone(&controller.state);
+        let _ = std::thread::spawn(move || {
+            let _guard = shared.lock().expect("acquire lock to poison");
+            panic!("intentional poison for resilience test");
+        })
+        .join();
+
+        controller.set_shadows_enabled(false);
+        assert_eq!(controller.diagnostics().rendered_frames, 0);
+        assert_eq!(controller.last_error(), None);
     }
 }

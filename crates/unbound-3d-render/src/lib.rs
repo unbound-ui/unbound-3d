@@ -10,6 +10,7 @@ pub mod helpers;
 pub mod ibl;
 pub mod math;
 pub mod mesh_gpu;
+mod pipeline;
 pub mod renderer;
 pub mod texture;
 pub mod vk_helpers;

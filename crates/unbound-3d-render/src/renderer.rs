@@ -20,15 +20,17 @@ use crate::helpers::{
 use crate::ibl::ProceduralIblResources;
 use crate::math::{Mat4, camera_view_proj, look_at_rh, mul_mat4, normalize3, orthographic_rh_zo};
 use crate::mesh_gpu::GpuMesh;
+use crate::pipeline::{
+    PbrPipelineSet, TonemapPipelineKey, build_shadow_pipeline, build_tonemap_pipeline,
+};
 use crate::texture::{TextureRgba8, TextureStore};
 use crate::vk_helpers::{
     DeviceContext, GpuBuffer, GpuImage, ImageBarrierDesc, ImageDesc, cmd_transition_image,
-    create_shader_module, submit_one_time,
+    cmd_transition_images, create_shader_module, submit_one_time,
 };
 
 const PBR_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pbr.vert.spv"));
 const PBR_FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pbr.frag.spv"));
-const SHADOW_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shadow.vert.spv"));
 const LINE_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/line.vert.spv"));
 const LINE_FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/line.frag.spv"));
 const TONEMAP_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tonemap.vert.spv"));
@@ -265,156 +267,38 @@ impl ShadowTarget {
     }
 }
 
-#[derive(Clone, Copy)]
-struct PbrPipelineSpec {
-    samples: vk::SampleCountFlags,
-    topology: vk::PrimitiveTopology,
-    polygon_mode: vk::PolygonMode,
-    depth_test: bool,
-    depth_write: bool,
-    depth_bias: bool,
-    blend_mode: BlendMode,
+/// 辅助线框缓存键（仅当网格、包围盒或上轴/高程变化时才重新生成并上传 `line_vbo`）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HelperLinesKey {
+    show_ground_grid: bool,
+    show_aabb_bounds: bool,
+    up_axis: UpAxis,
+    ground_elevation_bits: u32,
+    bounds_bits: Option<([u32; 3], [u32; 3])>,
 }
 
-#[derive(Clone, Copy)]
-enum BlendMode {
-    Opaque,
-    Alpha,
-    Additive,
-}
-
-struct PbrPipelineSet {
-    samples: vk::SampleCountFlags,
-    opaque_fill: vk::Pipeline,
-    blend_fill: vk::Pipeline,
-    wireframe: vk::Pipeline,
-    point_cloud: vk::Pipeline,
-    overdraw: vk::Pipeline,
-    line_overlay: vk::Pipeline,
-}
-
-impl PbrPipelineSet {
-    #[allow(clippy::too_many_arguments)]
-    fn create(
-        ctx: &DeviceContext,
-        pbr_layout: vk::PipelineLayout,
-        line_layout: vk::PipelineLayout,
-        pbr_vert: vk::ShaderModule,
-        pbr_frag: vk::ShaderModule,
-        line_vert: vk::ShaderModule,
-        line_frag: vk::ShaderModule,
-        samples: vk::SampleCountFlags,
-    ) -> RenderResult<Self> {
-        let device = &ctx.device;
-        let wire_mode = if ctx.device_features.fill_mode_non_solid == vk::TRUE {
-            vk::PolygonMode::LINE
+impl HelperLinesKey {
+    fn from_input(input: &RenderPassInput, bounds: Option<Aabb>) -> Self {
+        let bounds_bits = if input.show_aabb_bounds {
+            bounds.map(|b| {
+                (
+                    [b.min[0].to_bits(), b.min[1].to_bits(), b.min[2].to_bits()],
+                    [b.max[0].to_bits(), b.max[1].to_bits(), b.max[2].to_bits()],
+                )
+            })
         } else {
-            vk::PolygonMode::FILL
+            None
         };
-
-        let opaque_fill = build_pbr_pipeline(
-            device,
-            pbr_layout,
-            pbr_vert,
-            pbr_frag,
-            PbrPipelineSpec {
-                samples,
-                topology: vk::PrimitiveTopology::TRIANGLE_LIST,
-                polygon_mode: vk::PolygonMode::FILL,
-                depth_test: true,
-                depth_write: true,
-                depth_bias: false,
-                blend_mode: BlendMode::Opaque,
+        Self {
+            show_ground_grid: input.show_ground_grid,
+            show_aabb_bounds: input.show_aabb_bounds,
+            up_axis: input.up_axis,
+            ground_elevation_bits: if input.show_ground_grid {
+                input.ground_elevation.to_bits()
+            } else {
+                0
             },
-        )?;
-        let blend_fill = build_pbr_pipeline(
-            device,
-            pbr_layout,
-            pbr_vert,
-            pbr_frag,
-            PbrPipelineSpec {
-                samples,
-                topology: vk::PrimitiveTopology::TRIANGLE_LIST,
-                polygon_mode: vk::PolygonMode::FILL,
-                depth_test: true,
-                depth_write: false,
-                depth_bias: false,
-                blend_mode: BlendMode::Alpha,
-            },
-        )?;
-        let wireframe = build_pbr_pipeline(
-            device,
-            pbr_layout,
-            pbr_vert,
-            pbr_frag,
-            PbrPipelineSpec {
-                samples,
-                topology: vk::PrimitiveTopology::TRIANGLE_LIST,
-                polygon_mode: wire_mode,
-                depth_test: true,
-                depth_write: false,
-                depth_bias: true,
-                blend_mode: BlendMode::Alpha,
-            },
-        )?;
-        let point_cloud = build_pbr_pipeline(
-            device,
-            pbr_layout,
-            pbr_vert,
-            pbr_frag,
-            PbrPipelineSpec {
-                samples,
-                topology: vk::PrimitiveTopology::POINT_LIST,
-                polygon_mode: vk::PolygonMode::FILL,
-                depth_test: true,
-                depth_write: true,
-                depth_bias: false,
-                blend_mode: BlendMode::Opaque,
-            },
-        )?;
-        let overdraw = build_pbr_pipeline(
-            device,
-            pbr_layout,
-            pbr_vert,
-            pbr_frag,
-            PbrPipelineSpec {
-                samples,
-                topology: vk::PrimitiveTopology::TRIANGLE_LIST,
-                polygon_mode: vk::PolygonMode::FILL,
-                depth_test: false,
-                depth_write: false,
-                depth_bias: false,
-                blend_mode: BlendMode::Additive,
-            },
-        )?;
-        let line_overlay = build_line_pipeline(device, line_layout, line_vert, line_frag, samples)?;
-
-        Ok(Self {
-            samples,
-            opaque_fill,
-            blend_fill,
-            wireframe,
-            point_cloud,
-            overdraw,
-            line_overlay,
-        })
-    }
-
-    fn destroy(&mut self, device: &ash::Device) {
-        unsafe {
-            for p in [
-                &mut self.opaque_fill,
-                &mut self.blend_fill,
-                &mut self.wireframe,
-                &mut self.point_cloud,
-                &mut self.overdraw,
-                &mut self.line_overlay,
-            ] {
-                if *p != vk::Pipeline::null() {
-                    device.destroy_pipeline(*p, None);
-                    *p = vk::Pipeline::null();
-                }
-            }
+            bounds_bits,
         }
     }
 }
@@ -443,7 +327,6 @@ enum RetiredGpuResource {
     MaterialTable(MaterialGpuTable),
     HdrTargets(HdrTargets),
     ShadowTarget(ShadowTarget),
-    PbrPipelines(PbrPipelineSet),
 }
 
 impl RetiredGpuResource {
@@ -455,17 +338,15 @@ impl RetiredGpuResource {
             Self::MaterialTable(t) => t.destroy(device),
             Self::HdrTargets(h) => h.destroy(device),
             Self::ShadowTarget(s) => s.destroy(device),
-            Self::PbrPipelines(p) => p.destroy(device),
         }
     }
 }
-
-type TonemapPipelineKey = (vk::Format, vk::Format, vk::SampleCountFlags);
 
 /// 独立或宿主可嵌入的 Vulkan 1.3 PBR 渲染器。
 pub struct PbrRenderer {
     ctx: DeviceContext,
     upload_pool: vk::CommandPool,
+    pipeline_cache: vk::PipelineCache,
     ibl: ProceduralIblResources,
     textures: TextureStore,
     mesh: Option<GpuMesh>,
@@ -482,6 +363,10 @@ pub struct PbrRenderer {
     line_vert_module: vk::ShaderModule,
     line_frag_module: vk::ShaderModule,
     line_vbo: Option<GpuBuffer>,
+    helper_lines_key: Option<HelperLinesKey>,
+    helper_lines_scratch: Vec<LineVertex>,
+    helper_line_vertex_count: u32,
+    helper_lines_upload_count: u64,
 
     frame_ubo: GpuBuffer,
     static_pool: vk::DescriptorPool,
@@ -495,12 +380,17 @@ pub struct PbrRenderer {
     pbr_pipeline_layout: vk::PipelineLayout,
     pbr_vert_module: vk::ShaderModule,
     pbr_frag_module: vk::ShaderModule,
-    pbr_pipelines: Option<PbrPipelineSet>,
+    /// 按 MSAA 采样数缓存的 PBR 管线集合（1x / 4x 共存，切换画质档位零重建）。
+    pbr_pipelines: Vec<PbrPipelineSet>,
 
     tonemap_pipeline_layout: vk::PipelineLayout,
+    tonemap_vert_module: vk::ShaderModule,
+    tonemap_frag_module: vk::ShaderModule,
     tonemap_pipeline: vk::Pipeline,
     tonemap_pipelines: Vec<(TonemapPipelineKey, vk::Pipeline)>,
 
+    /// 逐帧复用的透明子网格排序暂存缓冲，避免每帧堆分配。
+    submesh_order_scratch: Vec<usize>,
     material_table: Option<MaterialGpuTable>,
     materials_dirty: bool,
     current_generation: u64,
@@ -716,6 +606,10 @@ impl PbrRenderer {
                 None,
             )?
         };
+        let pipeline_cache = unsafe {
+            ctx.device
+                .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)?
+        };
         let pbr_vert_module = create_shader_module(&ctx.device, PBR_VERT_SPV)?;
         let pbr_frag_module = create_shader_module(&ctx.device, PBR_FRAG_SPV)?;
 
@@ -726,7 +620,8 @@ impl PbrRenderer {
                 None,
             )?
         };
-        let shadow_pipeline = build_shadow_pipeline(&ctx.device, shadow_pipeline_layout)?;
+        let shadow_pipeline =
+            build_shadow_pipeline(&ctx.device, pipeline_cache, shadow_pipeline_layout)?;
 
         let line_pipeline_layout = unsafe {
             ctx.device.create_pipeline_layout(
@@ -750,9 +645,14 @@ impl PbrRenderer {
                 None,
             )?
         };
+        let tonemap_vert_module = create_shader_module(&ctx.device, TONEMAP_VERT_SPV)?;
+        let tonemap_frag_module = create_shader_module(&ctx.device, TONEMAP_FRAG_SPV)?;
         let tonemap_pipeline = build_tonemap_pipeline(
             &ctx.device,
+            pipeline_cache,
             tonemap_pipeline_layout,
+            tonemap_vert_module,
+            tonemap_frag_module,
             output_format,
             vk::Format::UNDEFINED,
             vk::SampleCountFlags::TYPE_1,
@@ -761,6 +661,7 @@ impl PbrRenderer {
         Ok(Self {
             ctx,
             upload_pool,
+            pipeline_cache,
             ibl,
             textures,
             mesh: None,
@@ -775,6 +676,10 @@ impl PbrRenderer {
             line_vert_module,
             line_frag_module,
             line_vbo: None,
+            helper_lines_key: None,
+            helper_lines_scratch: Vec::new(),
+            helper_line_vertex_count: 0,
+            helper_lines_upload_count: 0,
             frame_ubo,
             static_pool,
             frame_set_layout,
@@ -786,10 +691,13 @@ impl PbrRenderer {
             pbr_pipeline_layout,
             pbr_vert_module,
             pbr_frag_module,
-            pbr_pipelines: None,
+            pbr_pipelines: Vec::new(),
             tonemap_pipeline_layout,
+            tonemap_vert_module,
+            tonemap_frag_module,
             tonemap_pipeline,
             tonemap_pipelines: Vec::new(),
+            submesh_order_scratch: Vec::new(),
             material_table: None,
             materials_dirty: false,
             current_generation: 0,
@@ -933,6 +841,18 @@ impl PbrRenderer {
         self.shadow_active_resolution
     }
 
+    /// 返回累计触发的辅助线框（地面网格/AABB）VBO 上传次数（稳态帧命中缓存时保持不变）。
+    #[must_use]
+    pub const fn helper_lines_upload_count(&self) -> u64 {
+        self.helper_lines_upload_count
+    }
+
+    /// 返回当前已缓存的 PBR MSAA 管线集合数量（最多为 2：1x 与 4x）。
+    #[must_use]
+    pub fn cached_pbr_pipeline_set_count(&self) -> usize {
+        self.pbr_pipelines.len()
+    }
+
     /// 录制前置主光阴影深度 Pass + 离屏线性 HDR PBR/调试/辅助几何 Pass（供宿主 `pre_render` 或无头管线调用）。
     pub fn pre_render(
         &mut self,
@@ -966,7 +886,7 @@ impl PbrRenderer {
 
         self.ensure_hdr_targets(hdr_w, hdr_h, samples)?;
         self.ensure_shadow_target(desired_shadow_res)?;
-        self.ensure_pbr_pipelines(samples)?;
+        let pipeline_set_idx = self.ensure_pbr_pipelines(samples)?;
         if self.bound_matcap_id != input.matcap_texture_id {
             self.refresh_matcap_binding(input.matcap_texture_id);
         }
@@ -975,12 +895,8 @@ impl PbrRenderer {
             self.materials_dirty = false;
         }
 
-        // 准备辅助几何线段顶点（地面网格 + AABB 框线）。
-        let line_vertices = self.collect_helper_lines(input);
-        let line_vertex_count = line_vertices.len() as u32;
-        if !line_vertices.is_empty() {
-            self.upload_line_vertices(&line_vertices)?;
-        }
+        // 仅在辅助线框配置或网格包围盒变化时重新生成并上传 line_vbo（稳态帧零分配、零上传）。
+        let line_vertex_count = self.ensure_helper_lines(input)?;
 
         // 更新 FrameUniform。
         let aspect = (hdr_w as f32) / (hdr_h as f32);
@@ -1091,59 +1007,50 @@ impl PbrRenderer {
 
         // Pass 2：主线性 HDR PBR / 调试着色 / 辅助线框 Pass。
         let targets = self.hdr_targets.as_ref().expect("hdr targets ensured");
-        let pipelines = self.pbr_pipelines.as_ref().expect("pbr pipelines ensured");
 
-        if let Some(msaa) = &targets.msaa_color {
-            cmd_transition_image(
-                &self.ctx.device,
-                cmd,
-                ImageBarrierDesc {
-                    image: msaa.image,
-                    aspect: vk::ImageAspectFlags::COLOR,
-                    src_stage: vk::PipelineStageFlags2::TOP_OF_PIPE,
-                    src_access: vk::AccessFlags2::NONE,
-                    dst_stage: vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                    dst_access: vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                    old_layout: vk::ImageLayout::UNDEFINED,
-                    new_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                    mip_levels: 1,
-                    array_layers: 1,
-                },
-            );
-        }
-        cmd_transition_image(
-            &self.ctx.device,
-            cmd,
-            ImageBarrierDesc {
-                image: targets.resolved_color.image,
+        let mut hdr_barriers = [ImageBarrierDesc {
+            image: targets.resolved_color.image,
+            aspect: vk::ImageAspectFlags::COLOR,
+            src_stage: vk::PipelineStageFlags2::FRAGMENT_SHADER,
+            src_access: vk::AccessFlags2::SHADER_SAMPLED_READ,
+            dst_stage: vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+            dst_access: vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+            old_layout: vk::ImageLayout::UNDEFINED,
+            new_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            mip_levels: 1,
+            array_layers: 1,
+        }; 3];
+        hdr_barriers[1] = ImageBarrierDesc {
+            image: targets.depth.image,
+            aspect: vk::ImageAspectFlags::DEPTH,
+            src_stage: vk::PipelineStageFlags2::TOP_OF_PIPE,
+            src_access: vk::AccessFlags2::NONE,
+            dst_stage: vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+            dst_access: vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            old_layout: vk::ImageLayout::UNDEFINED,
+            new_layout: vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+            mip_levels: 1,
+            array_layers: 1,
+        };
+        let barrier_count = if let Some(msaa) = &targets.msaa_color {
+            hdr_barriers[2] = ImageBarrierDesc {
+                image: msaa.image,
                 aspect: vk::ImageAspectFlags::COLOR,
-                src_stage: vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                src_access: vk::AccessFlags2::SHADER_SAMPLED_READ,
+                src_stage: vk::PipelineStageFlags2::TOP_OF_PIPE,
+                src_access: vk::AccessFlags2::NONE,
                 dst_stage: vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
                 dst_access: vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
                 old_layout: vk::ImageLayout::UNDEFINED,
                 new_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                 mip_levels: 1,
                 array_layers: 1,
-            },
-        );
-        cmd_transition_image(
-            &self.ctx.device,
-            cmd,
-            ImageBarrierDesc {
-                image: targets.depth.image,
-                aspect: vk::ImageAspectFlags::DEPTH,
-                src_stage: vk::PipelineStageFlags2::TOP_OF_PIPE,
-                src_access: vk::AccessFlags2::NONE,
-                dst_stage: vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                    | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-                dst_access: vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                old_layout: vk::ImageLayout::UNDEFINED,
-                new_layout: vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
-                mip_levels: 1,
-                array_layers: 1,
-            },
-        );
+            };
+            3
+        } else {
+            2
+        };
+        cmd_transition_images(&self.ctx.device, cmd, &hdr_barriers[..barrier_count]);
 
         let clear_color = vk::ClearValue {
             color: vk::ClearColorValue {
@@ -1197,6 +1104,7 @@ impl PbrRenderer {
             .depth_attachment(&depth_attachment);
 
         unsafe {
+            let pipelines = &self.pbr_pipelines[pipeline_set_idx];
             self.ctx.device.cmd_begin_rendering(cmd, &rendering_info);
             // 负视口高度：世界 +Y 朝向图像顶部且保持逆时针正面绕序。
             let viewport = vk::Viewport {
@@ -1227,7 +1135,8 @@ impl PbrRenderer {
                     &[],
                 );
 
-                let order = mesh.sorted_submesh_indices(input.camera.position);
+                let order =
+                    mesh.submesh_draw_order(input.camera.position, &mut self.submesh_order_scratch);
                 let base_front = map_front_face(input.front_face);
                 self.ctx.device.cmd_set_front_face(cmd, base_front);
 
@@ -1237,12 +1146,14 @@ impl PbrRenderer {
                     }
                     other => other.shader_mode_id(),
                 };
-                self.draw_submeshes(
+                draw_submeshes(
+                    &self.ctx.device,
+                    self.pbr_pipeline_layout,
                     cmd,
                     mesh,
                     mat_table,
                     pipelines,
-                    &order,
+                    order,
                     input.debug_mode,
                     primary_mode_id,
                     input.cull_mode,
@@ -1250,12 +1161,14 @@ impl PbrRenderer {
 
                 // SolidWithWireframe 第二遍：叠加线框。
                 if input.debug_mode == DebugShadingMode::SolidWithWireframe {
-                    self.draw_submeshes(
+                    draw_submeshes(
+                        &self.ctx.device,
+                        self.pbr_pipeline_layout,
                         cmd,
                         mesh,
                         mat_table,
                         pipelines,
-                        &order,
+                        order,
                         DebugShadingMode::Wireframe,
                         DebugShadingMode::Wireframe.shader_mode_id(),
                         CullMode::None,
@@ -1447,7 +1360,10 @@ impl PbrRenderer {
         }
         let pipe = build_tonemap_pipeline(
             &self.ctx.device,
+            self.pipeline_cache,
             self.tonemap_pipeline_layout,
+            self.tonemap_vert_module,
+            self.tonemap_frag_module,
             color_format,
             depth_format,
             samples,
@@ -1496,7 +1412,7 @@ impl PbrRenderer {
         if let Some(mut hdr) = self.hdr_targets.take() {
             hdr.destroy(device);
         }
-        if let Some(mut pipes) = self.pbr_pipelines.take() {
+        for mut pipes in self.pbr_pipelines.drain(..) {
             pipes.destroy(device);
         }
         if let Some(mut line_vbo) = self.line_vbo.take() {
@@ -1521,10 +1437,16 @@ impl PbrRenderer {
             device.destroy_shader_module(self.line_frag_module, None);
             device.destroy_pipeline_layout(self.line_pipeline_layout, None);
             device.destroy_pipeline(self.tonemap_pipeline, None);
+            device.destroy_shader_module(self.tonemap_vert_module, None);
+            device.destroy_shader_module(self.tonemap_frag_module, None);
             device.destroy_pipeline_layout(self.tonemap_pipeline_layout, None);
             device.destroy_shader_module(self.pbr_vert_module, None);
             device.destroy_shader_module(self.pbr_frag_module, None);
             device.destroy_pipeline_layout(self.pbr_pipeline_layout, None);
+            if self.pipeline_cache != vk::PipelineCache::null() {
+                device.destroy_pipeline_cache(self.pipeline_cache, None);
+                self.pipeline_cache = vk::PipelineCache::null();
+            }
             device.destroy_descriptor_pool(self.static_pool, None);
             device.destroy_descriptor_set_layout(self.tonemap_set_layout, None);
             device.destroy_descriptor_set_layout(self.material_set_layout, None);
@@ -1533,83 +1455,6 @@ impl PbrRenderer {
             device.destroy_sampler(self.hdr_sampler, None);
             if self.upload_pool != vk::CommandPool::null() {
                 device.destroy_command_pool(self.upload_pool, None);
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_submeshes(
-        &self,
-        cmd: vk::CommandBuffer,
-        mesh: &GpuMesh,
-        mat_table: &MaterialGpuTable,
-        pipelines: &PbrPipelineSet,
-        order: &[usize],
-        mode: DebugShadingMode,
-        push_mode_id: u32,
-        cull_mode: CullMode,
-    ) {
-        unsafe {
-            self.ctx.device.cmd_push_constants(
-                cmd,
-                self.pbr_pipeline_layout,
-                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
-                0,
-                bytemuck::bytes_of(&push_mode_id),
-            );
-        }
-
-        let mut bound_pipeline = vk::Pipeline::null();
-        for &sub_idx in order {
-            let sub = &mesh.submeshes()[sub_idx];
-            if sub.index_count == 0 {
-                continue;
-            }
-            let mat_idx = sub.material_index.min(mat_table.sets.len() - 1);
-            let mat = mesh.materials().get(mat_idx).copied().unwrap_or_default();
-            let is_blend = matches!(mat.alpha_mode, AlphaMode::Blend);
-
-            let pipeline = match mode {
-                DebugShadingMode::Wireframe => pipelines.wireframe,
-                DebugShadingMode::PointCloud => pipelines.point_cloud,
-                DebugShadingMode::Overdraw => pipelines.overdraw,
-                _ if is_blend => pipelines.blend_fill,
-                _ => pipelines.opaque_fill,
-            };
-            if pipeline != bound_pipeline {
-                unsafe {
-                    self.ctx.device.cmd_bind_pipeline(
-                        cmd,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        pipeline,
-                    );
-                }
-                bound_pipeline = pipeline;
-            }
-
-            let effective_cull = if mat.double_sided
-                || matches!(
-                    mode,
-                    DebugShadingMode::Overdraw | DebugShadingMode::Wireframe
-                ) {
-                vk::CullModeFlags::NONE
-            } else {
-                map_cull_mode(cull_mode)
-            };
-
-            unsafe {
-                self.ctx.device.cmd_set_cull_mode(cmd, effective_cull);
-                self.ctx.device.cmd_bind_descriptor_sets(
-                    cmd,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    self.pbr_pipeline_layout,
-                    1,
-                    &[mat_table.sets[mat_idx]],
-                    &[],
-                );
-                self.ctx
-                    .device
-                    .cmd_draw_indexed(cmd, sub.index_count, 1, sub.index_offset, 0, 0);
             }
         }
     }
@@ -1739,43 +1584,55 @@ impl PbrRenderer {
         self.shadow_target.initialized = true;
     }
 
-    fn collect_helper_lines(&self, input: &RenderPassInput) -> Vec<LineVertex> {
-        let mut lines = Vec::new();
+    fn ensure_helper_lines(&mut self, input: &RenderPassInput) -> RenderResult<u32> {
+        let bounds = self.mesh.as_ref().and_then(GpuMesh::bounds);
+        let key = HelperLinesKey::from_input(input, bounds);
+        if self.helper_lines_key == Some(key) {
+            return Ok(self.helper_line_vertex_count);
+        }
+
+        self.helper_lines_scratch.clear();
         if input.show_ground_grid {
             let cfg = GroundGridConfig {
                 up_axis: input.up_axis,
                 elevation: input.ground_elevation,
                 ..GroundGridConfig::default()
             };
-            append_ground_grid(&mut lines, &cfg);
+            append_ground_grid(&mut self.helper_lines_scratch, &cfg);
         }
         if input.show_aabb_bounds
-            && let Some(aabb) = self.mesh.as_ref().and_then(GpuMesh::bounds)
+            && let Some(aabb) = bounds
         {
-            append_aabb_wireframe(&mut lines, aabb, [1.0, 0.82, 0.12, 1.0]);
+            append_aabb_wireframe(&mut self.helper_lines_scratch, aabb, [1.0, 0.82, 0.12, 1.0]);
         }
-        lines
-    }
 
-    fn upload_line_vertices(&mut self, vertices: &[LineVertex]) -> RenderResult<()> {
-        let bytes: &[u8] = bytemuck::cast_slice(vertices);
-        let needed = bytes.len() as vk::DeviceSize;
-        let needs_alloc = self.line_vbo.as_ref().is_none_or(|b| b.size < needed);
-        if needs_alloc {
-            let buf = GpuBuffer::new(
-                &self.ctx,
-                needed.max(1024),
-                vk::BufferUsageFlags::VERTEX_BUFFER,
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            )?;
-            if let Some(old) = self.line_vbo.replace(buf) {
-                self.retire_or_destroy(RetiredGpuResource::Buffer(old));
+        let vertex_count = self.helper_lines_scratch.len() as u32;
+        if vertex_count > 0 {
+            let needed =
+                std::mem::size_of_val(self.helper_lines_scratch.as_slice()) as vk::DeviceSize;
+            let needs_alloc = self.line_vbo.as_ref().is_none_or(|b| b.size < needed);
+            if needs_alloc {
+                let buf = GpuBuffer::new(
+                    &self.ctx,
+                    needed.max(1024),
+                    vk::BufferUsageFlags::VERTEX_BUFFER,
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                )?;
+                if let Some(old) = self.line_vbo.replace(buf) {
+                    self.retire_or_destroy(RetiredGpuResource::Buffer(old));
+                }
             }
+            let bytes: &[u8] = bytemuck::cast_slice(&self.helper_lines_scratch);
+            self.line_vbo
+                .as_ref()
+                .expect("line vbo ensured")
+                .write_bytes(&self.ctx.device, bytes)?;
+            self.helper_lines_upload_count = self.helper_lines_upload_count.saturating_add(1);
         }
-        self.line_vbo
-            .as_ref()
-            .expect("line vbo ensured")
-            .write_bytes(&self.ctx.device, bytes)
+
+        self.helper_lines_key = Some(key);
+        self.helper_line_vertex_count = vertex_count;
+        Ok(vertex_count)
     }
 
     fn ensure_shadow_target(&mut self, resolution: u32) -> RenderResult<()> {
@@ -1852,17 +1709,14 @@ impl PbrRenderer {
         Ok(())
     }
 
-    fn ensure_pbr_pipelines(&mut self, samples: vk::SampleCountFlags) -> RenderResult<()> {
-        let needs_rebuild = match &self.pbr_pipelines {
-            Some(p) => p.samples != samples,
-            None => true,
-        };
-        if !needs_rebuild {
-            return Ok(());
+    fn ensure_pbr_pipelines(&mut self, samples: vk::SampleCountFlags) -> RenderResult<usize> {
+        if let Some(idx) = self.pbr_pipelines.iter().position(|p| p.samples == samples) {
+            return Ok(idx);
         }
 
         let new_pipes = PbrPipelineSet::create(
             &self.ctx,
+            self.pipeline_cache,
             self.pbr_pipeline_layout,
             self.line_pipeline_layout,
             self.pbr_vert_module,
@@ -1871,10 +1725,9 @@ impl PbrRenderer {
             self.line_frag_module,
             samples,
         )?;
-        if let Some(old) = self.pbr_pipelines.replace(new_pipes) {
-            self.retire_or_destroy(RetiredGpuResource::PbrPipelines(old));
-        }
-        Ok(())
+        let idx = self.pbr_pipelines.len();
+        self.pbr_pipelines.push(new_pipes);
+        Ok(idx)
     }
 
     fn rebuild_material_table(&mut self) -> RenderResult<()> {
@@ -2141,351 +1994,90 @@ const fn map_front_face(face: FrontFace) -> vk::FrontFace {
     }
 }
 
-fn build_pbr_pipeline(
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_submeshes(
     device: &ash::Device,
-    layout: vk::PipelineLayout,
-    vert: vk::ShaderModule,
-    frag: vk::ShaderModule,
-    spec: PbrPipelineSpec,
-) -> RenderResult<vk::Pipeline> {
-    let stages = [
-        vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::VERTEX)
-            .module(vert)
-            .name(c"main"),
-        vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::FRAGMENT)
-            .module(frag)
-            .name(c"main"),
-    ];
-
-    let (binding, attrs) = GpuMesh::vertex_input_descriptions();
-    let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
-        .vertex_binding_descriptions(std::slice::from_ref(&binding))
-        .vertex_attribute_descriptions(&attrs);
-
-    let input_assembly =
-        vk::PipelineInputAssemblyStateCreateInfo::default().topology(spec.topology);
-
-    let viewport_state = vk::PipelineViewportStateCreateInfo::default()
-        .viewport_count(1)
-        .scissor_count(1);
-
-    let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
-        .polygon_mode(spec.polygon_mode)
-        .cull_mode(vk::CullModeFlags::BACK)
-        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
-        .depth_bias_enable(spec.depth_bias)
-        .depth_bias_constant_factor(if spec.depth_bias { 1.5 } else { 0.0 })
-        .depth_bias_slope_factor(if spec.depth_bias { 1.5 } else { 0.0 })
-        .line_width(1.0);
-
-    let multisampling =
-        vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(spec.samples);
-
-    let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
-        .depth_test_enable(spec.depth_test)
-        .depth_write_enable(spec.depth_write)
-        .depth_compare_op(vk::CompareOp::GREATER_OR_EQUAL);
-
-    let color_blend_attachment = match spec.blend_mode {
-        BlendMode::Opaque => vk::PipelineColorBlendAttachmentState::default()
-            .color_write_mask(vk::ColorComponentFlags::RGBA)
-            .blend_enable(false),
-        BlendMode::Alpha => vk::PipelineColorBlendAttachmentState::default()
-            .color_write_mask(vk::ColorComponentFlags::RGBA)
-            .blend_enable(true)
-            .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
-            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-            .color_blend_op(vk::BlendOp::ADD)
-            .src_alpha_blend_factor(vk::BlendFactor::ONE)
-            .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-            .alpha_blend_op(vk::BlendOp::ADD),
-        BlendMode::Additive => vk::PipelineColorBlendAttachmentState::default()
-            .color_write_mask(vk::ColorComponentFlags::RGBA)
-            .blend_enable(true)
-            .src_color_blend_factor(vk::BlendFactor::ONE)
-            .dst_color_blend_factor(vk::BlendFactor::ONE)
-            .color_blend_op(vk::BlendOp::ADD)
-            .src_alpha_blend_factor(vk::BlendFactor::ONE)
-            .dst_alpha_blend_factor(vk::BlendFactor::ONE)
-            .alpha_blend_op(vk::BlendOp::ADD),
-    };
-    let color_blending = vk::PipelineColorBlendStateCreateInfo::default()
-        .attachments(std::slice::from_ref(&color_blend_attachment));
-
-    let dynamic_states = [
-        vk::DynamicState::VIEWPORT,
-        vk::DynamicState::SCISSOR,
-        vk::DynamicState::CULL_MODE,
-        vk::DynamicState::FRONT_FACE,
-    ];
-    let dynamic_state =
-        vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
-
-    let color_formats = [vk::Format::R16G16B16A16_SFLOAT];
-    let mut rendering_info = vk::PipelineRenderingCreateInfo::default()
-        .color_attachment_formats(&color_formats)
-        .depth_attachment_format(vk::Format::D32_SFLOAT);
-
-    let pipeline_info = vk::GraphicsPipelineCreateInfo::default()
-        .push_next(&mut rendering_info)
-        .stages(&stages)
-        .vertex_input_state(&vertex_input)
-        .input_assembly_state(&input_assembly)
-        .viewport_state(&viewport_state)
-        .rasterization_state(&rasterizer)
-        .multisample_state(&multisampling)
-        .depth_stencil_state(&depth_stencil)
-        .color_blend_state(&color_blending)
-        .dynamic_state(&dynamic_state)
-        .layout(layout);
-
-    let pipelines = unsafe {
-        device
-            .create_graphics_pipelines(vk::PipelineCache::null(), &[pipeline_info], None)
-            .map_err(|(_, err)| RenderError::Vulkan(err))?
-    };
-    Ok(pipelines[0])
-}
-
-fn build_shadow_pipeline(
-    device: &ash::Device,
-    layout: vk::PipelineLayout,
-) -> RenderResult<vk::Pipeline> {
-    let vert = create_shader_module(device, SHADOW_VERT_SPV)?;
-    let stage = vk::PipelineShaderStageCreateInfo::default()
-        .stage(vk::ShaderStageFlags::VERTEX)
-        .module(vert)
-        .name(c"main");
-
-    let (binding, attrs) = GpuMesh::vertex_input_descriptions();
-    let pos_attr = [attrs[0]];
-    let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
-        .vertex_binding_descriptions(std::slice::from_ref(&binding))
-        .vertex_attribute_descriptions(&pos_attr);
-
-    let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-    let viewport_state = vk::PipelineViewportStateCreateInfo::default()
-        .viewport_count(1)
-        .scissor_count(1);
-    let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
-        .polygon_mode(vk::PolygonMode::FILL)
-        .cull_mode(vk::CullModeFlags::NONE)
-        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
-        .depth_bias_enable(true)
-        .depth_bias_constant_factor(1.25)
-        .depth_bias_slope_factor(1.75)
-        .line_width(1.0);
-    let multisampling = vk::PipelineMultisampleStateCreateInfo::default()
-        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-    let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
-        .depth_test_enable(true)
-        .depth_write_enable(true)
-        .depth_compare_op(vk::CompareOp::LESS_OR_EQUAL);
-    let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-    let dynamic_state =
-        vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
-
-    let mut rendering_info =
-        vk::PipelineRenderingCreateInfo::default().depth_attachment_format(vk::Format::D32_SFLOAT);
-
-    let pipeline_info = vk::GraphicsPipelineCreateInfo::default()
-        .push_next(&mut rendering_info)
-        .stages(std::slice::from_ref(&stage))
-        .vertex_input_state(&vertex_input)
-        .input_assembly_state(&input_assembly)
-        .viewport_state(&viewport_state)
-        .rasterization_state(&rasterizer)
-        .multisample_state(&multisampling)
-        .depth_stencil_state(&depth_stencil)
-        .dynamic_state(&dynamic_state)
-        .layout(layout);
-
-    let res = unsafe {
-        device
-            .create_graphics_pipelines(vk::PipelineCache::null(), &[pipeline_info], None)
-            .map_err(|(_, err)| RenderError::Vulkan(err))
-    };
-    unsafe { device.destroy_shader_module(vert, None) };
-    Ok(res?[0])
-}
-
-fn build_line_pipeline(
-    device: &ash::Device,
-    layout: vk::PipelineLayout,
-    vert: vk::ShaderModule,
-    frag: vk::ShaderModule,
-    samples: vk::SampleCountFlags,
-) -> RenderResult<vk::Pipeline> {
-    let stages = [
-        vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::VERTEX)
-            .module(vert)
-            .name(c"main"),
-        vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::FRAGMENT)
-            .module(frag)
-            .name(c"main"),
-    ];
-
-    let binding = vk::VertexInputBindingDescription::default()
-        .binding(0)
-        .stride(core::mem::size_of::<LineVertex>() as u32)
-        .input_rate(vk::VertexInputRate::VERTEX);
-    let attrs = [
-        vk::VertexInputAttributeDescription::default()
-            .binding(0)
-            .location(0)
-            .format(vk::Format::R32G32B32_SFLOAT)
-            .offset(core::mem::offset_of!(LineVertex, position) as u32),
-        vk::VertexInputAttributeDescription::default()
-            .binding(0)
-            .location(1)
-            .format(vk::Format::R32G32B32A32_SFLOAT)
-            .offset(core::mem::offset_of!(LineVertex, color) as u32),
-    ];
-    let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
-        .vertex_binding_descriptions(std::slice::from_ref(&binding))
-        .vertex_attribute_descriptions(&attrs);
-
-    let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-        .topology(vk::PrimitiveTopology::LINE_LIST);
-    let viewport_state = vk::PipelineViewportStateCreateInfo::default()
-        .viewport_count(1)
-        .scissor_count(1);
-    let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
-        .polygon_mode(vk::PolygonMode::FILL)
-        .cull_mode(vk::CullModeFlags::NONE)
-        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
-        .line_width(1.0);
-    let multisampling =
-        vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(samples);
-    let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
-        .depth_test_enable(true)
-        .depth_write_enable(false)
-        .depth_compare_op(vk::CompareOp::GREATER_OR_EQUAL);
-    let color_blend_attachment = vk::PipelineColorBlendAttachmentState::default()
-        .color_write_mask(vk::ColorComponentFlags::RGBA)
-        .blend_enable(true)
-        .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
-        .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-        .color_blend_op(vk::BlendOp::ADD)
-        .src_alpha_blend_factor(vk::BlendFactor::ONE)
-        .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-        .alpha_blend_op(vk::BlendOp::ADD);
-    let color_blending = vk::PipelineColorBlendStateCreateInfo::default()
-        .attachments(std::slice::from_ref(&color_blend_attachment));
-    let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-    let dynamic_state =
-        vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
-
-    let color_formats = [vk::Format::R16G16B16A16_SFLOAT];
-    let mut rendering_info = vk::PipelineRenderingCreateInfo::default()
-        .color_attachment_formats(&color_formats)
-        .depth_attachment_format(vk::Format::D32_SFLOAT);
-
-    let pipeline_info = vk::GraphicsPipelineCreateInfo::default()
-        .push_next(&mut rendering_info)
-        .stages(&stages)
-        .vertex_input_state(&vertex_input)
-        .input_assembly_state(&input_assembly)
-        .viewport_state(&viewport_state)
-        .rasterization_state(&rasterizer)
-        .multisample_state(&multisampling)
-        .depth_stencil_state(&depth_stencil)
-        .color_blend_state(&color_blending)
-        .dynamic_state(&dynamic_state)
-        .layout(layout);
-
-    let pipelines = unsafe {
-        device
-            .create_graphics_pipelines(vk::PipelineCache::null(), &[pipeline_info], None)
-            .map_err(|(_, err)| RenderError::Vulkan(err))?
-    };
-    Ok(pipelines[0])
-}
-
-fn build_tonemap_pipeline(
-    device: &ash::Device,
-    layout: vk::PipelineLayout,
-    output_format: vk::Format,
-    depth_format: vk::Format,
-    samples: vk::SampleCountFlags,
-) -> RenderResult<vk::Pipeline> {
-    let vert = create_shader_module(device, TONEMAP_VERT_SPV)?;
-    let frag = create_shader_module(device, TONEMAP_FRAG_SPV)?;
-
-    let stages = [
-        vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::VERTEX)
-            .module(vert)
-            .name(c"main"),
-        vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::FRAGMENT)
-            .module(frag)
-            .name(c"main"),
-    ];
-
-    let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
-    let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-    let viewport_state = vk::PipelineViewportStateCreateInfo::default()
-        .viewport_count(1)
-        .scissor_count(1);
-    let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
-        .polygon_mode(vk::PolygonMode::FILL)
-        .cull_mode(vk::CullModeFlags::NONE)
-        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
-        .line_width(1.0);
-    let multisampling =
-        vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(samples);
-    let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
-        .depth_test_enable(false)
-        .depth_write_enable(false)
-        .depth_compare_op(vk::CompareOp::ALWAYS);
-    let color_blend_attachment = vk::PipelineColorBlendAttachmentState::default()
-        .color_write_mask(vk::ColorComponentFlags::RGBA)
-        .blend_enable(false);
-    let color_blending = vk::PipelineColorBlendStateCreateInfo::default()
-        .attachments(std::slice::from_ref(&color_blend_attachment));
-    let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-    let dynamic_state =
-        vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
-
-    let color_formats = [output_format];
-    let mut rendering_info =
-        vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&color_formats);
-    if depth_format != vk::Format::UNDEFINED {
-        rendering_info = rendering_info.depth_attachment_format(depth_format);
-    }
-
-    let pipeline_info = vk::GraphicsPipelineCreateInfo::default()
-        .push_next(&mut rendering_info)
-        .stages(&stages)
-        .vertex_input_state(&vertex_input)
-        .input_assembly_state(&input_assembly)
-        .viewport_state(&viewport_state)
-        .rasterization_state(&rasterizer)
-        .multisample_state(&multisampling)
-        .depth_stencil_state(&depth_stencil)
-        .color_blend_state(&color_blending)
-        .dynamic_state(&dynamic_state)
-        .layout(layout);
-
-    let res = unsafe {
-        device
-            .create_graphics_pipelines(vk::PipelineCache::null(), &[pipeline_info], None)
-            .map_err(|(_, err)| RenderError::Vulkan(err))
-    };
-
+    pbr_pipeline_layout: vk::PipelineLayout,
+    cmd: vk::CommandBuffer,
+    mesh: &GpuMesh,
+    mat_table: &MaterialGpuTable,
+    pipelines: &PbrPipelineSet,
+    order: &[usize],
+    mode: DebugShadingMode,
+    push_mode_id: u32,
+    cull_mode: CullMode,
+) {
     unsafe {
-        device.destroy_shader_module(vert, None);
-        device.destroy_shader_module(frag, None);
+        device.cmd_push_constants(
+            cmd,
+            pbr_pipeline_layout,
+            vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+            0,
+            bytemuck::bytes_of(&push_mode_id),
+        );
     }
 
-    Ok(res?[0])
+    let mut bound_pipeline = vk::Pipeline::null();
+    let mut bound_cull: Option<vk::CullModeFlags> = None;
+    let mut bound_material_idx: Option<usize> = None;
+
+    for &sub_idx in order {
+        let sub = &mesh.submeshes()[sub_idx];
+        if sub.index_count == 0 {
+            continue;
+        }
+        let mat_idx = sub.material_index.min(mat_table.sets.len() - 1);
+        let mat = mesh.materials().get(mat_idx).copied().unwrap_or_default();
+        let is_blend = matches!(mat.alpha_mode, AlphaMode::Blend);
+
+        let pipeline = match mode {
+            DebugShadingMode::Wireframe => pipelines.wireframe,
+            DebugShadingMode::PointCloud => pipelines.point_cloud,
+            DebugShadingMode::Overdraw => pipelines.overdraw,
+            _ if is_blend => pipelines.blend_fill,
+            _ => pipelines.opaque_fill,
+        };
+        if pipeline != bound_pipeline {
+            unsafe {
+                device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+            }
+            bound_pipeline = pipeline;
+        }
+
+        let effective_cull = if mat.double_sided
+            || matches!(
+                mode,
+                DebugShadingMode::Overdraw | DebugShadingMode::Wireframe
+            ) {
+            vk::CullModeFlags::NONE
+        } else {
+            map_cull_mode(cull_mode)
+        };
+        if bound_cull != Some(effective_cull) {
+            unsafe {
+                device.cmd_set_cull_mode(cmd, effective_cull);
+            }
+            bound_cull = Some(effective_cull);
+        }
+
+        if bound_material_idx != Some(mat_idx) {
+            unsafe {
+                device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    pbr_pipeline_layout,
+                    1,
+                    &[mat_table.sets[mat_idx]],
+                    &[],
+                );
+            }
+            bound_material_idx = Some(mat_idx);
+        }
+
+        unsafe {
+            device.cmd_draw_indexed(cmd, sub.index_count, 1, sub.index_offset, 0, 0);
+        }
+    }
 }
 
 #[cfg(test)]

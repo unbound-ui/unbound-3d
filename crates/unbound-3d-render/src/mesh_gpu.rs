@@ -1,7 +1,9 @@
 //! GPU 网格缓冲管理：持久化索引缓冲（IBO）+ 多帧环形顶点缓冲（`vbo_ring`）热更新。
 
 use ash::vk;
-use unbound_3d_core::{Aabb, FrameVertexUpdate, MeshData, PbrMaterial, PbrVertex, Submesh};
+use unbound_3d_core::{
+    Aabb, AlphaMode, FrameVertexUpdate, MeshData, PbrMaterial, PbrVertex, Submesh,
+};
 
 use crate::error::{RenderError, RenderResult};
 use crate::vk_helpers::{DeviceContext, GpuBuffer};
@@ -9,7 +11,7 @@ use crate::vk_helpers::{DeviceContext, GpuBuffer};
 /// 环形顶点缓冲默认槽位数（适配三帧在途不冲突热更）。
 pub const DEFAULT_VBO_RING_LEN: usize = 3;
 
-/// GPU 网格资源，支持动画逐帧零重建 IBO 的顶点环形热更新。
+/// GPU 网格资源，支持动画逐帧零重建 IBO 的顶点环形热更新与子网格静态排序缓存。
 pub struct GpuMesh {
     mesh_data: MeshData,
     vbo_ring: Vec<GpuBuffer>,
@@ -17,6 +19,10 @@ pub struct GpuMesh {
     ibo: GpuBuffer,
     ibo_rebuild_count: u64,
     vbo_hot_update_count: u64,
+    /// 上传时预计算的 `Opaque -> Mask -> Blend` 基准绘制顺序。
+    static_submesh_order: Vec<usize>,
+    /// `static_submesh_order` 中首个 `AlphaMode::Blend` 子网格的起始偏移。
+    blend_start_index: usize,
 }
 
 impl GpuMesh {
@@ -54,6 +60,8 @@ impl GpuMesh {
         )?;
         ibo.write_bytes(&ctx.device, ibo_bytes)?;
 
+        let (static_submesh_order, blend_start_index) = compute_static_submesh_order(&mesh_data);
+
         Ok(Self {
             mesh_data,
             vbo_ring,
@@ -61,6 +69,8 @@ impl GpuMesh {
             ibo,
             ibo_rebuild_count: 0,
             vbo_hot_update_count: 0,
+            static_submesh_order,
+            blend_start_index,
         })
     }
 
@@ -135,6 +145,36 @@ impl GpuMesh {
         self.mesh_data.sorted_submesh_indices(camera_pos)
     }
 
+    /// 零分配快路径获取子网格绘制顺序：
+    /// - 当透明（`Blend`）子网格数量 `<= 1` 时，直接借用预计算切片（零拷贝、零排序、零分配）；
+    /// - 当存在 2 个及以上透明子网格时，复用 `scratch` 仅对尾部 `Blend` 区间按距相机从远到近排序。
+    #[must_use]
+    pub fn submesh_draw_order<'a>(
+        &'a self,
+        camera_pos: [f32; 3],
+        scratch: &'a mut Vec<usize>,
+    ) -> &'a [usize] {
+        let total = self.static_submesh_order.len();
+        if self.blend_start_index + 1 >= total {
+            return &self.static_submesh_order;
+        }
+        scratch.clear();
+        scratch.extend_from_slice(&self.static_submesh_order);
+        let fallback_center = self.bounds().map_or([0.0, 0.0, 0.0], |b| b.center());
+        scratch[self.blend_start_index..].sort_by(|&a, &b| {
+            let center_a = self.mesh_data.submeshes[a]
+                .bounds
+                .map_or(fallback_center, |bb| bb.center());
+            let center_b = self.mesh_data.submeshes[b]
+                .bounds
+                .map_or(fallback_center, |bb| bb.center());
+            let dist_a = dist_sq(camera_pos, center_a);
+            let dist_b = dist_sq(camera_pos, center_b);
+            dist_b.total_cmp(&dist_a).then_with(|| a.cmp(&b))
+        });
+        scratch.as_slice()
+    }
+
     /// 返回当前 VBO 环与 IBO 占用的显存字节数。
     #[must_use]
     pub fn vram_bytes(&self) -> u64 {
@@ -191,4 +231,42 @@ impl GpuMesh {
         self.vbo_ring.clear();
         self.ibo.destroy(device);
     }
+}
+
+fn compute_static_submesh_order(mesh_data: &MeshData) -> (Vec<usize>, usize) {
+    let mut order: Vec<usize> = (0..mesh_data.submeshes.len()).collect();
+    order.sort_by(|&a, &b| {
+        let rank_a = mesh_data
+            .materials
+            .get(mesh_data.submeshes[a].material_index)
+            .map_or(AlphaMode::Opaque, |m| m.alpha_mode)
+            .sort_rank();
+        let rank_b = mesh_data
+            .materials
+            .get(mesh_data.submeshes[b].material_index)
+            .map_or(AlphaMode::Opaque, |m| m.alpha_mode)
+            .sort_rank();
+        rank_a.cmp(&rank_b).then_with(|| a.cmp(&b))
+    });
+    let blend_start = order
+        .iter()
+        .position(|&idx| {
+            matches!(
+                mesh_data
+                    .materials
+                    .get(mesh_data.submeshes[idx].material_index)
+                    .map_or(AlphaMode::Opaque, |m| m.alpha_mode),
+                AlphaMode::Blend
+            )
+        })
+        .unwrap_or(order.len());
+    (order, blend_start)
+}
+
+#[inline]
+fn dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    dx * dx + dy * dy + dz * dz
 }
