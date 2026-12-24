@@ -201,6 +201,9 @@ pub fn hit_test_global_update_banner(
     locale: Locale,
     pos: Vec2,
 ) -> Option<UpdateBannerAction> {
+    if !is_valid_rect(rect) || !is_finite_vec2(pos) || !rect_contains_point(rect, pos) {
+        return None;
+    }
     let desc = UpdateBannerDesc::new(rect, state.clone())
         .with_labels(UpdateBannerLabels::for_locale(locale));
     let layout = desc.layout();
@@ -223,7 +226,25 @@ pub fn hit_test_global_update_banner(
 }
 
 #[inline]
+fn is_finite_vec2(v: Vec2) -> bool {
+    v.x.is_finite() && v.y.is_finite()
+}
+
+#[inline]
+fn is_valid_rect(rect: Rect) -> bool {
+    rect.origin.x.is_finite()
+        && rect.origin.y.is_finite()
+        && rect.size.x.is_finite()
+        && rect.size.y.is_finite()
+        && rect.size.x > 0.0
+        && rect.size.y > 0.0
+}
+
+#[inline]
 fn rect_contains_point(rect: Rect, pos: Vec2) -> bool {
+    if !is_valid_rect(rect) || !is_finite_vec2(pos) {
+        return false;
+    }
     pos.x >= rect.origin.x
         && pos.x <= rect.origin.x + rect.size.x
         && pos.y >= rect.origin.y
@@ -236,6 +257,9 @@ fn shape_banner_line(
     rect: Rect,
     font_size: f32,
 ) -> Vec<GlyphQuad> {
+    if !is_valid_rect(rect) || !font_size.is_finite() || font_size <= 0.0 {
+        return Vec::new();
+    }
     text_ctx.shape_line(text, rect, font_size, 400, AlignX::Left, AlignY::Middle)
 }
 
@@ -270,5 +294,64 @@ mod tests {
         for locale in Locale::ALL {
             assert!(!locale_short_label(locale).is_empty());
         }
+    }
+
+    #[test]
+    fn hit_test_banner_rejects_non_finite_and_degenerate_geometry() {
+        let state = UpdateBannerState::ReadyToRestart {
+            version: String::from("v0.2.0"),
+        };
+        let valid_rect = Rect::new(0.0, 32.0, 1280.0, 40.0);
+
+        assert_eq!(
+            hit_test_global_update_banner(
+                valid_rect,
+                &state,
+                Locale::EnUs,
+                Vec2::new(f32::NAN, 40.0)
+            ),
+            None
+        );
+        assert_eq!(
+            hit_test_global_update_banner(
+                valid_rect,
+                &state,
+                Locale::EnUs,
+                Vec2::new(f32::INFINITY, 40.0)
+            ),
+            None
+        );
+        assert_eq!(
+            hit_test_global_update_banner(
+                Rect::new(0.0, 32.0, 0.0, 40.0),
+                &state,
+                Locale::EnUs,
+                Vec2::new(0.0, 40.0)
+            ),
+            None
+        );
+        assert_eq!(
+            hit_test_global_update_banner(
+                Rect::new(0.0, 32.0, -100.0, 40.0),
+                &state,
+                Locale::EnUs,
+                Vec2::new(10.0, 40.0)
+            ),
+            None
+        );
+        assert_eq!(
+            hit_test_global_update_banner(
+                Rect::new(f32::NAN, 32.0, 1280.0, 40.0),
+                &state,
+                Locale::EnUs,
+                Vec2::new(10.0, 40.0)
+            ),
+            None
+        );
+        // 落在横幅矩形外部的点击应快速返回 None。
+        assert_eq!(
+            hit_test_global_update_banner(valid_rect, &state, Locale::EnUs, Vec2::new(10.0, 200.0)),
+            None
+        );
     }
 }
