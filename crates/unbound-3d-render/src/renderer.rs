@@ -2348,14 +2348,14 @@ impl PbrRenderer {
         if self.main_gpu_instances_scratch.is_empty() {
             return Ok(());
         }
-        let bytes: &[u8] = bytemuck::cast_slice(&self.main_gpu_instances_scratch);
-        let needed = bytes.len() as vk::DeviceSize;
+        let stride = core::mem::size_of::<GpuInstanceData>();
+        let needed = (self.main_gpu_instances_scratch.len() * stride) as vk::DeviceSize;
         let needs_alloc = self
             .main_instance_buffer
             .as_ref()
             .is_none_or(|b| b.size < needed);
         if needs_alloc {
-            let cap = needed.max((core::mem::size_of::<GpuInstanceData>() * 64) as vk::DeviceSize);
+            let cap = needed.max((stride * 64) as vk::DeviceSize);
             let buf = GpuBuffer::new(
                 &self.ctx,
                 cap,
@@ -2367,6 +2367,7 @@ impl PbrRenderer {
             }
         }
         if let Some(buf) = self.main_instance_buffer.as_ref() {
+            let bytes: &[u8] = bytemuck::cast_slice(&self.main_gpu_instances_scratch);
             buf.write_bytes(&self.ctx.device, bytes)?;
         }
         Ok(())
@@ -2376,14 +2377,14 @@ impl PbrRenderer {
         if self.shadow_gpu_instances_scratch.is_empty() {
             return Ok(());
         }
-        let bytes: &[u8] = bytemuck::cast_slice(&self.shadow_gpu_instances_scratch);
-        let needed = bytes.len() as vk::DeviceSize;
+        let stride = core::mem::size_of::<GpuInstanceData>();
+        let needed = (self.shadow_gpu_instances_scratch.len() * stride) as vk::DeviceSize;
         let needs_alloc = self
             .shadow_instance_buffer
             .as_ref()
             .is_none_or(|b| b.size < needed);
         if needs_alloc {
-            let cap = needed.max((core::mem::size_of::<GpuInstanceData>() * 64) as vk::DeviceSize);
+            let cap = needed.max((stride * 64) as vk::DeviceSize);
             let buf = GpuBuffer::new(
                 &self.ctx,
                 cap,
@@ -2395,6 +2396,7 @@ impl PbrRenderer {
             }
         }
         if let Some(buf) = self.shadow_instance_buffer.as_ref() {
+            let bytes: &[u8] = bytemuck::cast_slice(&self.shadow_gpu_instances_scratch);
             buf.write_bytes(&self.ctx.device, bytes)?;
         }
         Ok(())
