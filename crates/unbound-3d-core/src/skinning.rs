@@ -444,8 +444,9 @@ mod tests {
     #[test]
     fn bounds_mode_three_states_behave_distinctly_in_frustum_culling() {
         // 构造覆盖 x ∈ [-1, 1], y ∈ [-1, 1], z ∈ [-5, 5] 的正交视锥。
-        let proj = Mat4::orthographic_rh(-1.0, 1.0, -1.0, 1.0, 0.1, 10.0);
-        let view = Mat4::look_at_rh(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Y);
+        let eye = Vec3::new(0.0, 0.0, 5.0);
+        let proj = glam::camera::rh::proj::directx::orthographic(-1.0, 1.0, -1.0, 1.0, 0.1, 10.0);
+        let view = glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
         let frustum = Frustum::from_view_proj(proj * view);
 
         // 静态网格局部 AABB 位于 x ∈ [-0.2, 0.2]，实例放在 x = 1.6（默认静止在视锥外）。
