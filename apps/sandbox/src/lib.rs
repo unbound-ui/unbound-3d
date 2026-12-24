@@ -1,18 +1,19 @@
 //! `unbound-3d-sandbox`：官方 3D PBR / IBL / 阴影 / 调试着色 Showcase 应用库。
 //!
-//! 完整串联 `unbound-3d` 四层架构（`core` -> `render` -> `host` + `ui`）与 `unbound-app::Application`，
-//! 并落实方案 A（浮岛）融合方案 C（默认收起态低噪策略）母版契约：
-//! - 100% 满屏纯色 Solid `0px` 3D 主视口，内嵌 4 个受控 HUD 控件
-//!   （`OrientationGizmo3D`、`Viewport3DToolbar`、`Viewport3DStatsOverlay`、`Viewport3DScaleBar`）；
-//! - 顶部单行高频浮岛控制条（`FloatingSurfaceDesc::compact_toolbar`），集成 12 种调试着色直选弹层、
-//!   几何预设直达、Undo/Redo、重置相机、快捷键帮助 `?` 与右侧检查器折叠入口；
-//! - 右侧三 Tab 浮岛检查器（`Camera` / `Light & Material` / `Scene & Updates`）默认收起保持低噪；
-//! - `<920px` 窄窗自动降级：统计叠层收起为单行摘要胶囊、检查器转为 `drawer_right` 覆盖抽屉，
-//!   且抽屉展开期间自动隐藏右上 6 轴姿态指示器与统计叠层避免重叠（R2-1）；
+//! 完整串联 `unbound-3d` 四层架构（`core` -> `render` -> `host` + `ui`）与 `unbound-ui` 桌面壳层：
+//! - 顶部原生无边框自定义标题栏（`ViewBuilder::title_bar_custom` + 贴边 46×32 窗口控制按钮、
+//!   更新状态徽标、三态明暗主题切换、7 语种切换与设置中心入口）；
+//! - 全局非侵入式更新横幅（按 ADR-0121 在设置中心 `Updates` 页自动抑制重复显示）；
+//! - 统一声明式设置中心（`unbound-settings` + `SettingsController` + `StandardDesktopCapabilities::minimal()`
+//!   + 自定义 `"viewport_3d"` 3D 视口设置模块，`Ctrl+,` / `Esc` 快捷切换）；
+//! - 100% 满屏纯色 Solid `0px` 3D 主视口，内嵌 4 个受控 HUD 控件与顶部紧凑浮岛工具条、
+//!   右侧默认收起三 Tab 检查器及 `<920px` 窄窗抽屉自动避让；
 //! - 严格遵守 0-FPS 休眠契约：绝不在 `view()` 中自增动画状态，静止态 `Tick` 返回 `DirtyFlags::NONE`。
 
 pub mod i18n;
 pub mod scenes;
+pub mod settings;
+pub mod title_bar;
 pub mod updater;
 
 use std::cell::Cell;
@@ -23,8 +24,20 @@ use crate::scenes::{
     GeometryPreset, NavPresetConfirmModel, TEX_MATCAP, build_preset_scene, has_custom_nav_params,
     switch_nav_preset_preserving_custom, upload_showcase_textures,
 };
+use crate::settings::{
+    BTN_SETTINGS_VP_AABB, BTN_SETTINGS_VP_GRID, BTN_SETTINGS_VP_NAV_BLENDER,
+    BTN_SETTINGS_VP_NAV_MAYA, BTN_SETTINGS_VP_NAV_STANDARD, BTN_SETTINGS_VP_QUALITY_PREVIEW,
+    BTN_SETTINGS_VP_QUALITY_STUDIO, BTN_SETTINGS_VP_QUALITY_ULTRA, BTN_SETTINGS_VP_SHADOWS,
+    BTN_SETTINGS_VP_TURNTABLE, BTN_SETTINGS_VP_UP_AXIS, ShowcaseSettings, Viewport3DSettingsHooks,
+    Viewport3DSettingsSnapshot, resolve_theme_kind,
+};
+use crate::title_bar::{
+    NODE_GLOBAL_UPDATE_BANNER, TitleBarAction, TitleBarRenderParams, emit_showcase_title_bar,
+    emit_showcase_update_banner, hit_test_global_update_banner,
+};
 use crate::updater::{
     ShowcaseUpdater, UpdateActionKind, UpdateActionOutcome, UpdateUiPhase, UpdateUiProjection,
+    open_external_url,
 };
 use unbound_3d_core::{
     CullMode, DebugShadingMode, FrameVertexUpdate, FrontFace, LightingConfig, OrbitCamera,
@@ -48,10 +61,13 @@ use unbound_3d_ui::{
 use unbound_app::prelude::{
     AlignX, AlignY, AppContext, AppEvent, AppKey, Application, ButtonDesc, ButtonVariant, Dim,
     DirtyFlags, EventOutcome, FloatingSurfaceDesc, PointerButton, RawNodeDesc, Rect,
-    ScrollViewConfig, TextCtx, TextStyle, Token, Vec2, ViewBuilder,
+    ScrollViewConfig, TextCtx, TextStyle, ThemeKind, Token, Vec2, ViewBuilder,
 };
 use unbound_gpu::ViewportId;
+use unbound_settings::SettingsViewBuilderExt;
 use unbound_text::GlyphQuad;
+use unbound_updater_ui::{BridgeEventOutcome, BridgeHostAction};
+use unbound_widgets::{TITLE_BAR_HEIGHT, UpdateBannerAction};
 
 /// 官方 3D Showcase 主视口唯一标识。
 pub const SHOWCASE_VIEWPORT_ID: ViewportId = ViewportId::new(1);
@@ -71,6 +87,8 @@ pub const NODE_CAMERA_INSPECTOR: u64 = 21_000;
 /// 侧边栏独立光照方向与 IBL 面板节点键。
 pub const NODE_LIGHT_PAD: u64 = 22_000;
 
+const NODE_WINDOW_SHELL: u64 = 900;
+const NODE_SETTINGS_ROOT: u64 = 51_000;
 const NODE_ROOT: u64 = 1_000;
 const NODE_STAGE: u64 = 1_100;
 const NODE_SIDEBAR: u64 = 2_000;
@@ -175,6 +193,15 @@ const SHADING_POPUP_Y_PX: f32 = 54.0;
 const INSPECTOR_TOP_Y_PX: f32 = 56.0;
 const NOTICE_BOTTOM_Y_OFFSET_PX: f32 = 64.0;
 
+/// 主窗口当前激活的内容视图（3D 主视口或统一设置中心）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveView {
+    /// 3D PBR 交互主视口。
+    Viewport,
+    /// 统一声明式设置中心（含 General / Language / Network / Prompts / Updates / 3D Viewport）。
+    Settings,
+}
+
 /// 右侧三 Tab 浮岛检查器的页签标识。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InspectorTab {
@@ -219,6 +246,10 @@ const fn shading_mode_label(mode: DebugShadingMode) -> &'static str {
 
 /// 官方 3D Showcase 运行时状态（纯 CPU 权威状态，经由 `host-bridge` 同步至 GPU 宿主）。
 pub struct ShowcaseState {
+    /// 当前激活的主窗口视图（3D 视口或统一设置中心）。
+    pub active_view: ActiveView,
+    /// 统一声明式设置中心状态与控制器。
+    pub settings: ShowcaseSettings,
     /// 3D 视口权威交互状态机（相机、12 种着色模式、光照、显示、Turntable、撤销栈与惯性）。
     pub viewport: Viewport3DState,
     /// 消费通用 `AppEvent` 的 3D 视口事件控制器。
@@ -290,6 +321,20 @@ impl ShowcaseState {
     #[must_use]
     pub fn is_narrow(&self) -> bool {
         self.last_window_size.x < NARROW_BREAKPOINT_PX
+    }
+
+    /// 返回面向 `"viewport_3d"` 设置模块的只读快照。
+    #[must_use]
+    pub fn viewport_settings_snapshot(&self) -> Viewport3DSettingsSnapshot {
+        Viewport3DSettingsSnapshot {
+            quality_tier: self.quality_tier,
+            shadows_enabled: self.shadows_enabled,
+            show_grid: self.viewport.display.show_grid,
+            show_aabb: self.viewport.display.show_aabb,
+            up_axis: self.viewport.up_axis(),
+            nav_preset: self.viewport.navigation.preset,
+            turntable_enabled: self.viewport.turntable_enabled,
+        }
     }
 
     /// 返回当前是否存在栈顶瞬态弹出层、帮助弹窗、确认弹窗或窄窗覆盖抽屉。
@@ -409,6 +454,7 @@ impl ShowcaseState {
 pub struct ShowcaseApp {
     host: Viewport3DHostController,
     updater: ShowcaseUpdater,
+    persistent_settings: bool,
 }
 
 impl Default for ShowcaseApp {
@@ -418,7 +464,7 @@ impl Default for ShowcaseApp {
 }
 
 impl ShowcaseApp {
-    /// 创建新的官方 3D Showcase 应用实例。
+    /// 创建新的官方 3D Showcase 应用实例（默认内存设置、关闭启动自动检查以保护无头测试）。
     #[must_use]
     pub fn new() -> Self {
         let host = Viewport3DHostController::new(SHOWCASE_VIEWPORT_ID)
@@ -426,7 +472,15 @@ impl ShowcaseApp {
         Self {
             host,
             updater: ShowcaseUpdater::new_default(),
+            persistent_settings: false,
         }
+    }
+
+    /// 启用或禁用设置中心文件持久化（窗口化生产入口开启，无头测试保持内存态）。
+    #[must_use]
+    pub fn with_persistent_settings(mut self, enabled: bool) -> Self {
+        self.persistent_settings = enabled;
+        self
     }
 
     /// 启用或禁用窗口启动阶段的自动更新检查（默认关闭以保持无头与单测 0-FPS 休眠）。
@@ -499,6 +553,109 @@ impl ShowcaseApp {
             state.active_notice.show(notice);
         } else {
             state.active_notice.clear_if_source("nav_preset");
+        }
+    }
+
+    fn handle_title_bar_action(
+        &mut self,
+        state: &mut ShowcaseState,
+        action: TitleBarAction,
+        ctx: &mut AppContext,
+    ) -> bool {
+        match action {
+            TitleBarAction::BackToViewport => {
+                state.active_view = ActiveView::Viewport;
+                true
+            }
+            TitleBarAction::OpenUpdateSettings => {
+                self.updater
+                    .sync_to_settings(state.settings.controller_mut().view_state_mut());
+                state.settings.navigate_to_updates();
+                state.active_view = ActiveView::Settings;
+                true
+            }
+            TitleBarAction::CycleTheme => {
+                let _ = state.settings.cycle_theme(ctx);
+                true
+            }
+            TitleBarAction::CycleLocale => {
+                let _ = state.settings.cycle_locale(ctx);
+                state.update_ui = self.updater.ui_projection();
+                true
+            }
+            TitleBarAction::ToggleSettings => {
+                state.active_view = match state.active_view {
+                    ActiveView::Viewport => {
+                        self.updater
+                            .sync_to_settings(state.settings.controller_mut().view_state_mut());
+                        ActiveView::Settings
+                    }
+                    ActiveView::Settings => ActiveView::Viewport,
+                };
+                true
+            }
+        }
+    }
+
+    fn handle_settings_viewport_button(&mut self, state: &mut ShowcaseState, node: u64) -> bool {
+        match node {
+            BTN_SETTINGS_VP_QUALITY_PREVIEW => {
+                state.quality_tier = RenderQualityTier::Preview;
+                state.sync_all_to_host(&self.host);
+                true
+            }
+            BTN_SETTINGS_VP_QUALITY_STUDIO => {
+                state.quality_tier = RenderQualityTier::Studio;
+                state.sync_all_to_host(&self.host);
+                true
+            }
+            BTN_SETTINGS_VP_QUALITY_ULTRA => {
+                state.quality_tier = RenderQualityTier::Ultra;
+                state.sync_all_to_host(&self.host);
+                true
+            }
+            BTN_SETTINGS_VP_SHADOWS => {
+                state.shadows_enabled = !state.shadows_enabled;
+                state.sync_all_to_host(&self.host);
+                true
+            }
+            BTN_SETTINGS_VP_GRID => {
+                let _ = state.viewport.apply_event(&Viewport3DEvent::ToggleGrid);
+                state.sync_all_to_host(&self.host);
+                true
+            }
+            BTN_SETTINGS_VP_AABB => {
+                let _ = state.viewport.apply_event(&Viewport3DEvent::ToggleAabb);
+                state.sync_all_to_host(&self.host);
+                true
+            }
+            BTN_SETTINGS_VP_UP_AXIS => {
+                let next = match state.viewport.up_axis() {
+                    UpAxis::YUp => UpAxis::ZUp,
+                    UpAxis::ZUp => UpAxis::YUp,
+                };
+                state.set_up_axis(next, &self.host);
+                true
+            }
+            BTN_SETTINGS_VP_NAV_STANDARD => {
+                self.switch_nav_preset(state, Viewport3DNavigationPreset::Standard);
+                true
+            }
+            BTN_SETTINGS_VP_NAV_BLENDER => {
+                self.switch_nav_preset(state, Viewport3DNavigationPreset::Blender);
+                true
+            }
+            BTN_SETTINGS_VP_NAV_MAYA => {
+                self.switch_nav_preset(state, Viewport3DNavigationPreset::Maya);
+                true
+            }
+            BTN_SETTINGS_VP_TURNTABLE => {
+                let _ = state
+                    .viewport
+                    .apply_event(&Viewport3DEvent::ToggleTurntable);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -805,7 +962,7 @@ impl ShowcaseApp {
             .width(Dim::percent(100.0))
             .gap(6.0);
         col.container(NODE_TITLE, header_desc, |hdr| {
-            hdr.text_primary(NODE_TITLE + 1, strings.app_title, 14.0, 600);
+            hdr.text_primary(NODE_TITLE + 1, strings.top_bar_inspector, 14.0, 600);
             let close_btn = ButtonDesc::new(Rect::ZERO, "X")
                 .compact()
                 .with_variant(ButtonVariant::Subtle);
@@ -1236,6 +1393,13 @@ impl Application for ShowcaseApp {
 
         upload_showcase_textures(&self.host);
 
+        let mut settings = if self.persistent_settings {
+            ShowcaseSettings::new_persistent()
+        } else {
+            ShowcaseSettings::new_in_memory()
+        };
+        settings.apply_to_context(ctx);
+
         let initial_camera = OrbitCamera {
             orbit_yaw: 0.62,
             orbit_pitch: 0.34,
@@ -1264,6 +1428,8 @@ impl Application for ShowcaseApp {
         let controller = Viewport3DController::with_bindings(SHOWCASE_VIEWPORT_ID, bindings);
 
         let mut state = ShowcaseState {
+            active_view: ActiveView::Viewport,
+            settings,
             viewport,
             controller,
             preset: GeometryPreset::TorusKnot,
@@ -1296,9 +1462,16 @@ impl Application for ShowcaseApp {
             update_ui: self.updater.ui_projection(),
         };
         let _ = self.updater.on_startup();
+        self.updater
+            .sync_to_settings(state.settings.controller_mut().view_state_mut());
         state.update_ui = self.updater.ui_projection();
         state.load_preset(GeometryPreset::TorusKnot, &self.host);
         state
+    }
+
+    fn on_app_exit(&mut self, state: &mut Self::State, _ctx: &mut AppContext) {
+        state.settings.flush();
+        let _ = self.updater.on_exit();
     }
 
     fn reduce(
@@ -1311,16 +1484,24 @@ impl Application for ShowcaseApp {
 
         // 1. Tick 统一驱动相机过渡/惯性/Turntable 与可选顶点热更新动画；静止态返回 DirtyFlags::NONE。
         if let AppEvent::Tick { dt } = event {
-            let mut changed = state
-                .controller
-                .handle_app_event(&event, &mut state.viewport, ctx);
-            if state.step_vertex_animation(dt, &self.host) {
+            let mut changed = if state.active_view == ActiveView::Viewport {
+                state
+                    .controller
+                    .handle_app_event(&event, &mut state.viewport, ctx)
+            } else {
+                false
+            };
+            if state.active_view == ActiveView::Viewport
+                && state.step_vertex_animation(dt, &self.host)
+            {
                 changed = true;
             }
             let next_update_ui = self.updater.ui_projection();
             let update_ui_changed = next_update_ui != state.update_ui;
             if update_ui_changed {
                 state.update_ui = next_update_ui;
+                self.updater
+                    .sync_to_settings(state.settings.controller_mut().view_state_mut());
             }
             if changed {
                 state.viewport.sync_to_host(&self.host);
@@ -1336,7 +1517,7 @@ impl Application for ShowcaseApp {
 
         let mut changed = false;
 
-        // 2. 响应窗口尺寸变化（触发 `<920px` 窄窗自动折叠与 R2-1 避让）。
+        // 2. 响应窗口尺寸、标题栏、设置中心与 3D 视口事件。
         match &event {
             AppEvent::Resize { size } => {
                 if (state.last_window_size.x - size.x).abs() > 0.5
@@ -1351,7 +1532,7 @@ impl Application for ShowcaseApp {
                 target: Some(hit_node),
                 button: PointerButton::Left,
                 ..
-            } => {
+            } if state.active_view == ActiveView::Viewport => {
                 if let Some(part) =
                     CameraInspectorPart::from_hit_node(NODE_CAMERA_INSPECTOR, *hit_node)
                     && part.is_slider_track()
@@ -1386,7 +1567,7 @@ impl Application for ShowcaseApp {
                     ctx.request_capture(NODE_LIGHT_PAD);
                 }
             }
-            AppEvent::PointerMove { pos, .. } => {
+            AppEvent::PointerMove { pos, .. } if state.active_view == ActiveView::Viewport => {
                 if let Some(part) = state.active_inspector_drag {
                     let (prev_near, prev_far) = state.viewport.camera.effective_clip_planes();
                     let rect = state.last_camera_inspector_rect.get();
@@ -1424,7 +1605,75 @@ impl Application for ShowcaseApp {
                 }
             }
             AppEvent::Click { node, pos, .. } => {
-                if *node == BTN_UPDATE_PRIMARY {
+                if let Some(tb_action) = TitleBarAction::from_node(*node) {
+                    if self.handle_title_bar_action(state, tb_action, ctx) {
+                        changed = true;
+                    }
+                } else if *node == NODE_GLOBAL_UPDATE_BANNER {
+                    if let Some(banner_state) = self.updater.global_banner_state() {
+                        let banner_rect =
+                            Rect::new(0.0, TITLE_BAR_HEIGHT, state.last_window_size.x, 40.0);
+                        if let Some(action) = hit_test_global_update_banner(
+                            banner_rect,
+                            &banner_state,
+                            state.settings.locale(),
+                            *pos,
+                        ) {
+                            match action {
+                                UpdateBannerAction::Primary => {
+                                    if matches!(
+                                        self.updater.handle_primary_click(),
+                                        UpdateActionOutcome::RequestAppExit(_)
+                                    ) {
+                                        ctx.exit_app();
+                                    }
+                                }
+                                UpdateBannerAction::Secondary => {
+                                    let _ = self.updater.handle_secondary_click();
+                                }
+                                UpdateBannerAction::Dismiss => {
+                                    self.updater.dismiss_banner();
+                                }
+                            }
+                            state.update_ui = self.updater.ui_projection();
+                            changed = true;
+                        }
+                    }
+                } else if state.active_view == ActiveView::Settings {
+                    if self.handle_settings_viewport_button(state, *node) {
+                        changed = true;
+                    } else {
+                        let system_dark = ctx.theme() == ThemeKind::Dark;
+                        let system_accent = ctx.system_accent();
+                        if let Some(decoded) = state
+                            .settings
+                            .controller_mut()
+                            .decode_and_handle_action(*node, ctx, system_dark, system_accent)
+                        {
+                            let (store, view_state, _) =
+                                state.settings.controller_mut().parts_mut();
+                            match self
+                                .updater
+                                .handle_settings_event(&decoded, store, view_state)
+                            {
+                                BridgeEventOutcome::HostAction(
+                                    BridgeHostAction::RequestAppExitAfterHandoff(_),
+                                ) => {
+                                    ctx.exit_app();
+                                }
+                                BridgeEventOutcome::HostAction(
+                                    BridgeHostAction::OpenExternalUrl(url),
+                                ) => {
+                                    open_external_url(&url);
+                                }
+                                _ => {}
+                            }
+                            state.settings.apply_to_context(ctx);
+                            state.update_ui = self.updater.ui_projection();
+                            changed = true;
+                        }
+                    }
+                } else if *node == BTN_UPDATE_PRIMARY {
                     if matches!(
                         self.updater.handle_primary_click(),
                         UpdateActionOutcome::RequestAppExit(_)
@@ -1489,8 +1738,19 @@ impl Application for ShowcaseApp {
                 pressed: true,
                 modifiers,
             } => {
-                // Esc 三级优先级回滚（BG-03）：取消编辑 -> 关闭栈顶浮层/抽屉 -> 无操作。
-                if *key == AppKey::Escape {
+                // 全局快捷键 Ctrl+, 打开或关闭统一设置中心。
+                if modifiers.ctrl && !modifiers.alt && *key == AppKey::Character(',') {
+                    let _ =
+                        self.handle_title_bar_action(state, TitleBarAction::ToggleSettings, ctx);
+                    changed = true;
+                } else if state.active_view == ActiveView::Settings {
+                    // 设置中心内按 Esc 立即返回 3D 视口。
+                    if *key == AppKey::Escape {
+                        state.active_view = ActiveView::Viewport;
+                        changed = true;
+                    }
+                } else if *key == AppKey::Escape {
+                    // Esc 三级优先级回滚（BG-03）：取消编辑 -> 关闭栈顶浮层/抽屉 -> 无操作。
                     let has_overlay = state.has_dismissible_overlay();
                     match state.viewport.handle_escape(has_overlay) {
                         EscapeOutcome::RolledBackEdit => {
@@ -1570,9 +1830,9 @@ impl Application for ShowcaseApp {
             _ => {}
         }
 
-        // 3. 将非键盘通用事件委派给 Viewport3DController（处理视口轨道/平移/缩放、Gizmo、Toolbar、Stats）。
-        // 键盘事件已在上方统一路由（含 Esc 三级回滚与 text_input_paused 守卫），避免重复分发导致双触发。
-        if !matches!(event, AppEvent::Key { .. })
+        // 3. 将 3D 视口下的非键盘通用事件委派给 Viewport3DController。
+        if state.active_view == ActiveView::Viewport
+            && !matches!(event, AppEvent::Key { .. })
             && state
                 .controller
                 .handle_app_event(&event, &mut state.viewport, ctx)
@@ -1590,124 +1850,161 @@ impl Application for ShowcaseApp {
 
     fn view(&mut self, state: &Self::State, view: &mut ViewBuilder<'_>) {
         // 严守 0-FPS 休眠契约：view() 严格只读，绝不推进任何动画状态。
-        let locale = unbound_i18n::global_locale();
+        let locale = state.settings.locale();
         let strings = SandboxStrings::for_locale(locale);
-        let is_narrow = state.is_narrow();
-        // R2-1：窄窗展开覆盖抽屉时自动隐藏右上 6 轴姿态指示器与统计叠层，关闭后立即恢复。
-        let hide_corner_huds = is_narrow && state.inspector_open;
-        let effective_stats_collapsed = is_narrow || state.viewport.stats_collapsed;
+        let theme_pref = state.settings.theme_preference();
+        let resolved_theme = resolve_theme_kind(theme_pref, view.ctx.theme == ThemeKind::Dark);
+        let suppress_global_banner =
+            state.active_view == ActiveView::Settings && state.settings.is_on_updates_page();
 
-        let root_desc = RawNodeDesc::container()
-            .row()
+        let shell_desc = RawNodeDesc::container()
+            .column()
             .width(Dim::percent(100.0))
             .height(Dim::percent(100.0))
             .fill(Token::CANVAS_BACKDROP.raw());
 
-        view.container(NODE_ROOT, root_desc, |ui| {
-            // 100% 满屏纯色 Solid 0px 3D 主视口 + 4 个受控 HUD 控件。
-            let stage_desc = RawNodeDesc::container()
+        view.container(NODE_WINDOW_SHELL, shell_desc, |shell| {
+            // 1. 顶部无边框桌面自定义标题栏（贴边 46×32 窗口控制按钮 + 更新徽标 + 主题 + 语言 + 设置）。
+            emit_showcase_title_bar(
+                shell,
+                TitleBarRenderParams {
+                    settings_open: state.active_view == ActiveView::Settings,
+                    theme_preference: theme_pref,
+                    resolved_theme,
+                    locale,
+                    update_badge: self.updater.title_bar_badge_state(),
+                },
+            );
+
+            // 2. 全局非侵入式更新横幅（按 ADR-0121 在设置中心 Updates 页自动抑制）。
+            if !suppress_global_banner
+                && let Some(banner_state) = self.updater.global_banner_state()
+            {
+                emit_showcase_update_banner(shell, banner_state, locale);
+            }
+
+            // 3. 主内容区：统一设置中心 或 3D PBR 交互主视口。
+            if state.active_view == ActiveView::Settings {
+                let settings_config = state
+                    .settings
+                    .view_config(shell.ctx.theme == ThemeKind::Dark);
+                let mut view_state_snapshot = state.settings.controller().view_state().clone();
+                let mut hooks = Viewport3DSettingsHooks {
+                    snapshot: state.viewport_settings_snapshot(),
+                    locale,
+                };
+                let body_desc = RawNodeDesc::container()
+                    .flex_grow(1.0)
+                    .width(Dim::percent(100.0))
+                    .height(Dim::percent(100.0));
+                shell.container(NODE_SETTINGS_ROOT - 1, body_desc, |body| {
+                    body.settings_system(
+                        NODE_SETTINGS_ROOT,
+                        &settings_config,
+                        state.settings.controller().store(),
+                        &mut view_state_snapshot,
+                        state.settings.controller().registry(),
+                        &mut hooks,
+                    );
+                });
+                return;
+            }
+
+            let is_narrow = state.is_narrow();
+            // R2-1：窄窗展开覆盖抽屉时自动隐藏右上 6 轴姿态指示器与统计叠层，关闭后立即恢复。
+            let hide_corner_huds = is_narrow && state.inspector_open;
+            let effective_stats_collapsed = is_narrow || state.viewport.stats_collapsed;
+
+            let root_desc = RawNodeDesc::container()
+                .row()
                 .flex_grow(1.0)
                 .width(Dim::percent(100.0))
                 .height(Dim::percent(100.0))
                 .fill(Token::CANVAS_BACKDROP.raw());
-            ui.container(NODE_STAGE, stage_desc, |stage_ui| {
-                let vp_desc =
-                    Viewport3DDesc::new(SHOWCASE_VIEWPORT_ID).with_alt(strings.viewport_alt);
-                let vp_node_desc = RawNodeDesc::container()
+
+            shell.container(NODE_ROOT, root_desc, |ui| {
+                // 100% 满屏纯色 Solid 0px 3D 主视口 + 4 个受控 HUD 控件。
+                let stage_desc = RawNodeDesc::container()
+                    .flex_grow(1.0)
                     .width(Dim::percent(100.0))
-                    .height(Dim::percent(100.0));
+                    .height(Dim::percent(100.0))
+                    .fill(Token::CANVAS_BACKDROP.raw());
+                ui.container(NODE_STAGE, stage_desc, |stage_ui| {
+                    let vp_desc =
+                        Viewport3DDesc::new(SHOWCASE_VIEWPORT_ID).with_alt(strings.viewport_alt);
+                    let vp_node_desc = RawNodeDesc::container()
+                        .width(Dim::percent(100.0))
+                        .height(Dim::percent(100.0));
 
-                let camera = state.viewport.camera;
-                let shading_mode = state.viewport.shading_mode;
-                let shading_picker_open = state.shading_picker_open;
-                let show_grid = state.viewport.display.show_grid;
-                let show_aabb = state.viewport.display.show_aabb;
-                let turntable_enabled = state.viewport.turntable_enabled;
-                let camera_inspector_open = state.inspector_open;
-                let toolbar_labels = strings.toolbar_labels();
-                let stats_labels = strings.stats_overlay_labels();
-                let scale_unit_label = strings.scale_unit_label();
-                let bounds_size = state.viewport.bounds.map_or([0.0, 0.0, 0.0], |(min, max)| {
-                    [max[0] - min[0], max[1] - min[1], max[2] - min[2]]
-                });
-                let stats_data = Viewport3DStatsData::new()
-                    .with_counts(state.vertex_count, state.triangle_count)
-                    .with_bounds_size(bounds_size)
-                    .with_render_scale(state.viewport.active_render_scale)
-                    .with_projection(camera.projection);
-                let vp_rect_cell = Rc::clone(&state.last_viewport_rect);
+                    let camera = state.viewport.camera;
+                    let shading_mode = state.viewport.shading_mode;
+                    let shading_picker_open = state.shading_picker_open;
+                    let show_grid = state.viewport.display.show_grid;
+                    let show_aabb = state.viewport.display.show_aabb;
+                    let turntable_enabled = state.viewport.turntable_enabled;
+                    let camera_inspector_open = state.inspector_open;
+                    let toolbar_labels = strings.toolbar_labels();
+                    let stats_labels = strings.stats_overlay_labels();
+                    let scale_unit_label = strings.scale_unit_label();
+                    let bounds_size =
+                        state.viewport.bounds.map_or([0.0, 0.0, 0.0], |(min, max)| {
+                            [max[0] - min[0], max[1] - min[1], max[2] - min[2]]
+                        });
+                    let stats_data = Viewport3DStatsData::new()
+                        .with_counts(state.vertex_count, state.triangle_count)
+                        .with_bounds_size(bounds_size)
+                        .with_render_scale(state.viewport.active_render_scale)
+                        .with_projection(camera.projection);
+                    let vp_rect_cell = Rc::clone(&state.last_viewport_rect);
 
-                mount_viewport_3d_with_overlay(
-                    stage_ui,
-                    NODE_VIEWPORT,
-                    vp_node_desc,
-                    &vp_desc,
-                    |ov| {
-                        let full_overlay = RawNodeDesc::container()
-                            .absolute()
-                            .width(Dim::percent(100.0))
-                            .height(Dim::percent(100.0));
+                    mount_viewport_3d_with_overlay(
+                        stage_ui,
+                        NODE_VIEWPORT,
+                        vp_node_desc,
+                        &vp_desc,
+                        |ov| {
+                            let full_overlay = RawNodeDesc::container()
+                                .absolute()
+                                .width(Dim::percent(100.0))
+                                .height(Dim::percent(100.0));
 
-                        // HUD 1/4: OrientationGizmo3D（右上角六向方向球；窄窗抽屉展开时自动隐藏避让 R2-1）。
-                        if !hide_corner_huds {
-                            mount_custom_3d_widget(
-                                ov,
-                                NODE_GIZMO,
-                                full_overlay,
-                                move |emit_ctx, _| {
-                                    vp_rect_cell.set(emit_ctx.rect);
-                                    let desc =
-                                        OrientationGizmo3DDesc::new(camera).with_z(emit_ctx.z_base);
-                                    emit_orientation_gizmo_3d(
-                                        emit_ctx.key,
-                                        emit_ctx.rect,
-                                        &desc,
-                                        emit_ctx.state,
-                                    )
-                                },
-                            );
-                        }
-
-                        // HUD 2/4: Viewport3DToolbar（左上角浮动工具栏，注入本地化标签与诚实选中态 BG-04/BG-05）。
-                        mount_custom_3d_widget(
-                            ov,
-                            NODE_TOOLBAR,
-                            full_overlay,
-                            move |emit_ctx, text_ctx| {
-                                let desc = Viewport3DToolbarDesc::new()
-                                    .with_shading_mode(shading_mode)
-                                    .with_shading_picker_open(shading_picker_open)
-                                    .with_projection(camera.projection)
-                                    .with_show_grid(show_grid)
-                                    .with_show_aabb(show_aabb)
-                                    .with_turntable_enabled(turntable_enabled)
-                                    .with_camera_inspector_open(camera_inspector_open)
-                                    .with_labels(toolbar_labels)
-                                    .with_z(emit_ctx.z_base);
-                                emit_viewport_3d_toolbar_with_shaper(
-                                    emit_ctx.key,
-                                    emit_ctx.rect,
-                                    &desc,
-                                    emit_ctx.state,
-                                    |text, origin, size| {
-                                        shape_with_text_ctx(text_ctx, text, origin, size)
+                            // HUD 1/4: OrientationGizmo3D（右上角六向方向球；窄窗抽屉展开时自动隐藏避让 R2-1）。
+                            if !hide_corner_huds {
+                                mount_custom_3d_widget(
+                                    ov,
+                                    NODE_GIZMO,
+                                    full_overlay,
+                                    move |emit_ctx, _| {
+                                        vp_rect_cell.set(emit_ctx.rect);
+                                        let desc = OrientationGizmo3DDesc::new(camera)
+                                            .with_z(emit_ctx.z_base);
+                                        emit_orientation_gizmo_3d(
+                                            emit_ctx.key,
+                                            emit_ctx.rect,
+                                            &desc,
+                                            emit_ctx.state,
+                                        )
                                     },
-                                )
-                            },
-                        );
+                                );
+                            }
 
-                        // HUD 3/4: Viewport3DStatsOverlay（窄窗自动折叠为单行胶囊，抽屉展开时隐藏 R2-1）。
-                        if !hide_corner_huds {
+                            // HUD 2/4: Viewport3DToolbar（左上角浮动工具栏，注入本地化标签与诚实选中态 BG-04/BG-05）。
                             mount_custom_3d_widget(
                                 ov,
-                                NODE_STATS,
+                                NODE_TOOLBAR,
                                 full_overlay,
                                 move |emit_ctx, text_ctx| {
-                                    let desc = Viewport3DStatsOverlayDesc::new(stats_data)
-                                        .with_expanded_override(Some(!effective_stats_collapsed))
-                                        .with_labels(stats_labels)
+                                    let desc = Viewport3DToolbarDesc::new()
+                                        .with_shading_mode(shading_mode)
+                                        .with_shading_picker_open(shading_picker_open)
+                                        .with_projection(camera.projection)
+                                        .with_show_grid(show_grid)
+                                        .with_show_aabb(show_aabb)
+                                        .with_turntable_enabled(turntable_enabled)
+                                        .with_camera_inspector_open(camera_inspector_open)
+                                        .with_labels(toolbar_labels)
                                         .with_z(emit_ctx.z_base);
-                                    emit_viewport_3d_stats_overlay_with_shaper(
+                                    emit_viewport_3d_toolbar_with_shaper(
                                         emit_ctx.key,
                                         emit_ctx.rect,
                                         &desc,
@@ -1718,314 +2015,364 @@ impl Application for ShowcaseApp {
                                     )
                                 },
                             );
-                        }
 
-                        // HUD 4/4: Viewport3DScaleBar（左下角世界空间比例尺）。
-                        mount_custom_3d_widget(
-                            ov,
-                            NODE_SCALE_BAR,
-                            full_overlay,
-                            move |emit_ctx, text_ctx| {
-                                let mut desc =
-                                    Viewport3DScaleBarDesc::new(camera).with_z(emit_ctx.z_base);
-                                desc.unit_label = scale_unit_label;
-                                emit_viewport_3d_scale_bar_with_shaper(
-                                    emit_ctx.key,
-                                    emit_ctx.rect,
-                                    &desc,
-                                    emit_ctx.state,
-                                    |text, origin, size| {
-                                        shape_with_text_ctx(text_ctx, text, origin, size)
+                            // HUD 3/4: Viewport3DStatsOverlay（窄窗自动折叠为单行胶囊，抽屉展开时隐藏 R2-1）。
+                            if !hide_corner_huds {
+                                mount_custom_3d_widget(
+                                    ov,
+                                    NODE_STATS,
+                                    full_overlay,
+                                    move |emit_ctx, text_ctx| {
+                                        let desc = Viewport3DStatsOverlayDesc::new(stats_data)
+                                            .with_expanded_override(Some(
+                                                !effective_stats_collapsed,
+                                            ))
+                                            .with_labels(stats_labels)
+                                            .with_z(emit_ctx.z_base);
+                                        emit_viewport_3d_stats_overlay_with_shaper(
+                                            emit_ctx.key,
+                                            emit_ctx.rect,
+                                            &desc,
+                                            emit_ctx.state,
+                                            |text, origin, size| {
+                                                shape_with_text_ctx(text_ctx, text, origin, size)
+                                            },
+                                        )
                                     },
-                                )
-                            },
-                        );
-                    },
-                );
-            });
+                                );
+                            }
 
-            // 方案 A：顶部居中紧凑高频浮岛工具条（含着色直选、几何预设直达 R2-3、Undo/Redo、检查器开关、? 帮助）。
-            let top_bar_x = if is_narrow {
-                SAFE_MARGIN_PX
-            } else {
-                (state.last_window_size.x * 0.5 - 260.0).max(SAFE_MARGIN_PX)
-            };
-            ui.floating_surface(
-                NODE_TOP_BAR,
-                FloatingSurfaceDesc::compact_toolbar(Vec2::new(top_bar_x, TOP_BAR_Y_PX)),
-                |bar| {
-                    bar.button(
-                        BTN_TOP_SHADING_TRIGGER,
-                        ButtonDesc::toggle_button(state.shading_label(), state.shading_picker_open)
-                            .compact(),
-                    );
-                    if !is_narrow {
-                        bar.button(
-                            BTN_TOP_PRESET_TORUS,
-                            ButtonDesc::toggle_button(
-                                GeometryPreset::TorusKnot.label_for_locale(locale),
-                                state.preset == GeometryPreset::TorusKnot,
-                            )
-                            .compact(),
-                        );
-                        bar.button(
-                            BTN_TOP_PRESET_SPHERE,
-                            ButtonDesc::toggle_button(
-                                GeometryPreset::UvSphere.label_for_locale(locale),
-                                state.preset == GeometryPreset::UvSphere,
-                            )
-                            .compact(),
-                        );
-                        bar.button(
-                            BTN_TOP_PRESET_CUBE,
-                            ButtonDesc::toggle_button(
-                                GeometryPreset::BeveledCube.label_for_locale(locale),
-                                state.preset == GeometryPreset::BeveledCube,
-                            )
-                            .compact(),
-                        );
-                    }
-                    bar.button(
-                        BTN_TOP_RESET_CAM,
-                        ButtonDesc::new(Rect::ZERO, strings.tb_reset_camera)
-                            .compact()
-                            .with_variant(ButtonVariant::Subtle),
-                    );
-                    bar.button(
-                        BTN_TOP_UNDO,
-                        ButtonDesc::new(Rect::ZERO, strings.btn_undo)
-                            .compact()
-                            .with_variant(if state.viewport.can_undo() {
-                                ButtonVariant::Secondary
-                            } else {
-                                ButtonVariant::Subtle
-                            }),
-                    );
-                    bar.button(
-                        BTN_TOP_REDO,
-                        ButtonDesc::new(Rect::ZERO, strings.btn_redo)
-                            .compact()
-                            .with_variant(if state.viewport.can_redo() {
-                                ButtonVariant::Secondary
-                            } else {
-                                ButtonVariant::Subtle
-                            }),
-                    );
-                    bar.button(
-                        BTN_TOP_INSPECTOR_TOGGLE,
-                        ButtonDesc::toggle_button(strings.tab_scene_updates, state.inspector_open)
-                            .compact(),
-                    );
-                    bar.button(
-                        BTN_TOP_SHORTCUT_HELP,
-                        ButtonDesc::toggle_button("?", state.shortcut_help_open).compact(),
-                    );
-                    if state.text_input_paused {
-                        bar.text_muted(NODE_TOP_SCOPE_BADGE, strings.shortcut_input_paused, 12.0);
-                    }
-                },
-            );
-
-            // 12 种调试着色模式直选弹出层（BG-05）。
-            if state.shading_picker_open {
-                ui.floating_surface(
-                    NODE_TOP_SHADING_POPUP,
-                    FloatingSurfaceDesc::column(Vec2::new(top_bar_x, SHADING_POPUP_Y_PX)),
-                    |pop| {
-                        for (idx, mode) in DebugShadingMode::ALL.iter().enumerate() {
-                            pop.button(
-                                BTN_SHADING_DIRECT_BASE + idx as u64,
-                                ButtonDesc::toggle_button(
-                                    shading_mode_label(*mode),
-                                    state.viewport.shading_mode == *mode,
-                                )
-                                .compact(),
-                            );
-                        }
-                    },
-                );
-            }
-
-            // 右侧三 Tab 检查器：窄窗 `<920px` 走覆盖式 `drawer_right`，宽屏走浮岛 `floating_surface`。
-            if state.inspector_open {
-                if is_narrow {
-                    ui.drawer_right(
-                        NODE_DRAWER_SCRIM,
-                        NODE_SIDEBAR,
-                        SIDEBAR_WIDTH.min((state.last_window_size.x - 16.0).max(240.0)),
-                        |drawer| {
-                            drawer.scroll_view(
-                                NODE_SIDEBAR_SCROLL,
-                                ScrollViewConfig::vertical(),
-                                |scroll| {
-                                    let body_desc = RawNodeDesc::container()
-                                        .column()
-                                        .width(Dim::percent(100.0))
-                                        .gap(8.0);
-                                    scroll.container(NODE_SIDEBAR_BODY, body_desc, |col| {
-                                        self.build_inspector_content(state, strings, locale, col);
-                                    });
+                            // HUD 4/4: Viewport3DScaleBar（左下角世界空间比例尺）。
+                            mount_custom_3d_widget(
+                                ov,
+                                NODE_SCALE_BAR,
+                                full_overlay,
+                                move |emit_ctx, text_ctx| {
+                                    let mut desc =
+                                        Viewport3DScaleBarDesc::new(camera).with_z(emit_ctx.z_base);
+                                    desc.unit_label = scale_unit_label;
+                                    emit_viewport_3d_scale_bar_with_shaper(
+                                        emit_ctx.key,
+                                        emit_ctx.rect,
+                                        &desc,
+                                        emit_ctx.state,
+                                        |text, origin, size| {
+                                            shape_with_text_ctx(text_ctx, text, origin, size)
+                                        },
+                                    )
                                 },
                             );
                         },
                     );
+                });
+
+                // 方案 A：顶部居中紧凑高频浮岛工具条（检查器入口统一更名为 Inspector）。
+                let top_bar_x = if is_narrow {
+                    SAFE_MARGIN_PX
                 } else {
-                    let island_x = (state.last_window_size.x - SIDEBAR_WIDTH - SAFE_MARGIN_PX)
-                        .max(SAFE_MARGIN_PX);
-                    let island_desc =
-                        FloatingSurfaceDesc::column(Vec2::new(island_x, INSPECTOR_TOP_Y_PX));
-                    ui.floating_surface(NODE_SIDEBAR, island_desc, |island| {
-                        let wrap_desc = RawNodeDesc::container()
-                            .column()
-                            .width(Dim::px(SIDEBAR_WIDTH))
-                            .height(Dim::px(
-                                (state.last_window_size.y - INSPECTOR_TOP_Y_PX - SAFE_MARGIN_PX)
-                                    .max(240.0),
-                            ));
-                        island.container(NODE_SIDEBAR_SCROLL - 1, wrap_desc, |wrap| {
-                            wrap.scroll_view(
-                                NODE_SIDEBAR_SCROLL,
-                                ScrollViewConfig::vertical(),
-                                |scroll| {
-                                    let body_desc = RawNodeDesc::container()
-                                        .column()
-                                        .width(Dim::percent(100.0))
-                                        .gap(8.0);
-                                    scroll.container(NODE_SIDEBAR_BODY, body_desc, |col| {
-                                        self.build_inspector_content(state, strings, locale, col);
-                                    });
-                                },
-                            );
-                        });
-                    });
-                }
-            }
-
-            // 单通道可实时重译通知浮层（BG-04 / BG-06 / BG-08，禁堆叠 Toast）。
-            if let Some(notice) = state.active_notice.render_for_locale(locale) {
-                let notice_y =
-                    (state.last_window_size.y - NOTICE_BOTTOM_Y_OFFSET_PX).max(TOP_BAR_Y_PX);
-                ui.floating_surface(
-                    NODE_NOTICE_SURFACE,
-                    FloatingSurfaceDesc::row(Vec2::new(SAFE_MARGIN_PX, notice_y)),
-                    |bar| {
-                        bar.text_primary(NODE_NOTICE_TEXT, notice.message, 12.0, 400);
-                        if let Some(primary) = notice.primary_action_label {
-                            bar.button(
-                                BTN_NOTICE_PRIMARY,
-                                ButtonDesc::new(Rect::ZERO, primary)
-                                    .compact()
-                                    .with_variant(ButtonVariant::Primary),
-                            );
-                        }
-                        if let Some(secondary) = notice.secondary_action_label {
-                            bar.button(
-                                BTN_NOTICE_SECONDARY,
-                                ButtonDesc::new(Rect::ZERO, secondary)
-                                    .compact()
-                                    .with_variant(ButtonVariant::Secondary),
-                            );
-                        }
-                    },
-                );
-            }
-
-            // 快捷键帮助浮层（BG-09）。
-            if state.shortcut_help_open {
-                let modal_w = 380.0;
-                let modal_x = ((state.last_window_size.x - modal_w) * 0.5).max(SAFE_MARGIN_PX);
-                let modal_y = (state.last_window_size.y * 0.16).max(TOP_BAR_Y_PX);
-                ui.floating_surface(
-                    NODE_SHORTCUT_MODAL,
-                    FloatingSurfaceDesc::column(Vec2::new(modal_x, modal_y)),
-                    |m| {
-                        let box_desc = RawNodeDesc::container()
-                            .column()
-                            .width(Dim::px(modal_w))
-                            .gap(6.0);
-                        m.container(NODE_SHORTCUT_SCRIM, box_desc, |col| {
-                            col.text_primary(
-                                NODE_SHORTCUT_TITLE,
-                                strings.shortcut_help_title,
-                                15.0,
-                                600,
-                            );
-                            let lines = [
-                                strings.shortcut_desc_views,
-                                strings.shortcut_desc_focus,
-                                strings.shortcut_desc_reset,
-                                strings.shortcut_desc_projection,
-                                strings.shortcut_desc_grid_aabb,
-                                strings.shortcut_desc_anim_turntable,
-                                strings.shortcut_desc_shading_step,
-                                strings.shortcut_desc_undo_redo,
-                                strings.shortcut_desc_esc,
-                                strings.shortcut_desc_help,
-                            ];
-                            for (i, line) in lines.iter().enumerate() {
-                                col.text_muted(NODE_SHORTCUT_BODY_0 + i as u64, *line, 12.0);
-                            }
-                            col.button(
-                                BTN_SHORTCUT_CLOSE,
-                                ButtonDesc::new(Rect::ZERO, strings.updater_btn_dismiss)
-                                    .compact()
-                                    .with_variant(ButtonVariant::Secondary),
-                            );
-                        });
-                    },
-                );
-            }
-
-            // 恢复导航预设默认值二次确认浮层（BG-06）。
-            if let Some(target_preset) = state.nav_confirm.pending_preset() {
-                let modal_w = 360.0;
-                let modal_x = ((state.last_window_size.x - modal_w) * 0.5).max(SAFE_MARGIN_PX);
-                let modal_y = (state.last_window_size.y * 0.30).max(TOP_BAR_Y_PX);
-                let body_style = TextStyle {
-                    font_size: 12.0,
-                    weight: 400,
-                    ..TextStyle::default()
+                    (state.last_window_size.x * 0.5 - 260.0).max(SAFE_MARGIN_PX)
                 };
                 ui.floating_surface(
-                    NODE_NAV_CONFIRM_MODAL,
-                    FloatingSurfaceDesc::column(Vec2::new(modal_x, modal_y)),
-                    |m| {
-                        let box_desc = RawNodeDesc::container()
-                            .column()
-                            .width(Dim::px(modal_w))
-                            .gap(8.0);
-                        m.container(NODE_NAV_CONFIRM_SCRIM, box_desc, |col| {
-                            col.text_primary(
-                                NODE_NAV_CONFIRM_TITLE,
-                                strings.nav_confirm_restore_title,
-                                14.0,
-                                600,
+                    NODE_TOP_BAR,
+                    FloatingSurfaceDesc::compact_toolbar(Vec2::new(
+                        top_bar_x,
+                        TITLE_BAR_HEIGHT + TOP_BAR_Y_PX,
+                    )),
+                    |bar| {
+                        bar.button(
+                            BTN_TOP_SHADING_TRIGGER,
+                            ButtonDesc::toggle_button(
+                                state.shading_label(),
+                                state.shading_picker_open,
+                            )
+                            .compact(),
+                        );
+                        if !is_narrow {
+                            bar.button(
+                                BTN_TOP_PRESET_TORUS,
+                                ButtonDesc::toggle_button(
+                                    GeometryPreset::TorusKnot.label_for_locale(locale),
+                                    state.preset == GeometryPreset::TorusKnot,
+                                )
+                                .compact(),
                             );
-                            col.text_muted_wrap(
-                                NODE_NAV_CONFIRM_BODY,
-                                strings.fmt_nav_confirm_restore_body(
-                                    strings.nav_preset_label(target_preset),
-                                ),
-                                body_style,
+                            bar.button(
+                                BTN_TOP_PRESET_SPHERE,
+                                ButtonDesc::toggle_button(
+                                    GeometryPreset::UvSphere.label_for_locale(locale),
+                                    state.preset == GeometryPreset::UvSphere,
+                                )
+                                .compact(),
                             );
-                            col.row_wrap(BTN_NAV_CONFIRM_OK - 1, 6.0, |row| {
-                                row.button(
-                                    BTN_NAV_CONFIRM_OK,
-                                    ButtonDesc::new(Rect::ZERO, strings.btn_confirm)
+                            bar.button(
+                                BTN_TOP_PRESET_CUBE,
+                                ButtonDesc::toggle_button(
+                                    GeometryPreset::BeveledCube.label_for_locale(locale),
+                                    state.preset == GeometryPreset::BeveledCube,
+                                )
+                                .compact(),
+                            );
+                        }
+                        bar.button(
+                            BTN_TOP_RESET_CAM,
+                            ButtonDesc::new(Rect::ZERO, strings.tb_reset_camera)
+                                .compact()
+                                .with_variant(ButtonVariant::Subtle),
+                        );
+                        bar.button(
+                            BTN_TOP_UNDO,
+                            ButtonDesc::new(Rect::ZERO, strings.btn_undo)
+                                .compact()
+                                .with_variant(if state.viewport.can_undo() {
+                                    ButtonVariant::Secondary
+                                } else {
+                                    ButtonVariant::Subtle
+                                }),
+                        );
+                        bar.button(
+                            BTN_TOP_REDO,
+                            ButtonDesc::new(Rect::ZERO, strings.btn_redo)
+                                .compact()
+                                .with_variant(if state.viewport.can_redo() {
+                                    ButtonVariant::Secondary
+                                } else {
+                                    ButtonVariant::Subtle
+                                }),
+                        );
+                        bar.button(
+                            BTN_TOP_INSPECTOR_TOGGLE,
+                            ButtonDesc::toggle_button(
+                                strings.top_bar_inspector,
+                                state.inspector_open,
+                            )
+                            .compact(),
+                        );
+                        bar.button(
+                            BTN_TOP_SHORTCUT_HELP,
+                            ButtonDesc::toggle_button("?", state.shortcut_help_open).compact(),
+                        );
+                        if state.text_input_paused {
+                            bar.text_muted(
+                                NODE_TOP_SCOPE_BADGE,
+                                strings.shortcut_input_paused,
+                                12.0,
+                            );
+                        }
+                    },
+                );
+
+                // 12 种调试着色模式直选弹出层（BG-05）。
+                if state.shading_picker_open {
+                    ui.floating_surface(
+                        NODE_TOP_SHADING_POPUP,
+                        FloatingSurfaceDesc::column(Vec2::new(
+                            top_bar_x,
+                            TITLE_BAR_HEIGHT + SHADING_POPUP_Y_PX,
+                        )),
+                        |pop| {
+                            for (idx, mode) in DebugShadingMode::ALL.iter().enumerate() {
+                                pop.button(
+                                    BTN_SHADING_DIRECT_BASE + idx as u64,
+                                    ButtonDesc::toggle_button(
+                                        shading_mode_label(*mode),
+                                        state.viewport.shading_mode == *mode,
+                                    )
+                                    .compact(),
+                                );
+                            }
+                        },
+                    );
+                }
+
+                // 右侧三 Tab 检查器：窄窗 `<920px` 走覆盖式 `drawer_right`，宽屏走浮岛 `floating_surface`。
+                if state.inspector_open {
+                    if is_narrow {
+                        ui.drawer_right(
+                            NODE_DRAWER_SCRIM,
+                            NODE_SIDEBAR,
+                            SIDEBAR_WIDTH.min((state.last_window_size.x - 16.0).max(240.0)),
+                            |drawer| {
+                                drawer.scroll_view(
+                                    NODE_SIDEBAR_SCROLL,
+                                    ScrollViewConfig::vertical(),
+                                    |scroll| {
+                                        let body_desc = RawNodeDesc::container()
+                                            .column()
+                                            .width(Dim::percent(100.0))
+                                            .gap(8.0);
+                                        scroll.container(NODE_SIDEBAR_BODY, body_desc, |col| {
+                                            self.build_inspector_content(
+                                                state, strings, locale, col,
+                                            );
+                                        });
+                                    },
+                                );
+                            },
+                        );
+                    } else {
+                        let island_x = (state.last_window_size.x - SIDEBAR_WIDTH - SAFE_MARGIN_PX)
+                            .max(SAFE_MARGIN_PX);
+                        let island_y = TITLE_BAR_HEIGHT + INSPECTOR_TOP_Y_PX;
+                        let island_desc =
+                            FloatingSurfaceDesc::column(Vec2::new(island_x, island_y));
+                        ui.floating_surface(NODE_SIDEBAR, island_desc, |island| {
+                            let wrap_desc = RawNodeDesc::container()
+                                .column()
+                                .width(Dim::px(SIDEBAR_WIDTH))
+                                .height(Dim::px(
+                                    (state.last_window_size.y - island_y - SAFE_MARGIN_PX)
+                                        .max(240.0),
+                                ));
+                            island.container(NODE_SIDEBAR_SCROLL - 1, wrap_desc, |wrap| {
+                                wrap.scroll_view(
+                                    NODE_SIDEBAR_SCROLL,
+                                    ScrollViewConfig::vertical(),
+                                    |scroll| {
+                                        let body_desc = RawNodeDesc::container()
+                                            .column()
+                                            .width(Dim::percent(100.0))
+                                            .gap(8.0);
+                                        scroll.container(NODE_SIDEBAR_BODY, body_desc, |col| {
+                                            self.build_inspector_content(
+                                                state, strings, locale, col,
+                                            );
+                                        });
+                                    },
+                                );
+                            });
+                        });
+                    }
+                }
+
+                // 单通道可实时重译通知浮层（BG-04 / BG-06 / BG-08，禁堆叠 Toast）。
+                if let Some(notice) = state.active_notice.render_for_locale(locale) {
+                    let notice_y = (state.last_window_size.y - NOTICE_BOTTOM_Y_OFFSET_PX)
+                        .max(TITLE_BAR_HEIGHT + TOP_BAR_Y_PX);
+                    ui.floating_surface(
+                        NODE_NOTICE_SURFACE,
+                        FloatingSurfaceDesc::row(Vec2::new(SAFE_MARGIN_PX, notice_y)),
+                        |bar| {
+                            bar.text_primary(NODE_NOTICE_TEXT, notice.message, 12.0, 400);
+                            if let Some(primary) = notice.primary_action_label {
+                                bar.button(
+                                    BTN_NOTICE_PRIMARY,
+                                    ButtonDesc::new(Rect::ZERO, primary)
                                         .compact()
                                         .with_variant(ButtonVariant::Primary),
                                 );
-                                row.button(
-                                    BTN_NAV_CONFIRM_CANCEL,
-                                    ButtonDesc::new(Rect::ZERO, strings.updater_btn_cancel)
+                            }
+                            if let Some(secondary) = notice.secondary_action_label {
+                                bar.button(
+                                    BTN_NOTICE_SECONDARY,
+                                    ButtonDesc::new(Rect::ZERO, secondary)
+                                        .compact()
+                                        .with_variant(ButtonVariant::Secondary),
+                                );
+                            }
+                        },
+                    );
+                }
+
+                // 快捷键帮助浮层（BG-09）。
+                if state.shortcut_help_open {
+                    let modal_w = 380.0;
+                    let modal_x = ((state.last_window_size.x - modal_w) * 0.5).max(SAFE_MARGIN_PX);
+                    let modal_y =
+                        (state.last_window_size.y * 0.16).max(TITLE_BAR_HEIGHT + TOP_BAR_Y_PX);
+                    ui.floating_surface(
+                        NODE_SHORTCUT_MODAL,
+                        FloatingSurfaceDesc::column(Vec2::new(modal_x, modal_y)),
+                        |m| {
+                            let box_desc = RawNodeDesc::container()
+                                .column()
+                                .width(Dim::px(modal_w))
+                                .gap(6.0);
+                            m.container(NODE_SHORTCUT_SCRIM, box_desc, |col| {
+                                col.text_primary(
+                                    NODE_SHORTCUT_TITLE,
+                                    strings.shortcut_help_title,
+                                    15.0,
+                                    600,
+                                );
+                                let lines = [
+                                    strings.shortcut_desc_settings,
+                                    strings.shortcut_desc_views,
+                                    strings.shortcut_desc_focus,
+                                    strings.shortcut_desc_reset,
+                                    strings.shortcut_desc_projection,
+                                    strings.shortcut_desc_grid_aabb,
+                                    strings.shortcut_desc_anim_turntable,
+                                    strings.shortcut_desc_shading_step,
+                                    strings.shortcut_desc_undo_redo,
+                                    strings.shortcut_desc_esc,
+                                    strings.shortcut_desc_help,
+                                ];
+                                for (i, line) in lines.iter().enumerate() {
+                                    col.text_muted(NODE_SHORTCUT_BODY_0 + i as u64, *line, 12.0);
+                                }
+                                col.button(
+                                    BTN_SHORTCUT_CLOSE,
+                                    ButtonDesc::new(Rect::ZERO, strings.updater_btn_dismiss)
                                         .compact()
                                         .with_variant(ButtonVariant::Secondary),
                                 );
                             });
-                        });
-                    },
-                );
-            }
+                        },
+                    );
+                }
+
+                // 恢复导航预设默认值二次确认浮层（BG-06）。
+                if let Some(target_preset) = state.nav_confirm.pending_preset() {
+                    let modal_w = 360.0;
+                    let modal_x = ((state.last_window_size.x - modal_w) * 0.5).max(SAFE_MARGIN_PX);
+                    let modal_y =
+                        (state.last_window_size.y * 0.30).max(TITLE_BAR_HEIGHT + TOP_BAR_Y_PX);
+                    let body_style = TextStyle {
+                        font_size: 12.0,
+                        weight: 400,
+                        ..TextStyle::default()
+                    };
+                    ui.floating_surface(
+                        NODE_NAV_CONFIRM_MODAL,
+                        FloatingSurfaceDesc::column(Vec2::new(modal_x, modal_y)),
+                        |m| {
+                            let box_desc = RawNodeDesc::container()
+                                .column()
+                                .width(Dim::px(modal_w))
+                                .gap(8.0);
+                            m.container(NODE_NAV_CONFIRM_SCRIM, box_desc, |col| {
+                                col.text_primary(
+                                    NODE_NAV_CONFIRM_TITLE,
+                                    strings.nav_confirm_restore_title,
+                                    14.0,
+                                    600,
+                                );
+                                col.text_muted_wrap(
+                                    NODE_NAV_CONFIRM_BODY,
+                                    strings.fmt_nav_confirm_restore_body(
+                                        strings.nav_preset_label(target_preset),
+                                    ),
+                                    body_style,
+                                );
+                                col.row_wrap(BTN_NAV_CONFIRM_OK - 1, 6.0, |row| {
+                                    row.button(
+                                        BTN_NAV_CONFIRM_OK,
+                                        ButtonDesc::new(Rect::ZERO, strings.btn_confirm)
+                                            .compact()
+                                            .with_variant(ButtonVariant::Primary),
+                                    );
+                                    row.button(
+                                        BTN_NAV_CONFIRM_CANCEL,
+                                        ButtonDesc::new(Rect::ZERO, strings.updater_btn_cancel)
+                                            .compact()
+                                            .with_variant(ButtonVariant::Secondary),
+                                    );
+                                });
+                            });
+                        },
+                    );
+                }
+            });
         });
     }
 }
@@ -2057,6 +2404,7 @@ mod tests {
         // 默认静止态必须处于 0-FPS 休眠，Tick 返回 DirtyFlags::NONE；方案 C 检查器默认收起。
         assert!(state.is_idle());
         assert!(!state.inspector_open);
+        assert_eq!(state.active_view, ActiveView::Viewport);
         let idle_outcome = app.reduce(&mut state, AppEvent::Tick { dt: 1.0 / 60.0 }, &mut ctx);
         assert_eq!(idle_outcome.dirty, DirtyFlags::NONE);
         assert_eq!(state.anim_phase, 0.0);
@@ -2073,6 +2421,42 @@ mod tests {
         assert!(state.is_idle());
         let stopped_outcome = app.reduce(&mut state, AppEvent::Tick { dt: 0.1 }, &mut ctx);
         assert_eq!(stopped_outcome.dirty, DirtyFlags::NONE);
+    }
+
+    #[test]
+    fn showcase_settings_center_ctrl_comma_and_escape_roundtrip() {
+        let mut app = ShowcaseApp::new();
+        let mut ctx = AppContext::new(Vec2::new(1280.0, 800.0));
+        let mut state = app.init(&mut ctx);
+        assert_eq!(state.active_view, ActiveView::Viewport);
+
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let open_outcome = app.reduce(
+            &mut state,
+            AppEvent::Key {
+                key: AppKey::Character(','),
+                pressed: true,
+                modifiers: ctrl,
+            },
+            &mut ctx,
+        );
+        assert_ne!(open_outcome.dirty, DirtyFlags::NONE);
+        assert_eq!(state.active_view, ActiveView::Settings);
+
+        let close_outcome = app.reduce(
+            &mut state,
+            AppEvent::Key {
+                key: AppKey::Escape,
+                pressed: true,
+                modifiers: Modifiers::default(),
+            },
+            &mut ctx,
+        );
+        assert_ne!(close_outcome.dirty, DirtyFlags::NONE);
+        assert_eq!(state.active_view, ActiveView::Viewport);
     }
 
     #[test]

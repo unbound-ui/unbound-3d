@@ -25,6 +25,7 @@ unbound-i18n = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "f2
 unbound-i18n-codegen = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "f2f161d65ac9cd619bed4654f19fc5afa3a895f6" }
 unbound-input = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "f2f161d65ac9cd619bed4654f19fc5afa3a895f6" }
 unbound-math = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "f2f161d65ac9cd619bed4654f19fc5afa3a895f6" }
+unbound-settings = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "f2f161d65ac9cd619bed4654f19fc5afa3a895f6" }
 unbound-text = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "f2f161d65ac9cd619bed4654f19fc5afa3a895f6" }
 unbound-theme = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "f2f161d65ac9cd619bed4654f19fc5afa3a895f6" }
 unbound-ui = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "f2f161d65ac9cd619bed4654f19fc5afa3a895f6" }

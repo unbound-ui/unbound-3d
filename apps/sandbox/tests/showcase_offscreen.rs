@@ -11,10 +11,11 @@
 
 use unbound_3d_core::{DebugShadingMode, UpAxis};
 use unbound_3d_sandbox::scenes::GeometryPreset;
-use unbound_3d_sandbox::{SHOWCASE_VIEWPORT_ID, ShowcaseApp};
+use unbound_3d_sandbox::{ActiveView, SHOWCASE_VIEWPORT_ID, ShowcaseApp};
 use unbound_3d_ui::{GizmoAxis, OrientationGizmo3DDesc, project_gizmo_axes};
 use unbound_app::prelude::{
-    DirtyFlags, OffscreenInitError, OffscreenTestHarness, PointerButton, Rect, RgbaImage,
+    AppKey, DirtyFlags, Modifiers, OffscreenInitError, OffscreenTestHarness, PointerButton, Rect,
+    RgbaImage,
 };
 
 /// 创建官方 3D Showcase 离屏测试宿主；若环境无可用 Vulkan / Lavapipe 设备则跳过。
@@ -250,5 +251,56 @@ fn showcase_device_lost_recovery_preserves_scene_pixels_and_reattaches() {
     assert!(
         diff_ratio < 0.05,
         "post-DeviceLost showcase frame must match pre-recovery scene (diff_ratio={diff_ratio:.4})"
+    );
+}
+
+#[test]
+fn showcase_title_bar_and_settings_center_roundtrip() {
+    let Some(mut harness) = init_showcase_harness() else {
+        return;
+    };
+
+    // 确认自定义无边框标题栏占据顶部区域，3D 视口从标题栏下方开始布局。
+    let (viewport_frame, vp_rect) = render_until_showcase_ready(&mut harness);
+    assert!(
+        vp_rect.origin.y >= 30.0,
+        "custom desktop title bar must reserve top strip above 3D viewport (origin.y={:.1})",
+        vp_rect.origin.y
+    );
+    assert_eq!(harness.runtime().state().active_view, ActiveView::Viewport);
+
+    // 按下 Ctrl+, 切换至统一设置中心，应渲染完整设置页面并与 3D 视口画面显著不同。
+    let ctrl_comma = Modifiers {
+        ctrl: true,
+        ..Modifiers::default()
+    };
+    let _ = harness
+        .runtime_mut()
+        .key(AppKey::Character(','), true, ctrl_comma);
+    harness.runtime_mut().invalidate();
+    assert_eq!(harness.runtime().state().active_view, ActiveView::Settings);
+
+    let settings_frame = harness
+        .render_frame(1.0 / 60.0)
+        .expect("render settings center frame");
+    let full_diff = viewport_frame.diff_region_ratio(&settings_frame, vp_rect, 10);
+    assert!(
+        full_diff > 0.15,
+        "settings center should replace viewport surface with declarative settings UI (diff={full_diff:.4})"
+    );
+
+    // 按下 Esc 返回 3D 视口，且保持静止 0-FPS 休眠契约。
+    let _ = harness
+        .runtime_mut()
+        .key(AppKey::Escape, true, Modifiers::default());
+    harness.runtime_mut().invalidate();
+    assert_eq!(harness.runtime().state().active_view, ActiveView::Viewport);
+    let _ = harness
+        .render_frame(1.0 / 60.0)
+        .expect("render viewport after returning from settings");
+    assert_eq!(
+        harness.runtime().dirty(),
+        unbound_app::prelude::DirtyFlags::NONE,
+        "returning from settings to idle 3D viewport must preserve 0-FPS sleep"
     );
 }

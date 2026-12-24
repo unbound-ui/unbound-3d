@@ -29,8 +29,10 @@ unbound-gpu.workspace = true
 unbound-i18n.workspace = true
 unbound-input.workspace = true
 unbound-math.workspace = true
+unbound-settings.workspace = true
 unbound-text.workspace = true
 unbound-theme.workspace = true
+unbound-ui.workspace = true
 unbound-updater-ui.workspace = true
 unbound-widgets.workspace = true
 
