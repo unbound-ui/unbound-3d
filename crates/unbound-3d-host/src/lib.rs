@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use ash::vk;
+pub use unbound_3d_core::{BoundsMode, Mat3x4, SkinVertex};
 use unbound_3d_core::{
     CameraState, CullMode, DebugShadingMode, FrameVertexUpdate, FrontFace, LightingConfig,
     MeshData, OrbitCamera, RenderQualityTier, UpAxis,
@@ -75,6 +76,8 @@ struct HostSceneState {
     pool_mesh_revision_seq: u64,
     instances: Arc<Vec<SceneInstance>>,
     instances_revision: u64,
+    skin_matrices: Arc<Vec<Mat3x4>>,
+    skin_matrices_revision: u64,
     textures: BTreeMap<u32, ShadowTextureEntry>,
     texture_revision_seq: u64,
     lighting: LightingConfig,
@@ -118,6 +121,8 @@ impl Default for HostSceneState {
             pool_mesh_revision_seq: 0,
             instances: Arc::new(Vec::new()),
             instances_revision: 0,
+            skin_matrices: Arc::new(Vec::new()),
+            skin_matrices_revision: 0,
             textures: BTreeMap::new(),
             texture_revision_seq: 0,
             lighting: LightingConfig::default(),
@@ -273,6 +278,20 @@ impl Viewport3DHostController {
         state.instances_revision = state.instances_revision.wrapping_add(1);
     }
 
+    /// 提交本帧全局 SSBO 48B [`Mat3x4`] 骨骼矩阵池（存入 CPU 影子状态供 `DeviceLost` 重放）。
+    pub fn set_skin_matrices(&self, matrices: Vec<Mat3x4>) {
+        let mut state = lock_state(&self.state);
+        state.skin_matrices = Arc::new(matrices);
+        state.skin_matrices_revision = state.skin_matrices_revision.wrapping_add(1);
+    }
+
+    /// 清空全局骨骼矩阵池。
+    pub fn clear_skin_matrices(&self) {
+        let mut state = lock_state(&self.state);
+        state.skin_matrices = Arc::new(Vec::new());
+        state.skin_matrices_revision = state.skin_matrices_revision.wrapping_add(1);
+    }
+
     /// 提交或替换指定逻辑 ID 的 RGBA8 纹理（可用于 PBR 贴图槽或单槽 `MatCap`）。
     pub fn upload_texture(&self, texture_id: u32, texture: TextureRgba8) {
         let mut state = lock_state(&self.state);
@@ -424,6 +443,7 @@ impl Viewport3DHostController {
             synced_vertex_revision: 0,
             synced_pool_meshes: BTreeMap::new(),
             synced_instances_revision: 0,
+            synced_skin_matrices_revision: 0,
             synced_texture_revisions: HashMap::new(),
             last_exposure: 1.0,
         }
@@ -475,6 +495,7 @@ pub struct Unbound3DViewportPass {
     synced_vertex_revision: u64,
     synced_pool_meshes: BTreeMap<MeshId, (u64, u64)>,
     synced_instances_revision: u64,
+    synced_skin_matrices_revision: u64,
     synced_texture_revisions: HashMap<u32, u64>,
     last_exposure: f32,
 }
@@ -518,6 +539,7 @@ impl CustomViewportPass for Unbound3DViewportPass {
         self.synced_vertex_revision = 0;
         self.synced_pool_meshes.clear();
         self.synced_instances_revision = 0;
+        self.synced_skin_matrices_revision = 0;
         self.synced_texture_revisions.clear();
 
         let ctx = unsafe {
@@ -552,6 +574,8 @@ impl CustomViewportPass for Unbound3DViewportPass {
             pool_meshes_snapshot,
             instances_snapshot,
             instances_rev,
+            skin_matrices_snapshot,
+            skin_matrices_rev,
         ) = {
             let state = lock_state(&self.state);
             let textures: Vec<(u32, u64, Arc<TextureRgba8>)> = state
@@ -573,6 +597,8 @@ impl CustomViewportPass for Unbound3DViewportPass {
                 pool_meshes,
                 Arc::clone(&state.instances),
                 state.instances_revision,
+                Arc::clone(&state.skin_matrices),
+                state.skin_matrices_revision,
             )
         };
 
@@ -619,6 +645,10 @@ impl CustomViewportPass for Unbound3DViewportPass {
             renderer.set_instances(&instances_snapshot);
         }
         self.synced_instances_revision = instances_rev;
+        if !skin_matrices_snapshot.is_empty() {
+            renderer.set_skin_matrices(&skin_matrices_snapshot);
+        }
+        self.synced_skin_matrices_revision = skin_matrices_rev;
 
         let vram = renderer.vram_bytes();
         self.renderer = Some(renderer);
@@ -638,6 +668,7 @@ impl CustomViewportPass for Unbound3DViewportPass {
         self.synced_vertex_revision = 0;
         self.synced_pool_meshes.clear();
         self.synced_instances_revision = 0;
+        self.synced_skin_matrices_revision = 0;
         self.synced_texture_revisions.clear();
 
         let mut state = lock_state(&self.state);
@@ -670,6 +701,7 @@ impl CustomViewportPass for Unbound3DViewportPass {
             pending_pool_meshes,
             pending_pool_vertices,
             pending_instances,
+            pending_skin_matrices,
             render_input,
         ) = {
             let state = lock_state(&self.state);
@@ -722,6 +754,15 @@ impl CustomViewportPass for Unbound3DViewportPass {
             } else {
                 None
             };
+            let skin_matrices_change =
+                if state.skin_matrices_revision != self.synced_skin_matrices_revision {
+                    Some((
+                        Arc::clone(&state.skin_matrices),
+                        state.skin_matrices_revision,
+                    ))
+                } else {
+                    None
+                };
 
             let camera = state.camera_override.unwrap_or_default();
             let render_scale = state
@@ -765,6 +806,7 @@ impl CustomViewportPass for Unbound3DViewportPass {
                 pool_uploads,
                 pool_vert_updates,
                 instances_change,
+                skin_matrices_change,
                 input,
             )
         };
@@ -865,6 +907,15 @@ impl CustomViewportPass for Unbound3DViewportPass {
                 renderer.set_instances(&instances);
             }
             self.synced_instances_revision = rev;
+        }
+
+        if let Some((matrices, rev)) = pending_skin_matrices {
+            if matrices.is_empty() {
+                renderer.clear_skin_matrices();
+            } else {
+                renderer.set_skin_matrices(&matrices);
+            }
+            self.synced_skin_matrices_revision = rev;
         }
 
         self.last_exposure = render_input.lighting.exposure;

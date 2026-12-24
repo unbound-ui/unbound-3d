@@ -909,3 +909,158 @@ fn multi_mesh_instancing_1000_plus_and_per_view_per_shadow_culling() {
     assert_eq!(snap_fallback.culling.visible_instances, 1);
     assert_eq!(snap_fallback.culling.total_batches, 1);
 }
+
+#[test]
+fn gpu_skinning_multi_instance_offsets_and_shadow_pass_sync() {
+    use unbound_3d_core::{BoundsMode, Mat3x4, Mat4, SkinVertex, Vec3};
+    use unbound_3d_render::{MeshId, SceneInstance};
+
+    let mut renderer = HeadlessRenderer::new().expect("headless vulkan 1.3 renderer must init");
+
+    // 1) 未蒙皮静态背景接收面（z = -0.8），用于承接蒙皮物体投射的方向光阴影。
+    let (bg_verts, bg_indices) = make_quad(-1.0, -1.0, 1.0, 1.0, -0.8, 1.0, 1.0);
+    let bg_mat = PbrMaterial::default()
+        .with_base_color([0.92, 0.92, 0.92, 1.0])
+        .with_metallic(0.0)
+        .with_roughness(0.9);
+    let bg_mesh = MeshData::new(
+        bg_verts,
+        bg_indices,
+        vec![Submesh::new(0, 6, 0)],
+        vec![bg_mat],
+    );
+    assert!(!bg_mesh.is_skinned());
+    renderer
+        .upload_pool_mesh(MeshId::new(10), bg_mesh)
+        .expect("upload static receiver quad");
+
+    // 2) 分离顶点流的蒙皮四边形（初始位于原点 [-0.14, 0.14]^2, z = 0.0，受 joint 1 刚性驱动）。
+    let (skin_verts, skin_indices) = make_quad(-0.14, -0.14, 0.14, 0.14, 0.0, 1.0, 1.0);
+    let skin_stream = vec![SkinVertex::rigid(1); skin_verts.len()];
+    let skin_mat = PbrMaterial::default()
+        .with_base_color([1.0, 1.0, 1.0, 1.0])
+        .with_metallic(0.0)
+        .with_roughness(0.85);
+    let skinned_mesh = MeshData::new(
+        skin_verts,
+        skin_indices,
+        vec![Submesh::new(0, 6, 0)],
+        vec![skin_mat],
+    )
+    .with_skin_vertices(skin_stream);
+    assert!(skinned_mesh.is_skinned());
+    renderer
+        .upload_pool_mesh(MeshId::new(20), skinned_mesh)
+        .expect("upload skinned quad");
+
+    // 3) 全局 SSBO 48B Mat3x4 骨骼矩阵池：
+    //    - 偏移 0（实例 A，红色）：joint 1 平移至左侧 (-0.55, 0.0, 0.15)
+    //    - 偏移 2（实例 B，绿色）：joint 1 平移至右侧 (+0.55, 0.0, 0.15) 并附加非均匀缩放 (1.0, 1.4, 1.0)
+    let frame1_palette = vec![
+        Mat3x4::IDENTITY,
+        Mat3x4::from_mat4(Mat4::from_translation(Vec3::new(-0.55, 0.0, 0.15))),
+        Mat3x4::IDENTITY,
+        Mat3x4::from_mat4(
+            Mat4::from_translation(Vec3::new(0.55, 0.0, 0.15))
+                * Mat4::from_scale(Vec3::new(1.0, 1.4, 1.0)),
+        ),
+    ];
+    renderer.set_skin_matrices(&frame1_palette);
+
+    let instances = vec![
+        SceneInstance::new(0, MeshId::new(10), Mat4::IDENTITY).with_cast_shadow(false),
+        SceneInstance::new(1, MeshId::new(20), Mat4::IDENTITY)
+            .with_color_tint([1.0, 0.05, 0.05, 1.0])
+            .with_skin_palette_offset(Some(0))
+            .with_bounds_mode(BoundsMode::conservative_static(1.0)),
+        SceneInstance::new(2, MeshId::new(20), Mat4::IDENTITY)
+            .with_color_tint([0.05, 1.0, 0.05, 1.0])
+            .with_skin_palette_offset(Some(2))
+            .with_bounds_mode(BoundsMode::disabled()),
+    ];
+    renderer.set_instances(&instances);
+
+    let mut input = RenderPassInput::new(128, 128);
+    input.camera = ortho_camera();
+    input.clear_color = [0.0, 0.0, 0.0, 1.0];
+    input.quality_tier = unbound_3d_core::RenderQualityTier::Studio;
+    input.shadows_enabled = true;
+    input.requested_msaa = 1;
+    // 光源沿 (+0.35, 0.0, 1.0) 方向斜射，将蒙皮后实例 B (+0.55, 0, 0.15) 的阴影投向 z=-0.8 背景面的 x ≈ +0.22 处。
+    input.lighting = LightingConfig {
+        key_light_direction: [0.35, 0.0, 1.0],
+        key_light_color: [1.0, 1.0, 1.0],
+        key_light_intensity: 4.5,
+        environment: EnvironmentSource::ProceduralStudio {
+            intensity: 0.0,
+            rotation_rad: 0.0,
+        },
+        exposure: 1.0,
+    };
+
+    let rgba1 = renderer
+        .render_rgba8(&input)
+        .expect("render skinned scene frame 1");
+
+    // 屏幕坐标换算：正交 [-1, 1] 映射到 [0, 128)，x = -0.55 -> px 29，x = +0.55 -> px 99，y = 0 -> px 64。
+    let left_red = pixel_at(&rgba1, 128, 29, 64);
+    let right_green = pixel_at(&rgba1, 128, 99, 64);
+    assert!(
+        left_red[0] > 140 && left_red[0] > left_red[1].saturating_add(80),
+        "instance A (offset 0) must skin to left red quad: {left_red:?}"
+    );
+    assert!(
+        right_green[1] > 140 && right_green[1] > right_green[0].saturating_add(80),
+        "instance B (offset 2) must skin to right green quad: {right_green:?}"
+    );
+    // 验证非均匀缩放 (1.0, 1.4, 1.0)：原半高 0.14 拉伸至 0.196，y = +0.17 (py = 53) 处应仍为绿色。
+    let right_green_stretched = pixel_at(&rgba1, 128, 99, 53);
+    assert!(
+        right_green_stretched[1] > 140
+            && right_green_stretched[1] > right_green_stretched[0].saturating_add(80),
+        "instance B non-uniform 1.4x Y scale must stretch to y=+0.17: {right_green_stretched:?}"
+    );
+
+    // 验证阴影 Pass 同步蒙皮：实例 B 蒙皮后投影到白色背景 x ≈ +0.22 (px 78, 64) 处应显著暗于上方受光背景 (px 78, 16)。
+    let lit_bg = pixel_at(&rgba1, 128, 78, 16);
+    let shadowed_bg = pixel_at(&rgba1, 128, 78, 64);
+    assert!(
+        luma(lit_bg) > luma(shadowed_bg) + 40.0,
+        "skinned shadow pass must cast shadow at deformed position: lit={lit_bg:?}, shadowed={shadowed_bg:?}"
+    );
+
+    let snap = renderer.diagnostics_snapshot();
+    assert_eq!(snap.culling.total_instances, 3);
+    assert_eq!(snap.culling.visible_instances, 3);
+    let p_shadow = snap.find_pass("shadow_depth").expect("shadow_depth pass");
+    assert_eq!(
+        p_shadow.draw_calls, 1,
+        "2 skinned instances sharing MeshId(20) must collapse into 1 skinned shadow draw call"
+    );
+
+    // 4) 第二帧更新环形全局 SSBO 骨骼池：将实例 A 移至左上 (-0.55, +0.55, 0.15)，验证环形槽位更新生效。
+    let frame2_palette = vec![
+        Mat3x4::IDENTITY,
+        Mat3x4::from_mat4(Mat4::from_translation(Vec3::new(-0.55, 0.55, 0.15))),
+        Mat3x4::IDENTITY,
+        Mat3x4::from_mat4(
+            Mat4::from_translation(Vec3::new(0.55, 0.0, 0.15))
+                * Mat4::from_scale(Vec3::new(1.0, 1.4, 1.0)),
+        ),
+    ];
+    renderer.set_skin_matrices(&frame2_palette);
+    let rgba2 = renderer
+        .render_rgba8(&input)
+        .expect("render skinned scene frame 2");
+    // y = +0.55 在屏幕坐标系中位于顶部 128 * (1 - 0.55) / 2 ≈ 29。
+    let top_left_red = pixel_at(&rgba2, 128, 29, 29);
+    let old_left_bg = pixel_at(&rgba2, 128, 29, 64);
+    assert!(
+        top_left_red[0] > 140 && top_left_red[0] > top_left_red[1].saturating_add(80),
+        "updated ring-buffer skin pose must move instance A to top-left: {top_left_red:?}"
+    );
+    assert!(
+        old_left_bg[1] > 120 && old_left_bg[2] > 120,
+        "previous position of instance A must reveal white background again: {old_left_bg:?}"
+    );
+}

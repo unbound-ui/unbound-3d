@@ -19,11 +19,19 @@ const SHADERS: &[ShaderSpec] = &[
         stage: "vertex",
     },
     ShaderSpec {
+        name: "pbr_skinned.vert",
+        stage: "vertex",
+    },
+    ShaderSpec {
         name: "pbr.frag",
         stage: "fragment",
     },
     ShaderSpec {
         name: "shadow.vert",
+        stage: "vertex",
+    },
+    ShaderSpec {
+        name: "shadow_skinned.vert",
         stage: "vertex",
     },
     ShaderSpec {

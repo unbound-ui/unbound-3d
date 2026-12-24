@@ -8,6 +8,7 @@ pub mod geometry;
 pub mod material;
 pub mod math;
 pub mod mesh;
+pub mod skinning;
 pub mod vertex;
 
 pub use bvh::{Bvh, BvhItem, aabb_intersects};
@@ -31,6 +32,10 @@ pub use math::{
     vec4_to_array,
 };
 pub use mesh::{Aabb, MeshData, SimpleMeshUpload, Submesh};
+pub use skinning::{
+    BoundsMode, Mat3x4, SkinVertex, compute_conservative_aabb, compute_per_joint_union_aabb,
+    expand_aabb, resolve_instance_world_bounds,
+};
 pub use vertex::{FrameVertexUpdate, PbrVertex};
 
 #[cfg(test)]

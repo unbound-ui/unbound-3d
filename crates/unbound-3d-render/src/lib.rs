@@ -15,6 +15,7 @@ pub mod mesh_gpu;
 mod pipeline;
 pub mod render_graph;
 pub mod renderer;
+pub mod skinning;
 pub mod texture;
 pub mod vk_helpers;
 
@@ -33,5 +34,6 @@ pub use render_graph::{
     RenderGraphBuilder, RenderGraphError, ResourceId, ResourceState,
 };
 pub use renderer::{PbrRenderer, RenderPassInput};
+pub use skinning::{DEFAULT_SKIN_RING_LEN, SkinningPalettePool, skin_vertex_input_descriptions};
 pub use texture::{TextureRgba8, TextureStore};
 pub use vk_helpers::DeviceContext;
