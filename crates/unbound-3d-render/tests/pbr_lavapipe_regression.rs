@@ -889,7 +889,9 @@ fn multi_mesh_instancing_1000_plus_and_per_view_per_shadow_culling() {
     renderer.clear_instances();
     renderer
         .upload_mesh(single_quad_mesh(
-            PbrMaterial::default().with_emissive([0.1, 0.2, 1.0], 2.0),
+            PbrMaterial::default()
+                .with_base_color([0.0, 0.0, 0.0, 1.0])
+                .with_emissive([0.1, 0.2, 1.0], 2.0),
         ))
         .expect("upload fallback single mesh");
     let fallback_rgba = renderer
@@ -897,7 +899,7 @@ fn multi_mesh_instancing_1000_plus_and_per_view_per_shadow_culling() {
         .expect("render single-object fallback");
     let center_blue = pixel_at(&fallback_rgba, 64, 32, 32);
     assert!(
-        center_blue[2] > 160 && center_blue[2] > center_blue[0] + 80,
+        center_blue[2] > 160 && center_blue[2] > center_blue[0].saturating_add(80),
         "clearing instances must cleanly restore single-object rendering: {center_blue:?}"
     );
     let snap_fallback = renderer.diagnostics_snapshot();

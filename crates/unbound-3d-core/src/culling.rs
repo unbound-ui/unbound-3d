@@ -257,6 +257,7 @@ impl Frustum {
 
 #[cfg(test)]
 mod tests {
+    use glam::camera::rh::view::look_at_mat4;
     use glam::{Mat4, Vec3, Vec4};
 
     use super::{Frustum, FrustumIntersection, Plane};
@@ -289,7 +290,7 @@ mod tests {
 
     #[test]
     fn reverse_z_perspective_frustum_extracts_six_planes_and_classifies_points() {
-        let view = Mat4::look_at_rh(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Y);
+        let view = look_at_mat4(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Y);
         let proj = test_perspective_reverse_z(core::f32::consts::FRAC_PI_2, 1.0, 1.0, 20.0);
         let frustum = Frustum::from_view_proj_reverse_z(proj * view);
 
@@ -317,7 +318,7 @@ mod tests {
 
     #[test]
     fn orthographic_shadow_frustum_classifies_inside_intersecting_and_outside_aabbs() {
-        let view = Mat4::look_at_rh(Vec3::new(0.0, 0.0, 10.0), Vec3::ZERO, Vec3::Y);
+        let view = look_at_mat4(Vec3::new(0.0, 0.0, 10.0), Vec3::ZERO, Vec3::Y);
         let proj = test_orthographic_zo(4.0, 1.0, 2.0, 18.0);
         // 视锥覆盖 x ∈ [-4, 4], y ∈ [-4, 4], z ∈ [-8, 8]。
         let frustum = Frustum::from_view_proj(proj * view);

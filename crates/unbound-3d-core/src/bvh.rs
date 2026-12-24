@@ -654,6 +654,7 @@ where
 
 #[cfg(test)]
 mod tests {
+    use glam::camera::rh::view::look_at_mat4;
     use glam::{Mat4, Vec3};
 
     use super::{Bvh, BvhItem, aabb_intersects};
@@ -744,11 +745,11 @@ mod tests {
         let views = [
             Frustum::from_view_proj_reverse_z(
                 perspective_reverse_z(core::f32::consts::FRAC_PI_3, 16.0 / 9.0, 0.5, 60.0)
-                    * Mat4::look_at_rh(Vec3::new(0.0, 10.0, 45.0), Vec3::ZERO, Vec3::Y),
+                    * look_at_mat4(Vec3::new(0.0, 10.0, 45.0), Vec3::ZERO, Vec3::Y),
             ),
             Frustum::from_view_proj_reverse_z(
                 perspective_reverse_z(core::f32::consts::FRAC_PI_4, 1.0, 1.0, 40.0)
-                    * Mat4::look_at_rh(
+                    * look_at_mat4(
                         Vec3::new(-30.0, 15.0, -30.0),
                         Vec3::new(10.0, 0.0, 10.0),
                         Vec3::Y,
@@ -756,7 +757,7 @@ mod tests {
             ),
             Frustum::from_view_proj(
                 ortho_zo(25.0, 1.0, 1.0, 120.0)
-                    * Mat4::look_at_rh(Vec3::new(40.0, 60.0, 40.0), Vec3::ZERO, Vec3::Y),
+                    * look_at_mat4(Vec3::new(40.0, 60.0, 40.0), Vec3::ZERO, Vec3::Y),
             ),
         ];
 
@@ -820,7 +821,7 @@ mod tests {
 
         let frustum = Frustum::from_view_proj_reverse_z(
             perspective_reverse_z(core::f32::consts::FRAC_PI_3, 4.0 / 3.0, 0.5, 55.0)
-                * Mat4::look_at_rh(Vec3::new(0.0, 12.0, 32.0), Vec3::ZERO, Vec3::Y),
+                * look_at_mat4(Vec3::new(0.0, 12.0, 32.0), Vec3::ZERO, Vec3::Y),
         );
         assert_frustum_matches_bruteforce(&bvh, &items, &frustum);
 
@@ -856,7 +857,7 @@ mod tests {
 
         let frustum = Frustum::from_view_proj_reverse_z(
             perspective_reverse_z(core::f32::consts::FRAC_PI_3, 1.0, 0.1, 20.0)
-                * Mat4::look_at_rh(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Y),
+                * look_at_mat4(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Y),
         );
         assert_frustum_matches_bruteforce(&bvh, &coincident, &frustum);
 
