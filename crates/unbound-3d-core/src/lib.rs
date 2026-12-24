@@ -1,13 +1,16 @@
 //! `unbound-3d-core`：纯 CPU、零 Vulkan 依赖的 3D 渲染引擎核心数据模型与几何算法层。
 
+pub mod bvh;
 pub mod camera;
 pub mod config;
+pub mod culling;
 pub mod geometry;
 pub mod material;
 pub mod math;
 pub mod mesh;
 pub mod vertex;
 
+pub use bvh::{Bvh, BvhItem, aabb_intersects};
 pub use camera::{
     CameraConstraints, CameraPresetTransition, ClipPlaneMode, OrbitCamera, ProjectionMode, UpAxis,
     ViewPreset,
@@ -15,6 +18,10 @@ pub use camera::{
 pub use config::{
     CameraProjection, CameraState, CullMode, DebugShadingMode, EnvironmentSource, FrontFace,
     LightingConfig, RenderQualityTier, ShadowSettings,
+};
+pub use culling::{
+    FRUSTUM_PLANE_BOTTOM, FRUSTUM_PLANE_FAR, FRUSTUM_PLANE_LEFT, FRUSTUM_PLANE_NEAR,
+    FRUSTUM_PLANE_RIGHT, FRUSTUM_PLANE_TOP, Frustum, FrustumIntersection, Plane,
 };
 pub use geometry::{GeometryError, fallback_tangent_for_normal, generate_tangents};
 pub use material::{AlphaMode, PbrMaterial, TextureColorSpace, TextureSlot, WrapMode};

@@ -7,6 +7,7 @@ use ash::vk;
 
 use crate::error::{RenderError, RenderResult};
 use crate::helpers::LineVertex;
+use crate::instancing::GpuInstanceData;
 use crate::mesh_gpu::GpuMesh;
 use crate::vk_helpers::{DeviceContext, create_shader_module};
 
@@ -200,9 +201,24 @@ pub(crate) fn build_pbr_pipeline(
             .name(c"main"),
     ];
 
-    let (binding, attrs) = GpuMesh::vertex_input_descriptions();
+    let (vert_binding, vert_attrs) = GpuMesh::vertex_input_descriptions();
+    let (inst_binding, inst_attrs) = GpuInstanceData::pbr_vertex_input_descriptions();
+    let bindings = [vert_binding, inst_binding];
+    let attrs = [
+        vert_attrs[0],
+        vert_attrs[1],
+        vert_attrs[2],
+        vert_attrs[3],
+        vert_attrs[4],
+        inst_attrs[0],
+        inst_attrs[1],
+        inst_attrs[2],
+        inst_attrs[3],
+        inst_attrs[4],
+        inst_attrs[5],
+    ];
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
-        .vertex_binding_descriptions(std::slice::from_ref(&binding))
+        .vertex_binding_descriptions(&bindings)
         .vertex_attribute_descriptions(&attrs);
 
     let input_assembly =
@@ -301,11 +317,19 @@ pub(crate) fn build_shadow_pipeline(
         .module(vert)
         .name(c"main");
 
-    let (binding, attrs) = GpuMesh::vertex_input_descriptions();
-    let pos_attr = [attrs[0]];
+    let (vert_binding, vert_attrs) = GpuMesh::vertex_input_descriptions();
+    let (inst_binding, inst_attrs) = GpuInstanceData::shadow_vertex_input_descriptions();
+    let bindings = [vert_binding, inst_binding];
+    let attrs = [
+        vert_attrs[0],
+        inst_attrs[0],
+        inst_attrs[1],
+        inst_attrs[2],
+        inst_attrs[3],
+    ];
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
-        .vertex_binding_descriptions(std::slice::from_ref(&binding))
-        .vertex_attribute_descriptions(&pos_attr);
+        .vertex_binding_descriptions(&bindings)
+        .vertex_attribute_descriptions(&attrs);
 
     let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
         .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
