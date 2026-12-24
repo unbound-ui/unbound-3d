@@ -597,3 +597,60 @@ fn host_bridge_syncs_material_and_wireframe_overrides_and_clear() {
         "wireframe opacity change must visibly change host-rendered pixels"
     );
 }
+
+#[test]
+fn host_bridge_exports_serializable_render_diagnostics_snapshot() {
+    let id = ViewportId::new(149);
+    let controller = Viewport3DHostController::new(id);
+    controller.set_mesh(build_uv_sphere(0.8, 8, 12, None));
+    controller.set_quality_tier(RenderQualityTier::Studio);
+    controller.set_shadows_enabled(true);
+    controller.set_requested_msaa(Some(1));
+    controller.set_orbit_camera(&OrbitCamera::default());
+
+    let mut harness = match OffscreenTestHarness::new(
+        FacadeAppAdapter::new(HostBridgeTestApp {
+            controller: controller.clone(),
+        }),
+        AppConfig {
+            width: 160,
+            height: 120,
+            ..AppConfig::default()
+        },
+    ) {
+        Ok(h) => h,
+        Err(OffscreenInitError::VulkanUnavailable(reason)) => {
+            eprintln!("skipping host diagnostics test: Vulkan unavailable ({reason})");
+            return;
+        }
+        Err(err) => panic!("unexpected offscreen init failure: {err}"),
+    };
+
+    let mut desc = ViewportRenderPassDesc::new(id);
+    desc.width = 64;
+    desc.height = 64;
+    harness
+        .renderer_mut()
+        .register_viewport(desc)
+        .expect("register viewport");
+    harness
+        .renderer_mut()
+        .render(&empty_scene(1))
+        .expect("render host frame");
+
+    let snap = controller.render_diagnostics();
+    assert_eq!(snap.executed_pass_count, 3);
+    assert_eq!(snap.culled_pass_count, 0);
+    assert_eq!(snap.shadow_resolution, 1024);
+    assert_eq!(snap.hdr_extent, Some((64, 64)));
+    assert_eq!(snap.target_extent, Some((64, 64)));
+    assert!(snap.draw_calls >= 3);
+    assert!(snap.triangles >= 3);
+    assert!(snap.vram_bytes > 0);
+    assert_eq!(snap.culling.total_instances, 1);
+
+    let json = serde_json::to_string(&snap).expect("host render diagnostics must serialize");
+    let decoded: unbound_3d_host::RenderDiagnosticsSnapshot =
+        serde_json::from_str(&json).expect("host render diagnostics must deserialize");
+    assert_eq!(decoded, snap);
+}

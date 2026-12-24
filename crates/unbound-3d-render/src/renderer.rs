@@ -6,6 +6,8 @@
 //! - Y-Up / Z-Up 世界地面网格与 AABB 包围盒框线叠加；
 //! - 独立 ACES Filmic Tonemap + `linear_to_srgb()` 全屏后处理 Pass。
 
+use std::time::Instant;
+
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use unbound_3d_core::{
@@ -13,6 +15,7 @@ use unbound_3d_core::{
     FrameVertexUpdate, FrontFace, LightingConfig, MeshData, PbrMaterial, RenderQualityTier,
 };
 
+use crate::diagnostics::{CullingDiagnostics, RenderDiagnosticsSnapshot};
 use crate::error::{RenderError, RenderResult};
 use crate::helpers::{
     GroundGridConfig, LineVertex, UpAxis, append_aabb_wireframe, append_ground_grid,
@@ -26,10 +29,12 @@ use crate::mesh_gpu::GpuMesh;
 use crate::pipeline::{
     PbrPipelineSet, TonemapPipelineKey, build_shadow_pipeline, build_tonemap_pipeline,
 };
+use crate::render_graph::{
+    CompiledRenderGraph, PassExecutionStats, PassId, RenderGraphBuilder, ResourceId, ResourceState,
+};
 use crate::texture::{TextureRgba8, TextureStore};
 use crate::vk_helpers::{
-    DeviceContext, GpuBuffer, GpuImage, ImageBarrierDesc, ImageDesc, cmd_transition_image,
-    cmd_transition_images, create_shader_module, submit_one_time,
+    DeviceContext, GpuBuffer, GpuImage, ImageDesc, create_shader_module, submit_one_time,
 };
 
 const PBR_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pbr.vert.spv"));
@@ -345,6 +350,14 @@ impl RetiredGpuResource {
     }
 }
 
+struct PendingGraphFrame {
+    compiled: CompiledRenderGraph,
+    tonemap_pass: PassId,
+    stats: Vec<(PassId, PassExecutionStats)>,
+    pre_render_elapsed_us: u64,
+    culling: CullingDiagnostics,
+}
+
 /// 独立或宿主可嵌入的 Vulkan 1.3 PBR 渲染器。
 pub struct PbrRenderer {
     ctx: DeviceContext,
@@ -398,6 +411,8 @@ pub struct PbrRenderer {
     materials_dirty: bool,
     current_generation: u64,
     retired: Vec<(u64, RetiredGpuResource)>,
+    pending_graph_frame: Option<PendingGraphFrame>,
+    last_diagnostics: RenderDiagnosticsSnapshot,
     destroyed: bool,
 }
 
@@ -705,6 +720,8 @@ impl PbrRenderer {
             materials_dirty: false,
             current_generation: 0,
             retired: Vec::new(),
+            pending_graph_frame: None,
+            last_diagnostics: RenderDiagnosticsSnapshot::default(),
             destroyed: false,
         })
     }
@@ -856,12 +873,20 @@ impl PbrRenderer {
         self.pbr_pipelines.len()
     }
 
+    /// 返回最近一帧由单线程 Render Graph 生成的纯数据可序列化渲染诊断快照。
+    #[must_use]
+    pub const fn diagnostics_snapshot(&self) -> &RenderDiagnosticsSnapshot {
+        &self.last_diagnostics
+    }
+
     /// 录制前置主光阴影深度 Pass + 离屏线性 HDR PBR/调试/辅助几何 Pass（供宿主 `pre_render` 或无头管线调用）。
     pub fn pre_render(
         &mut self,
         cmd: vk::CommandBuffer,
         input: &RenderPassInput,
     ) -> RenderResult<()> {
+        let frame_start = Instant::now();
+        self.pending_graph_frame = None;
         if input.target_width == 0 || input.target_height == 0 {
             return Err(RenderError::InvalidInput(
                 "render target dimensions must be non-zero".to_owned(),
@@ -1023,57 +1048,99 @@ impl PbrRenderer {
         self.frame_ubo
             .write_bytes(&self.ctx.device, bytemuck::bytes_of(&frame_ubo_data))?;
 
-        // Pass 1：前置单向主光阴影深度 Pass（或初始化 1x1 占位深度贴图）。
-        self.record_shadow_pass(cmd, shadow_active);
+        // 构建并编译单线程声明式 Render Graph（Shadow -> PBR -> Tonemap）。
+        let need_shadow_pass = shadow_active || !self.shadow_target.initialized;
+        let has_msaa = self
+            .hdr_targets
+            .as_ref()
+            .is_some_and(|t| t.msaa_color.is_some());
 
-        // Pass 2：主线性 HDR PBR / 调试着色 / 辅助线框 Pass。
-        let targets = self.hdr_targets.as_ref().ok_or_else(|| {
-            RenderError::InvalidInput("HDR render targets failed to initialize".to_owned())
-        })?;
+        let mut graph = RenderGraphBuilder::new();
+        let shadow_res = graph.import_image(
+            "shadow_depth",
+            vk::ImageAspectFlags::DEPTH,
+            if need_shadow_pass {
+                ResourceState::Undefined
+            } else {
+                ResourceState::FragmentShaderRead
+            },
+        );
+        let hdr_color_res = graph.import_image(
+            "hdr_color",
+            vk::ImageAspectFlags::COLOR,
+            ResourceState::Undefined,
+        );
+        let hdr_depth_res = graph.import_image(
+            "hdr_depth",
+            vk::ImageAspectFlags::DEPTH,
+            ResourceState::Undefined,
+        );
+        let hdr_msaa_res = has_msaa.then(|| {
+            graph.import_image(
+                "hdr_msaa_color",
+                vk::ImageAspectFlags::COLOR,
+                ResourceState::Undefined,
+            )
+        });
+        let output_color_res = graph.import_image(
+            "output_color",
+            vk::ImageAspectFlags::COLOR,
+            ResourceState::Undefined,
+        );
 
-        let mut hdr_barriers = [ImageBarrierDesc {
-            image: targets.resolved_color.image,
-            aspect: vk::ImageAspectFlags::COLOR,
-            src_stage: vk::PipelineStageFlags2::FRAGMENT_SHADER,
-            src_access: vk::AccessFlags2::SHADER_SAMPLED_READ,
-            dst_stage: vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            dst_access: vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-            old_layout: vk::ImageLayout::UNDEFINED,
-            new_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-            mip_levels: 1,
-            array_layers: 1,
-        }; 3];
-        hdr_barriers[1] = ImageBarrierDesc {
-            image: targets.depth.image,
-            aspect: vk::ImageAspectFlags::DEPTH,
-            src_stage: vk::PipelineStageFlags2::TOP_OF_PIPE,
-            src_access: vk::AccessFlags2::NONE,
-            dst_stage: vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-            dst_access: vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
-            old_layout: vk::ImageLayout::UNDEFINED,
-            new_layout: vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
-            mip_levels: 1,
-            array_layers: 1,
-        };
-        let barrier_count = if let Some(msaa) = &targets.msaa_color {
-            hdr_barriers[2] = ImageBarrierDesc {
-                image: msaa.image,
-                aspect: vk::ImageAspectFlags::COLOR,
-                src_stage: vk::PipelineStageFlags2::TOP_OF_PIPE,
-                src_access: vk::AccessFlags2::NONE,
-                dst_stage: vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                dst_access: vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                old_layout: vk::ImageLayout::UNDEFINED,
-                new_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                mip_levels: 1,
-                array_layers: 1,
-            };
-            3
+        let shadow_pass_id = if need_shadow_pass {
+            graph
+                .add_pass("shadow_depth")
+                .write(shadow_res, ResourceState::DepthAttachmentWrite)
+                .build()
         } else {
-            2
+            // 阴影关闭且占位深度贴图已初始化时，声明未被引用的阴影节点交由死 Pass 剔除器跳过。
+            let unused_shadow =
+                graph.create_transient_image("shadow_depth_unused", vk::ImageAspectFlags::DEPTH);
+            graph
+                .add_pass("shadow_depth")
+                .write(unused_shadow, ResourceState::DepthAttachmentWrite)
+                .build()
         };
-        cmd_transition_images(&self.ctx.device, cmd, &hdr_barriers[..barrier_count]);
+
+        let mut pbr_builder = graph
+            .add_pass("main_hdr_pbr")
+            .read(shadow_res, ResourceState::FragmentShaderRead)
+            .write(hdr_color_res, ResourceState::ColorAttachmentWrite)
+            .write(hdr_depth_res, ResourceState::DepthAttachmentWrite);
+        if let Some(msaa_res) = hdr_msaa_res {
+            pbr_builder = pbr_builder.write(msaa_res, ResourceState::ColorAttachmentWrite);
+        }
+        let pbr_pass_id = pbr_builder.build();
+
+        let tonemap_pass_id = graph
+            .add_pass("tonemap")
+            .read(hdr_color_res, ResourceState::FragmentShaderRead)
+            .write(output_color_res, ResourceState::ColorAttachmentWrite)
+            .side_effect()
+            .build();
+
+        let compiled = graph.compile()?;
+
+        // 绑定内部物理图像句柄（外部 output_color 布局由宿主或 HeadlessRenderer 独立管理）。
+        let (hdr_resolved_img, hdr_depth_img, hdr_msaa_img) = {
+            let targets = self.hdr_targets.as_ref().ok_or_else(|| {
+                RenderError::InvalidInput("HDR render targets failed to initialize".to_owned())
+            })?;
+            (
+                targets.resolved_color.image,
+                targets.depth.image,
+                targets.msaa_color.as_ref().map(|img| img.image),
+            )
+        };
+        let mut bindings: Vec<(ResourceId, vk::Image)> = vec![
+            (shadow_res, self.shadow_target.depth.image),
+            (hdr_color_res, hdr_resolved_img),
+            (hdr_depth_res, hdr_depth_img),
+        ];
+        if let (Some(msaa_res), Some(msaa_img)) = (hdr_msaa_res, hdr_msaa_img) {
+            bindings.push((msaa_res, msaa_img));
+        }
 
         let safe_clear_color = [
             sanitize_non_negative(input.clear_color[0], 0.0),
@@ -1081,185 +1148,90 @@ impl PbrRenderer {
             sanitize_non_negative(input.clear_color[2], 0.0),
             sanitize_unit(input.clear_color[3], 1.0),
         ];
-        let clear_color = vk::ClearValue {
-            color: vk::ClearColorValue {
-                float32: safe_clear_color,
-            },
-        };
-        let clear_depth = vk::ClearValue {
-            depth_stencil: vk::ClearDepthStencilValue {
-                depth: 0.0,
-                stencil: 0,
-            },
-        };
 
-        let color_attachment = if let Some(msaa) = &targets.msaa_color {
-            vk::RenderingAttachmentInfo::default()
-                .image_view(msaa.view)
-                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .resolve_mode(vk::ResolveModeFlags::AVERAGE)
-                .resolve_image_view(targets.resolved_color.view)
-                .resolve_image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .load_op(vk::AttachmentLoadOp::CLEAR)
-                .store_op(vk::AttachmentStoreOp::DONT_CARE)
-                .clear_value(clear_color)
-        } else {
-            vk::RenderingAttachmentInfo::default()
-                .image_view(targets.resolved_color.view)
-                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .load_op(vk::AttachmentLoadOp::CLEAR)
-                .store_op(vk::AttachmentStoreOp::STORE)
-                .clear_value(clear_color)
-        };
+        let mut pass_stats: Vec<(PassId, PassExecutionStats)> =
+            Vec::with_capacity(compiled.execution_order().len());
 
-        let depth_attachment = vk::RenderingAttachmentInfo::default()
-            .image_view(targets.depth.view)
-            .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
-            .load_op(vk::AttachmentLoadOp::CLEAR)
-            .store_op(vk::AttachmentStoreOp::DONT_CARE)
-            .clear_value(clear_depth);
-
-        let render_area = vk::Rect2D {
-            offset: vk::Offset2D { x: 0, y: 0 },
-            extent: vk::Extent2D {
-                width: targets.width,
-                height: targets.height,
-            },
-        };
-        let rendering_info = vk::RenderingInfo::default()
-            .render_area(render_area)
-            .layer_count(1)
-            .color_attachments(std::slice::from_ref(&color_attachment))
-            .depth_attachment(&depth_attachment);
-
-        unsafe {
-            let pipelines = &self.pbr_pipelines[pipeline_set_idx];
-            self.ctx.device.cmd_begin_rendering(cmd, &rendering_info);
-            // 负视口高度：世界 +Y 朝向图像顶部且保持逆时针正面绕序。
-            let viewport = vk::Viewport {
-                x: 0.0,
-                y: targets.height as f32,
-                width: targets.width as f32,
-                height: -(targets.height as f32),
-                min_depth: 0.0,
-                max_depth: 1.0,
-            };
-            self.ctx.device.cmd_set_viewport(cmd, 0, &[viewport]);
-            self.ctx.device.cmd_set_scissor(cmd, 0, &[render_area]);
-
-            if let (Some(mesh), Some(mat_table)) = (&self.mesh, &self.material_table) {
-                let vbo = mesh.active_vbo();
-                self.ctx
-                    .device
-                    .cmd_bind_vertex_buffers(cmd, 0, &[vbo], &[0]);
-                self.ctx
-                    .device
-                    .cmd_bind_index_buffer(cmd, mesh.ibo(), 0, vk::IndexType::UINT32);
-                self.ctx.device.cmd_bind_descriptor_sets(
+        for &pass_id in compiled.execution_order() {
+            if pass_id == shadow_pass_id {
+                let t0 = Instant::now();
+                compiled.emit_barriers_for_pass(&self.ctx.device, cmd, pass_id, &bindings);
+                let (draw_calls, triangles) = self.record_shadow_pass_body(cmd, shadow_active);
+                pass_stats.push((
+                    pass_id,
+                    PassExecutionStats {
+                        draw_calls,
+                        triangles,
+                        cpu_record_time_us: t0.elapsed().as_micros() as u64,
+                    },
+                ));
+            } else if pass_id == pbr_pass_id {
+                let t0 = Instant::now();
+                compiled.emit_barriers_for_pass(&self.ctx.device, cmd, pass_id, &bindings);
+                let (draw_calls, triangles) = self.record_main_pbr_pass_body(
                     cmd,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    self.pbr_pipeline_layout,
-                    0,
-                    &[self.frame_set],
-                    &[],
-                );
-
-                let order =
-                    mesh.submesh_draw_order(input.camera.position, &mut self.submesh_order_scratch);
-                let base_front = map_front_face(input.front_face);
-                self.ctx.device.cmd_set_front_face(cmd, base_front);
-
-                let primary_mode_id = match input.debug_mode {
-                    DebugShadingMode::SolidWithWireframe => {
-                        DebugShadingMode::SolidLit.shader_mode_id()
-                    }
-                    other => other.shader_mode_id(),
-                };
-                draw_submeshes(
-                    &self.ctx.device,
-                    self.pbr_pipeline_layout,
-                    cmd,
-                    mesh,
-                    mat_table,
-                    pipelines,
-                    order,
-                    input.debug_mode,
-                    primary_mode_id,
-                    input.cull_mode,
-                );
-
-                // SolidWithWireframe 第二遍：叠加线框。
-                if input.debug_mode == DebugShadingMode::SolidWithWireframe {
-                    draw_submeshes(
-                        &self.ctx.device,
-                        self.pbr_pipeline_layout,
-                        cmd,
-                        mesh,
-                        mat_table,
-                        pipelines,
-                        order,
-                        DebugShadingMode::Wireframe,
-                        DebugShadingMode::Wireframe.shader_mode_id(),
-                        CullMode::None,
-                    );
-                }
+                    input,
+                    pipeline_set_idx,
+                    line_vertex_count,
+                    safe_clear_color,
+                )?;
+                pass_stats.push((
+                    pass_id,
+                    PassExecutionStats {
+                        draw_calls,
+                        triangles,
+                        cpu_record_time_us: t0.elapsed().as_micros() as u64,
+                    },
+                ));
+            } else if pass_id == tonemap_pass_id {
+                // 在 pre_render 结束前发射 Tonemap 读依赖 Barrier（hdr_color -> SHADER_READ_ONLY_OPTIMAL），
+                // 确保在宿主开启 Dynamic Rendering Pass 之前完成布局转换。
+                compiled.emit_barriers_for_pass(&self.ctx.device, cmd, pass_id, &bindings);
             }
-
-            // 辅助线框叠加（世界地面网格 + 模型 AABB 包围盒），与主场景深度缓冲交互。
-            if line_vertex_count > 0
-                && let Some(line_vbo) = &self.line_vbo
-            {
-                self.ctx.device.cmd_bind_pipeline(
-                    cmd,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    pipelines.line_overlay,
-                );
-                self.ctx.device.cmd_bind_descriptor_sets(
-                    cmd,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    self.line_pipeline_layout,
-                    0,
-                    &[self.frame_set],
-                    &[],
-                );
-                self.ctx
-                    .device
-                    .cmd_bind_vertex_buffers(cmd, 0, &[line_vbo.buffer], &[0]);
-                self.ctx.device.cmd_draw(cmd, line_vertex_count, 1, 0, 0);
-            }
-
-            self.ctx.device.cmd_end_rendering(cmd);
         }
 
-        // 将解析后的 HDR 图像切换为片元着色器只读布局供 Tonemap Pass 采样。
-        cmd_transition_image(
-            &self.ctx.device,
-            cmd,
-            ImageBarrierDesc {
-                image: targets.resolved_color.image,
-                aspect: vk::ImageAspectFlags::COLOR,
-                src_stage: vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                src_access: vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                dst_stage: vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                dst_access: vk::AccessFlags2::SHADER_SAMPLED_READ,
-                old_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                mip_levels: 1,
-                array_layers: 1,
-            },
+        let culling = if self.mesh.is_some() {
+            CullingDiagnostics {
+                total_batches: 1,
+                total_instances: 1,
+                visible_instances: 1,
+                main_view_culled_instances: 0,
+                shadow_view_culled_instances: 0,
+            }
+        } else {
+            CullingDiagnostics::default()
+        };
+        let pre_render_elapsed_us = frame_start.elapsed().as_micros() as u64;
+        self.last_diagnostics = compiled.build_diagnostics_snapshot(
+            &pass_stats,
+            self.vram_bytes(),
+            self.shadow_active_resolution,
+            self.hdr_extent(),
+            Some((input.target_width, input.target_height)),
+            self.effective_msaa_samples(),
+            culling,
+            pre_render_elapsed_us,
         );
+        self.pending_graph_frame = Some(PendingGraphFrame {
+            compiled,
+            tonemap_pass: tonemap_pass_id,
+            stats: pass_stats,
+            pre_render_elapsed_us,
+            culling,
+        });
 
         Ok(())
     }
 
     /// 录制全屏 ACES Filmic Tonemap + `linear_to_srgb()` 后处理 Pass 至目标颜色附件。
     pub fn record_tonemap_pass(
-        &self,
+        &mut self,
         cmd: vk::CommandBuffer,
         target_view: vk::ImageView,
         target_extent: vk::Extent2D,
         exposure: f32,
     ) -> RenderResult<()> {
+        let t0 = Instant::now();
         if self.hdr_targets.is_none() {
             return Err(RenderError::InvalidInput(
                 "pre_render must be called before record_tonemap_pass".to_owned(),
@@ -1323,6 +1295,10 @@ impl PbrRenderer {
             self.ctx.device.cmd_end_rendering(cmd);
         }
 
+        self.finalize_tonemap_diagnostics(
+            t0.elapsed().as_micros() as u64,
+            (target_extent.width, target_extent.height),
+        );
         Ok(())
     }
 
@@ -1339,6 +1315,7 @@ impl PbrRenderer {
         target_extent: vk::Extent2D,
         exposure: f32,
     ) -> RenderResult<()> {
+        let t0 = Instant::now();
         if self.hdr_targets.is_none() {
             return Err(RenderError::InvalidInput(
                 "pre_render must be called before record_tonemap_draw_in_active_pass".to_owned(),
@@ -1386,7 +1363,43 @@ impl PbrRenderer {
             );
             self.ctx.device.cmd_draw(cmd, 3, 1, 0, 0);
         }
+        self.finalize_tonemap_diagnostics(
+            t0.elapsed().as_micros() as u64,
+            (target_extent.width, target_extent.height),
+        );
         Ok(())
+    }
+
+    fn finalize_tonemap_diagnostics(
+        &mut self,
+        tonemap_elapsed_us: u64,
+        target_extent: (u32, u32),
+    ) {
+        let Some(pending) = &self.pending_graph_frame else {
+            return;
+        };
+        let mut all_stats = pending.stats.clone();
+        all_stats.push((
+            pending.tonemap_pass,
+            PassExecutionStats {
+                draw_calls: 1,
+                triangles: 1,
+                cpu_record_time_us: tonemap_elapsed_us,
+            },
+        ));
+        let total_cpu_us = pending
+            .pre_render_elapsed_us
+            .saturating_add(tonemap_elapsed_us);
+        self.last_diagnostics = pending.compiled.build_diagnostics_snapshot(
+            &all_stats,
+            self.vram_bytes(),
+            self.shadow_active_resolution,
+            self.hdr_extent(),
+            Some(target_extent),
+            self.effective_msaa_samples(),
+            pending.culling,
+            total_cpu_us,
+        );
     }
 
     fn ensure_host_tonemap_pipeline(
@@ -1442,6 +1455,7 @@ impl PbrRenderer {
             return;
         }
         self.destroyed = true;
+        self.pending_graph_frame = None;
         let device = &self.ctx.device;
 
         if let Some(mut mat_table) = self.material_table.take() {
@@ -1500,29 +1514,12 @@ impl PbrRenderer {
         }
     }
 
-    fn record_shadow_pass(&mut self, cmd: vk::CommandBuffer, shadow_active: bool) {
-        if !shadow_active && self.shadow_target.initialized {
-            return;
-        }
+    fn record_shadow_pass_body(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        shadow_active: bool,
+    ) -> (u32, u64) {
         let res = self.shadow_target.resolution;
-        cmd_transition_image(
-            &self.ctx.device,
-            cmd,
-            ImageBarrierDesc {
-                image: self.shadow_target.depth.image,
-                aspect: vk::ImageAspectFlags::DEPTH,
-                src_stage: vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                src_access: vk::AccessFlags2::SHADER_SAMPLED_READ,
-                dst_stage: vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                    | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-                dst_access: vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                old_layout: vk::ImageLayout::UNDEFINED,
-                new_layout: vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
-                mip_levels: 1,
-                array_layers: 1,
-            },
-        );
-
         let clear_depth = vk::ClearValue {
             depth_stencil: vk::ClearDepthStencilValue {
                 depth: 1.0,
@@ -1547,6 +1544,8 @@ impl PbrRenderer {
             .layer_count(1)
             .depth_attachment(&depth_attachment);
 
+        let mut draw_calls = 0_u32;
+        let mut triangles = 0_u64;
         unsafe {
             self.ctx.device.cmd_begin_rendering(cmd, &rendering_info);
             if shadow_active && let Some(mesh) = &self.mesh {
@@ -1601,28 +1600,187 @@ impl PbrRenderer {
                         0,
                         0,
                     );
+                    draw_calls = draw_calls.saturating_add(1);
+                    triangles = triangles.saturating_add(u64::from(sub.index_count / 3));
                 }
             }
             self.ctx.device.cmd_end_rendering(cmd);
         }
 
-        cmd_transition_image(
-            &self.ctx.device,
-            cmd,
-            ImageBarrierDesc {
-                image: self.shadow_target.depth.image,
-                aspect: vk::ImageAspectFlags::DEPTH,
-                src_stage: vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-                src_access: vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                dst_stage: vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                dst_access: vk::AccessFlags2::SHADER_SAMPLED_READ,
-                old_layout: vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
-                new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                mip_levels: 1,
-                array_layers: 1,
-            },
-        );
         self.shadow_target.initialized = true;
+        (draw_calls, triangles)
+    }
+
+    fn record_main_pbr_pass_body(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        input: &RenderPassInput,
+        pipeline_set_idx: usize,
+        line_vertex_count: u32,
+        safe_clear_color: [f32; 4],
+    ) -> RenderResult<(u32, u64)> {
+        let targets = self.hdr_targets.as_ref().ok_or_else(|| {
+            RenderError::InvalidInput("HDR render targets failed to initialize".to_owned())
+        })?;
+
+        let clear_color = vk::ClearValue {
+            color: vk::ClearColorValue {
+                float32: safe_clear_color,
+            },
+        };
+        let clear_depth = vk::ClearValue {
+            depth_stencil: vk::ClearDepthStencilValue {
+                depth: 0.0,
+                stencil: 0,
+            },
+        };
+
+        let color_attachment = if let Some(msaa) = &targets.msaa_color {
+            vk::RenderingAttachmentInfo::default()
+                .image_view(msaa.view)
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .resolve_mode(vk::ResolveModeFlags::AVERAGE)
+                .resolve_image_view(targets.resolved_color.view)
+                .resolve_image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .clear_value(clear_color)
+        } else {
+            vk::RenderingAttachmentInfo::default()
+                .image_view(targets.resolved_color.view)
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(clear_color)
+        };
+
+        let depth_attachment = vk::RenderingAttachmentInfo::default()
+            .image_view(targets.depth.view)
+            .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .clear_value(clear_depth);
+
+        let render_area = vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D {
+                width: targets.width,
+                height: targets.height,
+            },
+        };
+        let rendering_info = vk::RenderingInfo::default()
+            .render_area(render_area)
+            .layer_count(1)
+            .color_attachments(std::slice::from_ref(&color_attachment))
+            .depth_attachment(&depth_attachment);
+
+        let mut draw_calls = 0_u32;
+        let mut triangles = 0_u64;
+        unsafe {
+            let pipelines = &self.pbr_pipelines[pipeline_set_idx];
+            self.ctx.device.cmd_begin_rendering(cmd, &rendering_info);
+            // 负视口高度：世界 +Y 朝向图像顶部且保持逆时针正面绕序。
+            let viewport = vk::Viewport {
+                x: 0.0,
+                y: targets.height as f32,
+                width: targets.width as f32,
+                height: -(targets.height as f32),
+                min_depth: 0.0,
+                max_depth: 1.0,
+            };
+            self.ctx.device.cmd_set_viewport(cmd, 0, &[viewport]);
+            self.ctx.device.cmd_set_scissor(cmd, 0, &[render_area]);
+
+            if let (Some(mesh), Some(mat_table)) = (&self.mesh, &self.material_table) {
+                let vbo = mesh.active_vbo();
+                self.ctx
+                    .device
+                    .cmd_bind_vertex_buffers(cmd, 0, &[vbo], &[0]);
+                self.ctx
+                    .device
+                    .cmd_bind_index_buffer(cmd, mesh.ibo(), 0, vk::IndexType::UINT32);
+                self.ctx.device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.pbr_pipeline_layout,
+                    0,
+                    &[self.frame_set],
+                    &[],
+                );
+
+                let order =
+                    mesh.submesh_draw_order(input.camera.position, &mut self.submesh_order_scratch);
+                let base_front = map_front_face(input.front_face);
+                self.ctx.device.cmd_set_front_face(cmd, base_front);
+
+                let primary_mode_id = match input.debug_mode {
+                    DebugShadingMode::SolidWithWireframe => {
+                        DebugShadingMode::SolidLit.shader_mode_id()
+                    }
+                    other => other.shader_mode_id(),
+                };
+                let (dc1, tri1) = draw_submeshes(
+                    &self.ctx.device,
+                    self.pbr_pipeline_layout,
+                    cmd,
+                    mesh,
+                    mat_table,
+                    pipelines,
+                    order,
+                    input.debug_mode,
+                    primary_mode_id,
+                    input.cull_mode,
+                );
+                draw_calls = draw_calls.saturating_add(dc1);
+                triangles = triangles.saturating_add(tri1);
+
+                // SolidWithWireframe 第二遍：叠加线框。
+                if input.debug_mode == DebugShadingMode::SolidWithWireframe {
+                    let (dc2, tri2) = draw_submeshes(
+                        &self.ctx.device,
+                        self.pbr_pipeline_layout,
+                        cmd,
+                        mesh,
+                        mat_table,
+                        pipelines,
+                        order,
+                        DebugShadingMode::Wireframe,
+                        DebugShadingMode::Wireframe.shader_mode_id(),
+                        CullMode::None,
+                    );
+                    draw_calls = draw_calls.saturating_add(dc2);
+                    triangles = triangles.saturating_add(tri2);
+                }
+            }
+
+            // 辅助线框叠加（世界地面网格 + 模型 AABB 包围盒），与主场景深度缓冲交互。
+            if line_vertex_count > 0
+                && let Some(line_vbo) = &self.line_vbo
+            {
+                self.ctx.device.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    pipelines.line_overlay,
+                );
+                self.ctx.device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.line_pipeline_layout,
+                    0,
+                    &[self.frame_set],
+                    &[],
+                );
+                self.ctx
+                    .device
+                    .cmd_bind_vertex_buffers(cmd, 0, &[line_vbo.buffer], &[0]);
+                self.ctx.device.cmd_draw(cmd, line_vertex_count, 1, 0, 0);
+                draw_calls = draw_calls.saturating_add(1);
+            }
+
+            self.ctx.device.cmd_end_rendering(cmd);
+        }
+
+        Ok((draw_calls, triangles))
     }
 
     fn ensure_helper_lines(&mut self, input: &RenderPassInput) -> RenderResult<u32> {
@@ -2102,7 +2260,7 @@ unsafe fn draw_submeshes(
     mode: DebugShadingMode,
     push_mode_id: u32,
     cull_mode: CullMode,
-) {
+) -> (u32, u64) {
     unsafe {
         device.cmd_push_constants(
             cmd,
@@ -2118,8 +2276,10 @@ unsafe fn draw_submeshes(
     let mut bound_material_idx: Option<usize> = None;
 
     let Some(max_mat_idx) = mat_table.sets.len().checked_sub(1) else {
-        return;
+        return (0, 0);
     };
+    let mut draw_calls = 0_u32;
+    let mut triangles = 0_u64;
 
     for &sub_idx in order {
         let Some(sub) = mesh.submeshes().get(sub_idx) else {
@@ -2179,7 +2339,12 @@ unsafe fn draw_submeshes(
         unsafe {
             device.cmd_draw_indexed(cmd, sub.index_count, 1, sub.index_offset, 0, 0);
         }
+        draw_calls = draw_calls.saturating_add(1);
+        if mode != DebugShadingMode::PointCloud {
+            triangles = triangles.saturating_add(u64::from(sub.index_count / 3));
+        }
     }
+    (draw_calls, triangles)
 }
 
 #[cfg(test)]

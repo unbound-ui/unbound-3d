@@ -647,3 +647,77 @@ fn pbr_vbo_ring_frame_vertex_hot_update_zero_ibo_rebuilds() {
     assert_eq!(renderer.renderer().mesh_ring_stats(), Some((0, 4, 1)));
     assert!(renderer.renderer().vram_bytes() > 0);
 }
+
+#[test]
+fn render_graph_diagnostics_snapshot_tracks_passes_draws_triangles_and_vram() {
+    let mut renderer = HeadlessRenderer::new().expect("headless renderer");
+    let (vertices, indices) = make_quad(-0.6, -0.6, 0.6, 0.6, 0.0, 1.0, 1.0);
+    let mat = PbrMaterial::default().with_base_color([0.8, 0.7, 0.6, 1.0]);
+    renderer
+        .upload_mesh(MeshData::new(
+            vertices,
+            indices,
+            vec![Submesh::new(0, 6, 0)],
+            vec![mat],
+        ))
+        .expect("upload quad");
+
+    // 1. 开启 Studio 阴影（1024）：Shadow -> PBR -> Tonemap 全部 3 道 Pass 活跃执行。
+    let mut input = RenderPassInput::new(64, 64);
+    input.camera = ortho_camera();
+    input.quality_tier = unbound_3d_core::RenderQualityTier::Studio;
+    input.shadows_enabled = true;
+    input.requested_msaa = 1;
+
+    let _img_shadow = renderer.render_rgba8(&input).expect("render with shadows");
+    let snap = renderer.diagnostics_snapshot().clone();
+    assert_eq!(snap.executed_pass_count, 3);
+    assert_eq!(snap.culled_pass_count, 0);
+    assert_eq!(snap.shadow_resolution, 1024);
+    assert_eq!(snap.hdr_extent, Some((64, 64)));
+    assert_eq!(snap.target_extent, Some((64, 64)));
+    assert_eq!(snap.msaa_samples, 1);
+    assert!(snap.vram_bytes > 0);
+    assert_eq!(snap.draw_calls, 3);
+    assert_eq!(snap.triangles, 5);
+    assert_eq!(snap.culling.total_instances, 1);
+    assert_eq!(snap.culling.visible_instances, 1);
+
+    let p_shadow = snap.find_pass("shadow_depth").expect("shadow_depth pass");
+    let p_pbr = snap.find_pass("main_hdr_pbr").expect("main_hdr_pbr pass");
+    let p_tone = snap.find_pass("tonemap").expect("tonemap pass");
+    assert_eq!(p_shadow.execution_order, Some(0));
+    assert_eq!(p_shadow.status, unbound_3d_render::RenderPassStatus::Executed);
+    assert_eq!(p_shadow.draw_calls, 1);
+    assert_eq!(p_shadow.triangles, 2);
+    assert_eq!(p_pbr.execution_order, Some(1));
+    assert_eq!(p_pbr.status, unbound_3d_render::RenderPassStatus::Executed);
+    assert_eq!(p_pbr.draw_calls, 1);
+    assert_eq!(p_pbr.triangles, 2);
+    assert_eq!(p_tone.execution_order, Some(2));
+    assert_eq!(p_tone.status, unbound_3d_render::RenderPassStatus::Executed);
+    assert_eq!(p_tone.draw_calls, 1);
+    assert_eq!(p_tone.triangles, 1);
+
+    // 验证纯数据诊断快照可完整 JSON 往返序列化。
+    let json = serde_json::to_string(&snap).expect("serialize diagnostics snapshot");
+    let decoded: unbound_3d_render::RenderDiagnosticsSnapshot =
+        serde_json::from_str(&json).expect("deserialize diagnostics snapshot");
+    assert_eq!(decoded, snap);
+
+    // 2. 关闭阴影并切换至 Preview：首帧初始化 1x1 占位阴影贴图，次帧 shadow_depth 被死 Pass 剔除跳过。
+    input.quality_tier = unbound_3d_core::RenderQualityTier::Preview;
+    input.shadows_enabled = false;
+    let _ = renderer.render_rgba8(&input).expect("init dummy shadow");
+    let _ = renderer.render_rgba8(&input).expect("render without shadow");
+    let snap_no_shadow = renderer.diagnostics_snapshot().clone();
+    assert_eq!(snap_no_shadow.shadow_resolution, 0);
+    assert_eq!(snap_no_shadow.executed_pass_count, 2);
+    assert_eq!(snap_no_shadow.culled_pass_count, 1);
+    assert_eq!(
+        snap_no_shadow.find_pass("shadow_depth").map(|p| p.status),
+        Some(unbound_3d_render::RenderPassStatus::Culled)
+    );
+    assert_eq!(snap_no_shadow.draw_calls, 2);
+    assert_eq!(snap_no_shadow.triangles, 3);
+}

@@ -20,6 +20,10 @@ use unbound_3d_core::{
     CameraState, CullMode, DebugShadingMode, FrameVertexUpdate, FrontFace, LightingConfig,
     MeshData, OrbitCamera, RenderQualityTier, UpAxis,
 };
+pub use unbound_3d_render::{
+    CullingDiagnostics, RenderDiagnosticsSnapshot, RenderPassDiagnostics, RenderPassStatus,
+    RenderResourceDiagnostics,
+};
 use unbound_3d_render::{DeviceContext, PbrRenderer, RenderError, RenderPassInput, TextureRgba8};
 use unbound_app::ViewportPassFactory;
 use unbound_gpu::{
@@ -81,6 +85,7 @@ struct HostSceneState {
     roughness_override: Option<f32>,
     metallic_override: Option<f32>,
     diagnostics: HostDiagnosticsSnapshot,
+    last_render_diagnostics: RenderDiagnosticsSnapshot,
     last_error: Option<String>,
 }
 
@@ -119,6 +124,7 @@ impl Default for HostSceneState {
             roughness_override: None,
             metallic_override: None,
             diagnostics: HostDiagnosticsSnapshot::default(),
+            last_render_diagnostics: RenderDiagnosticsSnapshot::default(),
             last_error: None,
         }
     }
@@ -370,6 +376,12 @@ impl Viewport3DHostController {
         lock_state(&self.state).diagnostics
     }
 
+    /// 读取最近一帧由 Render Graph 导出的纯数据可序列化渲染诊断快照。
+    #[must_use]
+    pub fn render_diagnostics(&self) -> RenderDiagnosticsSnapshot {
+        lock_state(&self.state).last_render_diagnostics.clone()
+    }
+
     /// 读取最近一次在 `pre_render` 或 `record_pass` 中捕获的渲染或上传错误（无错误时返回 `None`）。
     #[must_use]
     pub fn last_error(&self) -> Option<String> {
@@ -520,6 +532,7 @@ impl CustomViewportPass for Unbound3DViewportPass {
         let mut state = lock_state(&self.state);
         state.diagnostics.detach_count = state.diagnostics.detach_count.saturating_add(1);
         state.diagnostics.last_vram_bytes = 0;
+        state.last_render_diagnostics = RenderDiagnosticsSnapshot::default();
     }
 
     fn vram_bytes(&self) -> u64 {
@@ -644,10 +657,12 @@ impl CustomViewportPass for Unbound3DViewportPass {
                 let vram = renderer.vram_bytes();
                 let shadow_res = renderer.shadow_map_resolution();
                 let hdr_extent = renderer.hdr_extent();
+                let render_diag = renderer.diagnostics_snapshot().clone();
                 let mut state = lock_state(&self.state);
                 state.diagnostics.last_vram_bytes = vram;
                 state.diagnostics.last_shadow_resolution = shadow_res;
                 state.diagnostics.last_hdr_extent = hdr_extent;
+                state.last_render_diagnostics = render_diag;
                 if let Some(err) = frame_error {
                     state.last_error = Some(err);
                 }
@@ -680,9 +695,11 @@ impl CustomViewportPass for Unbound3DViewportPass {
             self.last_exposure,
         ) {
             Ok(()) => {
+                let render_diag = renderer.diagnostics_snapshot().clone();
                 let mut state = lock_state(&self.state);
                 state.diagnostics.rendered_frames =
                     state.diagnostics.rendered_frames.saturating_add(1);
+                state.last_render_diagnostics = render_diag;
             }
             Err(err) => {
                 let mut state = lock_state(&self.state);
@@ -708,6 +725,7 @@ pub fn map_render_error(err: RenderError) -> GpuError {
         RenderError::InvalidInput(msg) => GpuError::InvalidArgument(msg),
         RenderError::VulkanLoad(msg) => GpuError::Loader(msg),
         RenderError::Geometry(err) => GpuError::InvalidArgument(err.to_string()),
+        RenderError::RenderGraph(err) => GpuError::InvalidArgument(err.to_string()),
     }
 }
 
