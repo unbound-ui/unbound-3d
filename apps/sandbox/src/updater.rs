@@ -1,11 +1,11 @@
 //! Unbound 3D Showcase 真实自更新闭环集成层。
 //!
-//! 本模块将 `unbound-updater`（[`AppUpdaterRuntime`]）接入 3D Showcase 桌面宿主，负责：
+//! 本模块将 `unbound-updater-ui`（[`AppUpdaterRuntime`] 与 [`UpdateSettingsBridge`]）接入
+//! 3D Showcase 桌面宿主，负责：
 //! - 构造面向公开仓库 `unbound-ui/unbound-3d` Releases 的更新配置与运行时；
-//! - 向侧边栏 UI 投影简洁的只读状态摘要与动态主/次操作按钮标签；
-//! - 处理手动检查、下载、暂停/恢复、取消、重启交接与打开 Releases 页面的用户交互；
-//! - 处理窗口启动时的自动检查（默认在无头与单测中关闭，保持严格 0-FPS 休眠）与
-//!   应用正常退出时的 `on_exit` 延迟交接。
+//! - 通过 [`UpdateSettingsBridge`] 零样板驱动统一设置中心内建 `Updates` / `Network` 页面；
+//! - 向标题栏 [`UpdateStatusBadgeState`]、全局 [`UpdateBannerState`] 与侧边栏投影只读状态；
+//! - 处理窗口启动自动检查（无头与单测默认关闭以保持 0-FPS 休眠）与退出临界区 `on_exit` 交接。
 
 use std::process::Command;
 use std::sync::Arc;
@@ -13,10 +13,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::i18n::SandboxStrings;
 use unbound_i18n::{Locale, global_locale};
+use unbound_settings::{SettingsEvent, SettingsStore, SettingsViewState};
 use unbound_updater_ui::{
-    AppUpdaterConfig, AppUpdaterRuntime, ExternalUpdaterLaunchPlan, UpdateBannerSnapshot,
-    UpdaterBackend, UpdaterResult,
+    AppUpdaterConfig, AppUpdaterRuntime, BridgeEventOutcome, ExternalUpdaterLaunchPlan,
+    UpdateBannerSnapshot, UpdateSettingsBridge, UpdateStatusBadgeSnapshot, UpdaterBackend,
+    UpdaterResult,
 };
+use unbound_widgets::{UpdateBannerState, UpdateStatusBadgeState};
 
 /// 3D Showcase 公开 GitHub 发布仓库标识。
 pub const SHOWCASE_3D_RELEASE_REPO: &str = "unbound-ui/unbound-3d";
@@ -119,14 +122,16 @@ pub struct UpdateUiProjection {
     pub is_managed_readonly: bool,
 }
 
-/// 3D Showcase 主壳层持有的自更新控制器。
+/// 3D Showcase 主壳层持有的自更新控制器（同时桥接统一设置中心 `Updates` / `Network`）。
 #[derive(Clone)]
 pub struct ShowcaseUpdater {
     runtime: Arc<AppUpdaterRuntime>,
+    bridge: UpdateSettingsBridge,
     startup_auto_check_enabled: bool,
     exit_handoff_dispatched: Arc<AtomicBool>,
     last_error_note: Option<String>,
     deferred_restart_version: Option<String>,
+    banner_dismissed: bool,
 }
 
 impl ShowcaseUpdater {
@@ -158,12 +163,16 @@ impl ShowcaseUpdater {
             .with_ed25519_public_key_hex(option_env!("UNBOUND_RELEASE_ED25519_PUBLIC_KEY_HEX"));
             AppUpdaterRuntime::new(fallback).expect("fallback AppUpdaterRuntime must initialize")
         });
+        let runtime = Arc::new(runtime);
+        let bridge = UpdateSettingsBridge::new(Arc::clone(&runtime));
         Self {
-            runtime: Arc::new(runtime),
+            runtime,
+            bridge,
             startup_auto_check_enabled: false,
             exit_handoff_dispatched: Arc::new(AtomicBool::new(false)),
             last_error_note: None,
             deferred_restart_version: None,
+            banner_dismissed: false,
         }
     }
 
@@ -172,13 +181,16 @@ impl ShowcaseUpdater {
         config: AppUpdaterConfig,
         backend: Arc<dyn UpdaterBackend>,
     ) -> UpdaterResult<Self> {
-        let runtime = AppUpdaterRuntime::with_backend(config, backend)?;
+        let runtime = Arc::new(AppUpdaterRuntime::with_backend(config, backend)?);
+        let bridge = UpdateSettingsBridge::new(Arc::clone(&runtime));
         Ok(Self {
-            runtime: Arc::new(runtime),
+            runtime,
+            bridge,
             startup_auto_check_enabled: false,
             exit_handoff_dispatched: Arc::new(AtomicBool::new(false)),
             last_error_note: None,
             deferred_restart_version: None,
+            banner_dismissed: false,
         })
     }
 
@@ -193,6 +205,27 @@ impl ShowcaseUpdater {
     #[must_use]
     pub fn runtime(&self) -> &Arc<AppUpdaterRuntime> {
         &self.runtime
+    }
+
+    /// 返回面向 `unbound-settings` 的 [`UpdateSettingsBridge`] 引用。
+    #[must_use]
+    pub fn bridge(&self) -> &UpdateSettingsBridge {
+        &self.bridge
+    }
+
+    /// 将当前更新与网络状态同步至统一设置中心 [`SettingsViewState`]。
+    pub fn sync_to_settings(&self, view_state: &mut SettingsViewState) {
+        self.bridge.sync(view_state);
+    }
+
+    /// 将设置中心的 `Update*` / `Network*` 事件委派给 [`UpdateSettingsBridge`]。
+    pub fn handle_settings_event(
+        &self,
+        event: &SettingsEvent,
+        store: &mut SettingsStore,
+        view_state: &mut SettingsViewState,
+    ) -> BridgeEventOutcome {
+        self.bridge.handle_event(event, store, view_state)
     }
 
     /// 在应用初始化阶段按开关幂等触发启动 `auto_check`。
@@ -214,6 +247,32 @@ impl ShowcaseUpdater {
     #[must_use]
     pub fn banner_snapshot(&self) -> UpdateBannerSnapshot {
         self.runtime.banner_snapshot()
+    }
+
+    /// 获取当前 [`UpdateStatusBadgeSnapshot`]。
+    #[must_use]
+    pub fn badge_snapshot(&self) -> UpdateStatusBadgeSnapshot {
+        self.runtime.badge_snapshot()
+    }
+
+    /// 将当前更新快照映射为标题栏 [`UpdateStatusBadgeState`]。
+    #[must_use]
+    pub fn title_bar_badge_state(&self) -> UpdateStatusBadgeState {
+        map_badge_snapshot(&self.badge_snapshot())
+    }
+
+    /// 将当前更新快照映射为全局更新横幅 [`UpdateBannerState`]（已关闭或隐藏时返回 `None`）。
+    #[must_use]
+    pub fn global_banner_state(&self) -> Option<UpdateBannerState> {
+        if self.banner_dismissed {
+            return None;
+        }
+        map_banner_snapshot_to_widget(&self.banner_snapshot())
+    }
+
+    /// 隐藏当前全局更新横幅（下次检查或下载触发时自动恢复）。
+    pub fn dismiss_banner(&mut self) {
+        self.banner_dismissed = true;
     }
 
     /// 返回用户已选择“稍后提醒”的目标版本标签（若存在）。
@@ -251,6 +310,7 @@ impl ShowcaseUpdater {
             | UpdateActionKind::RetryCheck => {
                 self.last_error_note = None;
                 self.deferred_restart_version = None;
+                self.banner_dismissed = false;
                 let _ = self.runtime.check_for_updates();
                 UpdateActionOutcome::Dispatched
             }
@@ -262,6 +322,7 @@ impl ShowcaseUpdater {
             UpdateActionKind::Download => {
                 self.last_error_note = None;
                 self.deferred_restart_version = None;
+                self.banner_dismissed = false;
                 let _ = self.runtime.download_update();
                 UpdateActionOutcome::Dispatched
             }
@@ -275,6 +336,7 @@ impl ShowcaseUpdater {
             }
             UpdateActionKind::Resume => {
                 self.last_error_note = None;
+                self.banner_dismissed = false;
                 let _ = self.runtime.resume_download();
                 UpdateActionOutcome::Dispatched
             }
@@ -295,6 +357,7 @@ impl ShowcaseUpdater {
                     self.runtime.banner_snapshot()
                 {
                     self.deferred_restart_version = Some(format_version_tag(&target_version));
+                    self.banner_dismissed = true;
                     UpdateActionOutcome::Dispatched
                 } else {
                     UpdateActionOutcome::None
@@ -303,6 +366,7 @@ impl ShowcaseUpdater {
             UpdateActionKind::Dismiss => {
                 self.last_error_note = None;
                 self.deferred_restart_version = None;
+                self.banner_dismissed = true;
                 UpdateActionOutcome::Dispatched
             }
         }
@@ -339,6 +403,57 @@ impl ShowcaseUpdater {
             return Ok(None);
         }
         self.runtime.on_exit()
+    }
+}
+
+/// 将 `UpdateStatusBadgeSnapshot` 映射为标题栏无状态组件状态。
+#[must_use]
+pub fn map_badge_snapshot(snapshot: &UpdateStatusBadgeSnapshot) -> UpdateStatusBadgeState {
+    match snapshot {
+        UpdateStatusBadgeSnapshot::None => UpdateStatusBadgeState::Hidden,
+        UpdateStatusBadgeSnapshot::AvailableDot { .. } => UpdateStatusBadgeState::AvailableDot,
+        UpdateStatusBadgeSnapshot::Progress {
+            progress_percent, ..
+        } => UpdateStatusBadgeState::Downloading {
+            progress: progress_percent.map(|p| f32::from(p) / 100.0),
+            phase: 0.0,
+        },
+        UpdateStatusBadgeSnapshot::ReadyToRestart { .. } => UpdateStatusBadgeState::ReadyToRestart,
+        UpdateStatusBadgeSnapshot::Error => UpdateStatusBadgeState::Failed,
+    }
+}
+
+/// 将 `UpdateBannerSnapshot` 映射为全局 `UpdateBanner` 组件四态模型。
+#[must_use]
+pub fn map_banner_snapshot_to_widget(snapshot: &UpdateBannerSnapshot) -> Option<UpdateBannerState> {
+    match snapshot {
+        UpdateBannerSnapshot::Hidden => None,
+        UpdateBannerSnapshot::Available {
+            target_version,
+            download_bytes,
+            ..
+        } => Some(UpdateBannerState::Available {
+            version: format_version_tag(target_version),
+            summary: (*download_bytes > 0).then(|| format_compact_bytes(*download_bytes)),
+        }),
+        UpdateBannerSnapshot::Downloading {
+            target_version,
+            progress_percent,
+            stage_detail,
+            ..
+        } => Some(UpdateBannerState::Downloading {
+            version: format_version_tag(target_version),
+            progress: progress_percent.map(|p| f32::from(p) / 100.0),
+            detail: (!stage_detail.is_empty()).then(|| stage_detail.clone()),
+        }),
+        UpdateBannerSnapshot::ReadyToRestart { target_version, .. } => {
+            Some(UpdateBannerState::ReadyToRestart {
+                version: format_version_tag(target_version),
+            })
+        }
+        UpdateBannerSnapshot::Failed { summary, .. } => Some(UpdateBannerState::Failed {
+            reason: summary.clone(),
+        }),
     }
 }
 
@@ -601,11 +716,12 @@ fn project_banner_snapshot(
 mod tests {
     use super::{
         SHOWCASE_3D_APP_NAME, SHOWCASE_3D_EXTERNAL_UPDATER_BIN, SHOWCASE_3D_RELEASE_REPO,
-        ShowcaseUpdater, UpdateActionKind, UpdateUiPhase, project_banner_snapshot,
-        releases_page_url,
+        ShowcaseUpdater, UpdateActionKind, UpdateUiPhase, map_badge_snapshot,
+        map_banner_snapshot_to_widget, project_banner_snapshot, releases_page_url,
     };
     use unbound_i18n::Locale;
-    use unbound_updater_ui::UpdateBannerSnapshot;
+    use unbound_updater_ui::{UpdateBannerSnapshot, UpdateStatusBadgeSnapshot};
+    use unbound_widgets::{UpdateBannerState, UpdateStatusBadgeState};
 
     #[test]
     fn default_config_targets_unbound_3d_repo_and_companion_updater() {
@@ -622,6 +738,11 @@ mod tests {
         let updater = ShowcaseUpdater::new_default();
         assert!(!updater.on_startup());
         assert!(!updater.is_busy());
+        assert_eq!(
+            updater.title_bar_badge_state(),
+            UpdateStatusBadgeState::Hidden
+        );
+        assert!(updater.global_banner_state().is_none());
         let ui = updater.ui_projection_for_locale(Locale::EnUs);
         assert_eq!(ui.phase, UpdateUiPhase::Idle);
         assert!(ui.status_line.contains("Up to date"));
@@ -630,6 +751,49 @@ mod tests {
         assert_eq!(ui.secondary_label.as_deref(), Some("Releases"));
         assert_eq!(ui.secondary_action, Some(UpdateActionKind::OpenReleases));
         assert!(ui.cancel_action.is_none());
+    }
+
+    #[test]
+    fn badge_and_banner_widget_state_mappings_cover_all_variants() {
+        assert_eq!(
+            map_badge_snapshot(&UpdateStatusBadgeSnapshot::None),
+            UpdateStatusBadgeState::Hidden
+        );
+        assert_eq!(
+            map_badge_snapshot(&UpdateStatusBadgeSnapshot::AvailableDot {
+                target_version: String::from("0.2.0"),
+            }),
+            UpdateStatusBadgeState::AvailableDot
+        );
+        assert_eq!(
+            map_badge_snapshot(&UpdateStatusBadgeSnapshot::Progress {
+                progress_percent: Some(50),
+                paused: false,
+            }),
+            UpdateStatusBadgeState::Downloading {
+                progress: Some(0.5),
+                phase: 0.0,
+            }
+        );
+        assert_eq!(
+            map_badge_snapshot(&UpdateStatusBadgeSnapshot::ReadyToRestart {
+                requires_elevation: false,
+            }),
+            UpdateStatusBadgeState::ReadyToRestart
+        );
+        assert_eq!(
+            map_badge_snapshot(&UpdateStatusBadgeSnapshot::Error),
+            UpdateStatusBadgeState::Failed
+        );
+
+        assert!(map_banner_snapshot_to_widget(&UpdateBannerSnapshot::Hidden).is_none());
+        assert!(matches!(
+            map_banner_snapshot_to_widget(&UpdateBannerSnapshot::ReadyToRestart {
+                target_version: String::from("0.2.0"),
+                requires_elevation: false,
+            }),
+            Some(UpdateBannerState::ReadyToRestart { version }) if version == "v0.2.0"
+        ));
     }
 
     #[test]

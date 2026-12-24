@@ -1,23 +1,38 @@
 //! `unbound-3d-showcase` 官方 3D Showcase 窗口化可执行入口。
 //!
-//! 通过 `unbound_app::prelude::run_windowed` 启动原生窗口（支持 `--headless` 无头分流），
-//! 呈现完整的 `unbound-3d-ui` 7 控件套件、`unbound-3d-host` 桥接、Vulkan 1.3 PBR 渲染
-//! 以及基于 `unbound-updater` 的自更新闭环。
+//! 完整接入 `unbound-ui` 桌面窗口体系（无边框自定义标题栏、Mica 后景、预乘透明表面、
+//! 崩溃钩子、`ctl` 自动化入口）、统一声明式设置中心持久化以及 `unbound-updater` 自更新闭环。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use unbound_3d_sandbox::ShowcaseApp;
-use unbound_app::prelude::{WindowConfig, run_windowed};
+use unbound_app::ctl::maybe_run_ctl_for;
+use unbound_app::prelude::{SurfaceAlpha, WindowBackdropMaterial, WindowConfig, run_windowed};
+use unbound_app::{CrashReportConfig, install_panic_hook};
 
 fn main() {
+    if let Some(exit_code) = maybe_run_ctl_for("unbound-3d-showcase") {
+        std::process::exit(exit_code);
+    }
+
+    install_panic_hook(CrashReportConfig::new(
+        "unbound-3d-showcase",
+        env!("CARGO_PKG_VERSION"),
+    ));
+
     let strings =
         unbound_3d_sandbox::i18n::SandboxStrings::for_locale(unbound_i18n::global_locale());
-    let app = ShowcaseApp::new().with_startup_auto_check(true);
+    let app = ShowcaseApp::new()
+        .with_persistent_settings(true)
+        .with_startup_auto_check(true);
     let updater = app.updater_handle();
     let config = WindowConfig {
         title: strings.app_title.to_owned(),
         width: 1280,
         height: 800,
+        decorations: false,
+        backdrop: Some(WindowBackdropMaterial::Mica),
+        surface_alpha: SurfaceAlpha::PreMultiplied,
         ..WindowConfig::default()
     };
     if let Err(err) = run_windowed(app, config) {
