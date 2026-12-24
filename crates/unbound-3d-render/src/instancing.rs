@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use unbound_3d_core::{Aabb, Bvh, BvhItem, Frustum, Mat4, transform_aabb};
 
 /// 多网格资源池中的稳定网格逻辑标识。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 pub struct MeshId(pub u32);
 
 impl MeshId {
@@ -449,8 +451,9 @@ mod tests {
         let (resolved, bvh) = build_scene_bvh(&instances, &local_bounds);
         assert_eq!(resolved.len(), 1200);
 
-        let main_vp = perspective_rh_zo_reverse_z_glam(core::f32::consts::FRAC_PI_3, 1.0, 0.5, 60.0)
-            * look_at_rh_glam(Vec3::new(0.0, 12.0, 22.0), Vec3::ZERO, Vec3::Y);
+        let main_vp =
+            perspective_rh_zo_reverse_z_glam(core::f32::consts::FRAC_PI_3, 1.0, 0.5, 60.0)
+                * look_at_rh_glam(Vec3::new(0.0, 12.0, 22.0), Vec3::ZERO, Vec3::Y);
         let main_frustum = Frustum::from_view_proj_reverse_z(main_vp);
 
         let mut slot_scratch = Vec::new();

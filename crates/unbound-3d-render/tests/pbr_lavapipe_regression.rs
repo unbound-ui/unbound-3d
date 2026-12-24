@@ -779,16 +779,24 @@ fn multi_mesh_instancing_1000_plus_and_per_view_per_shadow_culling() {
         let y = -0.35 + frac * 0.70;
         let z = -0.15 + ((i % 5) as f32) * 0.05;
         instances.push(
-            SceneInstance::new(next_id, mesh_quad, Mat4::from_translation(Vec3::new(-0.5, y, z)))
-                .with_color_tint([1.0, 0.04, 0.04, 1.0]),
+            SceneInstance::new(
+                next_id,
+                mesh_quad,
+                Mat4::from_translation(Vec3::new(-0.5, y, z)),
+            )
+            .with_color_tint([1.0, 0.04, 0.04, 1.0]),
         );
         next_id += 1;
     }
     for i in 0..800_u32 {
         let x = 140.0 + (i as f32) * 2.0;
         instances.push(
-            SceneInstance::new(next_id, mesh_quad, Mat4::from_translation(Vec3::new(x, 80.0, 0.0)))
-                .with_color_tint([0.2, 0.2, 1.0, 1.0]),
+            SceneInstance::new(
+                next_id,
+                mesh_quad,
+                Mat4::from_translation(Vec3::new(x, 80.0, 0.0)),
+            )
+            .with_color_tint([0.2, 0.2, 1.0, 1.0]),
         );
         next_id += 1;
     }
@@ -796,16 +804,24 @@ fn multi_mesh_instancing_1000_plus_and_per_view_per_shadow_culling() {
         let frac = (i as f32) / 29.0;
         let y = -0.35 + frac * 0.70;
         instances.push(
-            SceneInstance::new(next_id, mesh_tri, Mat4::from_translation(Vec3::new(0.5, y, 0.0)))
-                .with_color_tint([0.04, 1.0, 0.04, 1.0]),
+            SceneInstance::new(
+                next_id,
+                mesh_tri,
+                Mat4::from_translation(Vec3::new(0.5, y, 0.0)),
+            )
+            .with_color_tint([0.04, 1.0, 0.04, 1.0]),
         );
         next_id += 1;
     }
     for i in 0..20_u32 {
         let x = -160.0 - (i as f32) * 2.0;
         instances.push(
-            SceneInstance::new(next_id, mesh_tri, Mat4::from_translation(Vec3::new(x, -90.0, 0.0)))
-                .with_cast_shadow(false),
+            SceneInstance::new(
+                next_id,
+                mesh_tri,
+                Mat4::from_translation(Vec3::new(x, -90.0, 0.0)),
+            )
+            .with_cast_shadow(false),
         );
         next_id += 1;
     }
@@ -829,7 +845,9 @@ fn multi_mesh_instancing_1000_plus_and_per_view_per_shadow_culling() {
         exposure: 1.0,
     };
 
-    let rgba = renderer.render_rgba8(&input).expect("render instanced scene");
+    let rgba = renderer
+        .render_rgba8(&input)
+        .expect("render instanced scene");
 
     // 校验左侧红四边形实例化着色、右侧绿三角形实例化着色以及中央留白。
     let left_px = pixel_at(&rgba, 64, 16, 32);

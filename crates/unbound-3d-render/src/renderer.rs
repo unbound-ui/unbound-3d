@@ -947,7 +947,9 @@ impl PbrRenderer {
         let entry = self.mesh_pool.get_mut(&mesh_id).ok_or_else(|| {
             RenderError::InvalidInput(format!("pool mesh {} not found", mesh_id.raw()))
         })?;
-        let slot = entry.gpu_mesh.update_frame_vertices(&self.ctx.device, update)?;
+        let slot = entry
+            .gpu_mesh
+            .update_frame_vertices(&self.ctx.device, update)?;
         self.bvh_dirty = true;
         Ok(slot)
     }
@@ -1884,9 +1886,12 @@ impl PbrRenderer {
                         &[vbo, self.identity_instance_buffer.buffer],
                         &[0, 0],
                     );
-                    self.ctx
-                        .device
-                        .cmd_bind_index_buffer(cmd, mesh.ibo(), 0, vk::IndexType::UINT32);
+                    self.ctx.device.cmd_bind_index_buffer(
+                        cmd,
+                        mesh.ibo(),
+                        0,
+                        vk::IndexType::UINT32,
+                    );
 
                     for sub in mesh.submeshes() {
                         if sub.index_count == 0 {
@@ -2006,9 +2011,7 @@ impl PbrRenderer {
 
             let base_front = map_front_face(input.front_face);
             let primary_mode_id = match input.debug_mode {
-                DebugShadingMode::SolidWithWireframe => {
-                    DebugShadingMode::SolidLit.shader_mode_id()
-                }
+                DebugShadingMode::SolidWithWireframe => DebugShadingMode::SolidLit.shader_mode_id(),
                 other => other.shader_mode_id(),
             };
 
@@ -2352,9 +2355,7 @@ impl PbrRenderer {
             .as_ref()
             .is_none_or(|b| b.size < needed);
         if needs_alloc {
-            let cap = needed.max(
-                (core::mem::size_of::<GpuInstanceData>() * 64) as vk::DeviceSize,
-            );
+            let cap = needed.max((core::mem::size_of::<GpuInstanceData>() * 64) as vk::DeviceSize);
             let buf = GpuBuffer::new(
                 &self.ctx,
                 cap,
@@ -2382,9 +2383,7 @@ impl PbrRenderer {
             .as_ref()
             .is_none_or(|b| b.size < needed);
         if needs_alloc {
-            let cap = needed.max(
-                (core::mem::size_of::<GpuInstanceData>() * 64) as vk::DeviceSize,
-            );
+            let cap = needed.max((core::mem::size_of::<GpuInstanceData>() * 64) as vk::DeviceSize);
             let buf = GpuBuffer::new(
                 &self.ctx,
                 cap,

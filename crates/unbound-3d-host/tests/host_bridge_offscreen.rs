@@ -714,7 +714,9 @@ fn host_bridge_renders_multi_mesh_instancing_and_reports_culling_diagnostics() {
         renderer
             .sync_viewport_target(id, ViewportRenderPassDesc::new(id), Some((96, 72)))
             .expect("sync viewport target");
-        renderer.render(&empty_scene(1)).expect("render instanced host frame");
+        renderer
+            .render(&empty_scene(1))
+            .expect("render instanced host frame");
         renderer
             .readback_viewport_rgba8(id)
             .expect("readback instanced host frame")

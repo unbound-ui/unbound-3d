@@ -287,8 +287,9 @@ impl Bvh {
         }
         for idx in order.into_iter().rev() {
             if let BvhNodeKind::Internal { left, right } = self.nodes[idx as usize].kind {
-                self.nodes[idx as usize].bounds =
-                    self.nodes[left as usize].bounds.union(self.nodes[right as usize].bounds);
+                self.nodes[idx as usize].bounds = self.nodes[left as usize]
+                    .bounds
+                    .union(self.nodes[right as usize].bounds);
             }
         }
     }
@@ -774,7 +775,10 @@ mod tests {
                 let cz = rng.range_f32(-30.0, 30.0);
                 BvhItem::new(
                     id,
-                    Aabb::new([cx - 1.0, cy - 1.0, cz - 1.0], [cx + 1.0, cy + 1.0, cz + 1.0]),
+                    Aabb::new(
+                        [cx - 1.0, cy - 1.0, cz - 1.0],
+                        [cx + 1.0, cy + 1.0, cz + 1.0],
+                    ),
                 )
             })
             .collect();
@@ -786,7 +790,10 @@ mod tests {
             let cx = rng.range_f32(-50.0, 50.0);
             let cy = rng.range_f32(-15.0, 15.0);
             let cz = rng.range_f32(-50.0, 50.0);
-            item.bounds = Aabb::new([cx - 1.5, cy - 0.5, cz - 1.5], [cx + 1.5, cy + 0.5, cz + 1.5]);
+            item.bounds = Aabb::new(
+                [cx - 1.5, cy - 0.5, cz - 1.5],
+                [cx + 1.5, cy + 0.5, cz + 1.5],
+            );
             assert!(bvh.update(item.id, item.bounds));
         }
 
@@ -801,7 +808,10 @@ mod tests {
             let cx = rng.range_f32(-40.0, 40.0);
             let cy = rng.range_f32(-10.0, 10.0);
             let cz = rng.range_f32(-40.0, 40.0);
-            let bb = Aabb::new([cx - 0.8, cy - 0.8, cz - 0.8], [cx + 0.8, cy + 0.8, cz + 0.8]);
+            let bb = Aabb::new(
+                [cx - 0.8, cy - 0.8, cz - 0.8],
+                [cx + 0.8, cy + 0.8, cz + 0.8],
+            );
             assert!(bvh.insert(id, bb));
             items.push(BvhItem::new(id, bb));
         }

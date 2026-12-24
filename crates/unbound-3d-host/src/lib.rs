@@ -21,8 +21,8 @@ use unbound_3d_core::{
     MeshData, OrbitCamera, RenderQualityTier, UpAxis,
 };
 pub use unbound_3d_render::{
-    CullingDiagnostics, MeshId, RenderDiagnosticsSnapshot, RenderPassDiagnostics,
-    RenderPassStatus, RenderResourceDiagnostics, SceneInstance,
+    CullingDiagnostics, MeshId, RenderDiagnosticsSnapshot, RenderPassDiagnostics, RenderPassStatus,
+    RenderResourceDiagnostics, SceneInstance,
 };
 use unbound_3d_render::{DeviceContext, PbrRenderer, RenderError, RenderPassInput, TextureRgba8};
 use unbound_app::ViewportPassFactory;
