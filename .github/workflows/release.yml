@@ -10,8 +10,6 @@ name: 3D Showcase 自动与手动发版流水线
 #   - 统一汇总 SHA256SUMS.txt，支持 draft 与 dry_run（不污染正式 Release Tag）。
 
 on:
-  schedule:
-    - cron: "15 */2 * * *"
   workflow_dispatch:
     inputs:
       tag_name:
