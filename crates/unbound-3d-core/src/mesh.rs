@@ -2,13 +2,15 @@
 
 use core::cmp::Ordering;
 
+use serde::{Deserialize, Serialize};
+
 use crate::geometry::{GeometryError, generate_tangents};
 use crate::material::{AlphaMode, PbrMaterial};
 use crate::skinning::SkinVertex;
 use crate::vertex::PbrVertex;
 
 /// 三维轴对齐包围盒（Axis-Aligned Bounding Box）。
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Aabb {
     /// 最小角点 `[min_x, min_y, min_z]`。
     pub min: [f32; 3],

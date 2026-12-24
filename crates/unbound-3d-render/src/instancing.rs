@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use serde::{Deserialize, Serialize};
-use unbound_3d_core::{Aabb, BoundsMode, Bvh, BvhItem, Frustum, Mat4, resolve_instance_world_bounds};
+use unbound_3d_core::{
+    Aabb, BoundsMode, Bvh, BvhItem, Frustum, Mat4, resolve_instance_world_bounds,
+};
 
 /// 多网格资源池中的稳定网格逻辑标识。
 #[derive(
@@ -659,10 +661,14 @@ mod tests {
             SceneInstance::new(2, MeshId(1), model_at_2)
                 .with_bounds_mode(BoundsMode::per_joint_union(union_aabb))
                 .with_skin_palette_offset(Some(8)),
-            SceneInstance::new(3, MeshId(1), Mat4::from_translation(Vec3::new(500.0, 0.0, 0.0)))
-                .with_bounds_mode(BoundsMode::disabled())
-                .with_cast_shadow(false)
-                .with_skin_palette_offset(Some(12)),
+            SceneInstance::new(
+                3,
+                MeshId(1),
+                Mat4::from_translation(Vec3::new(500.0, 0.0, 0.0)),
+            )
+            .with_bounds_mode(BoundsMode::disabled())
+            .with_cast_shadow(false)
+            .with_skin_palette_offset(Some(12)),
         ];
 
         let (resolved, bvh, unbounded) = build_scene_bvh(&instances, &local_bounds);

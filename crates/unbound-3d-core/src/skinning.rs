@@ -455,12 +455,9 @@ mod tests {
         // 1) ConservativeStatic：padding = 0 被剔除；padding = 0.8 扩展至 x = 0.6 后可见。
         let tight = compute_conservative_aabb(local_aabb, 0.0, model).expect("tight aabb");
         assert!(!frustum.intersects_aabb(tight));
-        let padded = resolve_instance_world_bounds(
-            BoundsMode::conservative_static(0.8),
-            local_aabb,
-            model,
-        )
-        .expect("padded aabb");
+        let padded =
+            resolve_instance_world_bounds(BoundsMode::conservative_static(0.8), local_aabb, model)
+                .expect("padded aabb");
         assert!(frustum.intersects_aabb(padded));
 
         // 2) PerJointUnion：骨骼将手臂向左伸展 -1.5m 进入视锥，并集 AABB 应通过剔除。
