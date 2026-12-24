@@ -1278,7 +1278,9 @@ mod tests {
             .side_effect()
             .build();
         assert_eq!(
-            empty_builder.compile().expect_err("empty resource name must fail"),
+            empty_builder
+                .compile()
+                .expect_err("empty resource name must fail"),
             RenderGraphError::EmptyResourceName
         );
 
@@ -1332,7 +1334,9 @@ mod tests {
             .build();
 
         assert_eq!(
-            tail_builder.compile().expect_err("cycle with tail must fail"),
+            tail_builder
+                .compile()
+                .expect_err("cycle with tail must fail"),
             RenderGraphError::CycleDetected {
                 passes: vec!["pass_a".to_owned(), "pass_b".to_owned()],
             }

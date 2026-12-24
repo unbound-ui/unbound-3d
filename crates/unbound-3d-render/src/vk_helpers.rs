@@ -435,7 +435,7 @@ impl GpuImage {
 }
 
 /// 图像布局转换参数（基于 Vulkan 1.3 `Synchronization2`）。
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageBarrierDesc {
     /// 目标图像句柄。
     pub image: vk::Image,
