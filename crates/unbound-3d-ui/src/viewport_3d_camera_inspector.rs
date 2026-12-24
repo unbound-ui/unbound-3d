@@ -1075,6 +1075,22 @@ pub fn camera_inspector_drag_event_with_target_range(
         return None;
     }
     let layout = compute_camera_inspector_layout(rect);
+    camera_inspector_drag_event_with_layout(part, pointer_pos, &layout, camera, target_range)
+}
+
+/// 复用预计算的 [`CameraInspectorLayout`] 将滑块轨道上的连续指针拖曳映射为 [`Viewport3DEvent`]，
+/// 避免高频 `PointerMove` 采样期间重复计算整个面板布局。
+#[must_use]
+pub fn camera_inspector_drag_event_with_layout(
+    part: CameraInspectorPart,
+    pointer_pos: Vec2,
+    layout: &CameraInspectorLayout,
+    camera: &OrbitCamera,
+    target_range: f32,
+) -> Option<Viewport3DEvent> {
+    if !part.is_slider_track() {
+        return None;
+    }
     let track_rect = layout.rect_for_part(part);
     let t = track_fraction(pointer_pos, track_rect)?;
     let range = if target_range.is_finite() && target_range > 0.0 {

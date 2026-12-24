@@ -43,6 +43,101 @@ const MIN_BOUNDS_RADIUS_FLOOR: f32 = 1e-6;
 /// 默认撤销/重做历史栈上限条目数。
 pub const DEFAULT_UNDO_HISTORY_LIMIT: usize = 64;
 
+/// 高频属性更新无变化去重容差（用于抑制滑块夹紧重复与浮点舍入抖动导致的冗余重建）。
+const PROPERTY_CHANGE_EPSILON: f32 = 1e-6;
+
+#[inline]
+fn approx_eq_f32(a: f32, b: f32, eps: f32) -> bool {
+    (a - b).abs() <= eps
+}
+
+#[inline]
+fn approx_eq_vec3(a: [f32; 3], b: [f32; 3], eps: f32) -> bool {
+    approx_eq_f32(a[0], b[0], eps)
+        && approx_eq_f32(a[1], b[1], eps)
+        && approx_eq_f32(a[2], b[2], eps)
+}
+
+#[inline]
+fn approx_eq_vec4(a: [f32; 4], b: [f32; 4], eps: f32) -> bool {
+    approx_eq_f32(a[0], b[0], eps)
+        && approx_eq_f32(a[1], b[1], eps)
+        && approx_eq_f32(a[2], b[2], eps)
+        && approx_eq_f32(a[3], b[3], eps)
+}
+
+#[inline]
+fn camera_pose_approx_eq(a: &OrbitCamera, b: &OrbitCamera) -> bool {
+    approx_eq_f32(a.orbit_yaw, b.orbit_yaw, f32::EPSILON)
+        && approx_eq_f32(a.orbit_pitch, b.orbit_pitch, f32::EPSILON)
+        && approx_eq_f32(a.distance, b.distance, f32::EPSILON)
+        && approx_eq_vec3(a.target, b.target, f32::EPSILON)
+        && approx_eq_f32(a.fov_y_rad, b.fov_y_rad, f32::EPSILON)
+}
+
+/// 3D 视口状态增量脏域位掩码，供宿主按变更域跳过无关的视图重建或 GPU 同步。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Viewport3DDirtyMask(u8);
+
+impl Viewport3DDirtyMask {
+    /// 无任何状态变更。
+    pub const NONE: Self = Self(0);
+    /// 相机姿态、投影、裁剪面或预设过渡发生变更。
+    pub const CAMERA: Self = Self(1 << 0);
+    /// 主光方向/颜色/强度、曝光或 IBL 环境配置发生变更。
+    pub const LIGHTING: Self = Self(1 << 1);
+    /// 着色模式、网格、包围盒、线框或材质覆盖设置发生变更。
+    pub const DISPLAY: Self = Self(1 << 2);
+    /// 导航预设、惯性或自适应分辨率配置发生变更。
+    pub const NAVIGATION: Self = Self(1 << 3);
+    /// 视口内嵌 HUD 折叠/展开状态（统计叠层、相机检视器）发生变更。
+    pub const HUD: Self = Self(1 << 4);
+    /// 基准或实时渲染缩放系数发生变更。
+    pub const RENDER_SCALE: Self = Self(1 << 5);
+    /// 全部状态域均发生变更。
+    pub const ALL: Self = Self(0b0011_1111);
+
+    /// 返回掩码是否为空。
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// 判断当前掩码是否包含 `other` 中的任意脏域位。
+    #[must_use]
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    /// 判断当前掩码是否完整包含 `other` 的全部脏域位。
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// 返回合并两个脏域位掩码后的新掩码。
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// 将 `other` 中的脏域位合入当前掩码。
+    pub fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    /// 清空全部脏域位。
+    pub fn clear(&mut self) {
+        self.0 = 0;
+    }
+
+    /// 返回底层位表示。
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+}
+
 /// 可逆视口状态快照，供有界 Undo/Redo 历史栈与连续编辑 `Esc` 回滚复用。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Viewport3DSnapshot {
@@ -178,6 +273,10 @@ pub struct Viewport3DState {
     undo_limit: usize,
     /// 连续拖曳/编辑手势开始前捕获的基线快照（供 `Esc` 回滚与手势合并入栈）。
     active_edit_snapshot: Option<Viewport3DSnapshot>,
+    /// 自上次消费以来累计的状态增量脏域位掩码。
+    dirty_mask: Viewport3DDirtyMask,
+    /// 单调递增的状态变更修订号（无实际变更时不递增）。
+    state_revision: u64,
 }
 
 impl Viewport3DState {
@@ -211,6 +310,8 @@ impl Viewport3DState {
             redo_stack: Vec::new(),
             undo_limit: DEFAULT_UNDO_HISTORY_LIMIT,
             active_edit_snapshot: None,
+            dirty_mask: Viewport3DDirtyMask::NONE,
+            state_revision: 0,
         }
     }
 
@@ -279,6 +380,38 @@ impl Viewport3DState {
         self.camera.up_axis
     }
 
+    /// 返回单调递增的状态变更修订号（仅在状态实际发生变更时递增）。
+    #[must_use]
+    pub const fn state_revision(&self) -> u64 {
+        self.state_revision
+    }
+
+    /// 返回当前尚未消费的状态增量脏域位掩码。
+    #[must_use]
+    pub const fn dirty_mask(&self) -> Viewport3DDirtyMask {
+        self.dirty_mask
+    }
+
+    /// 消费并清空当前累计的状态增量脏域位掩码。
+    pub fn take_dirty_mask(&mut self) -> Viewport3DDirtyMask {
+        let mask = self.dirty_mask;
+        self.dirty_mask.clear();
+        mask
+    }
+
+    /// 手动标记指定状态域为脏并递增状态修订号（空掩码不触发变更）。
+    pub fn mark_dirty(&mut self, mask: Viewport3DDirtyMask) {
+        self.record_change(mask);
+    }
+
+    #[inline]
+    fn record_change(&mut self, mask: Viewport3DDirtyMask) {
+        if !mask.is_empty() {
+            self.dirty_mask.insert(mask);
+            self.state_revision = self.state_revision.wrapping_add(1);
+        }
+    }
+
     /// 更新场景包围盒，并在相机尚未手动指定 `scene_radius` 时同步记录包围球半径。
     pub fn set_bounds(&mut self, bounds: Option<([f32; 3], [f32; 3])>) {
         self.bounds = bounds;
@@ -312,8 +445,12 @@ impl Viewport3DState {
         {
             self.active_render_scale = clamped;
         }
-        (prev_base - self.base_render_scale).abs() > f32::EPSILON
-            || (prev_active - self.active_render_scale).abs() > f32::EPSILON
+        let changed = (prev_base - self.base_render_scale).abs() > f32::EPSILON
+            || (prev_active - self.active_render_scale).abs() > f32::EPSILON;
+        if changed {
+            self.record_change(Viewport3DDirtyMask::RENDER_SCALE);
+        }
+        changed
     }
 
     /// 记录单帧渲染耗时并驱动稳帧自适应分辨率缩放（DRS）状态机。
@@ -328,7 +465,11 @@ impl Viewport3DState {
     pub fn record_frame_timing(&mut self, frame_ms: f32, budget_ms: f32, is_idle: bool) -> bool {
         let cfg = self.navigation.adaptive_resolution;
         if !cfg.enabled || !self.is_continuous_rendering() {
-            return self.restore_scale_if_idle();
+            let restored = self.restore_scale_if_idle();
+            if restored {
+                self.record_change(Viewport3DDirtyMask::RENDER_SCALE);
+            }
+            return restored;
         }
         if is_idle
             || !frame_ms.is_finite()
@@ -352,6 +493,7 @@ impl Viewport3DState {
             {
                 self.active_render_scale = lower;
                 self.reset_drs_counters();
+                self.record_change(Viewport3DDirtyMask::RENDER_SCALE);
                 return true;
             }
             return false;
@@ -373,6 +515,7 @@ impl Viewport3DState {
                 {
                     self.active_render_scale = higher;
                     self.reset_drs_counters();
+                    self.record_change(Viewport3DDirtyMask::RENDER_SCALE);
                     return true;
                 }
             } else {
@@ -525,6 +668,7 @@ impl Viewport3DState {
         self.angular_velocity = [0.0, 0.0];
         let _ = self.set_base_render_scale(snapshot.base_render_scale);
         let _ = self.restore_scale_if_idle();
+        self.record_change(Viewport3DDirtyMask::ALL);
     }
 
     /// 配置有界 Undo/Redo 历史栈最大容量（至少保留 `1` 条）。
@@ -733,13 +877,29 @@ impl Viewport3DState {
             Viewport3DEvent::Undo => self.undo(),
             Viewport3DEvent::Redo => self.redo(),
             Viewport3DEvent::CancelActiveEdit => self.cancel_edit_gesture(),
-            Viewport3DEvent::Gesture(gesture) => self.apply_gesture(*gesture),
+            Viewport3DEvent::Gesture(gesture) => {
+                if self.apply_gesture(*gesture) {
+                    self.record_change(Viewport3DDirtyMask::CAMERA);
+                    true
+                } else {
+                    false
+                }
+            }
             Viewport3DEvent::DragStart { .. } => {
                 self.begin_edit_gesture();
+                let mut mask = Viewport3DDirtyMask::NONE;
+                if !self.is_interacting
+                    || self.transition.is_some()
+                    || self.turntable_enabled
+                    || self.angular_velocity != [0.0, 0.0]
+                {
+                    mask.insert(Viewport3DDirtyMask::CAMERA);
+                }
                 self.is_interacting = true;
                 self.transition = None;
                 self.turntable_enabled = false;
                 self.angular_velocity = [0.0, 0.0];
+                self.record_change(mask);
                 true
             }
             Viewport3DEvent::DragEnd => {
@@ -754,9 +914,25 @@ impl Viewport3DState {
                     self.angular_velocity = [0.0, 0.0];
                 }
                 let scale_restored = self.restore_scale_if_idle();
-                was_interacting || scale_restored
+                let mut mask = Viewport3DDirtyMask::NONE;
+                if was_interacting {
+                    mask.insert(Viewport3DDirtyMask::CAMERA);
+                }
+                if scale_restored {
+                    mask.insert(Viewport3DDirtyMask::RENDER_SCALE);
+                }
+                if !mask.is_empty() {
+                    self.record_change(mask);
+                    true
+                } else {
+                    false
+                }
             }
             Viewport3DEvent::FocusBounds => {
+                let prev_camera = self.camera;
+                let had_motion = self.transition.is_some()
+                    || self.turntable_enabled
+                    || self.angular_velocity != [0.0, 0.0];
                 self.transition = None;
                 self.turntable_enabled = false;
                 self.angular_velocity = [0.0, 0.0];
@@ -766,21 +942,50 @@ impl Viewport3DState {
                     self.camera.target = self.default_camera.target;
                     self.camera.distance = self.default_camera.distance;
                 }
-                let _ = self.restore_scale_if_idle();
-                true
+                let scale_restored = self.restore_scale_if_idle();
+                let mut mask = Viewport3DDirtyMask::NONE;
+                if had_motion || self.camera != prev_camera {
+                    mask.insert(Viewport3DDirtyMask::CAMERA);
+                }
+                if scale_restored {
+                    mask.insert(Viewport3DDirtyMask::RENDER_SCALE);
+                }
+                if !mask.is_empty() {
+                    self.record_change(mask);
+                    true
+                } else {
+                    false
+                }
             }
             Viewport3DEvent::ResetCamera => {
+                let prev_camera = self.camera;
+                let had_motion = self.transition.is_some()
+                    || self.turntable_enabled
+                    || self.angular_velocity != [0.0, 0.0];
                 let up_axis = self.camera.up_axis;
                 self.camera = self.default_camera;
                 self.camera.set_up_axis(up_axis);
                 self.transition = None;
                 self.turntable_enabled = false;
                 self.angular_velocity = [0.0, 0.0];
-                let _ = self.restore_scale_if_idle();
-                true
+                let scale_restored = self.restore_scale_if_idle();
+                let mut mask = Viewport3DDirtyMask::NONE;
+                if had_motion || self.camera != prev_camera {
+                    mask.insert(Viewport3DDirtyMask::CAMERA);
+                }
+                if scale_restored {
+                    mask.insert(Viewport3DDirtyMask::RENDER_SCALE);
+                }
+                if !mask.is_empty() {
+                    self.record_change(mask);
+                    true
+                } else {
+                    false
+                }
             }
             Viewport3DEvent::ToggleProjection => {
                 let _ = self.camera.toggle_projection();
+                self.record_change(Viewport3DDirtyMask::CAMERA);
                 true
             }
             Viewport3DEvent::SetProjection(mode) => {
@@ -788,6 +993,7 @@ impl Viewport3DState {
                     return false;
                 }
                 self.camera.set_projection(*mode);
+                self.record_change(Viewport3DDirtyMask::CAMERA);
                 true
             }
             Viewport3DEvent::SnapPreset(preset) => {
@@ -804,7 +1010,12 @@ impl Viewport3DState {
                     transition.start(*preset);
                     self.transition = Some(transition);
                 }
-                let _ = self.restore_scale_if_idle();
+                let scale_restored = self.restore_scale_if_idle();
+                let mut mask = Viewport3DDirtyMask::CAMERA;
+                if scale_restored {
+                    mask.insert(Viewport3DDirtyMask::RENDER_SCALE);
+                }
+                self.record_change(mask);
                 true
             }
             Viewport3DEvent::SetShadingMode(mode) => {
@@ -812,10 +1023,12 @@ impl Viewport3DState {
                     return false;
                 }
                 self.shading_mode = *mode;
+                self.record_change(Viewport3DDirtyMask::DISPLAY);
                 true
             }
             Viewport3DEvent::ToggleGrid => {
                 self.display.show_grid = !self.display.show_grid;
+                self.record_change(Viewport3DDirtyMask::DISPLAY);
                 true
             }
             Viewport3DEvent::SetShowGrid(show) => {
@@ -823,10 +1036,12 @@ impl Viewport3DState {
                     return false;
                 }
                 self.display.show_grid = *show;
+                self.record_change(Viewport3DDirtyMask::DISPLAY);
                 true
             }
             Viewport3DEvent::ToggleAabb => {
                 self.display.show_aabb = !self.display.show_aabb;
+                self.record_change(Viewport3DDirtyMask::DISPLAY);
                 true
             }
             Viewport3DEvent::SetShowAabb(show) => {
@@ -834,11 +1049,17 @@ impl Viewport3DState {
                     return false;
                 }
                 self.display.show_aabb = *show;
+                self.record_change(Viewport3DDirtyMask::DISPLAY);
                 true
             }
             Viewport3DEvent::ToggleTurntable => {
                 self.turntable_enabled = !self.turntable_enabled;
-                let _ = self.restore_scale_if_idle();
+                let scale_restored = self.restore_scale_if_idle();
+                let mut mask = Viewport3DDirtyMask::CAMERA;
+                if scale_restored {
+                    mask.insert(Viewport3DDirtyMask::RENDER_SCALE);
+                }
+                self.record_change(mask);
                 true
             }
             Viewport3DEvent::SetTurntable(enabled) => {
@@ -846,7 +1067,12 @@ impl Viewport3DState {
                     return false;
                 }
                 self.turntable_enabled = *enabled;
-                let _ = self.restore_scale_if_idle();
+                let scale_restored = self.restore_scale_if_idle();
+                let mut mask = Viewport3DDirtyMask::CAMERA;
+                if scale_restored {
+                    mask.insert(Viewport3DDirtyMask::RENDER_SCALE);
+                }
+                self.record_change(mask);
                 true
             }
             Viewport3DEvent::SetUpAxis(axis) => {
@@ -855,6 +1081,7 @@ impl Viewport3DState {
                 }
                 self.camera.set_up_axis(*axis);
                 self.default_camera.set_up_axis(*axis);
+                self.record_change(Viewport3DDirtyMask::CAMERA);
                 true
             }
             Viewport3DEvent::SetCameraPose {
@@ -872,16 +1099,29 @@ impl Viewport3DState {
                 {
                     return false;
                 }
+                let mut next_camera = self.camera;
+                next_camera.orbit_yaw = *yaw;
+                next_camera.orbit_pitch = *pitch;
+                next_camera.distance = *distance;
+                next_camera.target = *target;
+                next_camera.fov_y_rad = fov_y_rad.clamp(0.05, core::f32::consts::PI - 0.05);
+                next_camera.set_constraints(next_camera.constraints);
+                let had_motion = self.transition.is_some()
+                    || self.turntable_enabled
+                    || self.angular_velocity != [0.0, 0.0];
+                if !had_motion && camera_pose_approx_eq(&self.camera, &next_camera) {
+                    return false;
+                }
                 self.transition = None;
                 self.turntable_enabled = false;
                 self.angular_velocity = [0.0, 0.0];
-                self.camera.orbit_yaw = *yaw;
-                self.camera.orbit_pitch = *pitch;
-                self.camera.distance = *distance;
-                self.camera.target = *target;
-                self.camera.fov_y_rad = fov_y_rad.clamp(0.05, core::f32::consts::PI - 0.05);
-                self.camera.set_constraints(self.camera.constraints);
-                let _ = self.restore_scale_if_idle();
+                self.camera = next_camera;
+                let scale_restored = self.restore_scale_if_idle();
+                let mut mask = Viewport3DDirtyMask::CAMERA;
+                if scale_restored {
+                    mask.insert(Viewport3DDirtyMask::RENDER_SCALE);
+                }
+                self.record_change(mask);
                 true
             }
             Viewport3DEvent::SetKeyLightDir(dir) => {
@@ -893,34 +1133,64 @@ impl Viewport3DState {
                     return false;
                 }
                 let inv_len = len_sq.sqrt().recip();
-                self.lighting.key_light_direction =
-                    [dir[0] * inv_len, dir[1] * inv_len, dir[2] * inv_len];
+                let normalized = [dir[0] * inv_len, dir[1] * inv_len, dir[2] * inv_len];
+                if approx_eq_vec3(
+                    self.lighting.key_light_direction,
+                    normalized,
+                    PROPERTY_CHANGE_EPSILON,
+                ) {
+                    return false;
+                }
+                self.lighting.key_light_direction = normalized;
+                self.record_change(Viewport3DDirtyMask::LIGHTING);
                 true
             }
             Viewport3DEvent::SetKeyLightIntensity(intensity) => {
                 if !intensity.is_finite() {
                     return false;
                 }
-                self.lighting.key_light_intensity = intensity.clamp(0.0, 20.0);
+                let clamped = intensity.clamp(0.0, 20.0);
+                if approx_eq_f32(
+                    self.lighting.key_light_intensity,
+                    clamped,
+                    PROPERTY_CHANGE_EPSILON,
+                ) {
+                    return false;
+                }
+                self.lighting.key_light_intensity = clamped;
+                self.record_change(Viewport3DDirtyMask::LIGHTING);
                 true
             }
             Viewport3DEvent::SetKeyLightColor(color) => {
                 if !color.iter().all(|v| v.is_finite()) {
                     return false;
                 }
-                self.lighting.key_light_color = [
+                let clamped = [
                     color[0].clamp(0.0, 1.0),
                     color[1].clamp(0.0, 1.0),
                     color[2].clamp(0.0, 1.0),
                 ];
+                if approx_eq_vec3(
+                    self.lighting.key_light_color,
+                    clamped,
+                    PROPERTY_CHANGE_EPSILON,
+                ) {
+                    return false;
+                }
+                self.lighting.key_light_color = clamped;
+                self.record_change(Viewport3DDirtyMask::LIGHTING);
                 true
             }
             Viewport3DEvent::SetExposure(exposure) => {
                 if !exposure.is_finite() {
                     return false;
                 }
-                self.lighting.exposure =
-                    exposure.clamp(LIGHT_PAD_MIN_EXPOSURE, LIGHT_PAD_MAX_EXPOSURE);
+                let clamped = exposure.clamp(LIGHT_PAD_MIN_EXPOSURE, LIGHT_PAD_MAX_EXPOSURE);
+                if approx_eq_f32(self.lighting.exposure, clamped, PROPERTY_CHANGE_EPSILON) {
+                    return false;
+                }
+                self.lighting.exposure = clamped;
+                self.record_change(Viewport3DDirtyMask::LIGHTING);
                 true
             }
             Viewport3DEvent::SetEnvironmentIntensity(intensity) => {
@@ -931,9 +1201,13 @@ impl Viewport3DState {
                 match &mut self.lighting.environment {
                     EnvironmentSource::ProceduralStudio { intensity: dst, .. }
                     | EnvironmentSource::ExternalCubemap { intensity: dst, .. } => {
+                        if approx_eq_f32(*dst, clamped, PROPERTY_CHANGE_EPSILON) {
+                            return false;
+                        }
                         *dst = clamped;
                     }
                 }
+                self.record_change(Viewport3DDirtyMask::LIGHTING);
                 true
             }
             Viewport3DEvent::SetEnvironmentRotation(rotation_rad) => {
@@ -948,9 +1222,13 @@ impl Viewport3DState {
                     | EnvironmentSource::ExternalCubemap {
                         rotation_rad: dst, ..
                     } => {
+                        if approx_eq_f32(*dst, normalized, PROPERTY_CHANGE_EPSILON) {
+                            return false;
+                        }
                         *dst = normalized;
                     }
                 }
+                self.record_change(Viewport3DDirtyMask::LIGHTING);
                 true
             }
             Viewport3DEvent::SetMatCapTextureId(tex_id) => {
@@ -958,35 +1236,70 @@ impl Viewport3DState {
                     return false;
                 }
                 self.display.matcap_texture_id = *tex_id;
+                self.record_change(Viewport3DDirtyMask::DISPLAY);
                 true
             }
             Viewport3DEvent::SetRoughness(roughness) => {
                 if !roughness.is_finite() {
                     return false;
                 }
-                self.display.roughness_override =
-                    Some(roughness.clamp(LIGHT_PAD_MIN_ROUGHNESS, LIGHT_PAD_MAX_ROUGHNESS));
+                let clamped = roughness.clamp(LIGHT_PAD_MIN_ROUGHNESS, LIGHT_PAD_MAX_ROUGHNESS);
+                if self
+                    .display
+                    .roughness_override
+                    .is_some_and(|cur| approx_eq_f32(cur, clamped, PROPERTY_CHANGE_EPSILON))
+                {
+                    return false;
+                }
+                self.display.roughness_override = Some(clamped);
+                self.record_change(Viewport3DDirtyMask::DISPLAY);
                 true
             }
             Viewport3DEvent::SetMetallic(metallic) => {
                 if !metallic.is_finite() {
                     return false;
                 }
-                self.display.metallic_override = Some(metallic.clamp(0.0, 1.0));
+                let clamped = metallic.clamp(0.0, 1.0);
+                if self
+                    .display
+                    .metallic_override
+                    .is_some_and(|cur| approx_eq_f32(cur, clamped, PROPERTY_CHANGE_EPSILON))
+                {
+                    return false;
+                }
+                self.display.metallic_override = Some(clamped);
+                self.record_change(Viewport3DDirtyMask::DISPLAY);
                 true
             }
             Viewport3DEvent::SetWireframeColor(color) => {
                 if !color.iter().all(|v| v.is_finite()) {
                     return false;
                 }
+                if approx_eq_vec4(
+                    self.display.wireframe_color,
+                    *color,
+                    PROPERTY_CHANGE_EPSILON,
+                ) {
+                    return false;
+                }
                 self.display.wireframe_color = *color;
+                self.record_change(Viewport3DDirtyMask::DISPLAY);
                 true
             }
             Viewport3DEvent::SetWireframeOpacity(opacity) => {
                 if !opacity.is_finite() {
                     return false;
                 }
-                self.display.wireframe_opacity = opacity.clamp(0.0, 1.0);
+                let clamped = opacity.clamp(0.0, 1.0);
+                if approx_eq_f32(
+                    self.display.wireframe_opacity,
+                    clamped,
+                    PROPERTY_CHANGE_EPSILON,
+                ) {
+                    return false;
+                }
+                self.display.wireframe_opacity = clamped;
+                self.record_change(Viewport3DDirtyMask::DISPLAY);
                 true
             }
             Viewport3DEvent::SetClipMode(mode) => {
@@ -994,32 +1307,56 @@ impl Viewport3DState {
                     return false;
                 }
                 self.camera.set_clip_mode(*mode);
+                self.record_change(Viewport3DDirtyMask::CAMERA);
                 true
             }
             Viewport3DEvent::ToggleCameraInspector => {
                 self.camera_inspector_open = !self.camera_inspector_open;
+                self.record_change(Viewport3DDirtyMask::HUD);
                 true
             }
             Viewport3DEvent::SetBaseRenderScale(scale) => self.set_base_render_scale(*scale),
             Viewport3DEvent::SetNavigationConfig(config) => {
+                let nav_changed = self.navigation != *config;
+                let prev_vel = self.angular_velocity;
+                let prev_active = self.active_render_scale;
                 self.navigation = *config;
                 if !self.navigation.inertia_enabled {
                     self.angular_velocity = [0.0, 0.0];
                 }
-                let _ = self.restore_scale_if_idle();
+                let scale_restored = self.restore_scale_if_idle();
                 if self.navigation.adaptive_resolution.enabled {
                     let base = clamp_render_scale(self.base_render_scale);
                     let min_scale =
                         clamp_render_scale(self.navigation.adaptive_resolution.min_scale).min(base);
                     self.active_render_scale = self.active_render_scale.clamp(min_scale, base);
                 }
-                true
+                let vel_changed = self.angular_velocity != prev_vel;
+                let scale_changed =
+                    scale_restored || (self.active_render_scale - prev_active).abs() > f32::EPSILON;
+                let mut mask = Viewport3DDirtyMask::NONE;
+                if nav_changed {
+                    mask.insert(Viewport3DDirtyMask::NAVIGATION);
+                }
+                if vel_changed {
+                    mask.insert(Viewport3DDirtyMask::CAMERA);
+                }
+                if scale_changed {
+                    mask.insert(Viewport3DDirtyMask::RENDER_SCALE);
+                }
+                if !mask.is_empty() {
+                    self.record_change(mask);
+                    true
+                } else {
+                    false
+                }
             }
             Viewport3DEvent::ClearRoughnessOverride => {
                 if self.display.roughness_override.is_none() {
                     return false;
                 }
                 self.display.roughness_override = None;
+                self.record_change(Viewport3DDirtyMask::DISPLAY);
                 true
             }
             Viewport3DEvent::ClearMetallicOverride => {
@@ -1027,6 +1364,7 @@ impl Viewport3DState {
                     return false;
                 }
                 self.display.metallic_override = None;
+                self.record_change(Viewport3DDirtyMask::DISPLAY);
                 true
             }
             Viewport3DEvent::ResetLighting => {
@@ -1035,6 +1373,7 @@ impl Viewport3DState {
                     return false;
                 }
                 self.lighting = default_lighting;
+                self.record_change(Viewport3DDirtyMask::LIGHTING);
                 true
             }
             Viewport3DEvent::ResetMaterialOverrides => {
@@ -1051,6 +1390,7 @@ impl Viewport3DState {
                 self.display.metallic_override = None;
                 self.display.wireframe_color = default_display.wireframe_color;
                 self.display.wireframe_opacity = default_display.wireframe_opacity;
+                self.record_change(Viewport3DDirtyMask::DISPLAY);
                 true
             }
         }
@@ -1185,9 +1525,16 @@ impl Viewport3DState {
             }
         }
 
+        let mut mask = if changed {
+            Viewport3DDirtyMask::CAMERA
+        } else {
+            Viewport3DDirtyMask::NONE
+        };
         if self.restore_scale_if_idle() {
+            mask.insert(Viewport3DDirtyMask::RENDER_SCALE);
             changed = true;
         }
+        self.record_change(mask);
 
         changed
     }
