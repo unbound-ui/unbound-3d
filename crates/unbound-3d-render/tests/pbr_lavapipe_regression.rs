@@ -891,7 +891,9 @@ fn multi_mesh_instancing_1000_plus_and_per_view_per_shadow_culling() {
         .upload_mesh(single_quad_mesh(
             PbrMaterial::default()
                 .with_base_color([0.0, 0.0, 0.0, 1.0])
-                .with_emissive([0.1, 0.2, 1.0], 2.0),
+                .with_metallic(0.0)
+                .with_roughness(1.0)
+                .with_emissive([0.05, 0.1, 1.0], 2.0),
         ))
         .expect("upload fallback single mesh");
     let fallback_rgba = renderer
