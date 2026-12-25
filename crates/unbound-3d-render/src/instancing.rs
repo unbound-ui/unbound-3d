@@ -9,6 +9,8 @@ use unbound_3d_core::{
     Aabb, BoundsMode, Bvh, BvhItem, Frustum, Mat4, resolve_instance_world_bounds,
 };
 
+use crate::math::{canonicalize_mat4, canonicalize_zero};
+
 /// 多网格资源池中的稳定网格逻辑标识。
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,

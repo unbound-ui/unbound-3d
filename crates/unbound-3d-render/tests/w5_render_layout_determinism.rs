@@ -409,7 +409,8 @@ fn non_finite_and_negative_zero_sanitization_never_panics() {
 
     let bias_invalid = compute_shadow_normal_bias(invalid_aabb);
     let bias_tiny = compute_shadow_normal_bias(Aabb::new([0.0, 0.0, 0.0], [1e-9, 1e-9, 1e-9]));
-    let bias_huge = compute_shadow_normal_bias(Aabb::new([-1e12, -1e12, -1e12], [1e12, 1e12, 1e12]));
+    let bias_huge =
+        compute_shadow_normal_bias(Aabb::new([-1e12, -1e12, -1e12], [1e12, 1e12, 1e12]));
     assert!(bias_invalid.is_finite() && bias_invalid > 0.0);
     assert!(bias_tiny.is_finite() && bias_tiny >= 1e-6);
     assert!(bias_huge.is_finite() && bias_huge <= 0.05);
@@ -541,8 +542,14 @@ fn zero_viewport_render_scale_and_msaa_state_invariants() {
 fn batch_pipeline_submesh_helper_and_render_graph_order_determinism() {
     // 1. 实例 BVH 与裁剪合批：正序、反序、乱序输入必须产出逐比特一致的批次与 GPU 实例字节流。
     let mut mesh_bounds = BTreeMap::new();
-    mesh_bounds.insert(MeshId::new(1), Aabb::new([-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]));
-    mesh_bounds.insert(MeshId::new(2), Aabb::new([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0]));
+    mesh_bounds.insert(
+        MeshId::new(1),
+        Aabb::new([-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]),
+    );
+    mesh_bounds.insert(
+        MeshId::new(2),
+        Aabb::new([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0]),
+    );
 
     let base_instances = vec![
         SceneInstance::new(
@@ -663,10 +670,8 @@ fn batch_pipeline_submesh_helper_and_render_graph_order_determinism() {
         &h_in_a,
         Some(Aabb::new([-0.0, -1.0, 0.0], [1.0, -0.0, 1.0])),
     );
-    let key_b = HelperLinesKey::from_input(
-        &h_in_b,
-        Some(Aabb::new([0.0, -1.0, -0.0], [1.0, 0.0, 1.0])),
-    );
+    let key_b =
+        HelperLinesKey::from_input(&h_in_b, Some(Aabb::new([0.0, -1.0, -0.0], [1.0, 0.0, 1.0])));
     assert_eq!(key_a, key_b);
     let key_invalid = HelperLinesKey::from_input(
         &h_in_a,
@@ -836,8 +841,14 @@ fn double_run_bit_for_bit_determinism_across_full_cpu_frame_prep() {
         let tonemap_pc = TonemapPushConstants::from_exposure(input.lighting.exposure);
 
         let mut mesh_bounds = BTreeMap::new();
-        mesh_bounds.insert(MeshId::new(1), Aabb::new([-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]));
-        mesh_bounds.insert(MeshId::new(2), Aabb::new([-1.0, -0.5, -1.0], [1.0, 0.5, 1.0]));
+        mesh_bounds.insert(
+            MeshId::new(1),
+            Aabb::new([-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]),
+        );
+        mesh_bounds.insert(
+            MeshId::new(2),
+            Aabb::new([-1.0, -0.5, -1.0], [1.0, 0.5, 1.0]),
+        );
         let instances = vec![
             SceneInstance::new(
                 4,

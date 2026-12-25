@@ -310,7 +310,7 @@ pub fn compute_submesh_draw_order(mesh_data: &MeshData, camera_pos: [f32; 3]) ->
     if blend_start + 1 < order.len() {
         sort_blend_submeshes_by_distance(
             mesh_data,
-            mesh_data.bounds(),
+            mesh_data.bounds,
             camera_pos,
             &mut order[blend_start..],
         );

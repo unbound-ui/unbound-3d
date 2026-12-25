@@ -38,7 +38,13 @@ impl LineVertex {
     /// 清洗非有限坐标/颜色并将 `-0.0` 规范化为 `+0.0`。
     #[must_use]
     pub fn sanitized(self) -> Self {
-        let sanitize_pos = |v: f32| if v.is_finite() { canonicalize_zero(v) } else { 0.0 };
+        let sanitize_pos = |v: f32| {
+            if v.is_finite() {
+                canonicalize_zero(v)
+            } else {
+                0.0
+            }
+        };
         let sanitize_col = |v: f32| {
             if v.is_finite() {
                 canonicalize_zero(v.max(0.0))
