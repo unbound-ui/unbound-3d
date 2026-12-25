@@ -203,35 +203,12 @@ impl GpuMesh {
         }
         scratch.clear();
         scratch.extend_from_slice(&self.static_submesh_order);
-        let fallback_center = self.bounds().map_or([0.0, 0.0, 0.0], |b| b.center());
-        let safe_cam = [
-            if camera_pos[0].is_finite() {
-                camera_pos[0]
-            } else {
-                0.0
-            },
-            if camera_pos[1].is_finite() {
-                camera_pos[1]
-            } else {
-                0.0
-            },
-            if camera_pos[2].is_finite() {
-                camera_pos[2]
-            } else {
-                0.0
-            },
-        ];
-        scratch[self.blend_start_index..].sort_by(|&a, &b| {
-            let center_a = self.mesh_data.submeshes[a]
-                .bounds
-                .map_or(fallback_center, |bb| bb.center());
-            let center_b = self.mesh_data.submeshes[b]
-                .bounds
-                .map_or(fallback_center, |bb| bb.center());
-            let dist_a = dist_sq(safe_cam, center_a);
-            let dist_b = dist_sq(safe_cam, center_b);
-            dist_b.total_cmp(&dist_a).then_with(|| a.cmp(&b))
-        });
+        sort_blend_submeshes_by_distance(
+            &self.mesh_data,
+            self.bounds(),
+            camera_pos,
+            &mut scratch[self.blend_start_index..],
+        );
         scratch.as_slice()
     }
 
@@ -326,11 +303,67 @@ fn compute_static_submesh_order(mesh_data: &MeshData) -> (Vec<usize>, usize) {
     (order, blend_start)
 }
 
+/// 纯 CPU 计算网格全部子网格的确定性绘制顺序（不透明/Mask 优先，透明子网格按 f64 距离从远到近排列）。
+#[must_use]
+pub fn compute_submesh_draw_order(mesh_data: &MeshData, camera_pos: [f32; 3]) -> Vec<usize> {
+    let (mut order, blend_start) = compute_static_submesh_order(mesh_data);
+    if blend_start + 1 < order.len() {
+        sort_blend_submeshes_by_distance(
+            mesh_data,
+            mesh_data.bounds(),
+            camera_pos,
+            &mut order[blend_start..],
+        );
+    }
+    order
+}
+
+fn sort_blend_submeshes_by_distance(
+    mesh_data: &MeshData,
+    mesh_bounds: Option<Aabb>,
+    camera_pos: [f32; 3],
+    blend_indices: &mut [usize],
+) {
+    let fallback_center = mesh_bounds
+        .filter(Aabb::is_valid)
+        .map_or([0.0, 0.0, 0.0], |b| b.center());
+    let safe_cam = [
+        if camera_pos[0].is_finite() {
+            camera_pos[0]
+        } else {
+            0.0
+        },
+        if camera_pos[1].is_finite() {
+            camera_pos[1]
+        } else {
+            0.0
+        },
+        if camera_pos[2].is_finite() {
+            camera_pos[2]
+        } else {
+            0.0
+        },
+    ];
+    blend_indices.sort_by(|&a, &b| {
+        let center_a = mesh_data.submeshes[a]
+            .bounds
+            .filter(Aabb::is_valid)
+            .map_or(fallback_center, |bb| bb.center());
+        let center_b = mesh_data.submeshes[b]
+            .bounds
+            .filter(Aabb::is_valid)
+            .map_or(fallback_center, |bb| bb.center());
+        let dist_a = dist_sq_f64(safe_cam, center_a);
+        let dist_b = dist_sq_f64(safe_cam, center_b);
+        dist_b.total_cmp(&dist_a).then_with(|| a.cmp(&b))
+    });
+}
+
 #[inline]
-fn dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
-    let dx = a[0] - b[0];
-    let dy = a[1] - b[1];
-    let dz = a[2] - b[2];
+fn dist_sq_f64(a: [f32; 3], b: [f32; 3]) -> f64 {
+    let dx = f64::from(a[0]) - f64::from(b[0]);
+    let dy = f64::from(a[1]) - f64::from(b[1]);
+    let dz = f64::from(a[2]) - f64::from(b[2]);
     dx * dx + dy * dy + dz * dz
 }
 

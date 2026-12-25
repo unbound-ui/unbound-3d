@@ -4,6 +4,7 @@
 //! 并通过共享 `vk::PipelineCache` 加速管线构建与跨档位复用。
 
 use ash::vk;
+use unbound_3d_core::{AlphaMode, CullMode, DebugShadingMode, FrontFace};
 
 use crate::error::{RenderError, RenderResult};
 use crate::helpers::LineVertex;
@@ -18,14 +19,94 @@ const SHADOW_SKINNED_VERT_SPV: &[u8] =
 
 pub(crate) type TonemapPipelineKey = (vk::Format, vk::Format, vk::SampleCountFlags);
 
-#[derive(Clone, Copy)]
+/// PBR 主通道图形管线变体枚举（全序确定，供管线选择与状态排序使用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PbrPipelineVariant {
+    /// 不透明实体填充（含 Alpha Mask）。
+    OpaqueFill,
+    /// 半透明 Alpha 混合填充。
+    BlendFill,
+    /// 线框叠加/纯线框。
+    Wireframe,
+    /// 点云模式。
+    PointCloud,
+    /// 过度绘制加法混合热力图。
+    Overdraw,
+}
+
+impl PbrPipelineVariant {
+    /// 根据调试着色模式与材质透明模式确定性解析目标管线变体。
+    #[must_use]
+    pub const fn from_mode_and_alpha(mode: DebugShadingMode, alpha_mode: AlphaMode) -> Self {
+        match mode {
+            DebugShadingMode::Wireframe => Self::Wireframe,
+            DebugShadingMode::PointCloud => Self::PointCloud,
+            DebugShadingMode::Overdraw => Self::Overdraw,
+            _ if matches!(alpha_mode, AlphaMode::Blend) => Self::BlendFill,
+            _ => Self::OpaqueFill,
+        }
+    }
+}
+
+/// 确定性全序 PBR 管线与动态光栅态键（支持作为排序键与缓存键）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PbrPipelineKey {
+    /// 是否使用 GPU 蒙皮顶点着色器与 Binding 1/2 顶点流。
+    pub skinned: bool,
+    /// 图形管线变体（不透明/透明/线框/点云/过度绘制）。
+    pub variant: PbrPipelineVariant,
+    /// 实际生效的 MSAA 采样数（归一化为 `1` 或 `4`）。
+    pub msaa_samples: u32,
+    /// 实际生效的动态面剔除编码（`0 = None`, `1 = Front`, `2 = Back`）。
+    pub effective_cull_mode: u8,
+    /// 动态正面绕序是否为逆时针（`true = CCW`, `false = CW`）。
+    pub front_face_ccw: bool,
+}
+
+/// 纯 CPU 确定性解析 PBR 管线与动态光栅化状态键。
+#[must_use]
+pub const fn resolve_pbr_pipeline_key(
+    skinned: bool,
+    mode: DebugShadingMode,
+    alpha_mode: AlphaMode,
+    double_sided: bool,
+    cull_mode: CullMode,
+    front_face: FrontFace,
+    msaa_samples: u32,
+) -> PbrPipelineKey {
+    let variant = PbrPipelineVariant::from_mode_and_alpha(mode, alpha_mode);
+    let effective_cull_mode = if double_sided
+        || matches!(
+            mode,
+            DebugShadingMode::Overdraw | DebugShadingMode::Wireframe
+        ) {
+        0
+    } else {
+        match cull_mode {
+            CullMode::None => 0,
+            CullMode::Front => 1,
+            CullMode::Back => 2,
+        }
+    };
+    let normalized_msaa = if msaa_samples >= 4 { 4 } else { 1 };
+    let front_face_ccw = matches!(front_face, FrontFace::CounterClockwise);
+    PbrPipelineKey {
+        skinned,
+        variant,
+        msaa_samples: normalized_msaa,
+        effective_cull_mode,
+        front_face_ccw,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum BlendMode {
     Opaque,
     Alpha,
     Additive,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct PbrPipelineSpec {
     pub(crate) samples: vk::SampleCountFlags,
     pub(crate) topology: vk::PrimitiveTopology,

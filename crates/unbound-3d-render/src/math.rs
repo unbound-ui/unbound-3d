@@ -27,9 +27,32 @@ const MAX_CLIP_FAR: f32 = 1.0e37;
 /// 视口宽高比安全上限（与 `MIN_CLIP_SCALE` 互为倒数）。
 const MAX_ASPECT_RATIO: f32 = 1.0e6;
 
+/// 将 `-0.0` 规范化为 `+0.0`，确保等价浮点零拥有唯一 IEEE 754 位表示。
+#[inline]
+#[must_use]
+pub(crate) fn canonicalize_zero(v: f32) -> f32 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+/// 将 4x4 矩阵中的所有 `-0.0` 元素规范化为 `+0.0`。
+#[inline]
+#[must_use]
+pub(crate) fn canonicalize_mat4(mut m: Mat4Array) -> Mat4Array {
+    for col in &mut m {
+        for elem in col {
+            *elem = canonicalize_zero(*elem);
+        }
+    }
+    m
+}
+
 #[inline]
 fn sanitize_finite(v: f32, fallback: f32) -> f32 {
-    if v.is_finite() { v } else { fallback }
+    if v.is_finite() {
+        canonicalize_zero(v)
+    } else {
+        canonicalize_zero(fallback)
+    }
 }
 
 #[inline]
@@ -130,7 +153,11 @@ pub fn normalize3(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
             return fallback;
         }
         let inv = len_sq.sqrt().recip();
-        return [v[0] * inv, v[1] * inv, v[2] * inv];
+        return [
+            canonicalize_zero(v[0] * inv),
+            canonicalize_zero(v[1] * inv),
+            canonicalize_zero(v[2] * inv),
+        ];
     }
     // 极大有限分量平方溢出时，按最大绝对值分量缩放后再归一化。
     let max_c = v[0].abs().max(v[1].abs()).max(v[2].abs());
@@ -143,7 +170,11 @@ pub fn normalize3(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
         return fallback;
     }
     let inv = scaled_len_sq.sqrt().recip();
-    [scaled[0] * inv, scaled[1] * inv, scaled[2] * inv]
+    [
+        canonicalize_zero(scaled[0] * inv),
+        canonicalize_zero(scaled[1] * inv),
+        canonicalize_zero(scaled[2] * inv),
+    ]
 }
 
 /// 列主序 4x4 矩阵乘法（`a * b`）。
@@ -152,10 +183,12 @@ pub fn mul_mat4(a: Mat4Array, b: Mat4Array) -> Mat4Array {
     let mut out = [[0.0_f32; 4]; 4];
     for col in 0..4 {
         for row in 0..4 {
-            out[col][row] = a[0][row] * b[col][0]
-                + a[1][row] * b[col][1]
-                + a[2][row] * b[col][2]
-                + a[3][row] * b[col][3];
+            out[col][row] = canonicalize_zero(
+                a[0][row] * b[col][0]
+                    + a[1][row] * b[col][1]
+                    + a[2][row] * b[col][2]
+                    + a[3][row] * b[col][3],
+            );
         }
     }
     out
@@ -213,7 +246,7 @@ pub fn look_at_rh(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> Mat4Array {
     };
     let u = cross3(s, f);
 
-    [
+    canonicalize_mat4([
         [s[0], u[0], -f[0], 0.0],
         [s[1], u[1], -f[1], 0.0],
         [s[2], u[2], -f[2], 0.0],
@@ -223,7 +256,7 @@ pub fn look_at_rh(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> Mat4Array {
             safe_dot3(f, safe_eye),
             1.0,
         ],
-    ]
+    ])
 }
 
 /// 构建右手坐标系、标准深度范围 `[0, 1]`（`near -> 0.0, far -> 1.0`）的透视投影矩阵。
@@ -236,12 +269,12 @@ pub fn perspective_rh_zo(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Ma
     let f = (sanitize_fov_y(fov_y_rad) * 0.5).tan().recip();
     let k = safe_far / (safe_near - safe_far);
 
-    [
+    canonicalize_mat4([
         [f / safe_aspect, 0.0, 0.0, 0.0],
         [0.0, f, 0.0, 0.0],
         [0.0, 0.0, k, -1.0],
         [0.0, 0.0, k * safe_near, 0.0],
-    ]
+    ])
 }
 
 /// 构建右手坐标系、Reverse-Z 深度范围 `[1, 0]`（`near -> 1.0, far -> 0.0`）的透视投影矩阵。
@@ -256,12 +289,12 @@ pub fn perspective_rh_zo_reverse_z(fov_y_rad: f32, aspect: f32, near: f32, far: 
     let c22 = safe_near / (safe_far - safe_near);
     let c32 = safe_far * c22;
 
-    [
+    canonicalize_mat4([
         [f / safe_aspect, 0.0, 0.0, 0.0],
         [0.0, f, 0.0, 0.0],
         [0.0, 0.0, c22, -1.0],
         [0.0, 0.0, c32, 0.0],
-    ]
+    ])
 }
 
 /// 构建右手坐标系、标准深度范围 `[0, 1]`（`near -> 0.0, far -> 1.0`）的正交投影矩阵。
@@ -279,12 +312,12 @@ pub fn orthographic_rh_zo(half_height: f32, aspect: f32, near: f32, far: f32) ->
     let (safe_near, safe_far) = sanitize_clip_range(near, far);
     let inv_z = 1.0 / (safe_near - safe_far);
 
-    [
+    canonicalize_mat4([
         [1.0 / w, 0.0, 0.0, 0.0],
         [0.0, 1.0 / h, 0.0, 0.0],
         [0.0, 0.0, inv_z, 0.0],
         [0.0, 0.0, safe_near * inv_z, 1.0],
-    ]
+    ])
 }
 
 /// 构建右手坐标系、Reverse-Z 深度范围 `[1, 0]`（`near -> 1.0, far -> 0.0`）的正交投影矩阵。
@@ -305,12 +338,12 @@ pub fn orthographic_rh_zo_reverse_z(
     let (safe_near, safe_far) = sanitize_clip_range(near, far);
     let inv_z = 1.0 / (safe_far - safe_near);
 
-    [
+    canonicalize_mat4([
         [1.0 / w, 0.0, 0.0, 0.0],
         [0.0, 1.0 / h, 0.0, 0.0],
         [0.0, 0.0, inv_z, 0.0],
         [0.0, 0.0, safe_far * inv_z, 1.0],
-    ]
+    ])
 }
 
 /// 将透视 Reverse-Z NDC 深度（`d ∈ [0, 1]`）线性反演为视空间正距离（`[near, far]`）。
@@ -326,11 +359,12 @@ pub fn linearize_reverse_z_depth(ndc_z: f32, near: f32, far: f32) -> f32 {
     let (near_p, far_p) = sanitize_clip_range(near, far);
     let denom = (near_p + d * (far_p - near_p)).max(1e-12);
     let num = near_p * far_p;
-    if num.is_finite() {
+    let out = if num.is_finite() {
         num / denom
     } else {
         near_p * (far_p / denom)
-    }
+    };
+    canonicalize_zero(out)
 }
 
 /// 单次构建主渲染通道的 `(view, proj * view)`，避免热路径重复调用 [`look_at_rh`]。

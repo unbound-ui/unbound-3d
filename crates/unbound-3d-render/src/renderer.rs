@@ -28,8 +28,8 @@ use crate::instancing::{
     cull_and_batch_view,
 };
 use crate::math::{
-    Mat4Array, camera_view_and_proj, look_at_rh, mul_mat4, normalize3, orthographic_rh_zo,
-    sanitize_clip_range,
+    Mat4Array, camera_view_and_proj, canonicalize_mat4, canonicalize_zero, look_at_rh, mul_mat4,
+    normalize3, orthographic_rh_zo, sanitize_clip_range,
 };
 use crate::mesh_gpu::GpuMesh;
 use crate::pipeline::{
@@ -131,30 +131,277 @@ impl RenderPassInput {
     }
 }
 
+/// 帧级 Uniform 缓冲结构（严格 std140 320 字节、16 字节对齐、零隐式填充）。
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct FrameUniform {
-    view_proj: [[f32; 4]; 4],
-    view: [[f32; 4]; 4],
-    light_view_proj: [[f32; 4]; 4],
-    camera_pos_exposure: [f32; 4],
-    light_dir_intensity: [f32; 4],
-    light_color_env_intensity: [f32; 4],
-    env_params: [f32; 4],
-    shadow_params: [f32; 4],
-    debug_params: [f32; 4],
-    wireframe_color_opacity: [f32; 4],
-    material_override_params: [f32; 4],
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct FrameUniform {
+    /// 相机 Reverse-Z 视图投影矩阵（偏移 `0`）。
+    pub view_proj: [[f32; 4]; 4],
+    /// 相机视图矩阵（偏移 `64`）。
+    pub view: [[f32; 4]; 4],
+    /// 定向光标准 `[0, 1]` 阴影视图投影矩阵（偏移 `128`）。
+    pub light_view_proj: [[f32; 4]; 4],
+    /// `[camera_x, camera_y, camera_z, exposure]`（偏移 `192`）。
+    pub camera_pos_exposure: [f32; 4],
+    /// `[light_dir_x, light_dir_y, light_dir_z, key_light_intensity]`（偏移 `208`）。
+    pub light_dir_intensity: [f32; 4],
+    /// `[light_r, light_g, light_b, env_intensity]`（偏移 `224`）。
+    pub light_color_env_intensity: [f32; 4],
+    /// `[env_rotation_rad, debug_mode_id, safe_near, safe_far]`（偏移 `240`）。
+    pub env_params: [f32; 4],
+    /// `[shadow_active, pcf_texel_step, depth_bias, normal_bias]`（偏移 `256`）。
+    pub shadow_params: [f32; 4],
+    /// `[point_size, reserved, is_ortho, reserved]`（偏移 `272`）。
+    pub debug_params: [f32; 4],
+    /// `[wire_r, wire_g, wire_b, wire_alpha]`（偏移 `288`）。
+    pub wireframe_color_opacity: [f32; 4],
+    /// `[roughness_override, metallic_override, reserved, reserved]`（偏移 `304`）。
+    pub material_override_params: [f32; 4],
 }
 
+const _: () = {
+    assert!(core::mem::size_of::<FrameUniform>() == 320);
+    assert!(core::mem::size_of::<FrameUniform>().is_multiple_of(16));
+    assert!(core::mem::align_of::<FrameUniform>() == 4);
+    assert!(core::mem::offset_of!(FrameUniform, view_proj) == 0);
+    assert!(core::mem::offset_of!(FrameUniform, view) == 64);
+    assert!(core::mem::offset_of!(FrameUniform, light_view_proj) == 128);
+    assert!(core::mem::offset_of!(FrameUniform, camera_pos_exposure) == 192);
+    assert!(core::mem::offset_of!(FrameUniform, light_dir_intensity) == 208);
+    assert!(core::mem::offset_of!(FrameUniform, light_color_env_intensity) == 224);
+    assert!(core::mem::offset_of!(FrameUniform, env_params) == 240);
+    assert!(core::mem::offset_of!(FrameUniform, shadow_params) == 256);
+    assert!(core::mem::offset_of!(FrameUniform, debug_params) == 272);
+    assert!(core::mem::offset_of!(FrameUniform, wireframe_color_opacity) == 288);
+    assert!(core::mem::offset_of!(FrameUniform, material_override_params) == 304);
+};
+
+impl FrameUniform {
+    /// 纯 CPU 构造并消毒帧级 Uniform（清洗 `NaN`/`±Inf` 并规范化 `-0.0 -> +0.0`）。
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn from_render_input(
+        input: &RenderPassInput,
+        view: Mat4Array,
+        view_proj: Mat4Array,
+        light_view_proj: Mat4Array,
+        light_dir: [f32; 3],
+        scene_aabb: Aabb,
+        shadow_active: bool,
+        large_points: bool,
+    ) -> Self {
+        let shadow_cfg = input.quality_tier.shadow_settings();
+        let (raw_env_intensity, raw_env_rotation) = match input.lighting.environment {
+            EnvironmentSource::ProceduralStudio {
+                intensity,
+                rotation_rad,
+            }
+            | EnvironmentSource::ExternalCubemap {
+                intensity,
+                rotation_rad,
+                ..
+            } => (intensity, rotation_rad),
+        };
+        let env_intensity = sanitize_non_negative(raw_env_intensity, 1.0);
+        let env_rotation = sanitize_finite(raw_env_rotation, 0.0);
+        let exposure = sanitize_non_negative(input.lighting.exposure, 1.0);
+        let key_light_intensity = sanitize_non_negative(input.lighting.key_light_intensity, 0.0);
+        let key_light_color = [
+            sanitize_non_negative(input.lighting.key_light_color[0], 1.0),
+            sanitize_non_negative(input.lighting.key_light_color[1], 1.0),
+            sanitize_non_negative(input.lighting.key_light_color[2], 1.0),
+        ];
+        let camera_pos = [
+            sanitize_finite(input.camera.position[0], 0.0),
+            sanitize_finite(input.camera.position[1], 0.0),
+            sanitize_finite(input.camera.position[2], 3.0),
+        ];
+        let safe_light_dir = normalize3(light_dir, [0.55, 0.78, 0.55]);
+        let (safe_near, safe_far) = sanitize_clip_range(input.camera.near, input.camera.far);
+        let is_ortho = matches!(
+            input.camera.projection,
+            CameraProjection::Orthographic { .. }
+        );
+        let point_size = if large_points { 4.0 } else { 1.0 };
+        let normal_bias = compute_shadow_normal_bias(scene_aabb);
+        let texel_step = if shadow_active && shadow_cfg.resolution > 0 {
+            sanitize_non_negative(shadow_cfg.pcf_radius / (shadow_cfg.resolution as f32), 0.0)
+        } else {
+            0.0
+        };
+        let depth_bias = sanitize_non_negative(shadow_cfg.depth_bias, 0.0);
+
+        let wire_opacity = sanitize_unit(input.wireframe_opacity, 1.0);
+        let wire_alpha =
+            canonicalize_zero(sanitize_unit(input.wireframe_color[3], 1.0) * wire_opacity);
+        let wireframe_color_opacity = [
+            sanitize_unit(input.wireframe_color[0], 0.10),
+            sanitize_unit(input.wireframe_color[1], 0.85),
+            sanitize_unit(input.wireframe_color[2], 0.95),
+            wire_alpha,
+        ];
+        let roughness_override = input
+            .roughness_override
+            .filter(|v| v.is_finite())
+            .map_or(-1.0, |v| canonicalize_zero(v.clamp(0.04, 1.0)));
+        let metallic_override = input
+            .metallic_override
+            .filter(|v| v.is_finite())
+            .map_or(-1.0, |v| canonicalize_zero(v.clamp(0.0, 1.0)));
+
+        Self {
+            view_proj: sanitize_mat4_or_identity(view_proj),
+            view: sanitize_mat4_or_identity(view),
+            light_view_proj: sanitize_mat4_or_identity(light_view_proj),
+            camera_pos_exposure: [camera_pos[0], camera_pos[1], camera_pos[2], exposure],
+            light_dir_intensity: [
+                safe_light_dir[0],
+                safe_light_dir[1],
+                safe_light_dir[2],
+                key_light_intensity,
+            ],
+            light_color_env_intensity: [
+                key_light_color[0],
+                key_light_color[1],
+                key_light_color[2],
+                env_intensity,
+            ],
+            env_params: [
+                env_rotation,
+                input.debug_mode.shader_mode_id() as f32,
+                canonicalize_zero(safe_near),
+                canonicalize_zero(safe_far),
+            ],
+            shadow_params: [
+                if shadow_active { 1.0 } else { 0.0 },
+                texel_step,
+                depth_bias,
+                normal_bias,
+            ],
+            debug_params: [point_size, 0.0, if is_ortho { 1.0 } else { 0.0 }, 0.0],
+            wireframe_color_opacity,
+            material_override_params: [roughness_override, metallic_override, 0.0, 0.0],
+        }
+    }
+}
+
+/// 材质级 Uniform 缓冲结构（严格 std140 80 字节、16 字节对齐、零隐式填充）。
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct MaterialUniform {
-    base_color: [f32; 4],
-    emissive_strength: [f32; 4],
-    pbr_params: [f32; 4],
-    alpha_flags: [f32; 4],
-    extra_flags: [f32; 4],
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct MaterialUniform {
+    /// 线性空间基础色 RGBA（偏移 `0`）。
+    pub base_color: [f32; 4],
+    /// `[emissive_r, emissive_g, emissive_b, emissive_strength]`（偏移 `16`）。
+    pub emissive_strength: [f32; 4],
+    /// `[metallic, roughness, normal_scale, occlusion_strength]`（偏移 `32`）。
+    pub pbr_params: [f32; 4],
+    /// `[alpha_cutoff, has_base_color, has_normal, has_orm]`（偏移 `48`）。
+    pub alpha_flags: [f32; 4],
+    /// `[has_emissive, reserved, reserved, reserved]`（偏移 `64`）。
+    pub extra_flags: [f32; 4],
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<MaterialUniform>() == 80);
+    assert!(core::mem::size_of::<MaterialUniform>().is_multiple_of(16));
+    assert!(core::mem::align_of::<MaterialUniform>() == 4);
+    assert!(core::mem::offset_of!(MaterialUniform, base_color) == 0);
+    assert!(core::mem::offset_of!(MaterialUniform, emissive_strength) == 16);
+    assert!(core::mem::offset_of!(MaterialUniform, pbr_params) == 32);
+    assert!(core::mem::offset_of!(MaterialUniform, alpha_flags) == 48);
+    assert!(core::mem::offset_of!(MaterialUniform, extra_flags) == 64);
+};
+
+impl MaterialUniform {
+    /// 纯 CPU 构造并消毒材质级 Uniform（清洗 `NaN`/`±Inf` 并规范化 `-0.0 -> +0.0`）。
+    #[must_use]
+    pub fn from_pbr_material(
+        mat: &PbrMaterial,
+        has_base_color: bool,
+        has_normal: bool,
+        has_orm: bool,
+        has_emissive: bool,
+    ) -> Self {
+        let alpha_cutoff = match mat.alpha_mode {
+            AlphaMode::Mask { cutoff } => sanitize_unit(cutoff, 0.5),
+            AlphaMode::Opaque | AlphaMode::Blend => -1.0,
+        };
+        Self {
+            base_color: [
+                sanitize_non_negative(mat.base_color[0], 1.0),
+                sanitize_non_negative(mat.base_color[1], 1.0),
+                sanitize_non_negative(mat.base_color[2], 1.0),
+                sanitize_unit(mat.base_color[3], 1.0),
+            ],
+            emissive_strength: [
+                sanitize_non_negative(mat.emissive[0], 0.0),
+                sanitize_non_negative(mat.emissive[1], 0.0),
+                sanitize_non_negative(mat.emissive[2], 0.0),
+                sanitize_non_negative(mat.emissive_strength, 1.0),
+            ],
+            pbr_params: [
+                canonicalize_zero(mat.clamped_metallic()),
+                canonicalize_zero(mat.clamped_roughness()),
+                sanitize_finite(mat.normal_scale, 1.0),
+                sanitize_unit(mat.occlusion_strength, 1.0),
+            ],
+            alpha_flags: [
+                alpha_cutoff,
+                if has_base_color { 1.0 } else { 0.0 },
+                if has_normal { 1.0 } else { 0.0 },
+                if has_orm { 1.0 } else { 0.0 },
+            ],
+            extra_flags: [if has_emissive { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+        }
+    }
+}
+
+/// PBR 主通道 Push Constant（4 字节 `#[repr(C)]`，与 `pbr.vert.slang` / `pbr.frag.slang` 严格对齐）。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
+pub struct PbrPushConstants {
+    /// 着色器调试模式编号（来自 [`DebugShadingMode::shader_mode_id`]）。
+    pub debug_mode: u32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<PbrPushConstants>() == 4);
+    assert!(core::mem::align_of::<PbrPushConstants>() == 4);
+    assert!(core::mem::offset_of!(PbrPushConstants, debug_mode) == 0);
+};
+
+impl PbrPushConstants {
+    /// 构造 PBR 通道 Push Constant。
+    #[inline]
+    #[must_use]
+    pub const fn new(debug_mode: u32) -> Self {
+        Self { debug_mode }
+    }
+}
+
+/// 全屏 Tonemap 通道 Push Constant（4 字节 `#[repr(C)]`，与 `tonemap.frag.slang` 严格对齐）。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct TonemapPushConstants {
+    /// 线性曝光增益（非负有限值，`-0.0` 规范化为 `+0.0`）。
+    pub exposure: f32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<TonemapPushConstants>() == 4);
+    assert!(core::mem::align_of::<TonemapPushConstants>() == 4);
+    assert!(core::mem::offset_of!(TonemapPushConstants, exposure) == 0);
+};
+
+impl TonemapPushConstants {
+    /// 从原始曝光值构造并消毒 Tonemap Push Constant（非有限回退 `1.0`，负值钳制 `0.0`，`-0.0` 规范化为 `+0.0`）。
+    #[inline]
+    #[must_use]
+    pub fn from_exposure(exposure: f32) -> Self {
+        Self {
+            exposure: sanitize_non_negative(exposure, 1.0),
+        }
+    }
 }
 
 struct HdrTargets {
@@ -286,33 +533,54 @@ impl ShadowTarget {
 }
 
 /// 辅助线框缓存键（仅当网格、包围盒或上轴/高程变化时才重新生成并上传 `line_vbo`）。
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct HelperLinesKey {
-    show_ground_grid: bool,
-    show_aabb_bounds: bool,
-    up_axis: UpAxis,
-    ground_elevation_bits: u32,
-    bounds_bits: Option<([u32; 3], [u32; 3])>,
+///
+/// 对高程与包围盒坐标自动执行非有限过滤与 `-0.0 -> +0.0` 规范化，避免等价浮点位型导致缓存伪失效。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HelperLinesKey {
+    /// 是否显示世界地面网格。
+    pub show_ground_grid: bool,
+    /// 是否显示模型 AABB 包围盒框线。
+    pub show_aabb_bounds: bool,
+    /// 地面网格对齐的上轴编码（`0 = YUp`, `1 = ZUp`）。
+    pub up_axis_code: u8,
+    /// 经规范化后的地面高程 IEEE 754 位型。
+    pub ground_elevation_bits: u32,
+    /// 经有效性校验与 `-0.0` 规范化后的包围盒位型。
+    pub bounds_bits: Option<([u32; 3], [u32; 3])>,
 }
 
 impl HelperLinesKey {
-    fn from_input(input: &RenderPassInput, bounds: Option<Aabb>) -> Self {
+    /// 从 [`RenderPassInput`] 与可选场景包围盒构造规范化辅助线框缓存键。
+    #[must_use]
+    pub fn from_input(input: &RenderPassInput, bounds: Option<Aabb>) -> Self {
         let bounds_bits = if input.show_aabb_bounds {
-            bounds.map(|b| {
+            bounds.filter(Aabb::is_valid).map(|b| {
                 (
-                    [b.min[0].to_bits(), b.min[1].to_bits(), b.min[2].to_bits()],
-                    [b.max[0].to_bits(), b.max[1].to_bits(), b.max[2].to_bits()],
+                    [
+                        canonicalize_zero(b.min[0]).to_bits(),
+                        canonicalize_zero(b.min[1]).to_bits(),
+                        canonicalize_zero(b.min[2]).to_bits(),
+                    ],
+                    [
+                        canonicalize_zero(b.max[0]).to_bits(),
+                        canonicalize_zero(b.max[1]).to_bits(),
+                        canonicalize_zero(b.max[2]).to_bits(),
+                    ],
                 )
             })
         } else {
             None
         };
+        let up_axis_code = match input.up_axis {
+            UpAxis::YUp => 0,
+            UpAxis::ZUp => 1,
+        };
         Self {
             show_ground_grid: input.show_ground_grid,
             show_aabb_bounds: input.show_aabb_bounds,
-            up_axis: input.up_axis,
+            up_axis_code,
             ground_elevation_bits: if input.show_ground_grid {
-                input.ground_elevation.to_bits()
+                sanitize_finite(input.ground_elevation, 0.0).to_bits()
             } else {
                 0
             },
@@ -1237,105 +1505,16 @@ impl PbrRenderer {
             (fallback_aabb, lvp, diag)
         };
 
-        let (raw_env_intensity, raw_env_rotation) = match input.lighting.environment {
-            EnvironmentSource::ProceduralStudio {
-                intensity,
-                rotation_rad,
-            }
-            | EnvironmentSource::ExternalCubemap {
-                intensity,
-                rotation_rad,
-                ..
-            } => (intensity, rotation_rad),
-        };
-        let env_intensity = sanitize_non_negative(raw_env_intensity, 1.0);
-        let env_rotation = sanitize_finite(raw_env_rotation, 0.0);
-        let exposure = sanitize_non_negative(input.lighting.exposure, 1.0);
-        let key_light_intensity = sanitize_non_negative(input.lighting.key_light_intensity, 0.0);
-        let key_light_color = [
-            sanitize_non_negative(input.lighting.key_light_color[0], 1.0),
-            sanitize_non_negative(input.lighting.key_light_color[1], 1.0),
-            sanitize_non_negative(input.lighting.key_light_color[2], 1.0),
-        ];
-        let camera_pos = [
-            sanitize_finite(input.camera.position[0], 0.0),
-            sanitize_finite(input.camera.position[1], 0.0),
-            sanitize_finite(input.camera.position[2], 3.0),
-        ];
-        let (safe_near, safe_far) = sanitize_clip_range(input.camera.near, input.camera.far);
-        let is_ortho = matches!(
-            input.camera.projection,
-            CameraProjection::Orthographic { .. }
-        );
-        let point_size = if self.ctx.device_features.large_points == vk::TRUE {
-            4.0
-        } else {
-            1.0
-        };
-        let normal_bias = compute_shadow_normal_bias(scene_aabb);
-        let texel_step = if shadow_active {
-            shadow_cfg.pcf_radius / (shadow_cfg.resolution as f32)
-        } else {
-            0.0
-        };
-
-        let sanitize_unit = |v: f32, fallback: f32| {
-            if v.is_finite() {
-                v.clamp(0.0, 1.0)
-            } else {
-                fallback
-            }
-        };
-        let wire_opacity = sanitize_unit(input.wireframe_opacity, 1.0);
-        let wire_alpha = sanitize_unit(input.wireframe_color[3], 1.0) * wire_opacity;
-        let wireframe_color_opacity = [
-            sanitize_unit(input.wireframe_color[0], 0.10),
-            sanitize_unit(input.wireframe_color[1], 0.85),
-            sanitize_unit(input.wireframe_color[2], 0.95),
-            wire_alpha,
-        ];
-        let roughness_override = input
-            .roughness_override
-            .filter(|v| v.is_finite())
-            .map_or(-1.0, |v| v.clamp(0.04, 1.0));
-        let metallic_override = input
-            .metallic_override
-            .filter(|v| v.is_finite())
-            .map_or(-1.0, |v| v.clamp(0.0, 1.0));
-
-        let frame_ubo_data = FrameUniform {
-            view_proj,
+        let frame_ubo_data = FrameUniform::from_render_input(
+            input,
             view,
+            view_proj,
             light_view_proj,
-            camera_pos_exposure: [camera_pos[0], camera_pos[1], camera_pos[2], exposure],
-            light_dir_intensity: [
-                light_dir[0],
-                light_dir[1],
-                light_dir[2],
-                key_light_intensity,
-            ],
-            light_color_env_intensity: [
-                key_light_color[0],
-                key_light_color[1],
-                key_light_color[2],
-                env_intensity,
-            ],
-            env_params: [
-                env_rotation,
-                input.debug_mode.shader_mode_id() as f32,
-                safe_near,
-                safe_far,
-            ],
-            shadow_params: [
-                if shadow_active { 1.0 } else { 0.0 },
-                texel_step,
-                shadow_cfg.depth_bias,
-                normal_bias,
-            ],
-            debug_params: [point_size, 0.0, if is_ortho { 1.0 } else { 0.0 }, 0.0],
-            wireframe_color_opacity,
-            material_override_params: [roughness_override, metallic_override, 0.0, 0.0],
-        };
+            light_dir,
+            scene_aabb,
+            shadow_active,
+            self.ctx.device_features.large_points == vk::TRUE,
+        );
         self.frame_ubo
             .write_bytes(&self.ctx.device, bytemuck::bytes_of(&frame_ubo_data))?;
 
@@ -2662,52 +2841,7 @@ impl PbrRenderer {
             let (em_view, em_sampler, has_em) =
                 self.textures.resolve_slot(mat.emissive_texture, false);
 
-            let alpha_cutoff = match mat.alpha_mode {
-                AlphaMode::Mask { cutoff } => {
-                    if cutoff.is_finite() {
-                        cutoff.clamp(0.0, 1.0)
-                    } else {
-                        0.5
-                    }
-                }
-                AlphaMode::Opaque | AlphaMode::Blend => -1.0,
-            };
-
-            let ubo = MaterialUniform {
-                base_color: [
-                    sanitize_non_negative(mat.base_color[0], 1.0),
-                    sanitize_non_negative(mat.base_color[1], 1.0),
-                    sanitize_non_negative(mat.base_color[2], 1.0),
-                    if mat.base_color[3].is_finite() {
-                        mat.base_color[3].clamp(0.0, 1.0)
-                    } else {
-                        1.0
-                    },
-                ],
-                emissive_strength: [
-                    sanitize_non_negative(mat.emissive[0], 0.0),
-                    sanitize_non_negative(mat.emissive[1], 0.0),
-                    sanitize_non_negative(mat.emissive[2], 0.0),
-                    sanitize_non_negative(mat.emissive_strength, 1.0),
-                ],
-                pbr_params: [
-                    mat.clamped_metallic(),
-                    mat.clamped_roughness(),
-                    sanitize_finite(mat.normal_scale, 1.0),
-                    if mat.occlusion_strength.is_finite() {
-                        mat.occlusion_strength.clamp(0.0, 1.0)
-                    } else {
-                        1.0
-                    },
-                ],
-                alpha_flags: [
-                    alpha_cutoff,
-                    if has_bc { 1.0 } else { 0.0 },
-                    if has_nm { 1.0 } else { 0.0 },
-                    if has_orm { 1.0 } else { 0.0 },
-                ],
-                extra_flags: [if has_em { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
-            };
+            let ubo = MaterialUniform::from_pbr_material(mat, has_bc, has_nm, has_orm, has_em);
             let dst_offset = idx * stride;
             cpu_ubo[dst_offset..dst_offset + mat_size].copy_from_slice(bytemuck::bytes_of(&ubo));
 
@@ -2844,12 +2978,43 @@ fn write_frame_descriptor_set(
 
 #[inline]
 fn sanitize_finite(v: f32, fallback: f32) -> f32 {
-    if v.is_finite() { v } else { fallback }
+    if v.is_finite() {
+        canonicalize_zero(v)
+    } else {
+        canonicalize_zero(fallback)
+    }
 }
 
 #[inline]
 fn sanitize_non_negative(v: f32, fallback: f32) -> f32 {
-    if v.is_finite() { v.max(0.0) } else { fallback }
+    if v.is_finite() {
+        canonicalize_zero(v.max(0.0))
+    } else {
+        canonicalize_zero(fallback)
+    }
+}
+
+#[inline]
+fn sanitize_unit(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        canonicalize_zero(v.clamp(0.0, 1.0))
+    } else {
+        canonicalize_zero(fallback)
+    }
+}
+
+#[inline]
+fn sanitize_mat4_or_identity(m: Mat4Array) -> Mat4Array {
+    if m.iter().flatten().all(|v| v.is_finite()) {
+        canonicalize_mat4(m)
+    } else {
+        [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ]
+    }
 }
 
 #[inline]
@@ -2861,19 +3026,100 @@ fn sanitize_render_scale(scale: f32) -> f32 {
     }
 }
 
+/// 消毒清屏 RGBA 线性颜色（RGB 非负有限、Alpha 钳制 `[0.0, 1.0]`，并规范化 `-0.0 -> +0.0`）。
+#[must_use]
+pub fn sanitize_clear_color(color: [f32; 4]) -> [f32; 4] {
+    [
+        sanitize_non_negative(color[0], 0.0),
+        sanitize_non_negative(color[1], 0.0),
+        sanitize_non_negative(color[2], 0.0),
+        sanitize_unit(color[3], 1.0),
+    ]
+}
+
+/// 根据目标输出尺寸、动态渲染缩放系数与设备最大 2D 纹理边长解析内部 HDR 渲染缓冲尺寸。
+///
+/// 当 `target_width == 0` 或 `target_height == 0` 时返回 `None`；非有限缩放系数回退 `1.0`。
+#[must_use]
+pub fn resolve_hdr_extent(
+    target_width: u32,
+    target_height: u32,
+    render_scale: f32,
+    max_image_dim: u32,
+) -> Option<(u32, u32)> {
+    if target_width == 0 || target_height == 0 {
+        return None;
+    }
+    let scale = sanitize_render_scale(render_scale);
+    let cap = max_image_dim.max(1) as u64;
+    let hdr_w = (((target_width as f64) * (scale as f64)).round() as u64).clamp(1, cap) as u32;
+    let hdr_h = (((target_height as f64) * (scale as f64)).round() as u64).clamp(1, cap) as u32;
+    Some((hdr_w, hdr_h))
+}
+
+/// 构造主 PBR 通道的负高度视口与剪裁矩形（世界 `+Y` 朝向图像顶部且保持逆时针正面绕序）。
+///
+/// 零尺寸输入安全钳制至 `1x1`，避免生成退化或非有限视口参数。
+#[must_use]
+pub fn build_main_viewport_and_scissor(width: u32, height: u32) -> (vk::Viewport, vk::Rect2D) {
+    let w = width.max(1);
+    let h = height.max(1);
+    let viewport = vk::Viewport {
+        x: 0.0,
+        y: h as f32,
+        width: w as f32,
+        height: -(h as f32),
+        min_depth: 0.0,
+        max_depth: 1.0,
+    };
+    let scissor = vk::Rect2D {
+        offset: vk::Offset2D { x: 0, y: 0 },
+        extent: vk::Extent2D {
+            width: w,
+            height: h,
+        },
+    };
+    (viewport, scissor)
+}
+
+/// 构造阴影深度与全屏 Tonemap 通道的标准正向视口与剪裁矩形（零尺寸安全钳制至 `1x1`）。
+#[must_use]
+pub fn build_standard_viewport_and_scissor(width: u32, height: u32) -> (vk::Viewport, vk::Rect2D) {
+    let w = width.max(1);
+    let h = height.max(1);
+    let viewport = vk::Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: w as f32,
+        height: h as f32,
+        min_depth: 0.0,
+        max_depth: 1.0,
+    };
+    let scissor = vk::Rect2D {
+        offset: vk::Offset2D { x: 0, y: 0 },
+        extent: vk::Extent2D {
+            width: w,
+            height: h,
+        },
+    };
+    (viewport, scissor)
+}
+
 /// 按场景包围球半径动态计算定向光阴影法线偏移，避免微尺度模型偏移超过自身尺寸。
-fn compute_shadow_normal_bias(bounds: Aabb) -> f32 {
+#[must_use]
+pub fn compute_shadow_normal_bias(bounds: Aabb) -> f32 {
     let raw_radius = if bounds.is_valid() {
         bounds.radius()
     } else {
         1.5
     };
     let radius = sanitize_finite(raw_radius, 1.5).max(1e-5);
-    (radius * 0.008).clamp(1e-6, 0.05)
+    canonicalize_zero((radius * 0.008).clamp(1e-6, 0.05))
 }
 
 /// 构建定向光标准 `[0, 1]` 正交阴影视图投影矩阵（解除大尺度半径与近平面硬地板）。
-fn compute_light_view_proj(bounds: Aabb, light_dir: [f32; 3]) -> Mat4Array {
+#[must_use]
+pub fn compute_light_view_proj(bounds: Aabb, light_dir: [f32; 3]) -> Mat4Array {
     let safe_bounds = if bounds.is_valid() {
         bounds
     } else {

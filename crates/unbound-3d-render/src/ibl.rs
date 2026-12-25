@@ -260,6 +260,12 @@ impl ProceduralIblResources {
 /// IEEE 754 `f32` 转 `f16`（半精度无符号位表示），供 `R16G16_SFLOAT` / `R16G16B16A16_SFLOAT` 上传。
 #[must_use]
 pub fn f32_to_f16(value: f32) -> u16 {
+    if value == 0.0 {
+        return 0x0000;
+    }
+    if value.is_nan() {
+        return 0x7e00;
+    }
     let bits = value.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
@@ -267,15 +273,27 @@ pub fn f32_to_f16(value: f32) -> u16 {
 
     if exp <= 0 {
         if exp < -10 {
-            return sign;
+            return 0x0000;
         }
         let m = (mant | 0x0080_0000) >> (1 - exp);
-        return sign | ((m + 0x1000) >> 13) as u16;
+        let rounded = ((m + 0x1000) >> 13) as u16;
+        if rounded == 0 {
+            return 0x0000;
+        }
+        return sign | rounded;
     }
     if exp >= 31 {
         return sign | 0x7c00;
     }
-    sign | ((exp as u16) << 10) | ((mant + 0x1000) >> 13) as u16
+    let rounded_mant = (mant + 0x1000) >> 13;
+    if rounded_mant >= 0x0400 {
+        let next_exp = exp + 1;
+        if next_exp >= 31 {
+            return sign | 0x7c00;
+        }
+        return sign | ((next_exp as u16) << 10);
+    }
+    sign | ((exp as u16) << 10) | (rounded_mant as u16)
 }
 
 fn radical_inverse_vdc(mut bits: u32) -> f32 {
