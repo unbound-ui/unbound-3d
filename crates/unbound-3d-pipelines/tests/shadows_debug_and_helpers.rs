@@ -4,7 +4,8 @@ use unbound_3d_core::{
     Aabb, CameraProjection, CameraState, CullMode, DebugShadingMode, EnvironmentSource, FrontFace,
     LightingConfig, MeshData, PbrMaterial, PbrVertex, RenderQualityTier, Submesh,
 };
-use unbound_3d_render::{HeadlessRenderer, RenderPassInput, TextureRgba8, UpAxis};
+use unbound_3d_pipelines::{HeadlessRenderer, RenderPassInput};
+use unbound_3d_render::{TextureRgba8, UpAxis};
 
 fn ortho_camera(half_height: f32) -> CameraState {
     CameraState {

@@ -1,8 +1,13 @@
-//! `unbound-3d-render`：基于 Vulkan 1.3（Dynamic Rendering + Synchronization2）的 PBR 渲染内核。
+//! `unbound-3d-render`：画风中立、无表达上限的 Vulkan 1.3（Dynamic Rendering + Synchronization2）渲染底座。
 //!
-//! 同时支持两种运行形态：
-//! - 通过 [`DeviceContext`] + [`PbrRenderer`] 嵌入外部宿主渲染管线（零冗余桥梁）；
-//! - 通过 [`HeadlessRenderer`] 独立创建无头 Vulkan 1.3 设备执行离屏像素回归测试。
+//! 严格遵循 ADR-0003 平权拓扑，不包含任何 PBR 专属着色器、硬编码三段式流程或特权结构；
+//! 统一向官方 `unbound-3d-pipelines` 与外部自定义 `RenderStrategy` 开放以下 6 项公开原语：
+//! - 可执行 `RenderGraph` 运行时与瞬态/跨帧历史画布池（[`render_graph`]）；
+//! - 单轨 Vulkan 1.3 Bindless 资源池与安全延迟销毁（[`bindless`]）；
+//! - 完整 Graphics / Compute `ShaderPipeline` 状态翻译与 PSO 缓存（[`shader_pipeline`]）；
+//! - 按 `RenderLayerMask` 筛选、无顶点全屏、Vertex Pulling、Instanced 与 Indirect 绘制原语（[`draw_primitives`]）；
+//! - `slangc` 离线/热重载编译、反射导出与可选 `unbound.*` Slang 公共模块（[`shader_toolchain`]）；
+//! - 共享 Mesh / 骨骼 / 纹理基础显存设施与画风中立无头设备 [`HeadlessDevice`]（[`headless`]）。
 
 pub mod bindless;
 pub mod contract;
@@ -11,13 +16,10 @@ pub mod draw_primitives;
 pub mod error;
 pub mod headless;
 pub mod helpers;
-pub mod ibl;
 pub mod instancing;
 pub mod math;
 pub mod mesh_gpu;
-mod pipeline;
 pub mod render_graph;
-pub mod renderer;
 pub mod shader_pipeline;
 pub mod shader_toolchain;
 pub mod skinning;
@@ -57,20 +59,19 @@ pub use draw_primitives::{
     validate_push_constant_slice,
 };
 pub use error::{RenderError, RenderResult};
-pub use headless::HeadlessRenderer;
+pub use headless::HeadlessDevice;
 pub use helpers::{GroundGridConfig, LineVertex, UpAxis};
-pub use ibl::{ProceduralIblResources, f32_to_f16};
 pub use instancing::{
     GpuInstanceData, InstanceBatch, InstanceSortKey, MeshId, ResolvedInstance, SceneInstance,
     build_scene_bvh, cull_and_batch_view, cull_and_batch_view_with_layer_mask,
 };
 pub use math::{
-    Mat4Array, camera_view_and_proj_glam, camera_view_proj_glam, look_at_rh_glam,
-    orthographic_rh_zo_glam, orthographic_rh_zo_reverse_z_glam, perspective_rh_zo_glam,
-    perspective_rh_zo_reverse_z_glam, viewport_aspect,
+    Mat4Array, camera_view_and_proj, camera_view_and_proj_glam, camera_view_proj_glam,
+    canonicalize_mat4, canonicalize_zero, look_at_rh_glam, orthographic_rh_zo_glam,
+    orthographic_rh_zo_reverse_z_glam, perspective_rh_zo_glam, perspective_rh_zo_reverse_z_glam,
+    viewport_aspect,
 };
 pub use mesh_gpu::{DEFAULT_VBO_RING_LEN, GpuMesh, compute_submesh_draw_order};
-pub use pipeline::{PbrPipelineKey, PbrPipelineVariant, resolve_pbr_pipeline_key};
 pub use render_graph::{
     CanvasPool, CanvasResourceSpec, CapturedCanvas, CapturedCanvasSummary, CapturedFrameReport,
     CapturedFrameSummary, CompiledRenderGraph, OffscreenGraphSession, PassBuilder,
@@ -78,11 +79,6 @@ pub use render_graph::{
     PlannedBarrier, RenderGraphBuilder, RenderGraphError, RenderGraphExecutor, ResolvedCanvas,
     ResourceId, ResourceState, TransientSlotKey, canvas_capture_format_info, canvas_format_aspect,
     canvas_msaa_to_vk, canvas_usage_to_vk,
-};
-pub use renderer::{
-    FrameUniform, HelperLinesKey, MaterialUniform, PbrPushConstants, PbrRenderer, RenderPassInput,
-    TonemapPushConstants, build_main_viewport_and_scissor, build_standard_viewport_and_scissor,
-    compute_light_view_proj, compute_shadow_normal_bias, resolve_hdr_extent, sanitize_clear_color,
 };
 pub use shader_pipeline::{
     CompiledPipelineInfo, SPIRV_MAGIC_NUMBER, ShaderPipelineCache, ShaderPipelineCacheStats,

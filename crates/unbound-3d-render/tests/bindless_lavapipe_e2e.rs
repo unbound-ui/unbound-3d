@@ -1,7 +1,7 @@
 //! 单轨 Vulkan 1.3 Bindless 资源池与安全延迟销毁 Lavapipe 端到端集成测试。
 //!
 //! 验证覆盖：
-//! 1. `HeadlessRenderer` 在 Mesa Lavapipe 软光栅下强制启用 Vulkan 1.3 Descriptor Indexing；
+//! 1. `HeadlessDevice` 在 Mesa Lavapipe 软光栅下强制启用 Vulkan 1.3 Descriptor Indexing；
 //! 2. 单次着色器执行通过 Bindless 句柄动态索引多张贴图、采样器、自定义 SSBO 与通用材质 SSBO；
 //! 3. 高频创建/使用/延迟销毁循环在 `VK_LAYER_KHRONOS_validation`（可用时）下零验证层错误且零显存/槽位泄漏。
 
@@ -12,7 +12,7 @@ use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use unbound_3d_render::{
     BindlessBufferHandle, BindlessPoolConfig, BindlessResourcePool, BindlessSamplerDesc,
-    BindlessSamplerHandle, BindlessTextureHandle, DeviceContext, FrameGeneration, HeadlessRenderer,
+    BindlessSamplerHandle, BindlessTextureHandle, DeviceContext, FrameGeneration, HeadlessDevice,
     MaterialHandle, TextureRgba8, VulkanBindlessPool, query_bindless_support,
     required_bindless_vulkan12_features, validate_bindless_vulkan12_features,
 };
@@ -422,18 +422,18 @@ fn solid_rgba8(r: u8, g: u8, b: u8, a: u8) -> TextureRgba8 {
 
 #[test]
 fn headless_renderer_enables_vulkan13_bindless_on_lavapipe() {
-    let renderer = HeadlessRenderer::new().expect("create HeadlessRenderer with Bindless");
+    let renderer = HeadlessDevice::new().expect("create HeadlessDevice with Bindless");
     let ctx = renderer.device_context();
     assert!(
         ctx.bindless_caps.supported,
-        "HeadlessRenderer must enforce Vulkan 1.3 Bindless Descriptor Indexing"
+        "HeadlessDevice must enforce Vulkan 1.3 Bindless Descriptor Indexing"
     );
     assert!(ctx.bindless_caps.effective_max_textures() >= 1024);
     assert!(ctx.bindless_caps.effective_max_storage_buffers() >= 64);
 
-    // 验证通过 HeadlessRenderer 的 DeviceContext 可直接实例化标准 Bindless 资源池。
+    // 验证通过 HeadlessDevice 的 DeviceContext 可直接实例化标准 Bindless 资源池。
     let mut pool = VulkanBindlessPool::new(ctx.clone(), BindlessPoolConfig::standard())
-        .expect("create VulkanBindlessPool from HeadlessRenderer context");
+        .expect("create VulkanBindlessPool from HeadlessDevice context");
     let tex = pool
         .upload_texture_rgba8(renderer.command_pool(), &solid_rgba8(255, 64, 32, 255))
         .expect("upload bindless texture");

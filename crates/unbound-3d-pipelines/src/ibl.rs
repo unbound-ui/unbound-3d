@@ -6,9 +6,9 @@
 
 use ash::vk;
 
-use crate::error::RenderResult;
-use crate::math::{cross3, dot3, normalize3};
-use crate::vk_helpers::{
+use unbound_3d_render::error::RenderResult;
+use unbound_3d_render::math::{cross3, dot3, normalize3};
+use unbound_3d_render::vk_helpers::{
     DeviceContext, GpuBuffer, GpuImage, ImageBarrierDesc, ImageDesc, cmd_transition_image,
     submit_one_time,
 };

@@ -18,7 +18,7 @@ use unbound_3d_render::vk_helpers::{
 use unbound_3d_render::{
     BindlessBufferHandle, BlendState, CanvasFormat, ColorWriteMask, CompareOp, ComputePipelineDesc,
     DepthState, DispatchComputeCommand, DrawCommand, DrawPrimitive, GraphicsPipelineDesc,
-    HeadlessRenderer, MeshDrawBinding, MeshId, PolygonMode, PrimitiveTopology,
+    HeadlessDevice, MeshDrawBinding, MeshId, PolygonMode, PrimitiveTopology,
     RenderableInstanceEntry, ShaderModuleDesc, ShaderPipelineCache, ShaderPipelineDesc,
     ShaderPipelineHandle, ShaderReflectionDesc, ShaderStage, SimpleDrawResourceTable,
     StencilFaceState, StencilOp, StencilState, VertexAttributeDesc, VertexAttributeFormat,
@@ -430,7 +430,7 @@ fn fullscreen_pipeline_desc(
 
 #[test]
 fn fullscreen_triangle_and_pso_cache_hit_miss_behavior() {
-    let renderer = HeadlessRenderer::new().expect("headless Vulkan 1.3 renderer must init");
+    let renderer = HeadlessDevice::new().expect("headless Vulkan 1.3 renderer must init");
     let ctx = renderer.device_context();
     let pool = renderer.command_pool();
     let mut cache = ShaderPipelineCache::new(&ctx.device).expect("create pso cache");
@@ -526,7 +526,7 @@ fn fullscreen_triangle_and_pso_cache_hit_miss_behavior() {
 
 #[test]
 fn custom_blend_alpha_additive_and_color_write_mask() {
-    let renderer = HeadlessRenderer::new().expect("headless Vulkan 1.3 renderer must init");
+    let renderer = HeadlessDevice::new().expect("headless Vulkan 1.3 renderer must init");
     let ctx = renderer.device_context();
     let pool = renderer.command_pool();
     let mut cache = ShaderPipelineCache::new(&ctx.device).expect("create pso cache");
@@ -677,7 +677,7 @@ fn custom_blend_alpha_additive_and_color_write_mask() {
 
 #[test]
 fn stencil_mask_write_and_cull_end_to_end() {
-    let renderer = HeadlessRenderer::new().expect("headless Vulkan 1.3 renderer must init");
+    let renderer = HeadlessDevice::new().expect("headless Vulkan 1.3 renderer must init");
     let ctx = renderer.device_context();
     let pool = renderer.command_pool();
     let mut cache = ShaderPipelineCache::new(&ctx.device).expect("create pso cache");
@@ -965,7 +965,7 @@ fn stencil_mask_write_and_cull_end_to_end() {
 
 #[test]
 fn mrt_two_targets_cull_mode_and_reverse_z_depth() {
-    let renderer = HeadlessRenderer::new().expect("headless Vulkan 1.3 renderer must init");
+    let renderer = HeadlessDevice::new().expect("headless Vulkan 1.3 renderer must init");
     let ctx = renderer.device_context();
     let pool = renderer.command_pool();
     let mut cache = ShaderPipelineCache::new(&ctx.device).expect("create pso cache");
@@ -1291,7 +1291,7 @@ fn build_instanced_2d_pipeline(
 
 #[test]
 fn render_layer_mask_filtered_instances_draw_primitive() {
-    let renderer = HeadlessRenderer::new().expect("headless Vulkan 1.3 renderer must init");
+    let renderer = HeadlessDevice::new().expect("headless Vulkan 1.3 renderer must init");
     let ctx = renderer.device_context();
     let pool = renderer.command_pool();
     let mut cache = ShaderPipelineCache::new(&ctx.device).expect("create pso cache");
@@ -1455,7 +1455,7 @@ struct PullVertex {
 
 #[test]
 fn vertex_pulling_instanced_and_indirect_draw_primitives() {
-    let renderer = HeadlessRenderer::new().expect("headless Vulkan 1.3 renderer must init");
+    let renderer = HeadlessDevice::new().expect("headless Vulkan 1.3 renderer must init");
     let ctx = renderer.device_context();
     let pool = renderer.command_pool();
     let mut cache = ShaderPipelineCache::new(&ctx.device).expect("create pso cache");
@@ -1850,7 +1850,7 @@ fn vertex_pulling_instanced_and_indirect_draw_primitives() {
 
 #[test]
 fn compute_shader_pipeline_compile_cache_and_dispatch() {
-    let renderer = HeadlessRenderer::new().expect("headless Vulkan 1.3 renderer must init");
+    let renderer = HeadlessDevice::new().expect("headless Vulkan 1.3 renderer must init");
     let ctx = renderer.device_context();
     let pool = renderer.command_pool();
     let mut cache = ShaderPipelineCache::new(&ctx.device).expect("create pso cache");

@@ -17,32 +17,33 @@ use unbound_3d_core::{
     PbrMaterial, RenderQualityTier,
 };
 
-use crate::diagnostics::{CullingDiagnostics, RenderDiagnosticsSnapshot};
-use crate::error::{RenderError, RenderResult};
-use crate::helpers::{
+use unbound_3d_render::diagnostics::{CullingDiagnostics, RenderDiagnosticsSnapshot};
+use unbound_3d_render::error::{RenderError, RenderResult};
+use unbound_3d_render::helpers::{
     GroundGridConfig, LineVertex, UpAxis, append_aabb_wireframe, append_ground_grid,
 };
-use crate::ibl::ProceduralIblResources;
-use crate::instancing::{
+use unbound_3d_render::instancing::{
     GpuInstanceData, InstanceBatch, MeshId, ResolvedInstance, SceneInstance, build_scene_bvh,
     cull_and_batch_view,
 };
-use crate::math::{
+use unbound_3d_render::math::{
     Mat4Array, camera_view_and_proj, canonicalize_mat4, canonicalize_zero, look_at_rh, mul_mat4,
     normalize3, orthographic_rh_zo, sanitize_clip_range,
 };
-use crate::mesh_gpu::GpuMesh;
+use unbound_3d_render::mesh_gpu::GpuMesh;
+use unbound_3d_render::render_graph::{
+    CompiledRenderGraph, PassExecutionStats, PassId, RenderGraphBuilder, ResourceId, ResourceState,
+};
+use unbound_3d_render::skinning::SkinningPalettePool;
+use unbound_3d_render::texture::{TextureRgba8, TextureStore};
+use unbound_3d_render::vk_helpers::{
+    DeviceContext, GpuBuffer, GpuImage, ImageDesc, create_shader_module, submit_one_time,
+};
+
+use crate::ibl::ProceduralIblResources;
 use crate::pipeline::{
     PbrPipelineSet, TonemapPipelineKey, build_shadow_pipeline, build_skinned_shadow_pipeline,
     build_tonemap_pipeline,
-};
-use crate::render_graph::{
-    CompiledRenderGraph, PassExecutionStats, PassId, RenderGraphBuilder, ResourceId, ResourceState,
-};
-use crate::skinning::SkinningPalettePool;
-use crate::texture::{TextureRgba8, TextureStore};
-use crate::vk_helpers::{
-    DeviceContext, GpuBuffer, GpuImage, ImageDesc, create_shader_module, submit_one_time,
 };
 
 const PBR_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pbr.vert.spv"));

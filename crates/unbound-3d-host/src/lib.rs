@@ -31,6 +31,7 @@ use unbound_3d_core::{
     CameraProjection, CameraState, CullMode, DebugShadingMode, EnvironmentSource,
     FrameVertexUpdate, FrontFace, LightingConfig, MeshData, OrbitCamera, RenderQualityTier, UpAxis,
 };
+use unbound_3d_pipelines::{PbrRenderer, RenderPassInput};
 pub use unbound_3d_render::{
     BindlessBufferHandle, BindlessResourcePool, BindlessSamplerHandle, BindlessTextureHandle,
     CullingDiagnostics, FrameGeneration, MaterialHandle, MeshId, OutputColorContract,
@@ -38,9 +39,7 @@ pub use unbound_3d_render::{
     RenderResourceDiagnostics, RenderStrategy, SceneInstance, StrategyFrameInput,
     StrategyFramePlan,
 };
-use unbound_3d_render::{
-    CanvasFormat, DeviceContext, PbrRenderer, RenderError, RenderPassInput, TextureRgba8,
-};
+use unbound_3d_render::{CanvasFormat, DeviceContext, RenderError, TextureRgba8};
 use unbound_app::ViewportPassFactory;
 use unbound_gpu::{
     CustomViewportPass, GpuError, RenderTargetMode, ViewportColorSpace, ViewportDeviceContext,

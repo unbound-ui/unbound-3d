@@ -37,6 +37,7 @@ ui_paths = [
   "apps/sandbox/src/**",
   "crates/unbound-3d-ui/src/**",
   "crates/unbound-3d-render/shaders/**",
+  "crates/unbound-3d-pipelines/shaders/**",
   "assets/**",
 ]
 
@@ -95,6 +96,7 @@ watch_paths = [
   "crates/unbound-3d-ui/src/viewport_3d_scale_bar.rs",
   "crates/unbound-3d-ui/src/orientation_gizmo_3d.rs",
   "crates/unbound-3d-render/shaders/**",
+  "crates/unbound-3d-pipelines/shaders/**",
 ]
 
 [[visual_boards]]

@@ -448,7 +448,25 @@ mod tests {
     };
     use crate::contract::pass_desc::CanvasFormat;
     use crate::diagnostics::RenderDiagnosticsSnapshot;
-    use crate::ibl::f32_to_f16;
+
+    /// 将 `f32` 编码为 IEEE 754 binary16 位模式（仅供单元测试验证 `f16_to_f32` 往返精度）。
+    fn f32_to_f16(val: f32) -> u16 {
+        let bits = val.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+        let mantissa = bits & 0x007F_FFFF;
+        if exp <= 0 {
+            if exp < -10 {
+                return sign;
+            }
+            let m = (mantissa | 0x0080_0000) >> (14 - exp);
+            sign | (m as u16)
+        } else if exp >= 31 {
+            sign | 0x7C00
+        } else {
+            sign | ((exp as u16) << 10) | ((mantissa >> 13) as u16)
+        }
+    }
 
     #[test]
     fn f16_decode_matches_f32_to_f16_for_standard_values() {

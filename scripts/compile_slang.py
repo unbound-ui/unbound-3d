@@ -200,7 +200,7 @@ def compile_one(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Compile Slang shaders to SPIR-V + reflection JSON.")
-    parser.add_argument("--builtin", action="store_true", help="Export builtin unbound-3d-render shaders.")
+    parser.add_argument("--builtin", action="store_true", help="Export builtin unbound-3d-pipelines shaders.")
     parser.add_argument("--reflection-only", action="store_true", help="Only refresh .refl.json without overwriting .spv.")
     parser.add_argument("--src", type=Path, help="Single .slang source file path.")
     parser.add_argument("--stage", choices=("vertex", "fragment", "compute"), help="Shader stage.")
@@ -219,8 +219,8 @@ def main() -> int:
 
     if args.builtin:
         repo_root = Path(__file__).resolve().parent.parent
-        shader_dir = repo_root / "crates" / "unbound-3d-render" / "shaders"
-        modules_dir = shader_dir / "modules"
+        shader_dir = repo_root / "crates" / "unbound-3d-pipelines" / "shaders"
+        modules_dir = repo_root / "crates" / "unbound-3d-render" / "shaders" / "modules"
         spv_dir = shader_dir / "spv"
         include_dirs = [modules_dir] + args.include
         for name, stage in BUILTIN_SHADERS:

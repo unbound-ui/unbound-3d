@@ -16,7 +16,8 @@ use unbound_3d_core::{
     MeshData, PbrMaterial, PbrVertex, Submesh, TextureSlot, WrapMode,
 };
 use unbound_3d_core::{Mat4, Vec3};
-use unbound_3d_render::{HeadlessRenderer, MeshId, RenderPassInput, SceneInstance, TextureRgba8};
+use unbound_3d_pipelines::{HeadlessRenderer, RenderPassInput};
+use unbound_3d_render::{MeshId, SceneInstance, TextureRgba8};
 
 fn ortho_camera() -> CameraState {
     CameraState {
