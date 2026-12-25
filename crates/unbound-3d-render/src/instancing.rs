@@ -9,6 +9,8 @@ use unbound_3d_core::{
     Aabb, BoundsMode, Bvh, BvhItem, Frustum, Mat4, resolve_instance_world_bounds,
 };
 
+use crate::math::{canonicalize_mat4, canonicalize_zero};
+
 /// 多网格资源池中的稳定网格逻辑标识。
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
@@ -141,23 +143,27 @@ impl SceneInstance {
         let m = self.model_matrix;
         let finite_mat = m.iter().flatten().all(|v| v.is_finite());
         let cols = if finite_mat {
-            m
+            canonicalize_mat4(m)
         } else {
             Mat4::IDENTITY.to_cols_array_2d()
         };
         let sanitize_non_neg = |v: f32, fallback: f32| {
-            if v.is_finite() { v.max(0.0) } else { fallback }
+            if v.is_finite() {
+                canonicalize_zero(v.max(0.0))
+            } else {
+                fallback
+            }
         };
         let sanitize_unit = |v: f32, fallback: f32| {
             if v.is_finite() {
-                v.clamp(0.0, 1.0)
+                canonicalize_zero(v.clamp(0.0, 1.0))
             } else {
                 fallback
             }
         };
         let sanitize_signed = |v: f32, fallback: f32| {
             if v.is_finite() {
-                v.clamp(-1.0, 1.0)
+                canonicalize_zero(v.clamp(-1.0, 1.0))
             } else {
                 fallback
             }
@@ -201,6 +207,18 @@ pub struct GpuInstanceData {
     /// 每实例材质调制参数（location 10）。
     pub material_params: [f32; 4],
 }
+
+const _: () = {
+    assert!(core::mem::size_of::<GpuInstanceData>() == 96);
+    assert!(core::mem::size_of::<GpuInstanceData>().is_multiple_of(16));
+    assert!(core::mem::align_of::<GpuInstanceData>() == 4);
+    assert!(core::mem::offset_of!(GpuInstanceData, model_col0) == 0);
+    assert!(core::mem::offset_of!(GpuInstanceData, model_col1) == 16);
+    assert!(core::mem::offset_of!(GpuInstanceData, model_col2) == 32);
+    assert!(core::mem::offset_of!(GpuInstanceData, model_col3) == 48);
+    assert!(core::mem::offset_of!(GpuInstanceData, color_tint) == 64);
+    assert!(core::mem::offset_of!(GpuInstanceData, material_params) == 80);
+};
 
 impl GpuInstanceData {
     /// 构造单位变换、无色彩/材质偏移的默认实例数据（供单物体向后兼容路径复用）。
@@ -402,27 +420,61 @@ pub struct InstanceBatch {
     pub instance_count: u32,
 }
 
-/// 内部已解析世界包围盒的活动实例条目。
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct ResolvedInstance {
-    pub(crate) instance: SceneInstance,
-    /// `None` 表示 `BoundsMode::Disabled`（免剔除直通实例）。
-    pub(crate) world_bounds: Option<Aabb>,
+/// 确定性实例合批排序键：按 `(mesh_id, instance_id)` 全序排列。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct InstanceSortKey {
+    /// 所属网格资源池标识。
+    pub mesh_id: MeshId,
+    /// 稳定实例逻辑标识。
+    pub instance_id: u32,
 }
 
-/// 从原始场景实例列表与各网格局部包围盒映射构建解析列表、SAH BVH 与免剔除槽位表。
+impl InstanceSortKey {
+    /// 从 [`SceneInstance`] 提取确定性实例排序键。
+    #[inline]
+    #[must_use]
+    pub const fn from_instance(instance: &SceneInstance) -> Self {
+        Self {
+            mesh_id: instance.mesh_id,
+            instance_id: instance.instance_id,
+        }
+    }
+}
+
+/// 已解析世界包围盒的活动实例条目。
+#[derive(Debug, Clone, Copy)]
+pub struct ResolvedInstance {
+    /// 原始场景实例描述。
+    pub instance: SceneInstance,
+    /// `None` 表示 `BoundsMode::Disabled`（免剔除直通实例）。
+    pub world_bounds: Option<Aabb>,
+}
+
+fn cmp_instances_canonical(a: &SceneInstance, b: &SceneInstance) -> core::cmp::Ordering {
+    InstanceSortKey::from_instance(a)
+        .cmp(&InstanceSortKey::from_instance(b))
+        .then_with(|| {
+            let ga = a.to_gpu_instance();
+            let gb = b.to_gpu_instance();
+            bytemuck::bytes_of(&ga).cmp(bytemuck::bytes_of(&gb))
+        })
+        .then_with(|| a.cast_shadow.cmp(&b.cast_shadow))
+}
+
+/// 从原始场景实例列表与各网格局部包围盒映射构建规范化解析列表、SAH BVH 与免剔除槽位表。
+///
+/// 构建前先按 `(mesh_id, instance_id, gpu_bytes, cast_shadow)` 执行全序归约，确保同集合正序/反序/乱序输入
+/// 均生成逐比特一致的槽位表、BVH 与后续合批字节流。
 ///
 /// 依据每个实例的 [`BoundsMode`] 分发：
 /// - `ConservativeStatic`：按保守 `padding` 扩展局部 AABB 后变换至世界空间入 BVH；
 /// - `PerJointUnion`：优先使用实时骨骼并集世界 AABB 入 BVH；
 /// - `Disabled`：不入 BVH，直接记入 `unbounded_slots`，在主视口与阴影视口均免剔除直通。
-pub(crate) fn build_scene_bvh(
+pub fn build_scene_bvh(
     instances: &[SceneInstance],
     mesh_local_bounds: &BTreeMap<MeshId, Aabb>,
 ) -> (Vec<ResolvedInstance>, Bvh, Vec<u32>) {
     let mut resolved = Vec::with_capacity(instances.len());
-    let mut bvh_items = Vec::with_capacity(instances.len());
-    let mut unbounded_slots = Vec::new();
 
     for &inst in instances {
         if !inst.visible {
@@ -434,16 +486,14 @@ pub(crate) fn build_scene_bvh(
         if !local_aabb.is_valid() {
             continue;
         }
-        let model = inst.model_mat4();
-        let slot = resolved.len() as u32;
         if matches!(inst.bounds_mode, BoundsMode::Disabled) {
             resolved.push(ResolvedInstance {
                 instance: inst,
                 world_bounds: None,
             });
-            unbounded_slots.push(slot);
             continue;
         }
+        let model = inst.model_mat4();
         let Some(world_bounds) = resolve_instance_world_bounds(inst.bounds_mode, local_aabb, model)
         else {
             continue;
@@ -452,7 +502,19 @@ pub(crate) fn build_scene_bvh(
             instance: inst,
             world_bounds: Some(world_bounds),
         });
-        bvh_items.push(BvhItem::new(slot, world_bounds));
+    }
+
+    // 规范化全序排列，彻底消除输入切片顺序对槽位索引、BVH 拓扑与合批字节流的影响。
+    resolved.sort_unstable_by(|a, b| cmp_instances_canonical(&a.instance, &b.instance));
+
+    let mut bvh_items = Vec::with_capacity(resolved.len());
+    let mut unbounded_slots = Vec::new();
+    for (idx, entry) in resolved.iter().enumerate() {
+        let slot = idx as u32;
+        match entry.world_bounds {
+            Some(world_bounds) => bvh_items.push(BvhItem::new(slot, world_bounds)),
+            None => unbounded_slots.push(slot),
+        }
     }
 
     let bvh = Bvh::build(&bvh_items);
@@ -462,7 +524,7 @@ pub(crate) fn build_scene_bvh(
 /// 对指定视锥执行 BVH 剔除并合入 `BoundsMode::Disabled` 免剔除实例，再按 `(MeshId, instance_id)` 确定性合批。
 ///
 /// 返回 `(batches, visible_count, combined_visible_bounds)`。
-pub(crate) fn cull_and_batch_view(
+pub fn cull_and_batch_view(
     resolved: &[ResolvedInstance],
     bvh: &Bvh,
     unbounded_slots: &[u32],
@@ -485,14 +547,11 @@ pub(crate) fn cull_and_batch_view(
         });
     }
 
-    // 按 (mesh_id, instance_id, slot) 确定性排序，使同网格实例自然连续以便合并为单个 GPU Instancing 批次。
+    // 按规范化全序键排序，使同网格实例自然连续以便合并为单个 GPU Instancing 批次。
     visible_slot_scratch.sort_unstable_by(|&a, &b| {
         let ra = &resolved[a as usize].instance;
         let rb = &resolved[b as usize].instance;
-        ra.mesh_id
-            .cmp(&rb.mesh_id)
-            .then_with(|| ra.instance_id.cmp(&rb.instance_id))
-            .then_with(|| a.cmp(&b))
+        cmp_instances_canonical(ra, rb).then_with(|| a.cmp(&b))
     });
 
     let mut batches: Vec<InstanceBatch> = Vec::new();

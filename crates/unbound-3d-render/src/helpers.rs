@@ -5,6 +5,7 @@ use unbound_3d_core::Aabb;
 pub use unbound_3d_core::UpAxis;
 
 use crate::error::{RenderError, RenderResult};
+use crate::math::canonicalize_zero;
 use crate::texture::TextureRgba8;
 
 /// 程序化 MatCap 纹理尺寸安全上限（防止恶意或误传超大尺寸导致整数溢出或 OOM）。
@@ -12,19 +13,62 @@ const MAX_PROCEDURAL_MATCAP_SIZE: u32 = 4096;
 
 /// 辅助线框渲染顶点（位置 + 线性 RGBA 颜色）。
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct LineVertex {
-    /// 世界空间顶点坐标。
+    /// 世界空间顶点坐标（偏移 `0`）。
     pub position: [f32; 3],
-    /// 线性 HDR RGBA 颜色。
+    /// 线性 HDR RGBA 颜色（偏移 `12`）。
     pub color: [f32; 4],
 }
+
+const _: () = {
+    assert!(core::mem::size_of::<LineVertex>() == 28);
+    assert!(core::mem::align_of::<LineVertex>() == 4);
+    assert!(core::mem::offset_of!(LineVertex, position) == 0);
+    assert!(core::mem::offset_of!(LineVertex, color) == 12);
+};
 
 impl LineVertex {
     /// 构造辅助线框顶点。
     #[must_use]
     pub const fn new(position: [f32; 3], color: [f32; 4]) -> Self {
         Self { position, color }
+    }
+
+    /// 清洗非有限坐标/颜色并将 `-0.0` 规范化为 `+0.0`。
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        let sanitize_pos = |v: f32| {
+            if v.is_finite() {
+                canonicalize_zero(v)
+            } else {
+                0.0
+            }
+        };
+        let sanitize_col = |v: f32| {
+            if v.is_finite() {
+                canonicalize_zero(v.max(0.0))
+            } else {
+                1.0
+            }
+        };
+        Self {
+            position: [
+                sanitize_pos(self.position[0]),
+                sanitize_pos(self.position[1]),
+                sanitize_pos(self.position[2]),
+            ],
+            color: [
+                sanitize_col(self.color[0]),
+                sanitize_col(self.color[1]),
+                sanitize_col(self.color[2]),
+                if self.color[3].is_finite() {
+                    canonicalize_zero(self.color[3].clamp(0.0, 1.0))
+                } else {
+                    1.0
+                },
+            ],
+        }
     }
 }
 
@@ -61,7 +105,7 @@ pub fn append_ground_grid(out: &mut Vec<LineVertex>, cfg: &GroundGridConfig) {
         0.5
     };
     let elevation = if cfg.elevation.is_finite() {
-        cfg.elevation
+        canonicalize_zero(cfg.elevation)
     } else {
         0.0
     };
@@ -80,7 +124,7 @@ pub fn append_ground_grid(out: &mut Vec<LineVertex>, cfg: &GroundGridConfig) {
     out.reserve(((2 * n + 1) as usize) * 4);
 
     for i in -n..=n {
-        let offset = (i as f32) * step;
+        let offset = canonicalize_zero((i as f32) * step);
         let col_a = if i == 0 { x_axis_col } else { minor_col };
         let col_b = if i == 0 { second_axis_col } else { minor_col };
 
@@ -99,10 +143,10 @@ pub fn append_ground_grid(out: &mut Vec<LineVertex>, cfg: &GroundGridConfig) {
             ),
         };
 
-        out.push(LineVertex::new(a0, col_a));
-        out.push(LineVertex::new(a1, col_a));
-        out.push(LineVertex::new(b0, col_b));
-        out.push(LineVertex::new(b1, col_b));
+        out.push(LineVertex::new(a0, col_a).sanitized());
+        out.push(LineVertex::new(a1, col_a).sanitized());
+        out.push(LineVertex::new(b0, col_b).sanitized());
+        out.push(LineVertex::new(b1, col_b).sanitized());
     }
 }
 
@@ -112,13 +156,37 @@ pub fn append_aabb_wireframe(out: &mut Vec<LineVertex>, aabb: Aabb, color: [f32;
         return;
     }
     let safe_color = [
-        if color[0].is_finite() { color[0] } else { 1.0 },
-        if color[1].is_finite() { color[1] } else { 1.0 },
-        if color[2].is_finite() { color[2] } else { 1.0 },
-        if color[3].is_finite() { color[3] } else { 1.0 },
+        if color[0].is_finite() {
+            canonicalize_zero(color[0].max(0.0))
+        } else {
+            1.0
+        },
+        if color[1].is_finite() {
+            canonicalize_zero(color[1].max(0.0))
+        } else {
+            1.0
+        },
+        if color[2].is_finite() {
+            canonicalize_zero(color[2].max(0.0))
+        } else {
+            1.0
+        },
+        if color[3].is_finite() {
+            canonicalize_zero(color[3].clamp(0.0, 1.0))
+        } else {
+            1.0
+        },
     ];
-    let [x0, y0, z0] = aabb.min;
-    let [x1, y1, z1] = aabb.max;
+    let [x0, y0, z0] = [
+        canonicalize_zero(aabb.min[0]),
+        canonicalize_zero(aabb.min[1]),
+        canonicalize_zero(aabb.min[2]),
+    ];
+    let [x1, y1, z1] = [
+        canonicalize_zero(aabb.max[0]),
+        canonicalize_zero(aabb.max[1]),
+        canonicalize_zero(aabb.max[2]),
+    ];
     let c = [
         [x0, y0, z0],
         [x1, y0, z0],

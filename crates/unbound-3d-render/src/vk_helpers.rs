@@ -8,6 +8,24 @@ use ash::vk;
 
 use crate::error::{RenderError, RenderResult};
 
+/// 纯 CPU 解析实际可用的 MSAA 采样数（最高 4x，颜色或深度附件不支持时确定性回退 1x）。
+#[must_use]
+pub fn resolve_msaa_sample_count(
+    requested: u32,
+    color_counts: vk::SampleCountFlags,
+    depth_counts: vk::SampleCountFlags,
+) -> vk::SampleCountFlags {
+    if requested < 4 {
+        return vk::SampleCountFlags::TYPE_1;
+    }
+    let combined = color_counts & depth_counts;
+    if combined.contains(vk::SampleCountFlags::TYPE_4) {
+        vk::SampleCountFlags::TYPE_4
+    } else {
+        vk::SampleCountFlags::TYPE_1
+    }
+}
+
 /// 渲染内核所需的最小外部 Vulkan 1.3 设备上下文句柄。
 #[derive(Clone)]
 pub struct DeviceContext {
@@ -77,17 +95,12 @@ impl DeviceContext {
     /// 探测设备同时支持颜色与深度附件的最大受控 MSAA 采样数（最高 4x，不支持时平滑回退至 1x）。
     #[must_use]
     pub fn resolve_msaa_samples(&self, requested: u32) -> vk::SampleCountFlags {
-        if requested < 4 {
-            return vk::SampleCountFlags::TYPE_1;
-        }
         let limits = &self.device_properties.limits;
-        let combined =
-            limits.framebuffer_color_sample_counts & limits.framebuffer_depth_sample_counts;
-        if combined.contains(vk::SampleCountFlags::TYPE_4) {
-            vk::SampleCountFlags::TYPE_4
-        } else {
-            vk::SampleCountFlags::TYPE_1
-        }
+        resolve_msaa_sample_count(
+            requested,
+            limits.framebuffer_color_sample_counts,
+            limits.framebuffer_depth_sample_counts,
+        )
     }
 
     /// 查找满足 `type_bits` 与 `properties` 的设备内存类型索引。

@@ -1,6 +1,6 @@
 //! PBR 纹理上传、1x1 缺省回退纹理、默认 MatCap 球面贴图与独立 U/V 寻址采样器缓存（完整支持 `MirroredRepeat`）。
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use ash::vk;
 use unbound_3d_core::{TextureSlot, WrapMode};
@@ -49,7 +49,7 @@ impl TextureRgba8 {
 
 /// GPU 纹理表与 3x3 独立 U/V 寻址采样器缓存。
 pub struct TextureStore {
-    textures: HashMap<u32, GpuImage>,
+    textures: BTreeMap<u32, GpuImage>,
     fallback_white: GpuImage,
     fallback_normal: GpuImage,
     fallback_matcap: GpuImage,
@@ -101,7 +101,7 @@ impl TextureStore {
         }
 
         Ok(Self {
-            textures: HashMap::new(),
+            textures: BTreeMap::new(),
             fallback_white,
             fallback_normal,
             fallback_matcap,
