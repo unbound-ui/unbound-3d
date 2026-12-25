@@ -357,7 +357,7 @@ impl MeshData {
             }
         }
 
-        for (triangle_index, tri) in self.indices.chunks_exact(3).enumerate() {
+        for (triangle_index, tri) in self.indices.as_chunks::<3>().0.iter().enumerate() {
             for (local_offset, &index) in tri.iter().enumerate() {
                 if (index as usize) >= vertex_count {
                     return Err(GeometryError::IndexOutOfBounds {
@@ -579,8 +579,8 @@ fn filter_triangles(
     report: &mut MeshSanitizeReport,
 ) {
     let vertex_count = vertices.len();
-    let chunks = src_indices.chunks_exact(3);
-    report.dropped_trailing_indices += chunks.remainder().len();
+    let (chunks, remainder) = src_indices.as_chunks::<3>();
+    report.dropped_trailing_indices += remainder.len();
 
     for tri in chunks {
         let i0 = tri[0] as usize;
