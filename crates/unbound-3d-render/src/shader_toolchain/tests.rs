@@ -671,3 +671,81 @@ JSON
     }
     assert_eq!(reloader.current_version("shim_test.frag"), Some(1));
 }
+
+#[test]
+fn reflection_merges_entry_point_parameters_and_multiplies_nested_array_counts() {
+    let json = r#"{
+        "version": "1.1",
+        "parameters": [
+            {
+                "name": "g_textures",
+                "binding": { "kind": "descriptorTableSlot", "space": 0, "index": 0 },
+                "type": {
+                    "kind": "array",
+                    "elementCount": 2,
+                    "elementType": {
+                        "kind": "array",
+                        "elementCount": 3,
+                        "elementType": { "kind": "resource", "baseShape": "texture2D", "access": "read" }
+                    }
+                }
+            }
+        ],
+        "entryPoints": [
+            {
+                "name": "fs_main",
+                "stage": "fragment",
+                "parameters": [
+                    {
+                        "name": "g_textures_dup",
+                        "binding": { "kind": "descriptorTableSlot", "space": 0, "index": 0 },
+                        "type": { "kind": "resource", "baseShape": "texture2D", "access": "read" }
+                    },
+                    {
+                        "name": "g_unbounded_nested",
+                        "binding": { "kind": "descriptorTableSlot", "space": 1, "index": 0 },
+                        "type": {
+                            "kind": "array",
+                            "elementCount": 4,
+                            "elementType": {
+                                "kind": "array",
+                                "elementCount": 0,
+                                "elementType": { "kind": "resource", "baseShape": "texture2D", "access": "read" }
+                            }
+                        }
+                    }
+                ]
+            }
+        ]
+    }"#;
+
+    let desc = super::parse_slang_reflection_json(json, ShaderStage::Fragment, "fs_main")
+        .expect("parse nested array and entry-point parameters");
+    assert_eq!(desc.bindings.len(), 2);
+    assert_eq!(desc.bindings[0].set, 0);
+    assert_eq!(desc.bindings[0].binding, 0);
+    assert_eq!(desc.bindings[0].count, 6);
+    assert_eq!(desc.bindings[1].set, 1);
+    assert_eq!(desc.bindings[1].binding, 0);
+    assert_eq!(desc.bindings[1].count, 0);
+}
+
+#[test]
+fn diagnostics_parser_handles_blank_line_before_arrow_and_classic_code() {
+    let stderr = "\
+error[E30015]: undefined identifier 'foo'
+
+  --> shaders/custom.slang:12:8
+shaders/legacy.slang:42:5: error[E20001]: type mismatch
+";
+    let diags = super::parse_slangc_diagnostics(stderr);
+    assert_eq!(diags.len(), 2);
+    assert_eq!(diags[0].code.as_deref(), Some("E30015"));
+    assert_eq!(diags[0].file.as_deref(), Some("shaders/custom.slang"));
+    assert_eq!(diags[0].line, Some(12));
+    assert_eq!(diags[0].column, Some(8));
+    assert_eq!(diags[1].file.as_deref(), Some("shaders/legacy.slang"));
+    assert_eq!(diags[1].line, Some(42));
+    assert_eq!(diags[1].column, Some(5));
+    assert_eq!(diags[1].message, "type mismatch");
+}

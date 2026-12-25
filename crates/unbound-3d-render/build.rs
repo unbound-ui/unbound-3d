@@ -7,6 +7,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use serde_json::{Value, json};
+
 struct ShaderSpec {
     /// 着色器基础名称（对应 `shaders/<name>.slang` 与 `shaders/spv/<name>.spv`）。
     name: &'static str,
@@ -92,15 +94,7 @@ fn main() {
             if let Some(ref spirv_val_bin) = spirv_val {
                 validate_with_spirv_val(spirv_val_bin, &out_spv_path);
             }
-            if prebuilt_refl_path.is_file() {
-                fs::copy(&prebuilt_refl_path, &out_refl_path).unwrap_or_else(|err| {
-                    panic!(
-                        "failed to copy prebuilt reflection {} -> {}: {err}",
-                        prebuilt_refl_path.display(),
-                        out_refl_path.display()
-                    )
-                });
-            }
+            export_normalized_reflection(&out_raw_refl_path, &out_refl_path, spec.stage, "main");
         } else {
             fs::copy(&prebuilt_spv_path, &out_spv_path).unwrap_or_else(|err| {
                 panic!(
@@ -210,4 +204,179 @@ fn validate_with_spirv_val(spirv_val: &Path, spv: &Path) {
         let stderr = String::from_utf8_lossy(&output.stderr);
         panic!("spirv-val failed for {}: {stderr}", spv.display());
     }
+}
+
+/// 将 `slangc -reflection-json` 原始输出实时归一化为标准 `ShaderReflectionDesc` JSON 写入 `OUT_DIR`。
+fn export_normalized_reflection(raw_path: &Path, out_path: &Path, stage: &str, entry_point: &str) {
+    let raw_text = fs::read_to_string(raw_path).unwrap_or_else(|err| {
+        panic!(
+            "failed to read slangc reflection {}: {err}",
+            raw_path.display()
+        )
+    });
+    let root: Value = serde_json::from_str(&raw_text).unwrap_or_else(|err| {
+        panic!(
+            "invalid slangc reflection JSON {}: {err}",
+            raw_path.display()
+        )
+    });
+
+    let stage_mask: u32 = match stage {
+        "vertex" => 1 << 0,
+        "fragment" => 1 << 1,
+        "compute" => 1 << 2,
+        other => panic!("unsupported shader stage in build.rs: {other}"),
+    };
+
+    let matched_entry = root
+        .get("entryPoints")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|e| e.get("name").and_then(Value::as_str) == Some(entry_point))
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "entry point `{entry_point}` missing in reflection JSON {}",
+                raw_path.display()
+            )
+        });
+
+    let workgroup_size: [u32; 3] = if stage == "compute" {
+        let dims = matched_entry
+            .get("threadGroupSize")
+            .and_then(Value::as_array)
+            .expect("compute shader missing threadGroupSize");
+        [
+            u32::try_from(dims[0].as_u64().expect("wg x")).expect("wg x u32"),
+            u32::try_from(dims[1].as_u64().expect("wg y")).expect("wg y u32"),
+            u32::try_from(dims[2].as_u64().expect("wg z")).expect("wg z u32"),
+        ]
+    } else {
+        [0, 0, 0]
+    };
+
+    let mut push_constant_size: u32 = 0;
+    let mut bindings: Vec<(u32, u32, &'static str, u32)> = Vec::new();
+    if let Some(params) = root.get("parameters").and_then(Value::as_array) {
+        for param in params {
+            let Some(binding) = param.get("binding") else {
+                continue;
+            };
+            match binding.get("kind").and_then(Value::as_str).unwrap_or("") {
+                "pushConstantBuffer" => {
+                    let size = param
+                        .pointer("/type/elementVarLayout/binding/size")
+                        .and_then(Value::as_u64)
+                        .or_else(|| {
+                            param
+                                .pointer("/type/elementType/sizes")
+                                .and_then(Value::as_array)
+                                .and_then(|sizes| {
+                                    sizes.iter().find_map(|s| {
+                                        (s.get("kind").and_then(Value::as_str) == Some("uniform"))
+                                            .then(|| s.get("value").and_then(Value::as_u64))
+                                            .flatten()
+                                    })
+                                })
+                        })
+                        .expect("push constant byte size");
+                    push_constant_size =
+                        push_constant_size.max(u32::try_from(size).expect("pc u32"));
+                }
+                "descriptorTableSlot" => {
+                    let set =
+                        u32::try_from(binding.get("space").and_then(Value::as_u64).unwrap_or(0))
+                            .expect("set u32");
+                    let slot = u32::try_from(
+                        binding
+                            .get("index")
+                            .and_then(Value::as_u64)
+                            .expect("slot index"),
+                    )
+                    .expect("slot u32");
+                    let (kind_str, count) =
+                        classify_build_param(param.get("type").expect("descriptor param type"));
+                    bindings.push((set, slot, kind_str, count));
+                }
+                _ => {}
+            }
+        }
+    }
+    bindings.sort_by_key(|(set, slot, _, _)| (*set, *slot));
+
+    let binding_values: Vec<Value> = bindings
+        .into_iter()
+        .map(|(set, binding, kind, count)| {
+            json!({
+                "set": set,
+                "binding": binding,
+                "kind": kind,
+                "count": count,
+                "stage_mask": stage_mask,
+            })
+        })
+        .collect();
+    let normalized = json!({
+        "push_constant_size": push_constant_size,
+        "workgroup_size": workgroup_size,
+        "bindings": binding_values,
+    });
+    let pretty = serde_json::to_string_pretty(&normalized).expect("serialize reflection");
+    fs::write(out_path, format!("{pretty}\n")).unwrap_or_else(|err| {
+        panic!(
+            "failed to write normalized reflection {}: {err}",
+            out_path.display()
+        )
+    });
+}
+
+fn classify_build_param(type_node: &Value) -> (&'static str, u32) {
+    let kind = type_node.get("kind").and_then(Value::as_str).unwrap_or("");
+    if kind == "array" {
+        let outer = u32::try_from(
+            type_node
+                .get("elementCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        )
+        .expect("array count u32");
+        let (inner_kind, inner_count) =
+            classify_build_param(type_node.get("elementType").expect("array elementType"));
+        let total = if outer == 0 || inner_count == 0 {
+            0
+        } else {
+            outer
+                .checked_mul(inner_count)
+                .expect("array count overflow")
+        };
+        return (inner_kind, total);
+    }
+    let kind_str = match kind {
+        "constantBuffer" | "parameterBlock" => "UniformBuffer",
+        "samplerState" => "Sampler",
+        "resource" => {
+            let shape = type_node
+                .get("baseShape")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let access = type_node
+                .get("access")
+                .and_then(Value::as_str)
+                .unwrap_or("read");
+            match shape {
+                "structuredBuffer" | "byteAddressBuffer" => "StorageBuffer",
+                s if s.starts_with("texture") => {
+                    if matches!(access, "readWrite" | "write" | "rasterOrdered") {
+                        "StorageImage"
+                    } else {
+                        "SampledImage"
+                    }
+                }
+                other => panic!("unsupported resource baseShape in build.rs: {other}"),
+            }
+        }
+        other => panic!("unsupported parameter kind in build.rs: {other}"),
+    };
+    (kind_str, 1)
 }

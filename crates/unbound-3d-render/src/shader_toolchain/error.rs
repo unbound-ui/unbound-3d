@@ -164,13 +164,21 @@ pub fn parse_slangc_diagnostics(raw_output: &str) -> Vec<ShaderDiagnostic> {
             let mut line_num = None;
             let mut col_num = None;
 
-            if let Some(next_line) = lines.get(idx + 1)
-                && let Some((f, l, c)) = parse_arrow_location(next_line.trim())
-            {
-                file = Some(f);
-                line_num = Some(l);
-                col_num = c;
-                idx += 1;
+            for lookahead in 1..=3 {
+                let Some(next_line) = lines.get(idx + lookahead) else {
+                    break;
+                };
+                let candidate = next_line.trim();
+                if candidate.is_empty() {
+                    continue;
+                }
+                if let Some((f, l, c)) = parse_arrow_location(candidate) {
+                    file = Some(f);
+                    line_num = Some(l);
+                    col_num = c;
+                    idx += lookahead;
+                }
+                break;
             }
 
             diagnostics.push(ShaderDiagnostic {
@@ -254,24 +262,22 @@ fn parse_classic_line(line: &str) -> Option<ShaderDiagnostic> {
         });
     }
 
-    // 形式 B：`file.slang:42:7: error: undefined identifier`
-    for marker in [": error:", ": warning:", ": note:"] {
-        if let Some((loc_part, msg_part)) = line.split_once(marker)
+    // 形式 B：`file.slang:42:7: error: ...` 或 `file.slang:42:7: error[E30015]: ...`
+    for marker in [": error", ": warning", ": note"] {
+        if let Some((loc_part, rest_with_marker)) = line.split_once(marker)
             && let Some((file, line_num, col_num)) = parse_colon_file_line_col(loc_part)
         {
-            let severity = match marker {
-                ": error:" => DiagnosticSeverity::Error,
-                ": warning:" => DiagnosticSeverity::Warning,
-                _ => DiagnosticSeverity::Note,
-            };
-            return Some(ShaderDiagnostic {
-                file: Some(file),
-                line: Some(line_num),
-                column: col_num,
-                code: None,
-                severity,
-                message: msg_part.trim().to_owned(),
-            });
+            let synthetic = format!("{}{}", &marker[2..], rest_with_marker);
+            if let Some((severity, code, message)) = parse_modern_header(&synthetic) {
+                return Some(ShaderDiagnostic {
+                    file: Some(file),
+                    line: Some(line_num),
+                    column: col_num,
+                    code,
+                    severity,
+                    message,
+                });
+            }
         }
     }
 

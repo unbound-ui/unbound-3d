@@ -49,7 +49,7 @@ public float3 view_direction(CameraUniform cam, float3 world_pos) {
 public float linearize_reverse_z_depth(CameraUniform cam, float reverse_z_depth) {
     float near_plane = max(cam.clip_and_viewport.x, 1e-5);
     float far_plane = max(cam.clip_and_viewport.y, near_plane + 1e-4);
-    float denom = far_plane - reverse_z_depth * (far_plane - near_plane);
+    float denom = near_plane + reverse_z_depth * (far_plane - near_plane);
     return (near_plane * far_plane) / max(denom, 1e-6);
 }
 

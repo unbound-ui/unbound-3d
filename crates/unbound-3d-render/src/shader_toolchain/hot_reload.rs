@@ -295,7 +295,10 @@ fn collect_slang_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), ShaderT
         let path = entry.path();
         if path.is_dir() {
             collect_slang_files(&path, out)?;
-        } else if path.extension().and_then(|e| e.to_str()) == Some("slang") {
+        } else if matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("slang" | "slangh" | "hlsl")
+        ) {
             out.push(path);
         }
     }

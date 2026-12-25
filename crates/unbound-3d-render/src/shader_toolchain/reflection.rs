@@ -76,61 +76,66 @@ pub fn parse_slang_reflection_json(
 
     let stage_mask = stage_mask_for(expected_stage);
     let mut push_constant_size: u32 = 0;
-    let mut bindings = Vec::new();
+    let mut bindings_map = std::collections::BTreeMap::new();
 
-    if let Some(parameters) = root.get("parameters").and_then(Value::as_array) {
-        for param in parameters {
-            let Some(binding) = param.get("binding") else {
-                continue;
-            };
-            let kind = binding.get("kind").and_then(Value::as_str).unwrap_or("");
-            match kind {
-                "pushConstantBuffer" => {
-                    let size = extract_push_constant_size(param)?;
-                    push_constant_size = push_constant_size.max(size);
-                }
-                "descriptorTableSlot" => {
-                    let set = binding.get("space").and_then(Value::as_u64).unwrap_or(0);
-                    let slot = binding
-                        .get("index")
-                        .and_then(Value::as_u64)
-                        .ok_or_else(|| {
-                            ShaderToolchainError::ReflectionParse(
-                                "descriptorTableSlot binding missing `index`".to_owned(),
-                            )
-                        })?;
-                    let set_u32 = u32::try_from(set).map_err(|_| {
-                        ShaderToolchainError::ReflectionParse(format!(
-                            "descriptor set index out of u32 range: {set}"
-                        ))
+    for param in [root.get("parameters"), matched_entry.get("parameters")]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_array)
+        .flatten()
+    {
+        let Some(binding) = param.get("binding") else {
+            continue;
+        };
+        let kind = binding.get("kind").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "pushConstantBuffer" => {
+                let size = extract_push_constant_size(param)?;
+                push_constant_size = push_constant_size.max(size);
+            }
+            "descriptorTableSlot" => {
+                let set = binding.get("space").and_then(Value::as_u64).unwrap_or(0);
+                let slot = binding
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| {
+                        ShaderToolchainError::ReflectionParse(
+                            "descriptorTableSlot binding missing `index`".to_owned(),
+                        )
                     })?;
-                    let slot_u32 = u32::try_from(slot).map_err(|_| {
-                        ShaderToolchainError::ReflectionParse(format!(
-                            "descriptor binding index out of u32 range: {slot}"
-                        ))
-                    })?;
+                let set_u32 = u32::try_from(set).map_err(|_| {
+                    ShaderToolchainError::ReflectionParse(format!(
+                        "descriptor set index out of u32 range: {set}"
+                    ))
+                })?;
+                let slot_u32 = u32::try_from(slot).map_err(|_| {
+                    ShaderToolchainError::ReflectionParse(format!(
+                        "descriptor binding index out of u32 range: {slot}"
+                    ))
+                })?;
 
-                    let type_node = param.get("type").ok_or_else(|| {
-                        ShaderToolchainError::ReflectionParse(format!(
-                            "parameter at set={set_u32}, binding={slot_u32} missing `type`"
-                        ))
-                    })?;
-                    let (binding_kind, count) = classify_parameter_type(type_node)?;
-                    bindings.push(ShaderBindingDesc {
+                let type_node = param.get("type").ok_or_else(|| {
+                    ShaderToolchainError::ReflectionParse(format!(
+                        "parameter at set={set_u32}, binding={slot_u32} missing `type`"
+                    ))
+                })?;
+                let (binding_kind, count) = classify_parameter_type(type_node)?;
+                bindings_map
+                    .entry((set_u32, slot_u32))
+                    .or_insert(ShaderBindingDesc {
                         set: set_u32,
                         binding: slot_u32,
                         kind: binding_kind,
                         count,
                         stage_mask,
                     });
-                }
-                _ => {}
             }
+            _ => {}
         }
     }
 
-    // 确定性排序，避免不同版本 `slangc` 参数遍历顺序差异引起 PSO 缓存键漂移。
-    bindings.sort_by_key(|b| (b.set, b.binding));
+    // `BTreeMap` 按 `(set, binding)` 确定性去重排序，避免不同版本 `slangc` 参数顺序差异引起 PSO 缓存键漂移。
+    let bindings = bindings_map.into_values().collect();
 
     Ok(ShaderReflectionDesc {
         push_constant_size,
@@ -289,8 +294,17 @@ fn classify_parameter_type(
                 "array parameter type missing `elementType`".to_owned(),
             )
         })?;
-        let (inner_kind, _) = classify_parameter_type(elem)?;
-        return Ok((inner_kind, count));
+        let (inner_kind, inner_count) = classify_parameter_type(elem)?;
+        let total_count = if count == 0 || inner_count == 0 {
+            0
+        } else {
+            count.checked_mul(inner_count).ok_or_else(|| {
+                ShaderToolchainError::ReflectionParse(format!(
+                    "nested array elementCount overflow: {count} * {inner_count}"
+                ))
+            })?
+        };
+        return Ok((inner_kind, total_count));
     }
 
     let binding_kind = match kind {
