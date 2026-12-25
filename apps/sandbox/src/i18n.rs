@@ -5,6 +5,7 @@
 
 include!(concat!(env!("OUT_DIR"), "/i18n_generated.rs"));
 
+use unbound_3d_core::{CullMode, DebugShadingMode, RenderQualityTier, UpAxis};
 use unbound_3d_ui::{
     LightDirectionPad3DLabels, Viewport3DCameraInspectorLabels, Viewport3DNavigationPreset,
     Viewport3DStatsOverlayLabels, Viewport3DToolbarLabels,
@@ -28,9 +29,9 @@ impl SandboxStrings {
             shading_depth: self.tb_shading_depth,
             shading_overdraw: self.tb_shading_overdraw,
             shading_matcap: self.tb_shading_matcap,
-            shading_picker_label: "Shading Mode",
+            shading_picker_label: self.tb_shading_picker_label,
             shading_prev: self.btn_prev_mode,
-            shading_next: "Next",
+            shading_next: self.tb_shading_next,
             projection_perspective: self.tb_projection_perspective,
             projection_orthographic: self.tb_projection_orthographic,
             grid: self.tb_grid,
@@ -94,9 +95,9 @@ impl SandboxStrings {
             near: self.cam_near,
             far: self.cam_far,
             reset_camera: self.btn_reset_camera,
-            clip_clamp_near_warning: "Near plane clamped below far plane.",
-            clip_clamp_far_warning: "Far plane clamped above near plane.",
-            unit_deg: "deg",
+            clip_clamp_near_warning: self.cam_clip_clamp_near_warning,
+            clip_clamp_far_warning: self.cam_clip_clamp_far_warning,
+            unit_deg: self.unit_deg,
             not_available: "--",
         }
     }
@@ -122,7 +123,7 @@ impl SandboxStrings {
             reset_lighting: self.btn_reset_lighting,
             reset_material: self.btn_reset_material,
             native_value: self.badge_asset_default,
-            unit_deg: "deg",
+            unit_deg: self.unit_deg,
         }
     }
 
@@ -133,6 +134,54 @@ impl SandboxStrings {
             Viewport3DNavigationPreset::Standard => self.nav_standard,
             Viewport3DNavigationPreset::Blender => self.nav_blender,
             Viewport3DNavigationPreset::Maya => self.nav_maya,
+        }
+    }
+
+    /// 返回指定调试着色模式的本地化显示标签。
+    #[must_use]
+    pub const fn shading_mode_label(self, mode: DebugShadingMode) -> &'static str {
+        match mode {
+            DebugShadingMode::SolidLit => self.tb_shading_solid_lit,
+            DebugShadingMode::Wireframe => self.tb_shading_wireframe,
+            DebugShadingMode::Normals => self.tb_shading_normals,
+            DebugShadingMode::PointCloud => self.tb_shading_point_cloud,
+            DebugShadingMode::Faceted => self.tb_shading_faceted,
+            DebugShadingMode::SolidWithWireframe => self.tb_shading_solid_wireframe,
+            DebugShadingMode::UvChecker => self.tb_shading_uv_checker,
+            DebugShadingMode::Tangent => self.tb_shading_tangent,
+            DebugShadingMode::VertexColor => self.tb_shading_vertex_color,
+            DebugShadingMode::Depth => self.tb_shading_depth,
+            DebugShadingMode::Overdraw => self.tb_shading_overdraw,
+            DebugShadingMode::MatCap => self.tb_shading_matcap,
+        }
+    }
+
+    /// 返回指定渲染画质档位的本地化显示标签。
+    #[must_use]
+    pub const fn quality_tier_label(self, tier: RenderQualityTier) -> &'static str {
+        match tier {
+            RenderQualityTier::Preview => self.quality_preview,
+            RenderQualityTier::Studio => self.quality_studio,
+            RenderQualityTier::Ultra => self.quality_ultra,
+        }
+    }
+
+    /// 返回指定世界坐标系上轴的本地化显示标签。
+    #[must_use]
+    pub const fn up_axis_label(self, axis: UpAxis) -> &'static str {
+        match axis {
+            UpAxis::YUp => self.cam_y_up,
+            UpAxis::ZUp => self.cam_z_up,
+        }
+    }
+
+    /// 返回指定面剔除模式的本地化显示标签。
+    #[must_use]
+    pub const fn cull_mode_label(self, mode: CullMode) -> &'static str {
+        match mode {
+            CullMode::Back => self.cull_mode_back,
+            CullMode::Front => self.cull_mode_front,
+            CullMode::None => self.cull_mode_none,
         }
     }
 }
@@ -586,6 +635,50 @@ mod tests {
             let light = s.light_direction_pad_labels();
             assert!(!light.title.is_empty());
             assert!(!light.wireframe_color.is_empty());
+        }
+    }
+
+    #[test]
+    fn localized_enum_helpers_and_residual_labels_cover_all_seven_locales() {
+        use unbound_3d_core::{CullMode, DebugShadingMode, RenderQualityTier, UpAxis};
+
+        let en = SandboxStrings::for_locale(Locale::EnUs);
+        for locale in Locale::ALL {
+            let s = SandboxStrings::for_locale(locale);
+            let tb = s.toolbar_labels();
+            let cam = s.camera_inspector_labels();
+            let light = s.light_direction_pad_labels();
+            assert!(!tb.shading_picker_label.is_empty());
+            assert!(!tb.shading_next.is_empty());
+            assert!(!cam.clip_clamp_near_warning.is_empty());
+            assert!(!cam.clip_clamp_far_warning.is_empty());
+            assert!(!cam.unit_deg.is_empty());
+            assert_eq!(cam.unit_deg, light.unit_deg);
+
+            for mode in DebugShadingMode::ALL {
+                assert!(!s.shading_mode_label(mode).is_empty());
+            }
+            for tier in [
+                RenderQualityTier::Preview,
+                RenderQualityTier::Studio,
+                RenderQualityTier::Ultra,
+            ] {
+                assert!(!s.quality_tier_label(tier).is_empty());
+            }
+            for axis in [UpAxis::YUp, UpAxis::ZUp] {
+                assert!(!s.up_axis_label(axis).is_empty());
+            }
+            for cull in [CullMode::Back, CullMode::Front, CullMode::None] {
+                assert!(!s.cull_mode_label(cull).is_empty());
+            }
+
+            if locale != Locale::EnUs {
+                assert_ne!(tb.shading_picker_label, en.tb_shading_picker_label);
+                assert_ne!(tb.shading_next, en.tb_shading_next);
+                assert_ne!(cam.clip_clamp_near_warning, en.cam_clip_clamp_near_warning);
+                assert_ne!(cam.clip_clamp_far_warning, en.cam_clip_clamp_far_warning);
+                assert_ne!(s.cull_mode_label(CullMode::Back), en.cull_mode_back);
+            }
         }
     }
 }

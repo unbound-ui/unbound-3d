@@ -250,50 +250,6 @@ fn compute_ground_elevation(min: [f32; 3], max: [f32; 3], up_axis: UpAxis) -> f3
     if elev.is_finite() { elev } else { 0.0 }
 }
 
-/// 返回指定画质档位的静态英文标识（消除每帧 `format!("{:?}")` 堆分配）。
-const fn quality_tier_label(tier: RenderQualityTier) -> &'static str {
-    match tier {
-        RenderQualityTier::Preview => "Preview",
-        RenderQualityTier::Studio => "Studio",
-        RenderQualityTier::Ultra => "Ultra",
-    }
-}
-
-/// 返回指定世界坐标系上轴的静态英文标识（消除每帧 `format!("{:?}")` 堆分配）。
-const fn up_axis_label(axis: UpAxis) -> &'static str {
-    match axis {
-        UpAxis::YUp => "YUp",
-        UpAxis::ZUp => "ZUp",
-    }
-}
-
-/// 返回指定面剔除模式的静态英文标识（消除每帧 `format!("{:?}")` 堆分配）。
-const fn cull_mode_label(mode: CullMode) -> &'static str {
-    match mode {
-        CullMode::Back => "Back",
-        CullMode::Front => "Front",
-        CullMode::None => "None",
-    }
-}
-
-/// 返回指定调试着色模式的简洁英文标识。
-const fn shading_mode_label(mode: DebugShadingMode) -> &'static str {
-    match mode {
-        DebugShadingMode::SolidLit => "SolidLit",
-        DebugShadingMode::Wireframe => "Wireframe",
-        DebugShadingMode::Normals => "Normals",
-        DebugShadingMode::PointCloud => "PointCloud",
-        DebugShadingMode::Faceted => "Faceted",
-        DebugShadingMode::SolidWithWireframe => "Solid+Wire",
-        DebugShadingMode::UvChecker => "UvChecker",
-        DebugShadingMode::Tangent => "Tangent",
-        DebugShadingMode::VertexColor => "VertexColor",
-        DebugShadingMode::Depth => "Depth",
-        DebugShadingMode::Overdraw => "Overdraw",
-        DebugShadingMode::MatCap => "MatCap",
-    }
-}
-
 /// 官方 3D Showcase 运行时状态（纯 CPU 权威状态，经由 `host-bridge` 同步至 GPU 宿主）。
 pub struct ShowcaseState {
     /// 当前激活的主窗口视图（3D 视口或统一设置中心）。
@@ -420,7 +376,8 @@ impl ShowcaseState {
     }
 
     fn shading_label(&self) -> &'static str {
-        shading_mode_label(self.viewport.shading_mode)
+        SandboxStrings::for_locale(self.settings.locale())
+            .shading_mode_label(self.viewport.shading_mode)
     }
 
     /// 切换几何体预设、重建多子网格并同步至宿主控制器。
@@ -1175,7 +1132,7 @@ impl ShowcaseApp {
                     strings.fmt_diag_line_1(
                         state.shading_label(),
                         diag.last_shadow_resolution,
-                        quality_tier_label(state.quality_tier),
+                        strings.quality_tier_label(state.quality_tier),
                     ),
                     12.0,
                 );
@@ -1183,7 +1140,7 @@ impl ShowcaseApp {
                     NODE_DIAG_LINE_2,
                     strings.fmt_diag_line_2(
                         diag.rendered_frames,
-                        up_axis_label(state.viewport.up_axis()),
+                        strings.up_axis_label(state.viewport.up_axis()),
                         diag.last_vram_bytes / 1024,
                     ),
                     12.0,
@@ -1331,7 +1288,7 @@ impl ShowcaseApp {
                         BTN_CYCLE_CULL,
                         ButtonDesc::new(
                             Rect::ZERO,
-                            strings.fmt_btn_cull_mode(cull_mode_label(state.cull_mode)),
+                            strings.fmt_btn_cull_mode(strings.cull_mode_label(state.cull_mode)),
                         )
                         .compact(),
                     );
@@ -2303,7 +2260,7 @@ impl Application for ShowcaseApp {
                                 pop.button(
                                     BTN_SHADING_DIRECT_BASE + idx as u64,
                                     ButtonDesc::toggle_button(
-                                        shading_mode_label(*mode),
+                                        strings.shading_mode_label(*mode),
                                         state.viewport.shading_mode == *mode,
                                     )
                                     .compact(),
