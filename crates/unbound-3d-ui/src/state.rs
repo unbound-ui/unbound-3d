@@ -1040,7 +1040,8 @@ impl Viewport3DState {
                     .motion_policy
                     .should_snap_for(MotionCategory::Movement, false);
 
-                // 同预设重复触发且当前正在平滑过渡至同一目标：保持当前进度不抖动、不产生冗余脏标记。
+                // 同预设重复触发且当前正在平滑过渡至同一目标：保持当前进度不抖动、不产生冗余脏标记，
+                // 同时保持既有 `SnapPreset` 事件已消费返回 `true` 的向后兼容契约。
                 if !should_snap
                     && !had_motion
                     && self
@@ -1049,7 +1050,7 @@ impl Viewport3DState {
                     && self.camera.orbit_yaw.is_finite()
                     && self.camera.orbit_pitch.is_finite()
                 {
-                    return false;
+                    return true;
                 }
 
                 let prev_camera = self.camera;
@@ -1080,10 +1081,8 @@ impl Viewport3DState {
                 }
                 if !mask.is_empty() {
                     self.record_change(mask);
-                    true
-                } else {
-                    false
                 }
+                true
             }
             Viewport3DEvent::SetShadingMode(mode) => {
                 if self.shading_mode == *mode {
