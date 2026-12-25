@@ -185,6 +185,13 @@ impl HeadlessRenderer {
         self.command_pool
     }
 
+    /// 在无头设备上同步录制并提交单次命令缓冲（等待队列完成后返回）。
+    pub fn submit_one_time<F>(&self, record: F) -> RenderResult<()>
+    where
+        F: FnOnce(vk::CommandBuffer) -> RenderResult<()>,
+    {
+        submit_one_time(&self.ctx, self.command_pool, record)
+    }
     /// 返回内部 [`PbrRenderer`] 只读引用。
     #[must_use]
     pub const fn renderer(&self) -> &PbrRenderer {
