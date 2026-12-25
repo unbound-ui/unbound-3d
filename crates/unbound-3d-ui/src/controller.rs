@@ -16,7 +16,9 @@ use unbound_widgets::{PerformanceSnapshot, TextCtx, ViewportId, WidgetOutput};
 
 use crate::orientation_gizmo_3d::GizmoAxis;
 use crate::state::{Viewport3DDirtyMask, Viewport3DState};
-use crate::viewport_3d::{Viewport3DDesc, Viewport3DEvent, Viewport3DPointerTracker};
+use crate::viewport_3d::{
+    Viewport3DDesc, Viewport3DEvent, Viewport3DPointerTracker, normalize_dpi_scale,
+};
 use crate::viewport_3d_stats_overlay::VIEWPORT_3D_STATS_TOGGLE_SUB_OFFSET;
 use crate::viewport_3d_toolbar::{
     Viewport3DToolbarAction, cycle_shading_mode, cycle_shading_mode_prev, toolbar_action_to_event,
@@ -165,11 +167,25 @@ impl Viewport3DController {
         self.bindings = bindings;
     }
 
-    /// 更新当前有效 DPI 缩放系数。
+    /// 更新当前有效 DPI 缩放系数（非有限或非正值忽略，极端正值钳制至安全区间）。
     pub fn set_dpi_scale(&mut self, dpi_scale: f32) {
         if dpi_scale.is_finite() && dpi_scale > 0.0 {
-            self.dpi_scale = dpi_scale;
+            self.dpi_scale = normalize_dpi_scale(dpi_scale);
         }
+    }
+
+    /// 返回当前生效的 DPI 缩放系数。
+    #[must_use]
+    pub const fn dpi_scale(&self) -> f32 {
+        self.dpi_scale
+    }
+
+    /// 重置控制器内部瞬态交互状态（拖拽捕获、按下锚点与性能快照去重指纹），确保手势序列可确定性重放。
+    pub fn reset_interaction(&mut self) {
+        self.tracker.on_capture_lost();
+        self.drag_started = false;
+        self.press_pos = None;
+        self.last_perf_fingerprint = None;
     }
 
     /// 返回底层独立指针追踪器的只读引用。
@@ -241,6 +257,9 @@ impl Viewport3DController {
                 }
             }
             AppEvent::PointerMove { pos, .. } => {
+                if !pos.x.is_finite() || !pos.y.is_finite() {
+                    return;
+                }
                 if self.tracker.active_viewport() == Some(self.viewport_id) {
                     self.tracker.set_config(state.navigation);
                     if self.drag_started {
@@ -249,15 +268,12 @@ impl Viewport3DController {
                             emit(Viewport3DEvent::Gesture(gesture_ev.gesture));
                         }
                     } else {
-                        let scale = if self.dpi_scale.is_finite() && self.dpi_scale > 0.0 {
-                            self.dpi_scale
-                        } else {
-                            1.0
-                        };
+                        let scale = f64::from(normalize_dpi_scale(self.dpi_scale));
                         let passed_slop = self.press_pos.is_none_or(|origin| {
-                            let dx = (pos.x - origin.x) / scale;
-                            let dy = (pos.y - origin.y) / scale;
-                            dx.hypot(dy) >= DRAG_SLOP_LOGICAL_PX
+                            let dx = (f64::from(pos.x) - f64::from(origin.x)) / scale;
+                            let dy = (f64::from(pos.y) - f64::from(origin.y)) / scale;
+                            let dist = dx.hypot(dy);
+                            dist.is_finite() && dist >= f64::from(DRAG_SLOP_LOGICAL_PX)
                         });
                         if passed_slop
                             && let Some(gesture_ev) =

@@ -70,7 +70,7 @@ pub fn compute_world_scale_bar_with_unit(
     unit_label: &str,
 ) -> Viewport3DScaleBarMetrics {
     let distance = if camera.distance.is_finite() {
-        camera.distance.abs().max(1e-6)
+        camera.distance.abs().clamp(1e-6, 1.0e30)
     } else {
         1.0
     };

@@ -43,6 +43,11 @@ fn sanitize_finite_or(value: f32, fallback: f32) -> f32 {
     if value.is_finite() { value } else { fallback }
 }
 
+#[inline]
+fn canonicalize_zero(value: f32) -> f32 {
+    if value == 0.0 { 0.0 } else { value }
+}
+
 /// 方向轴指示器在 3D 视口内的停靠角落。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum GizmoCorner {
@@ -149,6 +154,19 @@ impl GizmoAxis {
     #[must_use]
     pub const fn is_positive(self) -> bool {
         matches!(self, Self::PosX | Self::PosY | Self::PosZ)
+    }
+
+    /// 深度相同时的确定性绘制与命中优先级（值越大越靠前、越优先命中；正轴优先于负轴，轴序 `X > Y > Z`）。
+    #[must_use]
+    pub const fn tie_break_priority(self) -> u8 {
+        match self {
+            Self::NegZ => 0,
+            Self::NegY => 1,
+            Self::NegX => 2,
+            Self::PosZ => 3,
+            Self::PosY => 4,
+            Self::PosX => 5,
+        }
     }
 
     /// 返回轴线与轴端对应的主题颜色令牌（X=红 / Y=绿 / Z=蓝）。
@@ -372,7 +390,7 @@ pub fn project_gizmo_axes(gizmo_rect: Rect, camera: &OrbitCamera) -> [ProjectedG
     } else {
         0.0
     };
-    let arm_len = (min_dim * 0.34).max(8.0);
+    let arm_len = (min_dim.min(1.0e6) * 0.34).max(8.0);
     let pos_r = (arm_len * 0.24).clamp(5.0, 9.5);
     let neg_r = (arm_len * 0.17).clamp(3.5, 7.0);
 
@@ -382,17 +400,23 @@ pub fn project_gizmo_axes(gizmo_rect: Rect, camera: &OrbitCamera) -> [ProjectedG
         let sy = v[0] * up[0] + v[1] * up[1] + v[2] * up[2];
         // `forward` 指向相机观察方向；轴端越朝向相机（dot(-forward) 越大），深度越靠前。
         let depth = -(v[0] * forward[0] + v[1] * forward[1] + v[2] * forward[2]);
-        let px = sanitize_finite_or(center.x + sx * arm_len, 0.0);
-        let py = sanitize_finite_or(center.y - sy * arm_len, 0.0);
+        let px = canonicalize_zero(sanitize_finite_or(center.x + sx * arm_len, 0.0));
+        let py = canonicalize_zero(sanitize_finite_or(center.y - sy * arm_len, 0.0));
         ProjectedGizmoAxis {
             axis,
             screen_pos: Vec2::new(px, py),
-            depth: sanitize_finite_or(depth, 0.0),
+            depth: canonicalize_zero(sanitize_finite_or(depth, 0.0)),
             radius: if axis.is_positive() { pos_r } else { neg_r },
         }
     });
 
-    projected.sort_by(|a, b| a.depth.total_cmp(&b.depth));
+    projected.sort_by(|a, b| {
+        a.depth.total_cmp(&b.depth).then_with(|| {
+            a.axis
+                .tie_break_priority()
+                .cmp(&b.axis.tie_break_priority())
+        })
+    });
     projected
 }
 
@@ -407,6 +431,9 @@ pub fn hit_test_gizmo_axis(gizmo_rect: Rect, camera: &OrbitCamera, pos: Vec2) ->
         let hit_r = item.radius + 3.0;
         let dx = pos.x - item.screen_pos.x;
         let dy = pos.y - item.screen_pos.y;
+        if !dx.is_finite() || !dy.is_finite() {
+            continue;
+        }
         let dist_sq = dx * dx + dy * dy;
         if dist_sq.is_finite() && dist_sq <= hit_r * hit_r {
             return Some(item.axis);
@@ -434,12 +461,17 @@ pub fn emit_orientation_gizmo_3d(
     }
 
     let gizmo_rect = desc.gizmo_rect(viewport_rect);
-    if gizmo_rect.size.x <= 4.0 || gizmo_rect.size.y <= 4.0 {
+    let center = gizmo_rect.center();
+    if !is_valid_rect(gizmo_rect)
+        || gizmo_rect.size.x <= 4.0
+        || gizmo_rect.size.y <= 4.0
+        || !center.x.is_finite()
+        || !center.y.is_finite()
+    {
         return WidgetOutput::default();
     }
 
     let opacity = if state.disabled { 0.45 } else { 1.0 };
-    let center = gizmo_rect.center();
     let radius = gizmo_rect.size.x.min(gizmo_rect.size.y) * 0.5;
     let mut primitives = Vec::with_capacity(14);
     let mut payloads = Vec::with_capacity(6);
