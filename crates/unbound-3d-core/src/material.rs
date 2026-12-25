@@ -1,5 +1,7 @@
 //! Metallic-Roughness PBR 材质模型、贴图色彩空间与 UV 寻址模式定义。
 
+use crate::geometry::canonicalize_f32;
+
 /// 纹理采样的色彩空间约定。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TextureColorSpace {
@@ -44,6 +46,35 @@ impl AlphaMode {
             Self::Opaque => 0,
             Self::Mask { .. } => 1,
             Self::Blend => 2,
+        }
+    }
+
+    /// 返回经 `[0.0, 1.0]` 钳制后的 `Mask` 裁剪阈值（非有限值回退至 `0.5`）；非 `Mask` 模式返回 `None`。
+    #[must_use]
+    pub fn clamped_cutoff(self) -> Option<f32> {
+        match self {
+            Self::Mask { cutoff } => Some(sanitize_unit(cutoff, 0.5)),
+            Self::Opaque | Self::Blend => None,
+        }
+    }
+
+    /// 返回裁剪阈值消毒后的透明模式。
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        match self {
+            Self::Mask { cutoff } => Self::Mask {
+                cutoff: sanitize_unit(cutoff, 0.5),
+            },
+            Self::Opaque | Self::Blend => self,
+        }
+    }
+
+    /// 校验透明模式参数是否有限且处于合法区间。
+    #[must_use]
+    pub fn is_valid(self) -> bool {
+        match self {
+            Self::Mask { cutoff } => cutoff.is_finite() && (0.0..=1.0).contains(&cutoff),
+            Self::Opaque | Self::Blend => true,
         }
     }
 }
@@ -251,17 +282,141 @@ impl PbrMaterial {
     /// 返回钳制至 `[0.0, 1.0]` 的有效金属度（非有限值回退至默认值 `0.0`）。
     #[must_use]
     pub fn clamped_metallic(&self) -> f32 {
-        if self.metallic.is_finite() {
-            self.metallic.clamp(0.0, 1.0)
-        } else {
-            0.0
+        sanitize_unit(self.metallic, 0.0)
+    }
+
+    /// 返回钳制至 `[0.0, 1.0]` 的有效透明度分量（`base_color[3]`，非有限值回退至 `1.0`）。
+    #[must_use]
+    pub fn clamped_alpha(&self) -> f32 {
+        sanitize_unit(self.base_color[3], 1.0)
+    }
+
+    /// 返回消毒后的基础反照率 RGBA（RGB 钳制为非负有限值、非有限回退 `1.0`，Alpha 钳制至 `[0.0, 1.0]`）。
+    #[must_use]
+    pub fn clamped_base_color(&self) -> [f32; 4] {
+        [
+            sanitize_non_negative(self.base_color[0], 1.0),
+            sanitize_non_negative(self.base_color[1], 1.0),
+            sanitize_non_negative(self.base_color[2], 1.0),
+            self.clamped_alpha(),
+        ]
+    }
+
+    /// 返回消毒后的自发光 RGB 因子（非负有限值，非有限值回退 `0.0`）。
+    #[must_use]
+    pub fn clamped_emissive(&self) -> [f32; 3] {
+        [
+            sanitize_non_negative(self.emissive[0], 0.0),
+            sanitize_non_negative(self.emissive[1], 0.0),
+            sanitize_non_negative(self.emissive[2], 0.0),
+        ]
+    }
+
+    /// 返回消毒后的自发光强度倍率（非负有限值，非有限值回退 `1.0`）。
+    #[must_use]
+    pub fn clamped_emissive_strength(&self) -> f32 {
+        sanitize_non_negative(self.emissive_strength, 1.0)
+    }
+
+    /// 返回消毒后的切线空间法线缩放系数（非有限值回退 `1.0`）。
+    #[must_use]
+    pub fn clamped_normal_scale(&self) -> f32 {
+        sanitize_finite(self.normal_scale, 1.0)
+    }
+
+    /// 返回钳制至 `[0.0, 1.0]` 的环境遮蔽（AO）强度（非有限值回退 `1.0`）。
+    #[must_use]
+    pub fn clamped_occlusion_strength(&self) -> f32 {
+        sanitize_unit(self.occlusion_strength, 1.0)
+    }
+
+    /// 校验全部标量、颜色与透明模式参数是否有限且位于物理合法区间。
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.base_color[0].is_finite()
+            && self.base_color[0] >= 0.0
+            && self.base_color[1].is_finite()
+            && self.base_color[1] >= 0.0
+            && self.base_color[2].is_finite()
+            && self.base_color[2] >= 0.0
+            && self.base_color[3].is_finite()
+            && (0.0..=1.0).contains(&self.base_color[3])
+            && self.metallic.is_finite()
+            && (0.0..=1.0).contains(&self.metallic)
+            && self.roughness.is_finite()
+            && (0.04..=1.0).contains(&self.roughness)
+            && self.emissive.iter().all(|c| c.is_finite() && *c >= 0.0)
+            && self.emissive_strength.is_finite()
+            && self.emissive_strength >= 0.0
+            && self.normal_scale.is_finite()
+            && self.occlusion_strength.is_finite()
+            && (0.0..=1.0).contains(&self.occlusion_strength)
+            && self.alpha_mode.is_valid()
+    }
+
+    /// 确定性消毒全部材质标量、颜色、透明模式与贴图色彩空间约定。
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        Self {
+            base_color: self.clamped_base_color(),
+            metallic: self.clamped_metallic(),
+            roughness: self.clamped_roughness(),
+            emissive: self.clamped_emissive(),
+            emissive_strength: self.clamped_emissive_strength(),
+            normal_scale: self.clamped_normal_scale(),
+            occlusion_strength: self.clamped_occlusion_strength(),
+            alpha_mode: self.alpha_mode.sanitized(),
+            double_sided: self.double_sided,
+            base_color_texture: self.base_color_texture.map(|mut slot| {
+                slot.color_space = TextureColorSpace::Srgb;
+                slot
+            }),
+            normal_texture: self.normal_texture.map(|mut slot| {
+                slot.color_space = TextureColorSpace::Linear;
+                slot
+            }),
+            orm_texture: self.orm_texture.map(|mut slot| {
+                slot.color_space = TextureColorSpace::Linear;
+                slot
+            }),
+            emissive_texture: self.emissive_texture.map(|mut slot| {
+                slot.color_space = TextureColorSpace::Srgb;
+                slot
+            }),
         }
+    }
+}
+
+#[inline]
+fn sanitize_unit(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        canonicalize_f32(v.clamp(0.0, 1.0))
+    } else {
+        fallback
+    }
+}
+
+#[inline]
+fn sanitize_non_negative(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        canonicalize_f32(v.max(0.0))
+    } else {
+        fallback
+    }
+}
+
+#[inline]
+fn sanitize_finite(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        canonicalize_f32(v)
+    } else {
+        fallback
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::PbrMaterial;
+    use super::{AlphaMode, PbrMaterial, TextureColorSpace, TextureSlot};
 
     #[test]
     fn clamped_roughness_and_metallic_sanitize_nan_and_inf() {
@@ -282,5 +437,79 @@ mod tests {
             .with_metallic(1.5);
         assert_eq!(valid_mat.clamped_roughness(), 0.04);
         assert_eq!(valid_mat.clamped_metallic(), 1.0);
+    }
+
+    #[test]
+    fn material_sanitized_clamps_all_scalars_colors_alpha_and_is_bit_deterministic() {
+        let dirty = PbrMaterial {
+            base_color: [-0.5, f32::NAN, f32::INFINITY, 2.5],
+            metallic: -0.0,
+            roughness: f32::NEG_INFINITY,
+            emissive: [-1.0, f32::NAN, f32::INFINITY],
+            emissive_strength: f32::NAN,
+            normal_scale: f32::INFINITY,
+            occlusion_strength: -0.25,
+            alpha_mode: AlphaMode::Mask { cutoff: f32::NAN },
+            double_sided: true,
+            base_color_texture: Some(TextureSlot::linear(1)),
+            normal_texture: Some(TextureSlot::srgb(2)),
+            orm_texture: Some(TextureSlot::srgb(3)),
+            emissive_texture: Some(TextureSlot::linear(4)),
+        };
+        assert!(!dirty.is_valid());
+        assert!(!dirty.alpha_mode.is_valid());
+        assert_eq!(dirty.alpha_mode.clamped_cutoff(), Some(0.5));
+
+        let a = dirty.sanitized();
+        let b = dirty.sanitized();
+        assert!(a.is_valid());
+        assert_eq!(a, b);
+        assert_eq!(a.base_color, [0.0, 1.0, 1.0, 1.0]);
+        assert_eq!(a.metallic.to_bits(), 0.0_f32.to_bits());
+        assert_eq!(a.roughness, 0.5);
+        assert_eq!(a.emissive, [0.0, 0.0, 0.0]);
+        assert_eq!(a.emissive_strength, 1.0);
+        assert_eq!(a.normal_scale, 1.0);
+        assert_eq!(a.occlusion_strength, 0.0);
+        assert_eq!(a.alpha_mode, AlphaMode::Mask { cutoff: 0.5 });
+        assert_eq!(
+            a.base_color_texture.expect("bc").color_space,
+            TextureColorSpace::Srgb
+        );
+        assert_eq!(
+            a.normal_texture.expect("nm").color_space,
+            TextureColorSpace::Linear
+        );
+        assert_eq!(
+            a.orm_texture.expect("orm").color_space,
+            TextureColorSpace::Linear
+        );
+        assert_eq!(
+            a.emissive_texture.expect("em").color_space,
+            TextureColorSpace::Srgb
+        );
+
+        // 逐比特校验关键标量确定性与幂等性。
+        let c = a.sanitized();
+        for axis in 0..4 {
+            assert_eq!(a.base_color[axis].to_bits(), c.base_color[axis].to_bits());
+        }
+        assert_eq!(a.metallic.to_bits(), c.metallic.to_bits());
+        assert_eq!(a.roughness.to_bits(), c.roughness.to_bits());
+        assert_eq!(
+            a.occlusion_strength.to_bits(),
+            c.occlusion_strength.to_bits()
+        );
+        assert_eq!(a.alpha_mode.clamped_cutoff(), Some(0.5));
+        assert_eq!(AlphaMode::Opaque.clamped_cutoff(), None);
+        assert_eq!(AlphaMode::Blend.clamped_cutoff(), None);
+        assert_eq!(
+            AlphaMode::Mask { cutoff: -1.0 }.sanitized(),
+            AlphaMode::Mask { cutoff: 0.0 }
+        );
+        assert_eq!(
+            AlphaMode::Mask { cutoff: 3.0 }.sanitized(),
+            AlphaMode::Mask { cutoff: 1.0 }
+        );
     }
 }
