@@ -71,6 +71,20 @@ apt_packages = [
 UNBOUND_TEST_GPU = "cpu"
 
 [[partition]]
+name = "pipelines"
+description = "平权通用 Pass 零件库与中间 Pass 抓图验收（Lavapipe 无头回归）"
+packages = ["unbound-3d-pipelines"]
+apt_packages = [
+    "mesa-vulkan-drivers",
+    "libvulkan1",
+    "vulkan-tools",
+    "glslc",
+    "spirv-tools",
+]
+[partition.env]
+UNBOUND_TEST_GPU = "cpu"
+
+[[partition]]
 name = "host"
 description = "unbound-ui 宿主桥接、DeviceLost 恢复与交互展台冒烟（Lavapipe 离屏回归）"
 packages = ["unbound-3d-host", "unbound-3d-sandbox"]

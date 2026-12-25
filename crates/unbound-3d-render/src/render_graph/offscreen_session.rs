@@ -1,0 +1,669 @@
+//! 画风中立、零裸 Vulkan 句柄暴露的无头 `RenderGraph` 执行与中间 Pass 抓图会话（[`OffscreenGraphSession`]）。
+//!
+//! 供外部自定义 [`RenderStrategy`]、`unbound-3d-pipelines` 通用 Pass 零件库以及无头视觉回归测试使用：
+//! - 底层复用 [`HeadlessRenderer`] 的 Vulkan 1.3 + Bindless 设备（自动遵循 `UNBOUND_TEST_GPU=cpu` 选中 Mesa Lavapipe）；
+//! - 内部统一管理 [`RenderGraphExecutor`]、[`ShaderPipelineCache`]、确定性 `PipelineLayout` 缓存与网格显存缓冲；
+//! - 自动根据 [`ShaderReflectionDesc`] 与 [`PassDesc::accesses`] 绑定采样纹理/存储图像/采样器描述符，
+//!   自动执行 [`PassCommand::Draw`] 与 [`PassCommand::DispatchCompute`]，并一键回读任意命名中间 Pass 输出画布与
+//!   确定性 [`RenderDiagnosticsSnapshot`]。
+
+use std::collections::BTreeMap;
+
+use ash::vk;
+use unbound_3d_core::PbrVertex;
+
+use crate::contract::pass_desc::{PassCommand, PassDesc, PassKind, PassResourceAccess};
+use crate::contract::shader_pipeline::{
+    ShaderBindingDesc, ShaderBindingKind, ShaderPipelineDesc, ShaderPipelineHandle,
+};
+use crate::contract::strategy::{RenderStrategy, StrategyFrameInput, StrategyFramePlan};
+use crate::diagnostics::RenderDiagnosticsSnapshot;
+use crate::draw_primitives::{
+    MeshDrawBinding, RenderableInstanceEntry, SimpleDrawResourceTable, record_dispatch_compute,
+    record_draw_command,
+};
+use crate::error::{RenderError, RenderResult};
+use crate::headless::HeadlessRenderer;
+use crate::instancing::MeshId;
+use crate::render_graph::PassExecutionStats;
+use crate::render_graph::capture::{CapturedFrameReport, PassCaptureTarget};
+use crate::render_graph::executor::{PassExecutionContext, RenderGraphExecutor};
+use crate::shader_pipeline::{
+    ShaderPipelineCache, build_pipeline_layout, shader_binding_kind_to_vk,
+};
+use crate::vk_helpers::GpuBuffer;
+
+/// 用于持久化缓存 `(DescriptorSetLayout, PipelineLayout)` 的确定性键。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct PipelineLayoutCacheKey {
+    /// Set 0 的资源绑定反射签名（已按 `binding` 升序规范化）。
+    set0_bindings: Vec<(u32, u8, u32, u32)>,
+    /// Push Constant 总字节大小。
+    push_constant_size: u32,
+    /// Push Constant 着色器阶段掩码原始值。
+    push_constant_stages_raw: u32,
+}
+
+struct CachedPipelineLayout {
+    set0_layout: Option<vk::DescriptorSetLayout>,
+    pipeline_layout: vk::PipelineLayout,
+    sorted_bindings: Vec<ShaderBindingDesc>,
+}
+
+struct UploadedMeshBuffers {
+    vertex_buffer: GpuBuffer,
+    index_buffer: GpuBuffer,
+}
+
+/// 画风中立的无头 `RenderGraph` 执行与中间 Pass 抓图会话（对外零 `ash::vk` 类型泄漏）。
+pub struct OffscreenGraphSession {
+    headless: HeadlessRenderer,
+    executor: RenderGraphExecutor,
+    pipeline_cache: ShaderPipelineCache,
+    linear_sampler: vk::Sampler,
+    layouts: BTreeMap<PipelineLayoutCacheKey, CachedPipelineLayout>,
+    meshes: BTreeMap<MeshId, UploadedMeshBuffers>,
+    resource_table: SimpleDrawResourceTable,
+}
+
+impl OffscreenGraphSession {
+    /// 创建独立无头 `RenderGraph` 执行会话（遵循 `UNBOUND_TEST_GPU=cpu` 优先选择 Mesa Lavapipe）。
+    pub fn new() -> RenderResult<Self> {
+        let headless = HeadlessRenderer::new()?;
+        let ctx = headless.device_context().clone();
+        let executor = RenderGraphExecutor::new(ctx.clone());
+        let pipeline_cache = ShaderPipelineCache::new(&ctx.device)?;
+
+        let sampler_info = vk::SamplerCreateInfo::default()
+            .mag_filter(vk::Filter::LINEAR)
+            .min_filter(vk::Filter::LINEAR)
+            .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .min_lod(0.0)
+            .max_lod(1.0);
+        let linear_sampler = unsafe { ctx.device.create_sampler(&sampler_info, None)? };
+
+        Ok(Self {
+            headless,
+            executor,
+            pipeline_cache,
+            linear_sampler,
+            layouts: BTreeMap::new(),
+            meshes: BTreeMap::new(),
+            resource_table: SimpleDrawResourceTable::new(),
+        })
+    }
+
+    /// 返回当前底层 Vulkan 物理设备名称（如 `llvmpipe`）。
+    #[must_use]
+    pub fn device_name(&self) -> &str {
+        self.headless.device_name()
+    }
+
+    /// 返回最近一帧执行产出的确定性 [`RenderDiagnosticsSnapshot`]。
+    #[must_use]
+    pub const fn diagnostics_snapshot(&self) -> &RenderDiagnosticsSnapshot {
+        self.executor.diagnostics_snapshot()
+    }
+
+    /// 上传或替换指定 [`MeshId`] 的静态网格顶点与 `u32` 索引缓冲，供 `FilteredInstances` / `Instanced` 绘制原语消费。
+    pub fn upload_mesh_data(
+        &mut self,
+        mesh_id: MeshId,
+        vertices: &[PbrVertex],
+        indices: &[u32],
+    ) -> RenderResult<()> {
+        if vertices.is_empty() || indices.is_empty() {
+            return Err(RenderError::InvalidInput(
+                "mesh vertices and indices must not be empty".to_owned(),
+            ));
+        }
+        let ctx = self.headless.device_context().clone();
+        let vertex_bytes: &[u8] = bytemuck::cast_slice(vertices);
+        let index_bytes: &[u8] = bytemuck::cast_slice(indices);
+
+        let vertex_buffer = GpuBuffer::new(
+            &ctx,
+            vertex_bytes.len() as vk::DeviceSize,
+            vk::BufferUsageFlags::VERTEX_BUFFER,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )?;
+        if let Err(err) = vertex_buffer.write_bytes(&ctx.device, vertex_bytes) {
+            let mut vb = vertex_buffer;
+            vb.destroy(&ctx.device);
+            return Err(err);
+        }
+        let index_buffer = match GpuBuffer::new(
+            &ctx,
+            index_bytes.len() as vk::DeviceSize,
+            vk::BufferUsageFlags::INDEX_BUFFER,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        ) {
+            Ok(buf) => {
+                if let Err(err) = buf.write_bytes(&ctx.device, index_bytes) {
+                    let mut ib = buf;
+                    ib.destroy(&ctx.device);
+                    let mut vb = vertex_buffer;
+                    vb.destroy(&ctx.device);
+                    return Err(err);
+                }
+                buf
+            }
+            Err(err) => {
+                let mut vb = vertex_buffer;
+                vb.destroy(&ctx.device);
+                return Err(err);
+            }
+        };
+        let index_count = u32::try_from(indices.len()).map_err(|_| {
+            RenderError::InvalidInput("mesh index count exceeds u32::MAX".to_owned())
+        })?;
+
+        self.resource_table.insert_mesh(
+            mesh_id,
+            MeshDrawBinding::indexed(Some(vertex_buffer.buffer), index_buffer.buffer, index_count),
+        );
+        if let Some(mut old) = self.meshes.insert(
+            mesh_id,
+            UploadedMeshBuffers {
+                vertex_buffer,
+                index_buffer,
+            },
+        ) {
+            old.vertex_buffer.destroy(&ctx.device);
+            old.index_buffer.destroy(&ctx.device);
+        }
+        Ok(())
+    }
+
+    /// 设置当前帧可供 [`DrawPrimitive::FilteredInstances`] 按 64 位 [`RenderLayerMask`] 筛选的候选实例列表。
+    pub fn set_instances(&mut self, instances: Vec<RenderableInstanceEntry>) {
+        self.resource_table
+            .set_filtered_instances(instances, None, 1);
+    }
+
+    /// 执行给定 [`RenderStrategy`] 的单帧构图计划，并回读请求的任意命名中间 Pass 画布与确定性诊断快照。
+    pub fn execute_strategy_with_captures<S: RenderStrategy>(
+        &mut self,
+        strategy: &mut S,
+        input: &StrategyFrameInput,
+        captures: &[PassCaptureTarget],
+    ) -> RenderResult<CapturedFrameReport> {
+        let plan = strategy.build_frame_plan(input)?;
+        self.execute_plan_with_captures(
+            &plan,
+            input.viewport_width,
+            input.viewport_height,
+            captures,
+        )
+    }
+
+    /// 执行任意声明式 [`StrategyFramePlan`]，自动编译/缓存 PSO、绑定中间画布描述符、录制绘制/计算指令，
+    /// 并同步回读请求的任意命名中间 Pass 画布与确定性 [`RenderDiagnosticsSnapshot`]。
+    pub fn execute_plan_with_captures(
+        &mut self,
+        plan: &StrategyFramePlan,
+        viewport_width: u32,
+        viewport_height: u32,
+        captures: &[PassCaptureTarget],
+    ) -> RenderResult<CapturedFrameReport> {
+        plan.validate()?;
+
+        let ctx = self.headless.device_context().clone();
+        let command_pool = self.headless.command_pool();
+
+        // 预先为计划内所有 ShaderPipeline 确保 PipelineLayout 缓存并编译 PSO。
+        let mut compiled_pipelines = Vec::with_capacity(plan.pipelines.len());
+        let mut pipeline_layout_keys = Vec::with_capacity(plan.pipelines.len());
+        for desc in &plan.pipelines {
+            let key = self.ensure_pipeline_layout(&ctx.device, desc)?;
+            let layout = self.layouts[&key].pipeline_layout;
+            let info = self.pipeline_cache.get_or_create(&ctx, desc, layout)?;
+            compiled_pipelines.push(info);
+            pipeline_layout_keys.push(key);
+        }
+
+        // 跟踪本帧临时分配的 DescriptorPool，待 GPU 执行完毕后统一销毁。
+        let mut transient_pools: Vec<vk::DescriptorPool> = Vec::new();
+        let linear_sampler = self.linear_sampler;
+        let layouts_ref = &self.layouts;
+        let resource_table_ref = &self.resource_table;
+
+        let report_result = self.executor.execute_plan_and_capture(
+            command_pool,
+            plan,
+            viewport_width,
+            viewport_height,
+            &[],
+            captures,
+            |pass_ctx| {
+                let Some(pass_desc) = pass_ctx.pass_desc else {
+                    return Ok(PassExecutionStats::default());
+                };
+                record_pass_commands(
+                    pass_ctx,
+                    pass_desc,
+                    &compiled_pipelines,
+                    &pipeline_layout_keys,
+                    layouts_ref,
+                    resource_table_ref,
+                    linear_sampler,
+                    &mut transient_pools,
+                )
+            },
+        );
+
+        for pool in transient_pools {
+            unsafe {
+                ctx.device.destroy_descriptor_pool(pool, None);
+            }
+        }
+
+        report_result
+    }
+
+    /// 按管线反射签名获取或创建持久化的 `(DescriptorSetLayout, PipelineLayout)`。
+    fn ensure_pipeline_layout(
+        &mut self,
+        device: &ash::Device,
+        desc: &ShaderPipelineDesc,
+    ) -> RenderResult<PipelineLayoutCacheKey> {
+        let mut bindings = collect_set0_bindings(desc)?;
+        bindings.sort_by_key(|b| b.binding);
+
+        let push_constant_size = desc.push_constant_size();
+        let push_constant_stages = match desc {
+            ShaderPipelineDesc::Graphics(_) => vk::ShaderStageFlags::ALL_GRAPHICS,
+            ShaderPipelineDesc::Compute(_) => vk::ShaderStageFlags::COMPUTE,
+        };
+
+        let key = PipelineLayoutCacheKey {
+            set0_bindings: bindings
+                .iter()
+                .map(|b| {
+                    (
+                        b.binding,
+                        binding_kind_discriminant(b.kind),
+                        b.count,
+                        b.stage_mask,
+                    )
+                })
+                .collect(),
+            push_constant_size,
+            push_constant_stages_raw: push_constant_stages.as_raw(),
+        };
+
+        if self.layouts.contains_key(&key) {
+            return Ok(key);
+        }
+
+        let (set0_layout, set_layouts_slice) = if bindings.is_empty() {
+            (None, Vec::new())
+        } else {
+            let vk_bindings: Vec<vk::DescriptorSetLayoutBinding<'_>> = bindings
+                .iter()
+                .map(|b| {
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(b.binding)
+                        .descriptor_type(shader_binding_kind_to_vk(b.kind))
+                        .descriptor_count(b.count.max(1))
+                        .stage_flags(stage_mask_to_vk(b.stage_mask))
+                })
+                .collect();
+            let set_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&vk_bindings);
+            let layout = unsafe { device.create_descriptor_set_layout(&set_info, None)? };
+            (Some(layout), vec![layout])
+        };
+
+        let pipeline_layout = match build_pipeline_layout(
+            device,
+            &set_layouts_slice,
+            push_constant_size,
+            push_constant_stages,
+        ) {
+            Ok(layout) => layout,
+            Err(err) => {
+                if let Some(sl) = set0_layout {
+                    unsafe { device.destroy_descriptor_set_layout(sl, None) };
+                }
+                return Err(err);
+            }
+        };
+
+        self.layouts.insert(
+            key.clone(),
+            CachedPipelineLayout {
+                set0_layout,
+                pipeline_layout,
+                sorted_bindings: bindings,
+            },
+        );
+        Ok(key)
+    }
+}
+
+impl Drop for OffscreenGraphSession {
+    fn drop(&mut self) {
+        let device = self.headless.device_context().device.clone();
+        unsafe {
+            let _ = device.device_wait_idle();
+        }
+        self.pipeline_cache.destroy(&device);
+        for (_, cached) in std::mem::take(&mut self.layouts) {
+            unsafe {
+                device.destroy_pipeline_layout(cached.pipeline_layout, None);
+                if let Some(sl) = cached.set0_layout {
+                    device.destroy_descriptor_set_layout(sl, None);
+                }
+            }
+        }
+        for (_, mut mesh) in std::mem::take(&mut self.meshes) {
+            mesh.vertex_buffer.destroy(&device);
+            mesh.index_buffer.destroy(&device);
+        }
+        if self.linear_sampler != vk::Sampler::null() {
+            unsafe {
+                device.destroy_sampler(self.linear_sampler, None);
+            }
+            self.linear_sampler = vk::Sampler::null();
+        }
+        self.executor.destroy();
+    }
+}
+
+/// 录制单个 Pass 内的全部 [`PassCommand`]，并按着色器反射自动绑定 Set 0 的画布纹理与采样器。
+#[expect(clippy::too_many_arguments)]
+fn record_pass_commands(
+    pass_ctx: &PassExecutionContext<'_>,
+    pass_desc: &PassDesc,
+    compiled_pipelines: &[crate::shader_pipeline::CompiledPipelineInfo],
+    pipeline_layout_keys: &[PipelineLayoutCacheKey],
+    layouts: &BTreeMap<PipelineLayoutCacheKey, CachedPipelineLayout>,
+    resource_table: &SimpleDrawResourceTable,
+    linear_sampler: vk::Sampler,
+    transient_pools: &mut Vec<vk::DescriptorPool>,
+) -> RenderResult<PassExecutionStats> {
+    let mut total_draw_calls = 0_u32;
+
+    for cmd in &pass_desc.commands {
+        let pipeline_handle: ShaderPipelineHandle = match cmd {
+            PassCommand::Draw(draw) => draw.pipeline,
+            PassCommand::DispatchCompute(dispatch) => dispatch.pipeline,
+        };
+        let p_idx = pipeline_handle.raw() as usize;
+        let p_info = compiled_pipelines.get(p_idx).ok_or_else(|| {
+            RenderError::InvalidInput(format!(
+                "pass '{}' pipeline handle {} out of bounds",
+                pass_desc.name,
+                pipeline_handle.raw()
+            ))
+        })?;
+        let layout_key = &pipeline_layout_keys[p_idx];
+        let cached_layout = &layouts[layout_key];
+
+        // 若该管线声明了 Set 0 资源绑定，则按 pass_desc.accesses 顺序自动分配并更新 DescriptorSet。
+        if let Some(set0_layout) = cached_layout.set0_layout {
+            let (pool, set) = allocate_and_bind_pass_set0(
+                pass_ctx,
+                pass_desc,
+                set0_layout,
+                &cached_layout.sorted_bindings,
+                linear_sampler,
+            )?;
+            transient_pools.push(pool);
+            let bind_point = match pass_desc.kind {
+                PassKind::Graphics => vk::PipelineBindPoint::GRAPHICS,
+                PassKind::Compute => vk::PipelineBindPoint::COMPUTE,
+            };
+            unsafe {
+                pass_ctx.device.cmd_bind_descriptor_sets(
+                    pass_ctx.cmd,
+                    bind_point,
+                    p_info.layout,
+                    0,
+                    std::slice::from_ref(&set),
+                    &[],
+                );
+            }
+        }
+
+        match cmd {
+            PassCommand::Draw(draw) => {
+                let stats = record_draw_command(
+                    pass_ctx.device,
+                    pass_ctx.cmd,
+                    p_info,
+                    draw,
+                    resource_table,
+                )?;
+                total_draw_calls = total_draw_calls.saturating_add(stats.draw_calls);
+            }
+            PassCommand::DispatchCompute(dispatch) => {
+                record_dispatch_compute(pass_ctx.device, pass_ctx.cmd, p_info, dispatch)?;
+                total_draw_calls = total_draw_calls.saturating_add(1);
+            }
+        }
+    }
+
+    Ok(PassExecutionStats {
+        draw_calls: total_draw_calls,
+        triangles: 0,
+        cpu_record_time_us: 0,
+    })
+}
+
+/// 根据 Pass 的 `accesses` 与着色器 Set 0 反射绑定，创建临时 DescriptorPool 与 DescriptorSet 并写入图像/采样器。
+fn allocate_and_bind_pass_set0(
+    pass_ctx: &PassExecutionContext<'_>,
+    pass_desc: &PassDesc,
+    set0_layout: vk::DescriptorSetLayout,
+    bindings: &[ShaderBindingDesc],
+    linear_sampler: vk::Sampler,
+) -> RenderResult<(vk::DescriptorPool, vk::DescriptorSet)> {
+    // 收集该 Pass 的只读采样画布视图与 Storage 图像视图（严格保持声明顺序）。
+    let mut sampled_views: Vec<vk::ImageView> = Vec::new();
+    let mut storage_views: Vec<vk::ImageView> = Vec::new();
+    for access in &pass_desc.accesses {
+        match access.access {
+            PassResourceAccess::SampledRead => {
+                let resolved = pass_ctx.canvas(access.canvas).ok_or_else(|| {
+                    RenderError::InvalidInput(format!(
+                        "pass '{}' missing resolved sampled canvas {}",
+                        pass_desc.name, access.canvas
+                    ))
+                })?;
+                sampled_views.push(resolved.sampled_view);
+            }
+            PassResourceAccess::HistoryPreviousRead => {
+                let resolved = pass_ctx.history_previous(access.canvas).ok_or_else(|| {
+                    RenderError::InvalidInput(format!(
+                        "pass '{}' missing resolved history-previous canvas {}",
+                        pass_desc.name, access.canvas
+                    ))
+                })?;
+                sampled_views.push(resolved.sampled_view);
+            }
+            PassResourceAccess::StorageRead
+            | PassResourceAccess::StorageWrite
+            | PassResourceAccess::StorageReadWrite => {
+                let resolved = pass_ctx.canvas(access.canvas).ok_or_else(|| {
+                    RenderError::InvalidInput(format!(
+                        "pass '{}' missing resolved storage canvas {}",
+                        pass_desc.name, access.canvas
+                    ))
+                })?;
+                storage_views.push(resolved.view);
+            }
+            _ => {}
+        }
+    }
+
+    let pool_sizes: Vec<vk::DescriptorPoolSize> = bindings
+        .iter()
+        .map(|b| vk::DescriptorPoolSize {
+            ty: shader_binding_kind_to_vk(b.kind),
+            descriptor_count: b.count.max(1),
+        })
+        .collect();
+    let pool_info = vk::DescriptorPoolCreateInfo::default()
+        .max_sets(1)
+        .pool_sizes(&pool_sizes);
+    let pool = unsafe { pass_ctx.device.create_descriptor_pool(&pool_info, None)? };
+
+    let alloc_info = vk::DescriptorSetAllocateInfo::default()
+        .descriptor_pool(pool)
+        .set_layouts(std::slice::from_ref(&set0_layout));
+    let set = match unsafe { pass_ctx.device.allocate_descriptor_sets(&alloc_info) } {
+        Ok(sets) => sets[0],
+        Err(err) => {
+            unsafe { pass_ctx.device.destroy_descriptor_pool(pool, None) };
+            return Err(err.into());
+        }
+    };
+
+    let mut image_infos: Vec<vk::DescriptorImageInfo> = Vec::with_capacity(bindings.len());
+    let mut sampled_cursor = 0_usize;
+    let mut storage_cursor = 0_usize;
+
+    for b in bindings {
+        let info = match b.kind {
+            ShaderBindingKind::SampledImage => {
+                let Some(&view) = sampled_views.get(sampled_cursor) else {
+                    unsafe { pass_ctx.device.destroy_descriptor_pool(pool, None) };
+                    return Err(RenderError::InvalidInput(format!(
+                        "pass '{}' shader expects SampledImage at binding {} but only {} SampledRead accesses were declared",
+                        pass_desc.name,
+                        b.binding,
+                        sampled_views.len()
+                    )));
+                };
+                sampled_cursor += 1;
+                vk::DescriptorImageInfo {
+                    sampler: vk::Sampler::null(),
+                    image_view: view,
+                    image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                }
+            }
+            ShaderBindingKind::StorageImage => {
+                let Some(&view) = storage_views.get(storage_cursor) else {
+                    unsafe { pass_ctx.device.destroy_descriptor_pool(pool, None) };
+                    return Err(RenderError::InvalidInput(format!(
+                        "pass '{}' shader expects StorageImage at binding {} but only {} Storage accesses were declared",
+                        pass_desc.name,
+                        b.binding,
+                        storage_views.len()
+                    )));
+                };
+                storage_cursor += 1;
+                vk::DescriptorImageInfo {
+                    sampler: vk::Sampler::null(),
+                    image_view: view,
+                    image_layout: vk::ImageLayout::GENERAL,
+                }
+            }
+            ShaderBindingKind::Sampler => vk::DescriptorImageInfo {
+                sampler: linear_sampler,
+                image_view: vk::ImageView::null(),
+                image_layout: vk::ImageLayout::UNDEFINED,
+            },
+            ShaderBindingKind::UniformBuffer | ShaderBindingKind::StorageBuffer => {
+                unsafe { pass_ctx.device.destroy_descriptor_pool(pool, None) };
+                return Err(RenderError::InvalidInput(format!(
+                    "pass '{}' unsupported auto-bound buffer descriptor kind {:?} at set 0 binding {}",
+                    pass_desc.name, b.kind, b.binding
+                )));
+            }
+        };
+        image_infos.push(info);
+    }
+
+    let writes: Vec<vk::WriteDescriptorSet<'_>> = bindings
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(b.binding)
+                .descriptor_type(shader_binding_kind_to_vk(b.kind))
+                .image_info(std::slice::from_ref(&image_infos[i]))
+        })
+        .collect();
+    unsafe {
+        pass_ctx.device.update_descriptor_sets(&writes, &[]);
+    }
+
+    Ok((pool, set))
+}
+
+/// 合并同一管线全部着色器阶段中 Set 0 的资源绑定反射描述。
+fn collect_set0_bindings(desc: &ShaderPipelineDesc) -> RenderResult<Vec<ShaderBindingDesc>> {
+    let mut merged: BTreeMap<u32, ShaderBindingDesc> = BTreeMap::new();
+    let mut ingest = |bindings: &[ShaderBindingDesc]| -> RenderResult<()> {
+        for b in bindings {
+            if b.set != 0 {
+                return Err(RenderError::InvalidInput(format!(
+                    "OffscreenGraphSession currently auto-binds set 0 only, got set {}",
+                    b.set
+                )));
+            }
+            match merged.get_mut(&b.binding) {
+                Some(existing) => {
+                    if existing.kind != b.kind || existing.count != b.count {
+                        return Err(RenderError::InvalidInput(format!(
+                            "conflicting shader binding reflection at set 0 binding {}",
+                            b.binding
+                        )));
+                    }
+                    existing.stage_mask |= b.stage_mask;
+                }
+                None => {
+                    merged.insert(b.binding, b.clone());
+                }
+            }
+        }
+        Ok(())
+    };
+
+    match desc {
+        ShaderPipelineDesc::Graphics(g) => {
+            ingest(&g.vertex_shader.reflection.bindings)?;
+            if let Some(frag) = &g.fragment_shader {
+                ingest(&frag.reflection.bindings)?;
+            }
+        }
+        ShaderPipelineDesc::Compute(c) => {
+            ingest(&c.compute_shader.reflection.bindings)?;
+        }
+    }
+    Ok(merged.into_values().collect())
+}
+
+const fn binding_kind_discriminant(kind: ShaderBindingKind) -> u8 {
+    match kind {
+        ShaderBindingKind::SampledImage => 0,
+        ShaderBindingKind::StorageImage => 1,
+        ShaderBindingKind::Sampler => 2,
+        ShaderBindingKind::UniformBuffer => 3,
+        ShaderBindingKind::StorageBuffer => 4,
+    }
+}
+
+fn stage_mask_to_vk(mask: u32) -> vk::ShaderStageFlags {
+    let mut flags = vk::ShaderStageFlags::empty();
+    if (mask & 0b001) != 0 {
+        flags |= vk::ShaderStageFlags::VERTEX;
+    }
+    if (mask & 0b010) != 0 {
+        flags |= vk::ShaderStageFlags::FRAGMENT;
+    }
+    if (mask & 0b100) != 0 {
+        flags |= vk::ShaderStageFlags::COMPUTE;
+    }
+    if flags.is_empty() {
+        vk::ShaderStageFlags::ALL
+    } else {
+        flags
+    }
+}

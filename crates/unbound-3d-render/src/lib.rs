@@ -72,10 +72,12 @@ pub use math::{
 pub use mesh_gpu::{DEFAULT_VBO_RING_LEN, GpuMesh, compute_submesh_draw_order};
 pub use pipeline::{PbrPipelineKey, PbrPipelineVariant, resolve_pbr_pipeline_key};
 pub use render_graph::{
-    CanvasPool, CanvasResourceSpec, CompiledRenderGraph, PassBuilder, PassExecutionContext,
-    PassExecutionStats, PassId, PlannedBarrier, RenderGraphBuilder, RenderGraphError,
-    RenderGraphExecutor, ResolvedCanvas, ResourceId, ResourceState, TransientSlotKey,
-    canvas_format_aspect, canvas_msaa_to_vk, canvas_usage_to_vk,
+    CanvasPool, CanvasResourceSpec, CapturedCanvas, CapturedCanvasSummary, CapturedFrameReport,
+    CapturedFrameSummary, CompiledRenderGraph, OffscreenGraphSession, PassBuilder,
+    PassCaptureTarget, PassExecutionContext, PassExecutionStats, PassId, PendingCaptureReadback,
+    PlannedBarrier, RenderGraphBuilder, RenderGraphError, RenderGraphExecutor, ResolvedCanvas,
+    ResourceId, ResourceState, TransientSlotKey, canvas_capture_format_info, canvas_format_aspect,
+    canvas_msaa_to_vk, canvas_usage_to_vk,
 };
 pub use renderer::{
     FrameUniform, HelperLinesKey, MaterialUniform, PbrPushConstants, PbrRenderer, RenderPassInput,

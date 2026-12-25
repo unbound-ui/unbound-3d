@@ -2755,6 +2755,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "unbound-3d-pipelines"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "serde",
+ "serde_json",
+ "unbound-3d-core",
+ "unbound-3d-render",
+]
+
+[[package]]
 name = "unbound-3d-render"
 version = "0.1.0"
 dependencies = [

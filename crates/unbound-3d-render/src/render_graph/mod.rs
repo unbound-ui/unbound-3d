@@ -11,7 +11,9 @@
 //!   与 Compute 混排，并汇总生成确定性 [`RenderDiagnosticsSnapshot`]。
 
 pub mod canvas_pool;
+pub mod capture;
 pub mod executor;
+pub mod offscreen_session;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -33,7 +35,12 @@ pub use canvas_pool::{
     CanvasPool, CanvasResourceSpec, ResolvedCanvas, TransientSlotKey, canvas_format_aspect,
     canvas_format_to_vk, canvas_msaa_to_vk, canvas_usage_to_vk,
 };
+pub use capture::{
+    CapturedCanvas, CapturedCanvasSummary, CapturedFrameReport, CapturedFrameSummary,
+    PassCaptureTarget, PendingCaptureReadback, canvas_capture_format_info,
+};
 pub use executor::{PassExecutionContext, RenderGraphExecutor};
+pub use offscreen_session::OffscreenGraphSession;
 
 /// Render Graph 逻辑图像资源句柄。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
