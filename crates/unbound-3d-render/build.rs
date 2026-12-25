@@ -1,5 +1,6 @@
-//! 着色器构建脚本：优先通过 `slangc` 将 `.slang` 编译为 SPIR-V 1.6 并使用 `spirv-val` 校验，
-//! 无 `slangc` 环境时自动回退至签入仓库的 `shaders/spv/*.spv` 预编译二进制。
+//! 着色器构建脚本：优先通过 `slangc` 将 `.slang` 编译为 SPIR-V 1.6、导出伴随反射 JSON，
+//! 并使用 `spirv-val` 校验；无 `slangc` 环境时自动回退至签入仓库的 `shaders/spv/*.spv` 与
+//! `shaders/spv/*.refl.json` 预编译产物。
 
 use std::env;
 use std::fs;
@@ -9,7 +10,7 @@ use std::process::Command;
 struct ShaderSpec {
     /// 着色器基础名称（对应 `shaders/<name>.slang` 与 `shaders/spv/<name>.spv`）。
     name: &'static str,
-    /// Slang 管线阶段参数（`vertex` 或 `fragment`）。
+    /// Slang 管线阶段参数（`vertex`、`fragment` 或 `compute`）。
     stage: &'static str,
 }
 
@@ -56,41 +57,82 @@ fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let shader_dir = manifest_dir.join("shaders");
+    let modules_dir = shader_dir.join("modules");
     let prebuilt_dir = shader_dir.join("spv");
 
     println!("cargo:rerun-if-changed=shaders");
+    println!("cargo:rerun-if-env-changed=SLANGC");
+    println!("cargo:rerun-if-env-changed=SPIRV_VAL");
     println!("cargo:rerun-if-env-changed=VULKAN_SDK");
 
-    let slangc = find_tool("slangc", "-v");
-    let spirv_val = find_tool("spirv-val", "--version");
+    let slangc = find_tool("SLANGC", "slangc", "-v");
+    let spirv_val = find_tool("SPIRV_VAL", "spirv-val", "--version");
 
     for spec in SHADERS {
         let src_path = shader_dir.join(format!("{}.slang", spec.name));
-        let prebuilt_path = prebuilt_dir.join(format!("{}.spv", spec.name));
-        let out_path = out_dir.join(format!("{}.spv", spec.name));
+        let prebuilt_spv_path = prebuilt_dir.join(format!("{}.spv", spec.name));
+        let prebuilt_refl_path = prebuilt_dir.join(format!("{}.refl.json", spec.name));
+        let out_spv_path = out_dir.join(format!("{}.spv", spec.name));
+        let out_raw_refl_path = out_dir.join(format!("{}.slang_refl.json", spec.name));
+        let out_refl_path = out_dir.join(format!("{}.refl.json", spec.name));
 
         println!("cargo:rerun-if-changed={}", src_path.display());
-        println!("cargo:rerun-if-changed={}", prebuilt_path.display());
+        println!("cargo:rerun-if-changed={}", prebuilt_spv_path.display());
+        println!("cargo:rerun-if-changed={}", prebuilt_refl_path.display());
 
         if let Some(ref slangc_bin) = slangc {
-            compile_with_slangc(slangc_bin, &src_path, spec.stage, &out_path);
+            compile_with_slangc(
+                slangc_bin,
+                &src_path,
+                &modules_dir,
+                spec.stage,
+                &out_spv_path,
+                &out_raw_refl_path,
+            );
             if let Some(ref spirv_val_bin) = spirv_val {
-                validate_with_spirv_val(spirv_val_bin, &out_path);
+                validate_with_spirv_val(spirv_val_bin, &out_spv_path);
+            }
+            if prebuilt_refl_path.is_file() {
+                fs::copy(&prebuilt_refl_path, &out_refl_path).unwrap_or_else(|err| {
+                    panic!(
+                        "failed to copy prebuilt reflection {} -> {}: {err}",
+                        prebuilt_refl_path.display(),
+                        out_refl_path.display()
+                    )
+                });
             }
         } else {
-            fs::copy(&prebuilt_path, &out_path).unwrap_or_else(|err| {
+            fs::copy(&prebuilt_spv_path, &out_spv_path).unwrap_or_else(|err| {
                 panic!(
                     "slangc unavailable and failed to copy prebuilt SPIR-V {} -> {}: {err}",
-                    prebuilt_path.display(),
-                    out_path.display()
+                    prebuilt_spv_path.display(),
+                    out_spv_path.display()
                 )
             });
+            if prebuilt_refl_path.is_file() {
+                fs::copy(&prebuilt_refl_path, &out_refl_path).unwrap_or_else(|err| {
+                    panic!(
+                        "slangc unavailable and failed to copy prebuilt reflection {} -> {}: {err}",
+                        prebuilt_refl_path.display(),
+                        out_refl_path.display()
+                    )
+                });
+            }
         }
     }
 }
 
-/// 优先在 `$VULKAN_SDK/bin` 中查找工具，其次回退至 `PATH`。
-fn find_tool(program: &str, probe_flag: &str) -> Option<PathBuf> {
+/// 优先检查显式环境变量，其次 `$VULKAN_SDK/bin`，最后回退至 `PATH`。
+fn find_tool(env_override: &str, program: &str, probe_flag: &str) -> Option<PathBuf> {
+    if let Ok(explicit) = env::var(env_override) {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let candidate = PathBuf::from(trimmed);
+            if tool_available(&candidate, probe_flag) {
+                return Some(candidate);
+            }
+        }
+    }
     if let Ok(sdk_dir) = env::var("VULKAN_SDK") {
         let bin_dir = PathBuf::from(sdk_dir).join("bin");
         let candidate_name = if cfg!(windows) {
@@ -119,9 +161,16 @@ fn tool_available(program: &Path, flag: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn compile_with_slangc(slangc: &Path, src: &Path, stage: &str, dst: &Path) {
-    let output = Command::new(slangc)
-        .arg("-target")
+fn compile_with_slangc(
+    slangc: &Path,
+    src: &Path,
+    modules_dir: &Path,
+    stage: &str,
+    dst: &Path,
+    refl_dst: &Path,
+) {
+    let mut cmd = Command::new(slangc);
+    cmd.arg("-target")
         .arg("spirv")
         .arg("-profile")
         .arg("spirv_1_6")
@@ -131,9 +180,16 @@ fn compile_with_slangc(slangc: &Path, src: &Path, stage: &str, dst: &Path) {
         .arg(stage)
         .arg("-matrix-layout-column-major")
         .arg("-O3")
+        .arg("-reflection-json")
+        .arg(refl_dst)
         .arg("-o")
-        .arg(dst)
-        .arg(src)
+        .arg(dst);
+    if modules_dir.is_dir() {
+        cmd.arg("-I").arg(modules_dir);
+    }
+    cmd.arg(src);
+
+    let output = cmd
         .output()
         .unwrap_or_else(|err| panic!("failed to invoke slangc for {}: {err}", src.display()));
     if !output.status.success() {
