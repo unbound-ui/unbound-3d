@@ -16,8 +16,9 @@ use unbound_3d_core::{FrameVertexUpdate, Mat3x4, MeshData};
 use unbound_3d_render::vk_helpers::{GpuBuffer, GpuImage};
 use unbound_3d_render::{
     BindlessBufferHandle, BindlessResourcePool, BindlessSamplerHandle, BindlessTextureHandle,
-    DeviceContext, FrameGeneration, GpuMesh, MaterialHandle, MeshId, RenderError,
-    SkinningPalettePool, TextureRgba8, TextureStore,
+    DeviceContext, FrameGeneration, GpuMesh, MaterialHandle, MeshDrawBinding, MeshId, RenderError,
+    RenderableInstanceEntry, SceneInstance, SimpleDrawResourceTable, SkinningPalettePool,
+    TextureRgba8, TextureStore,
 };
 use unbound_gpu::{GpuError, ViewportDeviceContext, ViewportId};
 
@@ -449,6 +450,57 @@ impl SharedHostAssetPool {
     #[must_use]
     pub fn shared_vram_bytes(&self) -> u64 {
         lock_gpu(&self.gpu).total_vram_bytes()
+    }
+
+    /// 为指定设备上的自定义 [`crate::RenderStrategy`] 构造复用共享显存池的绘制资源表。
+    ///
+    /// 直接引用同设备上已上传的 [`GpuMesh`] VBO/IBO 句柄，实现多视口零重复显存上传，
+    /// 同时保留当前视口每个 [`SceneInstance`] 的 64 位 `RenderLayerMask` 与可见性标记。
+    #[must_use]
+    pub(crate) fn build_draw_resource_table(
+        &self,
+        device_raw: u64,
+        instances: &[SceneInstance],
+    ) -> SimpleDrawResourceTable {
+        let mut table = SimpleDrawResourceTable::new();
+        {
+            let gpu = lock_gpu(&self.gpu);
+            if let Some(entry) = gpu.devices.get(&device_raw) {
+                for (&mesh_id, mesh_entry) in &entry.gpu_meshes {
+                    let index_count = mesh_entry
+                        .gpu_mesh
+                        .submeshes()
+                        .iter()
+                        .map(|s| s.index_offset.saturating_add(s.index_count))
+                        .max()
+                        .unwrap_or(0);
+                    if index_count > 0 {
+                        table.insert_mesh(
+                            mesh_id,
+                            MeshDrawBinding::indexed(
+                                Some(mesh_entry.gpu_mesh.active_vbo()),
+                                mesh_entry.gpu_mesh.ibo(),
+                                index_count,
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        let entries: Vec<RenderableInstanceEntry> = instances
+            .iter()
+            .enumerate()
+            .map(|(idx, inst)| RenderableInstanceEntry {
+                instance_id: inst.instance_id,
+                mesh_id: inst.mesh_id,
+                layer_mask: inst.layer_mask,
+                material: inst.material_handle,
+                visible: inst.visible,
+                buffer_slot: u32::try_from(idx).unwrap_or(u32::MAX),
+            })
+            .collect();
+        table.set_filtered_instances(entries, None, 1);
+        table
     }
 
     /// 显式清空共享池中的全部 CPU 影子资产（跨视口生效；保留版本号递增以避免旧修订误判）。
