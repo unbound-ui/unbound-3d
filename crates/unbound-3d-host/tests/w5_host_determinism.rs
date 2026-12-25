@@ -363,7 +363,7 @@ fn replay_high_frequency_host_commands(controller: &Viewport3DHostController) {
         controller.set_quality_tier(match step % 3 {
             0 => RenderQualityTier::Preview,
             1 => RenderQualityTier::Studio,
-            _ => RenderQualityTier::Showcase,
+            _ => RenderQualityTier::Ultra,
         });
         controller.set_shadows_enabled(step % 2 == 0);
         controller.set_cull_mode(if step % 2 == 0 {
@@ -380,7 +380,7 @@ fn replay_high_frequency_host_commands(controller: &Viewport3DHostController) {
         // Out-of-order texture and pool mesh IDs to verify deterministic BTreeMap ordering.
         let tex_id = ((step.wrapping_mul(37)) % 19) + 1;
         controller.upload_texture(tex_id, tex_2x2.clone());
-        let pool_id = MeshId::new(u64::from((step.wrapping_mul(13)) % 7) + 1);
+        let pool_id = MeshId::new((step.wrapping_mul(13) % 7) + 1);
         controller.set_pool_mesh(pool_id, mesh.clone());
         if step % 5 == 0 {
             let _ = controller.update_pool_mesh_vertices(
@@ -438,8 +438,8 @@ fn replay_high_frequency_host_commands(controller: &Viewport3DHostController) {
         });
         if step % 8 == 0 {
             controller.set_instances(vec![
-                SceneInstance::new(u64::from(step), pool_id, Mat4::IDENTITY),
-                SceneInstance::new(u64::from(step) + 1000, pool_id, Mat4::IDENTITY),
+                SceneInstance::new(step, pool_id, Mat4::IDENTITY),
+                SceneInstance::new(step + 1000, pool_id, Mat4::IDENTITY),
             ]);
             controller.set_skin_matrices(vec![Mat3x4::IDENTITY; 2]);
         }
