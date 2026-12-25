@@ -735,3 +735,340 @@ fn host_bridge_renders_multi_mesh_instancing_and_reports_culling_diagnostics() {
     assert_eq!(snap.culling.shadow_view_culled_instances, 6);
     assert_eq!(snap.culling.total_batches, 2);
 }
+
+struct MultiViewportHostApp {
+    controllers: Vec<Viewport3DHostController>,
+}
+
+impl UnboundApp for MultiViewportHostApp {
+    fn title(&self) -> &str {
+        "Unbound 3D Multi-Viewport Shared Asset Test"
+    }
+
+    fn draw(&mut self, _ctx: &AppContext, _canvas: &mut UiCanvas<'_>) {}
+
+    fn register_viewport_pass_factory(&mut self, registrar: &mut ViewportPassRegistrar) {
+        for controller in &self.controllers {
+            controller.register_with_registrar(registrar);
+        }
+    }
+}
+
+#[test]
+fn host_bridge_multi_viewport_shares_global_gpu_assets_and_isolates_strategies() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use unbound_3d_host::{
+        DEFAULT_PBR_STRATEGY_NAME, MaterialHandle, OutputColorContract, RenderStrategy,
+        SharedHostAssetPool, StrategyFrameInput, StrategyFramePlan,
+    };
+    use unbound_3d_render::{
+        CanvasDesc, CanvasDimension, CanvasExtent, CanvasFormat, CanvasLifetime, CanvasUsage,
+        ColorAttachmentDesc, LoadOp, PassDesc, PassKind, PassResourceAccess, PassResourceBinding,
+        RenderResult, StoreOp,
+    };
+
+    struct CustomColorStrategy {
+        name: &'static str,
+        linear_rgba: [f32; 4],
+        detach_counter: Arc<AtomicU64>,
+        resize_counter: Arc<AtomicU64>,
+    }
+
+    impl RenderStrategy for CustomColorStrategy {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn on_resize(&mut self, _width: u32, _height: u32) {
+            self.resize_counter.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn on_detach(&mut self) {
+            self.detach_counter.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn build_frame_plan(
+            &mut self,
+            input: &StrategyFrameInput,
+        ) -> RenderResult<StrategyFramePlan> {
+            let output_desc = CanvasDesc {
+                name: input.output_canvas_name.clone(),
+                format: input.output_format,
+                dimension: CanvasDimension::D2,
+                extent: CanvasExtent::FULL_VIEWPORT,
+                msaa_samples: 1,
+                lifetime: CanvasLifetime::Transient,
+                usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::SAMPLED,
+            };
+            let mut plan = StrategyFramePlan::new(output_desc);
+            let output_id = plan.output_canvas;
+            let scratch_id = plan.add_canvas(CanvasDesc {
+                name: "custom_gbuffer".to_owned(),
+                format: CanvasFormat::Rgba16Float,
+                dimension: CanvasDimension::D2,
+                extent: CanvasExtent::FULL_VIEWPORT,
+                msaa_samples: 1,
+                lifetime: CanvasLifetime::Transient,
+                usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::SAMPLED,
+            });
+            plan.add_pass(PassDesc {
+                name: "custom_gbuffer_pass".to_owned(),
+                kind: PassKind::Graphics,
+                accesses: vec![PassResourceBinding {
+                    canvas: scratch_id,
+                    access: PassResourceAccess::ColorAttachmentWrite,
+                }],
+                color_attachments: vec![ColorAttachmentDesc {
+                    canvas: scratch_id,
+                    load_op: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                    store_op: StoreOp::Store,
+                    resolve_target: None,
+                }],
+                depth_stencil_attachment: None,
+                side_effect: false,
+                capture_output: false,
+                commands: Vec::new(),
+            });
+            plan.add_pass(PassDesc {
+                name: "custom_composite".to_owned(),
+                kind: PassKind::Graphics,
+                accesses: vec![
+                    PassResourceBinding {
+                        canvas: scratch_id,
+                        access: PassResourceAccess::SampledRead,
+                    },
+                    PassResourceBinding {
+                        canvas: output_id,
+                        access: PassResourceAccess::ColorAttachmentWrite,
+                    },
+                ],
+                color_attachments: vec![ColorAttachmentDesc {
+                    canvas: output_id,
+                    load_op: LoadOp::Clear(self.linear_rgba),
+                    store_op: StoreOp::Store,
+                    resolve_target: None,
+                }],
+                depth_stencil_attachment: None,
+                side_effect: true,
+                capture_output: true,
+                commands: Vec::new(),
+            });
+            plan.validate()?;
+            Ok(plan)
+        }
+    }
+
+    let shared_pool = SharedHostAssetPool::new();
+    let vp_pbr_id = ViewportId::new(201);
+    let vp_custom_id = ViewportId::new(202);
+    let vp_pbr = shared_pool
+        .create_viewport_controller(vp_pbr_id)
+        .with_debug_label("multi-vp-pbr");
+    let vp_custom = Viewport3DHostController::with_shared_assets(vp_custom_id, shared_pool.clone())
+        .with_debug_label("multi-vp-custom");
+
+    // 共享全局资产池：相同网格、贴图、材质与骨骼矩阵只写入一份。
+    let shared_mesh_id = MeshId::new(1);
+    shared_pool.upload_texture(11, build_checker_rgba8(32));
+    shared_pool.set_pool_mesh(shared_mesh_id, build_uv_sphere(0.9, 12, 18, Some(11)));
+    shared_pool.set_material_bytes(MaterialHandle::new(1), vec![0xAA; 64]);
+    shared_pool.set_skin_matrices(vec![unbound_3d_host::Mat3x4::IDENTITY; 4]);
+
+    vp_pbr.set_instances(vec![SceneInstance::new(1, shared_mesh_id, Mat4::IDENTITY)]);
+    vp_pbr.set_camera(Some(CameraState {
+        position: [0.0, 0.3, 3.0],
+        target: [0.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        near: 0.1,
+        far: 100.0,
+        projection: CameraProjection::Perspective {
+            fov_y_rad: 45.0_f32.to_radians(),
+        },
+    }));
+    vp_pbr.set_render_scale(Some(1.0));
+
+    let detach_green = Arc::new(AtomicU64::new(0));
+    let resize_green = Arc::new(AtomicU64::new(0));
+    vp_custom.set_render_strategy(CustomColorStrategy {
+        name: "custom_emerald_strategy",
+        linear_rgba: [0.02, 0.72, 0.18, 1.0],
+        detach_counter: Arc::clone(&detach_green),
+        resize_counter: Arc::clone(&resize_green),
+    });
+    vp_custom.set_render_scale(Some(0.5));
+    assert_eq!(vp_pbr.active_strategy_name(), DEFAULT_PBR_STRATEGY_NAME);
+    assert_eq!(vp_custom.active_strategy_name(), "custom_emerald_strategy");
+    assert_eq!(
+        vp_custom.output_color_contract(),
+        OutputColorContract::SrgbEncodedUnorm8
+    );
+
+    let app = MultiViewportHostApp {
+        controllers: vec![vp_pbr.clone(), vp_custom.clone()],
+    };
+    let mut adapter = FacadeAppAdapter::new(AppConfig::default(), app);
+    let factories = adapter.collect_viewport_pass_factories();
+    assert_eq!(factories.len(), 2);
+
+    let mut harness = match OffscreenTestHarness::try_new(adapter, 160, 120) {
+        Ok(h) => h,
+        Err(OffscreenInitError::NoVulkanDevice(_)) => return,
+        Err(err) => panic!("unexpected offscreen init error: {err}"),
+    };
+    harness
+        .register_boxed_viewport_pass_factories(factories)
+        .expect("register multi-viewport factories");
+
+    // 核验同进程双视口共享同一 GPU 设备显存池，且模型与贴图仅上传一份。
+    let shared_diag = shared_pool.diagnostics();
+    assert_eq!(shared_diag.device_attach_count, 1);
+    assert_eq!(shared_diag.attached_viewport_count, 2);
+    assert_eq!(shared_diag.gpu_mesh_uploads, 1);
+    assert_eq!(shared_diag.gpu_texture_uploads, 1);
+    assert_eq!(shared_diag.gpu_material_uploads, 1);
+    assert_eq!(shared_diag.gpu_skin_uploads, 1);
+    assert!(shared_diag.shared_vram_bytes > 0);
+
+    let (pbr_rgba, custom_green_rgba) = {
+        let (_, renderer) = harness.runtime_and_renderer_mut();
+        let renderer = renderer.expect("renderer");
+        renderer
+            .sync_viewport_target(
+                vp_pbr_id,
+                ViewportRenderPassDesc::new(vp_pbr_id),
+                Some((128, 96)),
+            )
+            .expect("sync pbr viewport");
+        renderer
+            .sync_viewport_target(
+                vp_custom_id,
+                ViewportRenderPassDesc::new(vp_custom_id),
+                Some((96, 72)),
+            )
+            .expect("sync custom viewport");
+        renderer
+            .render(&empty_scene(1))
+            .expect("render multi-viewport frame 1");
+        let a = renderer
+            .readback_viewport_rgba8(vp_pbr_id)
+            .expect("readback pbr viewport")
+            .rgba8;
+        let b = renderer
+            .readback_viewport_rgba8(vp_custom_id)
+            .expect("readback custom viewport")
+            .rgba8;
+        (a, b)
+    };
+
+    assert!(
+        count_non_dark_pixels(&pbr_rgba) > 200,
+        "DefaultPbrStrategy viewport must render lit sphere"
+    );
+    // 自定义策略输出应严格遵循 SrgbEncodedUnorm8（绿色通道远高于红/蓝通道）。
+    let center_px = &custom_green_rgba[0..4];
+    assert!(
+        center_px[1] > 180 && center_px[1] > center_px[0] + 100 && center_px[1] > center_px[2] + 50,
+        "custom strategy viewport must output sRGB-encoded emerald pixels, got {center_px:?}"
+    );
+    assert_eq!(resize_green.load(Ordering::Relaxed), 1);
+    assert_eq!(vp_custom.diagnostics().last_hdr_extent, Some((48, 36)));
+    assert_eq!(vp_pbr.diagnostics().last_hdr_extent, Some((128, 96)));
+    assert!(vp_custom.last_strategy_plan().is_some());
+    assert!(vp_pbr.last_strategy_plan().is_some());
+
+    // 运行期动态热切换 vp_custom 策略为蓝色策略，验证旧策略 on_detach 与 vp_pbr 零干扰。
+    let detach_blue = Arc::new(AtomicU64::new(0));
+    let resize_blue = Arc::new(AtomicU64::new(0));
+    vp_custom.set_render_strategy(CustomColorStrategy {
+        name: "custom_cobalt_strategy",
+        linear_rgba: [0.02, 0.10, 0.80, 1.0],
+        detach_counter: Arc::clone(&detach_blue),
+        resize_counter: Arc::clone(&resize_blue),
+    });
+    assert_eq!(detach_green.load(Ordering::Relaxed), 1);
+
+    let (pbr_rgba_2, custom_blue_rgba) = {
+        let (_, renderer) = harness.runtime_and_renderer_mut();
+        let renderer = renderer.expect("renderer");
+        renderer
+            .render(&empty_scene(2))
+            .expect("render multi-viewport frame 2");
+        let a = renderer
+            .readback_viewport_rgba8(vp_pbr_id)
+            .expect("readback pbr frame 2")
+            .rgba8;
+        let b = renderer
+            .readback_viewport_rgba8(vp_custom_id)
+            .expect("readback custom blue frame 2")
+            .rgba8;
+        (a, b)
+    };
+    assert!(
+        mean_abs_pixel_diff(&pbr_rgba, &pbr_rgba_2) < 1.0,
+        "hot-swapping vp_custom strategy must not disturb vp_pbr pixels"
+    );
+    let blue_px = &custom_blue_rgba[0..4];
+    assert!(
+        blue_px[2] > 200 && blue_px[2] > blue_px[1] + 80,
+        "hot-swapped custom strategy must immediately render cobalt pixels, got {blue_px:?}"
+    );
+    assert_eq!(resize_blue.load(Ordering::Relaxed), 1);
+
+    // DeviceLost 恢复：双视口与共享全局资产池均自动重建，且各自保留挂载策略与正确像素。
+    harness
+        .simulate_device_lost_recovery()
+        .expect("simulate DeviceLost for multi-viewport");
+    assert_eq!(detach_blue.load(Ordering::Relaxed), 1);
+    assert_eq!(shared_pool.diagnostics().device_attach_count, 2);
+    assert_eq!(shared_pool.diagnostics().device_detach_count, 1);
+    assert_eq!(shared_pool.diagnostics().attached_viewport_count, 2);
+    assert_eq!(vp_custom.active_strategy_name(), "custom_cobalt_strategy");
+
+    let (pbr_after_lost, custom_after_lost) = {
+        let (_, renderer) = harness.runtime_and_renderer_mut();
+        let renderer = renderer.expect("renderer");
+        renderer
+            .sync_viewport_target(
+                vp_pbr_id,
+                ViewportRenderPassDesc::new(vp_pbr_id),
+                Some((128, 96)),
+            )
+            .expect("sync pbr post-lost");
+        renderer
+            .sync_viewport_target(
+                vp_custom_id,
+                ViewportRenderPassDesc::new(vp_custom_id),
+                Some((96, 72)),
+            )
+            .expect("sync custom post-lost");
+        renderer
+            .render(&empty_scene(3))
+            .expect("render multi-viewport post-lost");
+        let a = renderer
+            .readback_viewport_rgba8(vp_pbr_id)
+            .expect("readback pbr post-lost")
+            .rgba8;
+        let b = renderer
+            .readback_viewport_rgba8(vp_custom_id)
+            .expect("readback custom post-lost")
+            .rgba8;
+        (a, b)
+    };
+    assert!(
+        mean_abs_pixel_diff(&pbr_rgba, &pbr_after_lost) < 2.0,
+        "DefaultPbrStrategy viewport must match pre-DeviceLost output"
+    );
+    assert!(
+        mean_abs_pixel_diff(&custom_blue_rgba, &custom_after_lost) < 2.0,
+        "custom strategy viewport must preserve strategy and match pre-DeviceLost output"
+    );
+
+    // 销毁 harness 后全部视口卸载，共享 GPU 显存池归零且无残留。
+    drop(harness);
+    let final_diag = shared_pool.diagnostics();
+    assert_eq!(final_diag.attached_viewport_count, 0);
+    assert_eq!(final_diag.shared_vram_bytes, 0);
+    assert_eq!(final_diag.device_detach_count, 2);
+}
