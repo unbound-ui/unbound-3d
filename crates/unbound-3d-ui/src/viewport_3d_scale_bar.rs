@@ -431,7 +431,8 @@ where
 
     // Label above the bracket.
     let font_size = 10.5;
-    let est_w = (metrics.label.chars().count() as f32 * 5.8).min((pill_rect.width() - 8.0).max(0.0));
+    let est_w =
+        (metrics.label.chars().count() as f32 * 5.8).min((pill_rect.width() - 8.0).max(0.0));
     let label_origin = Vec2::new(
         pill_rect.origin.x + ((pill_rect.width() - est_w) * 0.5).max(4.0),
         pill_rect.origin.y + 4.0,

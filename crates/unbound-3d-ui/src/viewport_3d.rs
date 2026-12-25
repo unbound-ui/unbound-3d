@@ -1244,10 +1244,7 @@ where
     if !hud_rect_is_visible(initial) || !rect_inside_host(initial, host_rect) {
         return None;
     }
-    if occupied
-        .iter()
-        .all(|occ| !hud_rects_overlap(initial, *occ))
-    {
+    if occupied.iter().all(|occ| !hud_rects_overlap(initial, *occ)) {
         return Some((host_rect, initial));
     }
 

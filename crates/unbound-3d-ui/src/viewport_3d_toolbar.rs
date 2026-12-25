@@ -557,7 +557,12 @@ impl<'a> Viewport3DToolbarDesc<'a> {
         let inner_w = (pill_w - pad_x * 2.0).max(0.0);
         let btn_h = BUTTON_HEIGHT.min((pill_h - pad_y * 2.0).max(0.0));
         if inner_w <= 0.0 || btn_h <= 0.0 {
-            return [Rect::new(normalize_zero(ox + pad_x), normalize_zero(oy + pad_y), 0.0, 0.0); 8];
+            return [Rect::new(
+                normalize_zero(ox + pad_x),
+                normalize_zero(oy + pad_y),
+                0.0,
+                0.0,
+            ); 8];
         }
 
         let count = Viewport3DToolbarAction::ALL.len() as f32;

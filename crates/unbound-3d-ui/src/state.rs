@@ -1072,10 +1072,7 @@ impl Viewport3DState {
 
                 let scale_restored = self.restore_scale_if_idle();
                 let mut mask = Viewport3DDirtyMask::NONE;
-                if had_motion
-                    || self.transition != prev_transition
-                    || self.camera != prev_camera
-                {
+                if had_motion || self.transition != prev_transition || self.camera != prev_camera {
                     mask.insert(Viewport3DDirtyMask::CAMERA);
                 }
                 if scale_restored {

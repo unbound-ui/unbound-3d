@@ -113,7 +113,11 @@ fn assert_camera_clean(cam: &OrbitCamera, context: &str) {
 }
 
 fn assert_camera_bit_exact(a: &OrbitCamera, b: &OrbitCamera, context: &str) {
-    assert_eq!(a.orbit_yaw.to_bits(), b.orbit_yaw.to_bits(), "{context}: yaw");
+    assert_eq!(
+        a.orbit_yaw.to_bits(),
+        b.orbit_yaw.to_bits(),
+        "{context}: yaw"
+    );
     assert_eq!(
         a.orbit_pitch.to_bits(),
         b.orbit_pitch.to_bits(),
@@ -189,10 +193,20 @@ fn scale_bar_extreme_distances_units_and_zero_panic() {
 
                     assert_no_neg_zero(m1.world_length, "scale_bar world_length");
                     assert_no_neg_zero(m1.pixel_width, "scale_bar pixel_width");
-                    assert!(m1.world_length > 0.0, "world_length must be > 0 for dist={dist}");
-                    assert!(m1.pixel_width >= 8.0, "pixel_width must be >= 8 for dist={dist}");
+                    assert!(
+                        m1.world_length > 0.0,
+                        "world_length must be > 0 for dist={dist}"
+                    );
+                    assert!(
+                        m1.pixel_width >= 8.0,
+                        "pixel_width must be >= 8 for dist={dist}"
+                    );
                     assert!(!m1.label.is_empty(), "label must not be empty");
-                    assert_eq!(m1.label, m1.label.trim(), "label must not have stray spaces");
+                    assert_eq!(
+                        m1.label,
+                        m1.label.trim(),
+                        "label must not have stray spaces"
+                    );
                     assert!(
                         !m1.label.contains("NaN") && !m1.label.contains("inf"),
                         "label must not contain NaN/inf: {}",
@@ -222,9 +236,28 @@ fn scale_bar_extreme_distances_units_and_zero_panic() {
         distance: 1e9,
         ..OrbitCamera::default()
     };
-    for &vp_h in &[0.0_f32, -0.0, -500.0, 1.0, 720.0, 1e20, f32::MAX, f32::NAN, f32::INFINITY] {
-        for &target_w in &[0.0_f32, -0.0, -32.0, 8.0, 96.0, 1e20, f32::MAX, f32::NAN, f32::INFINITY]
-        {
+    for &vp_h in &[
+        0.0_f32,
+        -0.0,
+        -500.0,
+        1.0,
+        720.0,
+        1e20,
+        f32::MAX,
+        f32::NAN,
+        f32::INFINITY,
+    ] {
+        for &target_w in &[
+            0.0_f32,
+            -0.0,
+            -32.0,
+            8.0,
+            96.0,
+            1e20,
+            f32::MAX,
+            f32::NAN,
+            f32::INFINITY,
+        ] {
             let m = compute_world_scale_bar(&base_cam, vp_h, target_w);
             assert_no_neg_zero(m.world_length, "extreme vp_h/target_w world_length");
             assert_no_neg_zero(m.pixel_width, "extreme vp_h/target_w pixel_width");
@@ -269,8 +302,14 @@ fn camera_preset_rapid_interruption_and_idempotent_retrigger() {
     let normal = MotionPolicy::normal();
     for (idx, &preset) in presets.iter().enumerate() {
         let changed = state.apply_event(&Viewport3DEvent::SnapPreset(preset));
-        assert!(changed, "switching to new preset {preset:?} must mutate state");
-        assert!(state.is_animating(), "transition to {preset:?} must animate");
+        assert!(
+            changed,
+            "switching to new preset {preset:?} must mutate state"
+        );
+        assert!(
+            state.is_animating(),
+            "transition to {preset:?} must animate"
+        );
 
         // 同预设在过渡中途重复触发必须幂等（不重置进度、不产生冗余脏标记）。
         let rev_before = state.state_revision();
@@ -299,8 +338,14 @@ fn camera_preset_rapid_interruption_and_idempotent_retrigger() {
         }
         assert_camera_clean(&state.camera, "preset convergence");
     }
-    assert!(state.transition.is_none(), "transition must converge and clear");
-    assert!(!state.is_animating(), "converged preset must stop animating");
+    assert!(
+        state.transition.is_none(),
+        "transition must converge and clear"
+    );
+    assert!(
+        !state.is_animating(),
+        "converged preset must stop animating"
+    );
     let mut expected_cam = state.camera;
     expected_cam.snap_to_preset(ViewPreset::Bottom);
     assert!(
@@ -346,7 +391,16 @@ fn camera_preset_rapid_interruption_and_idempotent_retrigger() {
         active: true,
     });
     assert!(dirty_state.apply_event(&Viewport3DEvent::SnapPreset(ViewPreset::Right)));
-    for &dt in &[0.0_f32, -0.0, -1.0, f32::NAN, f32::INFINITY, 1e-7, 0.016, 2.0] {
+    for &dt in &[
+        0.0_f32,
+        -0.0,
+        -1.0,
+        f32::NAN,
+        f32::INFINITY,
+        1e-7,
+        0.016,
+        2.0,
+    ] {
         let _ = dirty_state.tick(dt, normal);
         assert_camera_clean(&dirty_state.camera, "extreme dt tick");
     }
@@ -470,9 +524,21 @@ fn hud_extreme_aspect_ratios_non_overlapping_and_no_nan() {
         assert!(out.hit.is_none());
         assert!(out.sub_hits.is_empty());
 
-        assert!(emit_viewport_3d_toolbar(1, bad, &tb, ControlState::default()).primitives.is_empty());
-        assert!(emit_viewport_3d_scale_bar(2, bad, &sb, ControlState::default()).primitives.is_empty());
-        assert!(emit_viewport_3d_stats_overlay(3, bad, &st, ControlState::default()).primitives.is_empty());
+        assert!(
+            emit_viewport_3d_toolbar(1, bad, &tb, ControlState::default())
+                .primitives
+                .is_empty()
+        );
+        assert!(
+            emit_viewport_3d_scale_bar(2, bad, &sb, ControlState::default())
+                .primitives
+                .is_empty()
+        );
+        assert!(
+            emit_viewport_3d_stats_overlay(3, bad, &st, ControlState::default())
+                .primitives
+                .is_empty()
+        );
 
         let pill = tb.toolbar_rect(bad);
         assert_rect_clean(pill, "degenerate toolbar_rect");
@@ -494,10 +560,8 @@ fn hud_extreme_aspect_ratios_non_overlapping_and_no_nan() {
         sb.scale_bar_rect_for_metrics(Rect::new(0.0, 0.0, 640.0, 480.0), &poisoned_metrics);
     assert_rect_clean(safe_sb_rect, "poisoned metrics scale_bar_rect_for_metrics");
 
-    let safe_toggle = Viewport3DStatsOverlayDesc::toggle_rect_for_layout(
-        Rect::new(-0.0, -0.0, 6.0, 8.0),
-        true,
-    );
+    let safe_toggle =
+        Viewport3DStatsOverlayDesc::toggle_rect_for_layout(Rect::new(-0.0, -0.0, 6.0, 8.0), true);
     assert_rect_clean(safe_toggle, "tiny expanded toggle_rect_for_layout");
 }
 
@@ -521,8 +585,14 @@ fn negative_zero_normalization_across_camera_and_hud() {
     .with_margin(-0.0)
     .with_anchor(Viewport3DHudAnchor::BottomRight);
     let metrics = sb_desc.metrics(Rect::new(-0.0, -0.0, 640.0, 480.0));
-    assert_no_neg_zero(metrics.world_length, "neg-zero distance scale bar world_length");
-    assert_no_neg_zero(metrics.pixel_width, "neg-zero distance scale bar pixel_width");
+    assert_no_neg_zero(
+        metrics.world_length,
+        "neg-zero distance scale bar world_length",
+    );
+    assert_no_neg_zero(
+        metrics.pixel_width,
+        "neg-zero distance scale bar pixel_width",
+    );
     assert_rect_clean(
         sb_desc.scale_bar_rect_for_metrics(Rect::new(-0.0, -0.0, 640.0, 480.0), &metrics),
         "neg-zero scale bar rect",
@@ -611,12 +681,11 @@ fn run_500_step_replay(seed: u64) -> Replay500Digest {
             }
             // 6..=8: 轨道/平移/缩放手势
             6 => {
-                let _ = state.apply_event(&Viewport3DEvent::Gesture(
-                    Viewport3DGesture::OrbitDelta {
+                let _ =
+                    state.apply_event(&Viewport3DEvent::Gesture(Viewport3DGesture::OrbitDelta {
                         dx: rng.next_f32_signed(32.0),
                         dy: rng.next_f32_signed(24.0),
-                    },
-                ));
+                    }));
             }
             7 => {
                 let _ = state.apply_event(&Viewport3DEvent::Gesture(Viewport3DGesture::PanDelta {
@@ -625,11 +694,10 @@ fn run_500_step_replay(seed: u64) -> Replay500Digest {
                 }));
             }
             8 => {
-                let _ = state.apply_event(&Viewport3DEvent::Gesture(
-                    Viewport3DGesture::ZoomDelta {
+                let _ =
+                    state.apply_event(&Viewport3DEvent::Gesture(Viewport3DGesture::ZoomDelta {
                         delta: rng.next_f32_signed(3.0),
-                    },
-                ));
+                    }));
             }
             // 9: 切换上轴
             9 => {
@@ -696,9 +764,7 @@ fn run_500_step_replay(seed: u64) -> Replay500Digest {
                     None
                 }),
             )
-            .with_scale_bar(
-                Viewport3DScaleBarDesc::new(state.camera).with_unit_label(unit),
-            );
+            .with_scale_bar(Viewport3DScaleBarDesc::new(state.camera).with_unit_label(unit));
 
         let out = emit_viewport_3d(VIEWPORT_NODE, host, &vp_desc, ControlState::default());
         let mut rects = Vec::with_capacity(out.surfaces.len());
