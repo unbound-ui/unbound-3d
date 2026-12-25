@@ -411,9 +411,11 @@ pub fn project_gizmo_axes(gizmo_rect: Rect, camera: &OrbitCamera) -> [ProjectedG
     });
 
     projected.sort_by(|a, b| {
-        a.depth
-            .total_cmp(&b.depth)
-            .then_with(|| a.axis.tie_break_priority().cmp(&b.axis.tie_break_priority()))
+        a.depth.total_cmp(&b.depth).then_with(|| {
+            a.axis
+                .tie_break_priority()
+                .cmp(&b.axis.tie_break_priority())
+        })
     });
     projected
 }

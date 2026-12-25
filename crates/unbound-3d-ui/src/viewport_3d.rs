@@ -821,12 +821,7 @@ pub(crate) fn anchor_hud_rect(
         | Viewport3DHudAnchor::BottomCenter
         | Viewport3DHudAnchor::BottomRight => oy + host_h - safe_margin - h,
     };
-    Rect::new(
-        sanitize_finite_or(x, 0.0),
-        sanitize_finite_or(y, 0.0),
-        w,
-        h,
-    )
+    Rect::new(sanitize_finite_or(x, 0.0), sanitize_finite_or(y, 0.0), w, h)
 }
 
 /// Declarative slot configuration for built-in HUD decorations hosted on a single `Viewport3D`.
