@@ -1,22 +1,30 @@
 //! `RenderGraph` GPU 执行器：自动驱动瞬态画布分配与别名复用、跨帧 `History` Ping-Pong、
 //! `Synchronization2` 同步屏障以及 Graphics（Dynamic Rendering MRT + Depth/Stencil）与 Compute 混排。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use ash::vk;
 
-use crate::contract::pass_desc::{CanvasId, CanvasLifetime, LoadOp, PassDesc, PassKind, StoreOp};
+use crate::contract::pass_desc::{
+    CanvasFormat, CanvasId, CanvasLifetime, LoadOp, PassDesc, PassKind, PassResourceAccess, StoreOp,
+};
 use crate::contract::strategy::StrategyFramePlan;
 use crate::diagnostics::{CullingDiagnostics, RenderDiagnosticsSnapshot};
 use crate::error::{RenderError, RenderResult};
 use crate::render_graph::canvas_pool::{
     CanvasPool, CanvasResourceSpec, ResolvedCanvas, TransientSlotKey, canvas_usage_to_vk,
 };
-use crate::render_graph::{
-    CompiledRenderGraph, PassExecutionStats, PassId, RenderGraphError, ResourceId,
+use crate::render_graph::capture::{
+    CapturedFrameReport, PassCaptureTarget, PendingCaptureReadback, canvas_capture_format_info,
 };
-use crate::vk_helpers::{DeviceContext, ImageBarrierDesc, cmd_transition_images};
+use crate::render_graph::{
+    CompiledRenderGraph, PassExecutionStats, PassId, RenderGraphError, ResourceId, ResourceState,
+};
+use crate::vk_helpers::{
+    DeviceContext, GpuBuffer, ImageBarrierDesc, cmd_transition_image, cmd_transition_images,
+    submit_one_time,
+};
 
 /// 传递给单个 Pass 录制回调的只读执行上下文。
 pub struct PassExecutionContext<'a> {
@@ -146,8 +154,110 @@ impl RenderGraphExecutor {
         viewport_width: u32,
         viewport_height: u32,
         external_bindings: &[(CanvasId, ResolvedCanvas)],
-        mut record_pass: F,
+        record_pass: F,
     ) -> RenderResult<RenderDiagnosticsSnapshot>
+    where
+        F: FnMut(&mut PassExecutionContext<'_>) -> RenderResult<PassExecutionStats>,
+    {
+        let (snapshot, _pending) = self.execute_plan_with_captures(
+            cmd,
+            plan,
+            viewport_width,
+            viewport_height,
+            external_bindings,
+            &[],
+            record_pass,
+        )?;
+        Ok(snapshot)
+    }
+
+    /// 编译、执行一整帧 [`StrategyFramePlan`] 并在命令缓冲提交完成后同步回读所有请求的中间 Pass 输出画布，
+    /// 返回包含确定性 [`RenderDiagnosticsSnapshot`] 与抓图列表的 [`CapturedFrameReport`]。
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "execute_plan_and_capture mirrors execute_plan parameters with explicit capture targets"
+    )]
+    pub fn execute_plan_and_capture<F>(
+        &mut self,
+        command_pool: vk::CommandPool,
+        plan: &StrategyFramePlan,
+        viewport_width: u32,
+        viewport_height: u32,
+        external_bindings: &[(CanvasId, ResolvedCanvas)],
+        captures: &[PassCaptureTarget],
+        record_pass: F,
+    ) -> RenderResult<CapturedFrameReport>
+    where
+        F: FnMut(&mut PassExecutionContext<'_>) -> RenderResult<PassExecutionStats>,
+    {
+        let ctx = self.ctx.clone();
+        let mut recorded_snapshot = None;
+        let mut pending_readbacks = Vec::new();
+        let mut record_pass = Some(record_pass);
+
+        let submit_res = submit_one_time(&ctx, command_pool, |cmd| {
+            let cb = record_pass.take().ok_or_else(|| {
+                RenderError::InvalidInput(
+                    "render graph capture callback already consumed".to_owned(),
+                )
+            })?;
+            let (snapshot, pending) = self.execute_plan_with_captures(
+                cmd,
+                plan,
+                viewport_width,
+                viewport_height,
+                external_bindings,
+                captures,
+                cb,
+            )?;
+            recorded_snapshot = Some(snapshot);
+            pending_readbacks = pending;
+            Ok(())
+        });
+
+        if let Err(err) = submit_res {
+            for pending in pending_readbacks {
+                pending.destroy(&ctx.device);
+            }
+            return Err(err);
+        }
+
+        let mut captured_canvases = Vec::with_capacity(pending_readbacks.len());
+        let mut iter = pending_readbacks.into_iter();
+        while let Some(pending) = iter.next() {
+            match pending.read_and_destroy(&ctx.device) {
+                Ok(canvas) => captured_canvases.push(canvas),
+                Err(err) => {
+                    for rest in iter {
+                        rest.destroy(&ctx.device);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        Ok(CapturedFrameReport {
+            diagnostics: recorded_snapshot.unwrap_or_default(),
+            captures: captured_canvases,
+        })
+    }
+
+    /// 编译并执行一整帧 [`StrategyFramePlan`]，并在命令缓冲中为请求的任意命名中间 Pass
+    /// 录制离屏抓图拷贝（`Synchronization2` 屏障 -> `vkCmdCopyImageToBuffer` -> 恢复原写入终态）。
+    ///
+    /// 调用方须在提交命令缓冲并等待 GPU 完成后，逐个调用 [`PendingCaptureReadback::read_and_destroy`]
+    /// 取回像素字节并释放 staging 缓冲；或直接使用 [`Self::execute_plan_and_capture`]。
+    #[expect(clippy::too_many_arguments)]
+    pub fn execute_plan_with_captures<F>(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        plan: &StrategyFramePlan,
+        viewport_width: u32,
+        viewport_height: u32,
+        external_bindings: &[(CanvasId, ResolvedCanvas)],
+        captures: &[PassCaptureTarget],
+        mut record_pass: F,
+    ) -> RenderResult<(RenderDiagnosticsSnapshot, Vec<PendingCaptureReadback>)>
     where
         F: FnMut(&mut PassExecutionContext<'_>) -> RenderResult<PassExecutionStats>,
     {
@@ -159,6 +269,10 @@ impl RenderGraphExecutor {
 
         let frame_start = Instant::now();
         plan.validate()?;
+        let planned_captures = resolve_capture_targets(plan, captures)?;
+        let captured_canvas_ids: BTreeSet<CanvasId> =
+            planned_captures.iter().map(|c| c.canvas_id).collect();
+
         self.canvas_pool
             .sync_viewport(viewport_width, viewport_height);
 
@@ -184,7 +298,10 @@ impl RenderGraphExecutor {
                 false,
             );
             let key = spec.alias_compatibility_key();
-            let usage = canvas_usage_to_vk(desc.usage);
+            let mut usage = canvas_usage_to_vk(desc.usage);
+            if captured_canvas_ids.contains(&canvas_id) {
+                usage |= vk::ImageUsageFlags::TRANSFER_SRC;
+            }
             let pair = self
                 .canvas_pool
                 .ensure_history_canvas(&self.ctx, &desc.name, key, usage)?;
@@ -195,6 +312,18 @@ impl RenderGraphExecutor {
 
         // 2. 基于最新 History 状态编译 RenderGraph（拓扑排序、环检测、冲突校验、死 Pass 剔除、别名规划）。
         let compiled = self.compile_plan(plan, viewport_width, viewport_height)?;
+
+        // 2.5 校验所有被请求抓图的 Pass 均实际进入执行队列（严禁对已死 Pass 剔除的节点静默返回空图）。
+        let mut captures_by_pass: BTreeMap<PassId, Vec<ResolvedCapturePlan>> = BTreeMap::new();
+        for cap in planned_captures {
+            if !compiled.is_pass_executed(cap.pass_id) {
+                return Err(RenderError::InvalidInput(format!(
+                    "cannot capture pass '{}' because it was culled by dead-pass elimination",
+                    cap.pass_name
+                )));
+            }
+            captures_by_pass.entry(cap.pass_id).or_default().push(cap);
+        }
 
         // 3. 聚合每个活跃瞬态别名槽位的物理键与合并用途掩码，并按槽位分配/复用物理图像。
         let mut slot_specs: BTreeMap<u32, (TransientSlotKey, vk::ImageUsageFlags)> =
@@ -212,7 +341,10 @@ impl RenderGraphExecutor {
                 continue;
             };
             let key = spec.alias_compatibility_key();
-            let usage = canvas_usage_to_vk(spec.desc.usage);
+            let mut usage = canvas_usage_to_vk(spec.desc.usage);
+            if captured_canvas_ids.contains(&spec.canvas_id) {
+                usage |= vk::ImageUsageFlags::TRANSFER_SRC;
+            }
             slot_specs
                 .entry(slot_id)
                 .and_modify(|(_, acc_usage)| *acc_usage |= usage)
@@ -275,14 +407,18 @@ impl RenderGraphExecutor {
             }
         }
 
-        // 5. 按拓扑顺序逐 Pass 发射 Synchronization2 屏障并执行录制回调。
+        // 5. 按拓扑顺序逐 Pass 发射 Synchronization2 屏障、执行录制回调，并在命中抓图时立即录制回读拷贝。
         let mut pass_stats = Vec::with_capacity(compiled.execution_order().len());
+        let mut indexed_pending: Vec<(usize, PendingCaptureReadback)> =
+            Vec::with_capacity(captures.len());
+
         for &pass_id in compiled.execution_order() {
             let planned = compiled.barriers_for_pass(pass_id);
             if !planned.is_empty() {
                 let mut barrier_descs: Vec<ImageBarrierDesc> = Vec::with_capacity(planned.len());
                 for barrier in planned {
                     let Some(resolved) = resource_map.get(&barrier.resource) else {
+                        destroy_indexed_pending(&self.ctx.device, indexed_pending);
                         let pass_name = compiled.pass_name(pass_id).unwrap_or("<unknown>");
                         let res_name = compiled
                             .resource_name(barrier.resource)
@@ -294,6 +430,7 @@ impl RenderGraphExecutor {
                         .into());
                     };
                     if resolved.image == vk::Image::null() {
+                        destroy_indexed_pending(&self.ctx.device, indexed_pending);
                         let pass_name = compiled.pass_name(pass_id).unwrap_or("<unknown>");
                         let res_name = compiled
                             .resource_name(barrier.resource)
@@ -318,34 +455,38 @@ impl RenderGraphExecutor {
             let pass_name = compiled.pass_name(pass_id).unwrap_or("<unknown>");
             let pass_start = Instant::now();
 
-            let mut stats = if pass_kind == PassKind::Graphics
+            let pass_result = if pass_kind == PassKind::Graphics
                 && let Some(desc) = pass_desc
                 && (!desc.color_attachments.is_empty() || desc.depth_stencil_attachment.is_some())
             {
-                let render_extent = begin_dynamic_rendering_for_pass(
+                match begin_dynamic_rendering_for_pass(
                     &self.ctx.device,
                     cmd,
                     desc,
                     &canvas_map,
                     (viewport_width, viewport_height),
-                )?;
-                let mut ctx = PassExecutionContext {
-                    device: &self.ctx.device,
-                    cmd,
-                    pass_id,
-                    pass_name,
-                    pass_kind,
-                    pass_desc: Some(desc),
-                    viewport_extent: render_extent,
-                    canvas_map: &canvas_map,
-                    history_prev_map: &history_prev_map,
-                    resource_map: &resource_map,
-                };
-                let res = record_pass(&mut ctx);
-                unsafe {
-                    self.ctx.device.cmd_end_rendering(cmd);
+                ) {
+                    Ok(render_extent) => {
+                        let mut ctx = PassExecutionContext {
+                            device: &self.ctx.device,
+                            cmd,
+                            pass_id,
+                            pass_name,
+                            pass_kind,
+                            pass_desc: Some(desc),
+                            viewport_extent: render_extent,
+                            canvas_map: &canvas_map,
+                            history_prev_map: &history_prev_map,
+                            resource_map: &resource_map,
+                        };
+                        let res = record_pass(&mut ctx);
+                        unsafe {
+                            self.ctx.device.cmd_end_rendering(cmd);
+                        }
+                        res
+                    }
+                    Err(err) => Err(err),
                 }
-                res?
             } else {
                 let mut ctx = PassExecutionContext {
                     device: &self.ctx.device,
@@ -359,13 +500,34 @@ impl RenderGraphExecutor {
                     history_prev_map: &history_prev_map,
                     resource_map: &resource_map,
                 };
-                record_pass(&mut ctx)?
+                record_pass(&mut ctx)
+            };
+
+            let mut stats = match pass_result {
+                Ok(stats) => stats,
+                Err(err) => {
+                    destroy_indexed_pending(&self.ctx.device, indexed_pending);
+                    return Err(err);
+                }
             };
 
             if stats.cpu_record_time_us == 0 {
                 stats.cpu_record_time_us = pass_start.elapsed().as_micros() as u64;
             }
             pass_stats.push((pass_id, stats));
+
+            // 若当前 Pass 命中中间抓图请求，在 Dynamic Rendering 结束后立即录制离屏拷贝并恢复原写入终态。
+            if let Some(pass_caps) = captures_by_pass.get(&pass_id) {
+                for cap in pass_caps {
+                    match record_intermediate_capture(&self.ctx, cmd, &canvas_map, cap) {
+                        Ok(pending) => indexed_pending.push((cap.request_index, pending)),
+                        Err(err) => {
+                            destroy_indexed_pending(&self.ctx.device, indexed_pending);
+                            return Err(err);
+                        }
+                    }
+                }
+            }
         }
 
         // 6. 先回写本帧只读过的 History 上一帧槽位终态，再翻转本帧写入过的 History Ping-Pong 槽位。
@@ -400,7 +562,7 @@ impl RenderGraphExecutor {
             }
         }
 
-        // 7. 构建并缓存确定性 RenderDiagnosticsSnapshot。
+        // 7. 构建并缓存确定性 RenderDiagnosticsSnapshot，并按原始请求顺序排序待回读抓图列表。
         let max_msaa = plan
             .canvases
             .iter()
@@ -420,7 +582,10 @@ impl RenderGraphExecutor {
         );
         self.last_diagnostics = snapshot.clone();
         self.frame_count = self.frame_count.saturating_add(1);
-        Ok(snapshot)
+
+        indexed_pending.sort_by_key(|(idx, _)| *idx);
+        let ordered_pending = indexed_pending.into_iter().map(|(_, p)| p).collect();
+        Ok((snapshot, ordered_pending))
     }
 
     /// 显式释放执行器画布池内全部 Vulkan 图像与设备内存（可幂等重复调用）。
@@ -598,4 +763,275 @@ fn begin_dynamic_rendering_for_pass(
         device.cmd_set_scissor(cmd, 0, std::slice::from_ref(&render_area));
     }
     Ok((w.max(1), h.max(1)))
+}
+
+/// 经构图期校验解析后的单条中间 Pass 抓图计划。
+struct ResolvedCapturePlan {
+    request_index: usize,
+    pass_id: PassId,
+    pass_name: String,
+    canvas_id: CanvasId,
+    canvas_name: String,
+    format: CanvasFormat,
+    array_layer: u32,
+    write_state: ResourceState,
+    copy_aspect: vk::ImageAspectFlags,
+    bytes_per_pixel: u32,
+}
+
+/// 批量释放中途失败时已分配的待回读 staging 缓冲，杜绝显存泄漏。
+fn destroy_indexed_pending(device: &ash::Device, pending: Vec<(usize, PendingCaptureReadback)>) {
+    for (_, item) in pending {
+        item.destroy(device);
+    }
+}
+
+/// 校验并解析 [`StrategyFramePlan`] 中每条 [`PassCaptureTarget`] 的目标画布、写入终态与拷贝参数。
+fn resolve_capture_targets(
+    plan: &StrategyFramePlan,
+    captures: &[PassCaptureTarget],
+) -> RenderResult<Vec<ResolvedCapturePlan>> {
+    let mut resolved = Vec::with_capacity(captures.len());
+    for (request_index, target) in captures.iter().enumerate() {
+        let Some((pass_idx, pass_desc)) = plan
+            .passes
+            .iter()
+            .enumerate()
+            .find(|(_, p)| p.name == target.pass_name)
+        else {
+            return Err(RenderError::InvalidInput(format!(
+                "capture target references unknown pass '{}'",
+                target.pass_name
+            )));
+        };
+
+        let (canvas_id, write_state) =
+            resolve_pass_written_canvas(plan, pass_desc, target.canvas_name.as_deref())?;
+
+        let canvas_desc = plan.canvases.get(canvas_id.raw() as usize).ok_or_else(|| {
+            RenderError::InvalidInput(format!(
+                "capture target canvas {} out of bounds",
+                canvas_id.raw()
+            ))
+        })?;
+        if canvas_desc.msaa_samples > 1 {
+            return Err(RenderError::InvalidInput(format!(
+                "capture target canvas '{}' has msaa_samples = {}; capture its resolve target instead",
+                canvas_desc.name, canvas_desc.msaa_samples
+            )));
+        }
+        let (copy_aspect, bytes_per_pixel) = canvas_capture_format_info(canvas_desc.format)?;
+
+        resolved.push(ResolvedCapturePlan {
+            request_index,
+            pass_id: PassId(pass_idx as u32),
+            pass_name: pass_desc.name.clone(),
+            canvas_id,
+            canvas_name: canvas_desc.name.clone(),
+            format: canvas_desc.format,
+            array_layer: target.array_layer,
+            write_state,
+            copy_aspect,
+            bytes_per_pixel,
+        });
+    }
+    Ok(resolved)
+}
+
+/// 解析单个 Pass 写入的目标画布及其写入完成后的语义 [`ResourceState`]。
+fn resolve_pass_written_canvas(
+    plan: &StrategyFramePlan,
+    pass: &PassDesc,
+    requested_canvas: Option<&str>,
+) -> RenderResult<(CanvasId, ResourceState)> {
+    // 按显式优先级收集该 Pass 实际写入的全部 (CanvasId, ResourceState)。
+    let mut written: Vec<(CanvasId, ResourceState)> = Vec::new();
+    for att in &pass.color_attachments {
+        written.push((att.canvas, ResourceState::ColorAttachmentWrite));
+        if let Some(resolve_id) = att.resolve_target {
+            written.push((resolve_id, ResourceState::ColorAttachmentWrite));
+        }
+    }
+    if let Some(ds) = &pass.depth_stencil_attachment
+        && !ds.read_only
+    {
+        let ds_state = plan.canvases.get(ds.canvas.raw() as usize).map_or(
+            ResourceState::DepthAttachmentWrite,
+            |c| {
+                if c.format.has_stencil() {
+                    ResourceState::DepthStencilAttachmentWrite
+                } else {
+                    ResourceState::DepthAttachmentWrite
+                }
+            },
+        );
+        written.push((ds.canvas, ds_state));
+    }
+    for binding in &pass.accesses {
+        if !binding.access.is_write() || written.iter().any(|(id, _)| *id == binding.canvas) {
+            continue;
+        }
+        let state = match (pass.kind, binding.access) {
+            (_, PassResourceAccess::ColorAttachmentWrite) => ResourceState::ColorAttachmentWrite,
+            (_, PassResourceAccess::DepthStencilWrite) => plan
+                .canvases
+                .get(binding.canvas.raw() as usize)
+                .map_or(ResourceState::DepthAttachmentWrite, |c| {
+                    if c.format.has_stencil() {
+                        ResourceState::DepthStencilAttachmentWrite
+                    } else {
+                        ResourceState::DepthAttachmentWrite
+                    }
+                }),
+            (PassKind::Compute, PassResourceAccess::StorageWrite) => {
+                ResourceState::ComputeStorageWrite
+            }
+            (PassKind::Compute, PassResourceAccess::StorageReadWrite) => {
+                ResourceState::ComputeStorageReadWrite
+            }
+            (PassKind::Graphics, PassResourceAccess::StorageWrite) => {
+                ResourceState::GraphicsStorageWrite
+            }
+            (PassKind::Graphics, PassResourceAccess::StorageReadWrite) => {
+                ResourceState::GraphicsStorageReadWrite
+            }
+            (_, PassResourceAccess::TransferDst) => ResourceState::TransferDst,
+            _ => continue,
+        };
+        written.push((binding.canvas, state));
+    }
+
+    if let Some(expected_name) = requested_canvas {
+        for (canvas_id, state) in written {
+            if let Some(desc) = plan.canvases.get(canvas_id.raw() as usize)
+                && desc.name == expected_name
+            {
+                return Ok((canvas_id, state));
+            }
+        }
+        return Err(RenderError::InvalidInput(format!(
+            "pass '{}' does not write canvas '{}'",
+            pass.name, expected_name
+        )));
+    }
+
+    written.into_iter().next().ok_or_else(|| {
+        RenderError::InvalidInput(format!(
+            "pass '{}' has no writable output canvas to capture",
+            pass.name
+        ))
+    })
+}
+
+/// 在中间 Pass 结束后录制 `Synchronization2` 屏障、离屏 `vkCmdCopyImageToBuffer` 与终态恢复屏障。
+fn record_intermediate_capture(
+    ctx: &DeviceContext,
+    cmd: vk::CommandBuffer,
+    canvas_map: &BTreeMap<CanvasId, ResolvedCanvas>,
+    cap: &ResolvedCapturePlan,
+) -> RenderResult<PendingCaptureReadback> {
+    let resolved = canvas_map.get(&cap.canvas_id).copied().ok_or_else(|| {
+        RenderError::InvalidInput(format!(
+            "capture pass '{}' missing resolved canvas '{}'",
+            cap.pass_name, cap.canvas_name
+        ))
+    })?;
+    if cap.array_layer >= resolved.array_layers {
+        return Err(RenderError::InvalidInput(format!(
+            "capture pass '{}' canvas '{}' array_layer {} out of bounds (layers = {})",
+            cap.pass_name, cap.canvas_name, cap.array_layer, resolved.array_layers
+        )));
+    }
+
+    let width = resolved.extent.0.max(1);
+    let height = resolved.extent.1.max(1);
+    let byte_len = (width as vk::DeviceSize)
+        .checked_mul(height as vk::DeviceSize)
+        .and_then(|px| px.checked_mul(u64::from(cap.bytes_per_pixel)))
+        .ok_or_else(|| {
+            RenderError::InvalidInput("intermediate capture readback size overflow".to_owned())
+        })?;
+
+    let staging = GpuBuffer::new(
+        ctx,
+        byte_len,
+        vk::BufferUsageFlags::TRANSFER_DST,
+        vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+    )?;
+
+    let (write_layout, write_stage, write_access) = cap.write_state.to_vk_sync();
+    let (src_layout, src_stage, src_access) = ResourceState::TransferSrc.to_vk_sync();
+
+    cmd_transition_image(
+        &ctx.device,
+        cmd,
+        ImageBarrierDesc {
+            image: resolved.image,
+            aspect: resolved.aspect,
+            old_layout: write_layout,
+            new_layout: src_layout,
+            src_stage: write_stage,
+            src_access: write_access,
+            dst_stage: src_stage,
+            dst_access: src_access,
+            mip_levels: 1,
+            array_layers: resolved.array_layers,
+        },
+    );
+
+    let copy_region = vk::BufferImageCopy::default()
+        .buffer_offset(0)
+        .buffer_row_length(0)
+        .buffer_image_height(0)
+        .image_subresource(vk::ImageSubresourceLayers {
+            aspect_mask: cap.copy_aspect,
+            mip_level: 0,
+            base_array_layer: cap.array_layer,
+            layer_count: 1,
+        })
+        .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+        .image_extent(vk::Extent3D {
+            width,
+            height,
+            depth: 1,
+        });
+
+    unsafe {
+        ctx.device.cmd_copy_image_to_buffer(
+            cmd,
+            resolved.image,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            staging.buffer,
+            std::slice::from_ref(&copy_region),
+        );
+    }
+
+    // 恢复原写入终态，确保 RenderGraph 后续 Pass 规划的同步屏障状态机保持 100% 合法。
+    cmd_transition_image(
+        &ctx.device,
+        cmd,
+        ImageBarrierDesc {
+            image: resolved.image,
+            aspect: resolved.aspect,
+            old_layout: src_layout,
+            new_layout: write_layout,
+            src_stage,
+            src_access,
+            dst_stage: write_stage,
+            dst_access: write_access,
+            mip_levels: 1,
+            array_layers: resolved.array_layers,
+        },
+    );
+
+    Ok(PendingCaptureReadback {
+        pass_name: cap.pass_name.clone(),
+        canvas_name: cap.canvas_name.clone(),
+        format: cap.format,
+        width,
+        height,
+        array_layer: cap.array_layer,
+        bytes_per_pixel: cap.bytes_per_pixel,
+        staging,
+    })
 }
