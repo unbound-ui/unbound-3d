@@ -463,10 +463,10 @@ fn hud_extreme_aspect_ratios_non_overlapping_and_no_nan() {
 
         // 所有 sub_hits 与 hit 矩形必须有限且无 NaN。
         if let Some(hit) = &out.hit {
-            assert_rect_clean(hit.rect, "viewport main hit");
+            assert_rect_clean(hit.bounds, "viewport main hit");
         }
         for (idx, sh) in out.sub_hits.iter().enumerate() {
-            assert_rect_clean(sh.rect, &format!("host {host:?} sub_hit[{idx}]"));
+            assert_rect_clean(sh.bounds, &format!("host {host:?} sub_hit[{idx}]"));
         }
 
         // 工具栏自身 8 个按钮在所有纵横比下必须严格落在 pill 内且两两互不重叠。
