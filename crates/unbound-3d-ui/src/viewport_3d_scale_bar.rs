@@ -14,7 +14,9 @@ use unbound_math::{Rect, Vec2};
 use unbound_text::GlyphQuad;
 use unbound_theme::Token;
 
-use crate::viewport_3d::{VIEWPORT_3D_DEFAULT_Z, Viewport3DHudAnchor, anchor_hud_rect};
+use crate::viewport_3d::{
+    VIEWPORT_3D_DEFAULT_Z, Viewport3DHudAnchor, anchor_hud_rect, normalize_zero,
+};
 use unbound_widgets::CONTROL_LAYER;
 use unbound_widgets::primitive::{glyphs_with_opacity, instance};
 use unbound_widgets::{ControlState, OverlayElevationTier, SurfaceChrome, WidgetOutput};
@@ -70,24 +72,24 @@ pub fn compute_world_scale_bar_with_unit(
     unit_label: &str,
 ) -> Viewport3DScaleBarMetrics {
     let distance = if camera.distance.is_finite() {
-        camera.distance.abs().clamp(1e-6, 1.0e30)
+        f64::from(camera.distance).abs().clamp(1e-6, 1.0e30)
     } else {
         1.0
     };
     let fov_y = if camera.fov_y_rad.is_finite() {
-        camera.fov_y_rad.clamp(0.01, core::f32::consts::PI - 0.01)
+        f64::from(camera.fov_y_rad).clamp(0.01, core::f64::consts::PI - 0.01)
     } else {
-        45.0_f32.to_radians()
+        45.0_f64.to_radians()
     };
     let vp_h = if viewport_height_px.is_finite() && viewport_height_px > 1.0 {
-        viewport_height_px
+        f64::from(viewport_height_px).clamp(1.0, 1.0e6)
     } else {
         1.0
     };
     let target_px = if target_bar_width_px.is_finite() && target_bar_width_px >= 8.0 {
-        target_bar_width_px
+        f64::from(target_bar_width_px).clamp(8.0, 16_384.0)
     } else {
-        VIEWPORT_3D_SCALE_BAR_DEFAULT_WIDTH_PX
+        f64::from(VIEWPORT_3D_SCALE_BAR_DEFAULT_WIDTH_PX)
     };
 
     let world_height = 2.0 * distance * (fov_y * 0.5).tan();
@@ -95,9 +97,9 @@ pub fn compute_world_scale_bar_with_unit(
     let raw_world = (world_per_px * target_px).max(1e-12);
 
     let exp = raw_world.log10().floor();
-    let pow10 = 10.0_f32.powf(exp);
+    let pow10 = 10.0_f64.powf(exp);
     let mantissa = raw_world / pow10;
-    let step = if mantissa < 1.5 {
+    let step = if !mantissa.is_finite() || mantissa < 1.5 {
         1.0
     } else if mantissa < 3.5 {
         2.0
@@ -106,8 +108,18 @@ pub fn compute_world_scale_bar_with_unit(
     } else {
         10.0
     };
-    let world_length = step * pow10;
-    let pixel_width = (world_length / world_per_px).max(8.0);
+    let world_length_f64 = (step * pow10).clamp(1e-12, 1.0e30);
+    let pixel_width_f64 = (world_length_f64 / world_per_px).clamp(8.0, 16_384.0);
+    let world_length = if world_length_f64.is_finite() {
+        normalize_zero(world_length_f64 as f32)
+    } else {
+        1.0
+    };
+    let pixel_width = if pixel_width_f64.is_finite() {
+        normalize_zero(pixel_width_f64 as f32)
+    } else {
+        VIEWPORT_3D_SCALE_BAR_DEFAULT_WIDTH_PX
+    };
     let label = format_scale_label(world_length, unit_label);
 
     Viewport3DScaleBarMetrics {
@@ -118,24 +130,30 @@ pub fn compute_world_scale_bar_with_unit(
 }
 
 fn format_scale_label(world_length: f32, unit_label: &str) -> String {
-    let num = if world_length >= 10000.0 || world_length < 0.001 {
-        format!("{world_length:.2e}")
-    } else if world_length >= 1.0 {
-        let rounded = world_length.round();
-        if (world_length - rounded).abs() < 1e-4 {
+    let safe_len = if world_length.is_finite() && world_length > 0.0 {
+        normalize_zero(world_length)
+    } else {
+        1.0
+    };
+    let num = if safe_len >= 10000.0 || safe_len < 0.001 {
+        format!("{safe_len:.2e}")
+    } else if safe_len >= 1.0 {
+        let rounded = normalize_zero(safe_len.round());
+        if (safe_len - rounded).abs() < 1e-4 {
             format!("{rounded:.0}")
         } else {
-            let s = format!("{world_length:.2}");
+            let s = format!("{safe_len:.2}");
             s.trim_end_matches('0').trim_end_matches('.').to_owned()
         }
     } else {
-        let s = format!("{world_length:.4}");
+        let s = format!("{safe_len:.4}");
         s.trim_end_matches('0').trim_end_matches('.').to_owned()
     };
-    if unit_label.is_empty() {
+    let unit = unit_label.trim();
+    if unit.is_empty() {
         num
     } else {
-        format!("{num} {unit_label}")
+        format!("{num} {unit}")
     }
 }
 
@@ -258,12 +276,22 @@ impl<'a> Viewport3DScaleBarDesc<'a> {
         metrics: &Viewport3DScaleBarMetrics,
     ) -> Rect {
         let margin = if self.margin.is_finite() && self.margin >= 0.0 {
-            self.margin
+            normalize_zero(self.margin)
         } else {
             VIEWPORT_3D_SCALE_BAR_DEFAULT_MARGIN
         };
-        let max_w = (host_rect.width() - margin * 2.0).max(32.0);
-        let pill_w = (metrics.pixel_width + PILL_PAD_X * 2.0).min(max_w);
+        let safe_host_w = if host_rect.width().is_finite() && host_rect.width() > 0.0 {
+            host_rect.width()
+        } else {
+            0.0
+        };
+        let safe_px_w = if metrics.pixel_width.is_finite() && metrics.pixel_width >= 8.0 {
+            metrics.pixel_width.min(16_384.0)
+        } else {
+            VIEWPORT_3D_SCALE_BAR_DEFAULT_WIDTH_PX
+        };
+        let max_w = (safe_host_w - margin * 2.0).max(32.0);
+        let pill_w = (safe_px_w + PILL_PAD_X * 2.0).min(max_w);
         anchor_hud_rect(
             host_rect,
             Vec2::new(pill_w, PILL_HEIGHT),
@@ -316,6 +344,13 @@ where
     let opacity = if state.disabled { 0.45 } else { 1.0 };
     let metrics = desc.metrics(host_rect);
     let pill_rect = desc.scale_bar_rect_for_metrics(host_rect, &metrics);
+    if !pill_rect.width().is_finite()
+        || !pill_rect.height().is_finite()
+        || pill_rect.width() <= 4.0
+        || pill_rect.height() <= 4.0
+    {
+        return WidgetOutput::default();
+    }
     let base_z = desc.z;
     let bar_z = base_z.saturating_add(1);
     let text_z = base_z.saturating_add(2);
@@ -396,7 +431,8 @@ where
 
     // Label above the bracket.
     let font_size = 10.5;
-    let est_w = (metrics.label.chars().count() as f32 * 5.8).min(pill_rect.width() - 8.0);
+    let est_w =
+        (metrics.label.chars().count() as f32 * 5.8).min((pill_rect.width() - 8.0).max(0.0));
     let label_origin = Vec2::new(
         pill_rect.origin.x + ((pill_rect.width() - est_w) * 0.5).max(4.0),
         pill_rect.origin.y + 4.0,

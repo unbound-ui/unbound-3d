@@ -22,7 +22,7 @@ use unbound_text::GlyphQuad;
 use unbound_theme::Token;
 
 use crate::viewport_3d::{
-    VIEWPORT_3D_DEFAULT_Z, Viewport3DEvent, Viewport3DHudAnchor, anchor_hud_rect,
+    VIEWPORT_3D_DEFAULT_Z, Viewport3DEvent, Viewport3DHudAnchor, anchor_hud_rect, normalize_zero,
 };
 use unbound_widgets::CONTROL_LAYER;
 use unbound_widgets::primitive::{glyphs_with_opacity, instance, surface};
@@ -499,7 +499,7 @@ impl<'a> Viewport3DToolbarDesc<'a> {
     #[must_use]
     pub fn toolbar_rect(&self, host_rect: Rect) -> Rect {
         let margin = if self.margin.is_finite() && self.margin >= 0.0 {
-            self.margin
+            normalize_zero(self.margin)
         } else {
             VIEWPORT_3D_TOOLBAR_DEFAULT_MARGIN
         };
@@ -510,7 +510,12 @@ impl<'a> Viewport3DToolbarDesc<'a> {
         let natural_w = PILL_PADDING * 2.0
             + total_btn_w
             + BUTTON_GAP * (Viewport3DToolbarAction::ALL.len() as f32 - 1.0);
-        let max_w = (host_rect.width() - margin * 2.0).max(120.0);
+        let safe_host_w = if host_rect.width().is_finite() && host_rect.width() > 0.0 {
+            host_rect.width()
+        } else {
+            0.0
+        };
+        let max_w = (safe_host_w - margin * 2.0).max(0.0);
         let pill_w = natural_w.min(max_w);
         anchor_hud_rect(
             host_rect,
@@ -523,21 +528,88 @@ impl<'a> Viewport3DToolbarDesc<'a> {
     /// 复用已计算的工具栏外框矩形推导 8 个按钮矩形，避免单帧重复计算外框尺寸。
     #[must_use]
     pub fn button_rects_in_pill(pill: Rect) -> [Rect; 8] {
-        let inner_w = (pill.width() - PILL_PADDING * 2.0).max(1.0);
-        let gaps_w = BUTTON_GAP * (Viewport3DToolbarAction::ALL.len() as f32 - 1.0);
+        let ox = if pill.origin.x.is_finite() {
+            normalize_zero(pill.origin.x)
+        } else {
+            0.0
+        };
+        let oy = if pill.origin.y.is_finite() {
+            normalize_zero(pill.origin.y)
+        } else {
+            0.0
+        };
+        let pill_w = if pill.width().is_finite() && pill.width() > 0.0 {
+            pill.width()
+        } else {
+            0.0
+        };
+        let pill_h = if pill.height().is_finite() && pill.height() > 0.0 {
+            pill.height()
+        } else {
+            0.0
+        };
+        if pill_w <= 0.0 || pill_h <= 0.0 {
+            return [Rect::new(ox, oy, 0.0, 0.0); 8];
+        }
+
+        let pad_x = PILL_PADDING.min(pill_w * 0.5);
+        let pad_y = PILL_PADDING.min(pill_h * 0.5);
+        let inner_w = (pill_w - pad_x * 2.0).max(0.0);
+        let btn_h = BUTTON_HEIGHT.min((pill_h - pad_y * 2.0).max(0.0));
+        if inner_w <= 0.0 || btn_h <= 0.0 {
+            return [Rect::new(
+                normalize_zero(ox + pad_x),
+                normalize_zero(oy + pad_y),
+                0.0,
+                0.0,
+            ); 8];
+        }
+
+        let count = Viewport3DToolbarAction::ALL.len() as f32;
+        let gap_count = count - 1.0;
+        let gaps_w = BUTTON_GAP * gap_count;
         let natural_btn_w: f32 = Viewport3DToolbarAction::ALL
             .iter()
             .map(|a| a.default_button_width())
             .sum();
-        let scale = ((inner_w - gaps_w) / natural_btn_w.max(1.0)).clamp(0.25, 1.0);
 
         let mut rects = [Rect::ZERO; 8];
-        let mut cursor_x = pill.origin.x + PILL_PADDING;
-        let btn_y = pill.origin.y + PILL_PADDING;
-        for (idx, action) in Viewport3DToolbarAction::ALL.iter().enumerate() {
-            let w = (action.default_button_width() * scale).max(12.0);
-            rects[idx] = Rect::new(cursor_x, btn_y, w, BUTTON_HEIGHT);
-            cursor_x += w + BUTTON_GAP;
+        let btn_y = normalize_zero(oy + pad_y);
+        let right_edge = ox + pill_w - pad_x;
+
+        if inner_w >= gaps_w + count * 12.0 {
+            let scale = ((inner_w - gaps_w) / natural_btn_w.max(1.0)).clamp(0.25, 1.0);
+            let mut cursor_x = ox + pad_x;
+            for (idx, action) in Viewport3DToolbarAction::ALL.iter().enumerate() {
+                let remaining = (right_edge - cursor_x).max(0.0);
+                let w = (action.default_button_width() * scale)
+                    .max(12.0)
+                    .min(remaining);
+                rects[idx] = Rect::new(
+                    normalize_zero(cursor_x),
+                    btn_y,
+                    normalize_zero(w),
+                    normalize_zero(btn_h),
+                );
+                cursor_x += w + BUTTON_GAP;
+            }
+        } else {
+            // 极窄视口下按比例同步压缩间距与按钮宽度，确保 8 枚按钮严格落在 pill 内且互不重叠。
+            let total_natural = natural_btn_w + gaps_w;
+            let ratio = (inner_w / total_natural.max(1.0)).clamp(0.0, 1.0);
+            let gap = BUTTON_GAP * ratio;
+            let mut cursor_x = ox + pad_x;
+            for (idx, action) in Viewport3DToolbarAction::ALL.iter().enumerate() {
+                let remaining = (right_edge - cursor_x).max(0.0);
+                let w = (action.default_button_width() * ratio).min(remaining);
+                rects[idx] = Rect::new(
+                    normalize_zero(cursor_x),
+                    btn_y,
+                    normalize_zero(w),
+                    normalize_zero(btn_h),
+                );
+                cursor_x = (cursor_x + w + gap).min(right_edge);
+            }
         }
         rects
     }
@@ -616,6 +688,13 @@ where
 
     let opacity = if state.disabled { 0.45 } else { 1.0 };
     let pill_rect = desc.toolbar_rect(host_rect);
+    if !pill_rect.width().is_finite()
+        || !pill_rect.height().is_finite()
+        || pill_rect.width() <= 4.0
+        || pill_rect.height() <= 4.0
+    {
+        return WidgetOutput::default();
+    }
     let btn_rects = Viewport3DToolbarDesc::button_rects_in_pill(pill_rect);
     let base_z = desc.z;
     let btn_z = base_z.saturating_add(1);
@@ -704,7 +783,7 @@ where
 
         let label = desc.action_label(*action);
         let font_size = 11.0;
-        let est_w = (label.chars().count() as f32 * 6.0).min(btn_rect.width() - 6.0);
+        let est_w = (label.chars().count() as f32 * 6.0).min((btn_rect.width() - 6.0).max(0.0));
         let text_origin = Vec2::new(
             btn_rect.origin.x + ((btn_rect.width() - est_w) * 0.5).max(3.0),
             btn_rect.origin.y + (btn_rect.height() - font_size * 1.2) * 0.5,
