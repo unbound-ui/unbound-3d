@@ -30,14 +30,14 @@ const MAX_ASPECT_RATIO: f32 = 1.0e6;
 /// 将 `-0.0` 规范化为 `+0.0`，确保等价浮点零拥有唯一 IEEE 754 位表示。
 #[inline]
 #[must_use]
-pub(crate) fn canonicalize_zero(v: f32) -> f32 {
+pub fn canonicalize_zero(v: f32) -> f32 {
     if v == 0.0 { 0.0 } else { v }
 }
 
 /// 将 4x4 矩阵中的所有 `-0.0` 元素规范化为 `+0.0`。
 #[inline]
 #[must_use]
-pub(crate) fn canonicalize_mat4(mut m: Mat4Array) -> Mat4Array {
+pub fn canonicalize_mat4(mut m: Mat4Array) -> Mat4Array {
     for col in &mut m {
         for elem in col {
             *elem = canonicalize_zero(*elem);
@@ -348,7 +348,7 @@ pub fn orthographic_rh_zo_reverse_z(
 
 /// 将透视 Reverse-Z NDC 深度（`d ∈ [0, 1]`）线性反演为视空间正距离（`[near, far]`）。
 ///
-/// 与 `shaders/pbr.frag.slang` 中 `DebugShadingMode::Depth` 的反演公式严格同构。
+/// 与 Reverse-Z 深度调试着色器的反演公式严格同构。
 #[must_use]
 pub fn linearize_reverse_z_depth(ndc_z: f32, near: f32, far: f32) -> f32 {
     let d = if ndc_z.is_finite() {
@@ -369,7 +369,7 @@ pub fn linearize_reverse_z_depth(ndc_z: f32, near: f32, far: f32) -> f32 {
 
 /// 单次构建主渲染通道的 `(view, proj * view)`，避免热路径重复调用 [`look_at_rh`]。
 #[must_use]
-pub(crate) fn camera_view_and_proj(camera: &CameraState, aspect: f32) -> (Mat4Array, Mat4Array) {
+pub fn camera_view_and_proj(camera: &CameraState, aspect: f32) -> (Mat4Array, Mat4Array) {
     let view = look_at_rh(camera.position, camera.target, camera.up);
     let proj = match camera.projection {
         CameraProjection::Perspective { fov_y_rad } => {

@@ -11,7 +11,7 @@ use ash::vk;
 use unbound_3d_render::vk_helpers::{GpuBuffer, ImageBarrierDesc, cmd_transition_image};
 use unbound_3d_render::{
     CanvasDesc, CanvasDimension, CanvasExtent, CanvasFormat, CanvasLifetime, CanvasUsage,
-    ColorAttachmentDesc, DepthStencilAttachmentDesc, HeadlessRenderer, LoadOp, PassDesc,
+    ColorAttachmentDesc, DepthStencilAttachmentDesc, HeadlessDevice, LoadOp, PassDesc,
     PassExecutionStats, PassKind, PassResourceAccess, PassResourceBinding, RenderGraphExecutor,
     RenderPassStatus, StoreOp, StrategyFramePlan,
 };
@@ -252,7 +252,7 @@ fn assert_rgba_approx(actual: [u8; 4], expected: [u8; 4], tol: u8, label: &str) 
 
 #[test]
 fn lavapipe_graphics_compute_history_and_resize_roundtrip() {
-    let headless = HeadlessRenderer::new().expect("headless Vulkan 1.3 Lavapipe device must init");
+    let headless = HeadlessDevice::new().expect("headless Vulkan 1.3 Lavapipe device must init");
     let ctx = headless.device_context().clone();
     let compute = AccumulateComputeHelper::new(&ctx.device);
     let mut executor = RenderGraphExecutor::new(ctx.clone());
@@ -625,7 +625,7 @@ fn lavapipe_graphics_compute_history_and_resize_roundtrip() {
 
 #[test]
 fn lavapipe_transient_canvas_aliasing_reuses_physical_vram() {
-    let headless = HeadlessRenderer::new().expect("headless Vulkan 1.3 Lavapipe device must init");
+    let headless = HeadlessDevice::new().expect("headless Vulkan 1.3 Lavapipe device must init");
     let ctx = headless.device_context().clone();
 
     // 1. 不相交生命周期的 tmp_a [0, 1] 与 tmp_b [2, 2]（通过 bridge 串联）：应共享 1 个物理瞬态槽位。
@@ -835,7 +835,7 @@ fn lavapipe_transient_canvas_aliasing_reuses_physical_vram() {
 
 #[test]
 fn lavapipe_allocates_3d_d2array_and_cubemap_canvases() {
-    let headless = HeadlessRenderer::new().expect("headless Vulkan 1.3 Lavapipe device must init");
+    let headless = HeadlessDevice::new().expect("headless Vulkan 1.3 Lavapipe device must init");
     let ctx = headless.device_context().clone();
     let mut executor = RenderGraphExecutor::new(ctx);
 

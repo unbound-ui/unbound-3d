@@ -3,12 +3,16 @@ name = "unbound-3d-pipelines"
 version.workspace = true
 edition.workspace = true
 license = "MIT OR Apache-2.0"
-description = "Style-neutral pluggable render pass building blocks and intermediate pass capture utilities built strictly on unbound-3d-render public primitives."
+description = "Equal-citizen official rendering strategies (DefaultPbrStrategy), PBR pipeline, and style-neutral pluggable pass building blocks built strictly on unbound-3d-render public APIs"
 
 [dependencies]
+ash.workspace = true
 bytemuck.workspace = true
 glam.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 unbound-3d-core = { path = "../unbound-3d-core" }
 unbound-3d-render = { path = "../unbound-3d-render" }
+
+[build-dependencies]
+serde_json.workspace = true

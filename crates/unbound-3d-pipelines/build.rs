@@ -59,10 +59,15 @@ fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let shader_dir = manifest_dir.join("shaders");
-    let modules_dir = shader_dir.join("modules");
+    let modules_dir = manifest_dir
+        .join("..")
+        .join("unbound-3d-render")
+        .join("shaders")
+        .join("modules");
     let prebuilt_dir = shader_dir.join("spv");
 
     println!("cargo:rerun-if-changed=shaders");
+    println!("cargo:rerun-if-changed={}", modules_dir.display());
     println!("cargo:rerun-if-env-changed=SLANGC");
     println!("cargo:rerun-if-env-changed=SPIRV_VAL");
     println!("cargo:rerun-if-env-changed=VULKAN_SDK");

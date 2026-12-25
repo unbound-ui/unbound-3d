@@ -1,20 +1,39 @@
-//! `unbound-3d-pipelines`：平权官方管线与画风中立的可插拔通用 Pass 零件库（ADR-0003）。
+//! `unbound-3d-pipelines`：ADR-0003 `5+1` 拓扑下的平权官方渲染策略、PBR 管线与可插拔通用 Pass 零件库。
 //!
-//! 本 crate 严格遵循官方平权红线：
-//! - 零 `ash` 依赖、零裸 Vulkan 内部句柄访问；
-//! - 所有通用 Pass 零件与中间 Pass 抓图封装均 100% 通过 `unbound-3d-render` 公开原语实现；
-//! - 外部自定义 [`RenderStrategy`](unbound_3d_render::RenderStrategy) 可按需挑选单个或多个 Pass 零件组合，无需整套接入 PBR。
+//! 本 crate 严格仅依赖 `unbound-3d-render` 的公开 API（严禁任何私有 Vulkan 后门访问），
+//! 由 Rust 编译器物理保证官方 [`DefaultPbrStrategy`]、通用 Pass 零件与外部自定义风格化方案 100% 平权：
+//! - [`DefaultPbrStrategy`]：官方前向 PBR 渲染策略（支持 `Preview`/`Studio`/`Ultra` 与 12 种 `DebugShadingMode`）；
+//! - [`PbrMaterialHandle`]：`PbrMaterial` 在通用 [`unbound_3d_core::MaterialHandle`] 之上的强类型封装；
+//! - [`PbrRenderer`] 与 [`HeadlessPbrRenderer`]：完整前向 PBR + 阴影 + 程序化 IBL + ACES Tonemap 执行器；
+//! - [`ProceduralIblResources`]：程序化棚拍 Split-Sum BRDF LUT 与预滤波环境 Cubemap；
+//! - [`passes`] 与 [`capture`]：画风中立的可插拔通用 Pass 零件库与中间 Pass 抓图检视封装。
 
 pub mod capture;
+pub mod headless;
+pub mod ibl;
+pub mod material;
 pub mod passes;
+mod pipeline;
+pub mod renderer;
+pub mod strategy;
 
 pub use capture::{
     CaptureChannelStats, IntermediateCaptureInspector, PassCaptureRequestSet,
     compute_rgba8_channel_stats,
 };
+pub use headless::{HeadlessPbrRenderer, HeadlessRenderer};
+pub use ibl::{ProceduralIblResources, f32_to_f16};
+pub use material::{PbrMaterialHandle, PbrMaterialTextureFlags};
 pub use passes::{
     BloomTonemapConfig, BloomTonemapOutputs, BloomTonemapPart, CsmCascadeInfo, CsmCascadePlan,
     CsmShadowConfig, CsmShadowOutputs, CsmShadowPart, DepthNormalPrepassConfig,
     DepthNormalPrepassOutputs, DepthNormalPrepassPart, compute_csm_cascades,
     standard_pbr_vertex_layout,
 };
+pub use pipeline::{PbrPipelineKey, PbrPipelineVariant, resolve_pbr_pipeline_key};
+pub use renderer::{
+    FrameUniform, HelperLinesKey, MaterialUniform, PbrPushConstants, PbrRenderer, RenderPassInput,
+    TonemapPushConstants, build_main_viewport_and_scissor, build_standard_viewport_and_scissor,
+    compute_light_view_proj, compute_shadow_normal_bias, resolve_hdr_extent, sanitize_clear_color,
+};
+pub use strategy::{DEFAULT_PBR_STRATEGY_NAME, DefaultPbrConfig, DefaultPbrStrategy};

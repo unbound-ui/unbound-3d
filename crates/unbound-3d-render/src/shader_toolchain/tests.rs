@@ -49,63 +49,63 @@ impl Drop for TestTempDir {
 
 #[test]
 fn runtime_loads_prebuilt_spirv_and_reflection_without_slangc() {
-    let spv_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    let dir = TestTempDir::new("prebuilt_spirv_load");
+    let comp_spv = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
         .join("shaders")
-        .join("spv");
-    let vert_spv = spv_dir.join("pbr.vert.spv");
-    let vert_refl = spv_dir.join("pbr.vert.refl.json");
-    let frag_spv = spv_dir.join("pbr.frag.spv");
-    let frag_refl = spv_dir.join("pbr.frag.refl.json");
+        .join("bindless_e2e.comp.spv");
+    let comp_refl_path = dir.path().join("bindless_e2e.comp.refl.json");
+    let refl = ShaderReflectionDesc {
+        push_constant_size: 16,
+        workgroup_size: [1, 1, 1],
+        bindings: vec![
+            crate::contract::ShaderBindingDesc {
+                set: 0,
+                binding: 0,
+                kind: ShaderBindingKind::StorageBuffer,
+                count: 1,
+                stage_mask: stage_mask_for(ShaderStage::Compute),
+            },
+            crate::contract::ShaderBindingDesc {
+                set: 1,
+                binding: 0,
+                kind: ShaderBindingKind::SampledImage,
+                count: 0,
+                stage_mask: stage_mask_for(ShaderStage::Compute),
+            },
+        ],
+    };
+    save_reflection_desc_to_file(&comp_refl_path, &refl).expect("save reflection fixture");
 
-    let vert = load_spirv_module_from_files(
-        ShaderStage::Vertex,
+    let comp = load_spirv_module_from_files(
+        ShaderStage::Compute,
         "main",
-        "pbr.vert",
-        &vert_spv,
-        &vert_refl,
+        "bindless_e2e.comp",
+        &comp_spv,
+        &comp_refl_path,
     )
-    .expect("load prebuilt pbr.vert SPIR-V and reflection");
-    let frag = load_spirv_module_from_files(
-        ShaderStage::Fragment,
-        "main",
-        "pbr.frag",
-        &frag_spv,
-        &frag_refl,
-    )
-    .expect("load prebuilt pbr.frag SPIR-V and reflection");
+    .expect("load prebuilt bindless_e2e.comp SPIR-V and reflection");
 
-    assert_eq!(vert.spirv_words[0], SPIRV_MAGIC_NUMBER);
-    assert_eq!(frag.spirv_words[0], SPIRV_MAGIC_NUMBER);
-    assert_eq!(vert.reflection.push_constant_size, 4);
-    assert_eq!(frag.reflection.push_constant_size, 4);
+    assert_eq!(comp.spirv_words[0], SPIRV_MAGIC_NUMBER);
+    assert_eq!(comp.reflection.push_constant_size, 16);
+    assert_eq!(comp.reflection.workgroup_size, [1, 1, 1]);
     assert!(
-        frag.reflection
+        comp.reflection
             .bindings
             .iter()
-            .any(|b| b.set == 0 && b.binding == 0 && b.kind == ShaderBindingKind::UniformBuffer)
+            .any(|b| b.set == 0 && b.binding == 0 && b.kind == ShaderBindingKind::StorageBuffer)
     );
     assert!(
-        frag.reflection
+        comp.reflection
             .bindings
             .iter()
-            .any(|b| b.set == 1 && b.binding == 1 && b.kind == ShaderBindingKind::SampledImage)
+            .any(|b| b.set == 1 && b.binding == 0 && b.kind == ShaderBindingKind::SampledImage)
     );
 
-    let pipeline = ShaderPipelineDesc::graphics(GraphicsPipelineDesc {
-        vertex_shader: vert,
-        fragment_shader: Some(frag),
-        vertex_layout: VertexInputLayout::default(),
-        topology: PrimitiveTopology::TriangleList,
-        polygon_mode: PolygonMode::Fill,
-        cull_mode: CullMode::Back,
-        front_face: FrontFace::CounterClockwise,
-        depth_state: DepthState::REVERSE_Z_READ_WRITE,
-        stencil_state: StencilState::default(),
-        blend_states: vec![BlendState::OPAQUE],
-        color_formats: vec![CanvasFormat::Rgba16Float],
-        depth_stencil_format: Some(CanvasFormat::D32Float),
-        msaa_samples: 1,
-        push_constant_size: 4,
+    let pipeline = ShaderPipelineDesc::Compute(ComputePipelineDesc {
+        compute_shader: comp,
+        workgroup_size: [1, 1, 1],
+        push_constant_size: 16,
     });
     assert!(pipeline.validate().is_ok());
 }

@@ -6,12 +6,12 @@
 use ash::vk;
 use unbound_3d_core::{AlphaMode, CullMode, DebugShadingMode, FrontFace};
 
-use crate::error::{RenderError, RenderResult};
-use crate::helpers::LineVertex;
-use crate::instancing::GpuInstanceData;
-use crate::mesh_gpu::GpuMesh;
-use crate::skinning::skin_vertex_input_descriptions;
-use crate::vk_helpers::{DeviceContext, create_shader_module};
+use unbound_3d_render::error::{RenderError, RenderResult};
+use unbound_3d_render::helpers::LineVertex;
+use unbound_3d_render::instancing::GpuInstanceData;
+use unbound_3d_render::mesh_gpu::GpuMesh;
+use unbound_3d_render::skinning::skin_vertex_input_descriptions;
+use unbound_3d_render::vk_helpers::{DeviceContext, create_shader_module};
 
 const SHADOW_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shadow.vert.spv"));
 const SHADOW_SKINNED_VERT_SPV: &[u8] =

@@ -3,7 +3,7 @@ name = "unbound-3d-render"
 version.workspace = true
 edition.workspace = true
 license = "MIT OR Apache-2.0"
-description = "Vulkan 1.3 PBR rendering kernel for unbound-3d with procedural IBL, HDR tonemapping, and frame vertex hot-updates."
+description = "Style-neutral Vulkan 1.3 rendering base for unbound-3d with executable RenderGraph, Bindless resource pool, ShaderPipeline cache, draw primitives, and slangc toolchain"
 
 [dependencies]
 ash.workspace = true
@@ -12,6 +12,3 @@ glam.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 unbound-3d-core = { path = "../unbound-3d-core" }
-
-[build-dependencies]
-serde_json.workspace = true

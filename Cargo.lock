@@ -2748,6 +2748,7 @@ dependencies = [
  "ash",
  "serde_json",
  "unbound-3d-core",
+ "unbound-3d-pipelines",
  "unbound-3d-render",
  "unbound-app",
  "unbound-gpu",
@@ -2758,6 +2759,7 @@ dependencies = [
 name = "unbound-3d-pipelines"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "bytemuck",
  "glam",
  "serde",

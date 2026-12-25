@@ -29,7 +29,7 @@ jobs:
       submodules: false
       force: ${{ inputs.force || false }}
       windows_commands: |
-        cargo nextest run --workspace --profile ci -E 'not (package(unbound-3d-render) & (binary(pbr_lavapipe_regression) | binary(shadows_debug_and_helpers)))'
+        cargo nextest run --workspace --profile ci -E 'not (package(unbound-3d-pipelines) & (binary(pbr_lavapipe_regression) | binary(shadows_debug_and_helpers) | binary(pbr_strategy_and_parity)))'
     secrets:
       SCCACHE_BUCKET: ${{ secrets.SCCACHE_BUCKET }}
       SCCACHE_ENDPOINT: ${{ secrets.SCCACHE_ENDPOINT }}

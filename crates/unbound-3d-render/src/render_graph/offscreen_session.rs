@@ -1,7 +1,7 @@
 //! 画风中立、零裸 Vulkan 句柄暴露的无头 `RenderGraph` 执行与中间 Pass 抓图会话（[`OffscreenGraphSession`]）。
 //!
 //! 供外部自定义 [`RenderStrategy`]、`unbound-3d-pipelines` 通用 Pass 零件库以及无头视觉回归测试使用：
-//! - 底层复用 [`HeadlessRenderer`] 的 Vulkan 1.3 + Bindless 设备（自动遵循 `UNBOUND_TEST_GPU=cpu` 选中 Mesa Lavapipe）；
+//! - 底层复用 [`HeadlessDevice`] 的 Vulkan 1.3 + Bindless 设备（自动遵循 `UNBOUND_TEST_GPU=cpu` 选中 Mesa Lavapipe）；
 //! - 内部统一管理 [`RenderGraphExecutor`]、[`ShaderPipelineCache`]、确定性 `PipelineLayout` 缓存与网格显存缓冲；
 //! - 自动根据 [`ShaderReflectionDesc`] 与 [`PassDesc::accesses`] 绑定采样纹理/存储图像/采样器描述符，
 //!   自动执行 [`PassCommand::Draw`] 与 [`PassCommand::DispatchCompute`]，并一键回读任意命名中间 Pass 输出画布与
@@ -23,7 +23,7 @@ use crate::draw_primitives::{
     record_draw_command,
 };
 use crate::error::{RenderError, RenderResult};
-use crate::headless::HeadlessRenderer;
+use crate::headless::HeadlessDevice;
 use crate::instancing::MeshId;
 use crate::render_graph::PassExecutionStats;
 use crate::render_graph::capture::{CapturedFrameReport, PassCaptureTarget};
@@ -57,7 +57,7 @@ struct UploadedMeshBuffers {
 
 /// 画风中立的无头 `RenderGraph` 执行与中间 Pass 抓图会话（对外零 `ash::vk` 类型泄漏）。
 pub struct OffscreenGraphSession {
-    headless: HeadlessRenderer,
+    headless: HeadlessDevice,
     executor: RenderGraphExecutor,
     pipeline_cache: ShaderPipelineCache,
     linear_sampler: vk::Sampler,
@@ -69,7 +69,7 @@ pub struct OffscreenGraphSession {
 impl OffscreenGraphSession {
     /// 创建独立无头 `RenderGraph` 执行会话（遵循 `UNBOUND_TEST_GPU=cpu` 优先选择 Mesa Lavapipe）。
     pub fn new() -> RenderResult<Self> {
-        let headless = HeadlessRenderer::new()?;
+        let headless = HeadlessDevice::new()?;
         let ctx = headless.device_context().clone();
         let executor = RenderGraphExecutor::new(ctx.clone());
         let pipeline_cache = ShaderPipelineCache::new(&ctx.device)?;
