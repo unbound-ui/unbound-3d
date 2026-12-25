@@ -8,6 +8,7 @@ pub mod geometry;
 pub mod material;
 pub mod math;
 pub mod mesh;
+pub mod scene_graph;
 pub mod skinning;
 pub mod vertex;
 
@@ -21,8 +22,9 @@ pub use config::{
     LightingConfig, RenderQualityTier, ShadowSettings,
 };
 pub use culling::{
-    FRUSTUM_PLANE_BOTTOM, FRUSTUM_PLANE_FAR, FRUSTUM_PLANE_LEFT, FRUSTUM_PLANE_NEAR,
-    FRUSTUM_PLANE_RIGHT, FRUSTUM_PLANE_TOP, Frustum, FrustumIntersection, Plane,
+    BoundingSphere, FRUSTUM_PLANE_BOTTOM, FRUSTUM_PLANE_FAR, FRUSTUM_PLANE_LEFT,
+    FRUSTUM_PLANE_NEAR, FRUSTUM_PLANE_RIGHT, FRUSTUM_PLANE_TOP, Frustum, FrustumIntersection,
+    Plane,
 };
 pub use geometry::{
     GeometryError, fallback_tangent_for_normal, generate_tangents, is_degenerate_triangle,
@@ -34,6 +36,7 @@ pub use math::{
     vec4_to_array,
 };
 pub use mesh::{Aabb, MeshData, MeshSanitizeReport, SimpleMeshUpload, Submesh};
+pub use scene_graph::{LocalTransform, NodeId, SceneGraph, SceneGraphError};
 pub use skinning::{
     BoundsMode, Mat3x4, SkinVertex, compute_conservative_aabb, compute_per_joint_union_aabb,
     expand_aabb, resolve_instance_world_bounds,

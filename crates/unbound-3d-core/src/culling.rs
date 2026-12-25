@@ -74,6 +74,68 @@ impl Plane {
     }
 }
 
+/// 三维包围球（用于视锥快速剔除与边界相切/退化零体积判定）。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BoundingSphere {
+    /// 球心世界坐标。
+    pub center: Vec3,
+    /// 球体半径（`0.0` 表示合法的退化零体积点球，负值或非有限值视为无效）。
+    pub radius: f32,
+}
+
+impl BoundingSphere {
+    /// 以显式球心与半径构造包围球。
+    #[inline]
+    #[must_use]
+    pub const fn new(center: Vec3, radius: f32) -> Self {
+        Self { center, radius }
+    }
+
+    /// 从有效 [`Aabb`] 构造紧密外接包围球；无效包围盒返回 `None`。
+    #[inline]
+    #[must_use]
+    pub fn from_aabb(aabb: Aabb) -> Option<Self> {
+        if !aabb.is_valid() {
+            return None;
+        }
+        let sphere = Self {
+            center: aabb.center_vec3(),
+            radius: aabb.radius(),
+        };
+        sphere.is_valid().then_some(sphere)
+    }
+
+    /// 校验球心有限且半径非负有限（允许 `radius == 0.0` 的退化零体积球）。
+    #[inline]
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.center.is_finite() && self.radius.is_finite() && self.radius >= 0.0
+    }
+
+    /// 若包围球有效且半径严格为零（退化零体积点球）则返回 `true`。
+    #[inline]
+    #[must_use]
+    pub fn is_degenerate(&self) -> bool {
+        self.is_valid() && self.radius == 0.0
+    }
+
+    /// 按给定仿射矩阵将包围球保守变换至世界空间（半径按三轴最大列模长缩放）。
+    #[must_use]
+    pub fn transformed(&self, model: Mat4) -> Option<Self> {
+        if !self.is_valid() || !model.is_finite() {
+            return None;
+        }
+        let center = model.transform_point3(self.center);
+        let sx = model.x_axis.truncate().length();
+        let sy = model.y_axis.truncate().length();
+        let sz = model.z_axis.truncate().length();
+        let max_scale = sx.max(sy).max(sz);
+        let radius = self.radius * max_scale;
+        let out = Self { center, radius };
+        out.is_valid().then_some(out)
+    }
+}
+
 /// 轴对齐包围盒与视锥体的三态空间关系分类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FrustumIntersection {
@@ -177,12 +239,13 @@ impl Frustum {
         if !point.is_finite() {
             return false;
         }
-        self.planes
-            .iter()
-            .all(|plane| plane.signed_distance(point) >= 0.0)
+        self.planes.iter().all(|plane| {
+            let d = plane.signed_distance(point);
+            d.is_finite() && d >= 0.0
+        })
     }
 
-    /// 测试轴对齐包围盒是否与视锥相交或被包含（保守快速剔除测试）。
+    /// 测试轴对齐包围盒是否与视锥相交或被包含（保守快速剔除测试，外侧相切与退化零体积点/面均按闭合边界处理）。
     #[inline]
     #[must_use]
     pub fn intersects_aabb(&self, aabb: Aabb) -> bool {
@@ -207,7 +270,8 @@ impl Frustum {
                     aabb.min[2]
                 },
             );
-            if plane.signed_distance(p_vertex) < 0.0 {
+            let p_dist = plane.signed_distance(p_vertex);
+            if !p_dist.is_finite() || p_dist < 0.0 {
                 return false;
             }
         }
@@ -240,10 +304,57 @@ impl Frustum {
                 (aabb.min[2], aabb.max[2])
             };
 
-            if plane.signed_distance(Vec3::new(px, py, pz)) < 0.0 {
+            let p_dist = plane.signed_distance(Vec3::new(px, py, pz));
+            if !p_dist.is_finite() || p_dist < 0.0 {
                 return FrustumIntersection::Outside;
             }
-            if all_inside && plane.signed_distance(Vec3::new(nx, ny, nz)) < 0.0 {
+            if all_inside {
+                let n_dist = plane.signed_distance(Vec3::new(nx, ny, nz));
+                if !n_dist.is_finite() || n_dist < 0.0 {
+                    all_inside = false;
+                }
+            }
+        }
+        if all_inside {
+            FrustumIntersection::Inside
+        } else {
+            FrustumIntersection::Intersecting
+        }
+    }
+
+    /// 测试包围球是否与视锥相交或被包含（外侧相切 `dist == -radius` 与退化零体积点球均保守视为相交）。
+    #[inline]
+    #[must_use]
+    pub fn intersects_sphere(&self, sphere: BoundingSphere) -> bool {
+        if !sphere.is_valid() {
+            return false;
+        }
+        for plane in &self.planes {
+            let dist = plane.signed_distance(sphere.center);
+            if !dist.is_finite() || dist < -sphere.radius {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// 对包围球执行三态视锥分类（`Outside` / `Intersecting` / `Inside`）：
+    /// - 任一平面满足 `dist < -radius`（或非有限）判为 `Outside`；
+    /// - 全部平面满足 `dist >= radius` 判为 `Inside`（含内侧相切与位于边界/内部的零体积点球）；
+    /// - 其余情况判为 `Intersecting`（含外侧相切 `dist == -radius`）。
+    #[inline]
+    #[must_use]
+    pub fn classify_sphere(&self, sphere: BoundingSphere) -> FrustumIntersection {
+        if !sphere.is_valid() {
+            return FrustumIntersection::Outside;
+        }
+        let mut all_inside = true;
+        for plane in &self.planes {
+            let dist = plane.signed_distance(sphere.center);
+            if !dist.is_finite() || dist < -sphere.radius {
+                return FrustumIntersection::Outside;
+            }
+            if all_inside && dist < sphere.radius {
                 all_inside = false;
             }
         }
@@ -260,7 +371,7 @@ mod tests {
     use glam::camera::rh::view::look_at_mat4;
     use glam::{Mat4, Vec3, Vec4};
 
-    use super::{Frustum, FrustumIntersection, Plane};
+    use super::{BoundingSphere, Frustum, FrustumIntersection, Plane};
     use crate::mesh::Aabb;
 
     /// 构建标准右手坐标系 Reverse-Z 透视投影矩阵（与 `unbound-3d-render` 完全同构）。
@@ -367,5 +478,151 @@ mod tests {
         assert!(p.signed_distance(Vec3::ZERO) > 0.0);
         let p2 = Plane::from_normal_and_point(Vec3::ZERO, Vec3::ONE);
         assert!(p2.signed_distance(Vec3::new(100.0, -50.0, 20.0)) > 0.0);
+    }
+
+    #[test]
+    fn aabb_and_sphere_frustum_handle_tangent_contained_and_degenerate_zero_volume_cases() {
+        let view = look_at_mat4(Vec3::new(0.0, 0.0, 10.0), Vec3::ZERO, Vec3::Y);
+        let proj = test_orthographic_zo(4.0, 1.0, 2.0, 18.0);
+        // 正交视锥精确覆盖 x ∈ [-4, 4], y ∈ [-4, 4], z ∈ [-8, 8]。
+        let frustum = Frustum::from_view_proj(proj * view);
+
+        // 1) AABB 边界相切与完全包含：
+        // 外侧相切于右平面 x = 4.0（p_vertex.x = 4.0 => dist == 0, n_vertex.x = 6.0 => dist < 0）。
+        let aabb_tangent_out = Aabb::new([4.0, -1.0, -1.0], [6.0, 1.0, 1.0]);
+        assert_eq!(
+            frustum.classify_aabb(aabb_tangent_out),
+            FrustumIntersection::Intersecting
+        );
+        assert!(frustum.intersects_aabb(aabb_tangent_out));
+
+        // 内侧相切于右平面 x = 4.0（全部顶点位于视锥内或平面上）。
+        let aabb_tangent_in = Aabb::new([2.0, -1.0, -1.0], [4.0, 1.0, 1.0]);
+        assert_eq!(
+            frustum.classify_aabb(aabb_tangent_in),
+            FrustumIntersection::Inside
+        );
+        assert!(frustum.intersects_aabb(aabb_tangent_in));
+
+        // 2) 退化零体积 AABB（点、线段、平面片）：
+        let point_inside = Aabb::new([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]);
+        let point_on_plane = Aabb::new([4.0, 0.0, 0.0], [4.0, 0.0, 0.0]);
+        let point_outside = Aabb::new([4.01, 0.0, 0.0], [4.01, 0.0, 0.0]);
+        let flat_sheet_crossing = Aabb::new([3.0, 0.0, 0.0], [5.0, 0.0, 0.0]);
+
+        assert_eq!(
+            frustum.classify_aabb(point_inside),
+            FrustumIntersection::Inside
+        );
+        assert!(frustum.intersects_aabb(point_inside));
+        assert_eq!(
+            frustum.classify_aabb(point_on_plane),
+            FrustumIntersection::Inside
+        );
+        assert!(frustum.intersects_aabb(point_on_plane));
+        assert_eq!(
+            frustum.classify_aabb(point_outside),
+            FrustumIntersection::Outside
+        );
+        assert!(!frustum.intersects_aabb(point_outside));
+        assert_eq!(
+            frustum.classify_aabb(flat_sheet_crossing),
+            FrustumIntersection::Intersecting
+        );
+        assert!(frustum.intersects_aabb(flat_sheet_crossing));
+
+        // 3) 包围球：完全包含、内侧相切、外侧相切、相交、外部、退化零体积与非法半径。
+        let sphere_inside = BoundingSphere::new(Vec3::ZERO, 1.0);
+        let sphere_tangent_in = BoundingSphere::new(Vec3::new(3.0, 0.0, 0.0), 1.0);
+        let sphere_tangent_out = BoundingSphere::new(Vec3::new(5.0, 0.0, 0.0), 1.0);
+        let sphere_crossing = BoundingSphere::new(Vec3::new(4.0, 0.0, 0.0), 1.0);
+        let sphere_outside = BoundingSphere::new(Vec3::new(5.5, 0.0, 0.0), 1.0);
+        let sphere_zero_in = BoundingSphere::new(Vec3::ZERO, 0.0);
+        let sphere_zero_on_plane = BoundingSphere::new(Vec3::new(4.0, 0.0, 0.0), 0.0);
+        let sphere_zero_out = BoundingSphere::new(Vec3::new(4.1, 0.0, 0.0), 0.0);
+        let sphere_neg = BoundingSphere::new(Vec3::ZERO, -0.5);
+        let sphere_nan = BoundingSphere::new(Vec3::new(f32::NAN, 0.0, 0.0), 1.0);
+
+        assert_eq!(
+            frustum.classify_sphere(sphere_inside),
+            FrustumIntersection::Inside
+        );
+        assert!(frustum.intersects_sphere(sphere_inside));
+
+        assert_eq!(
+            frustum.classify_sphere(sphere_tangent_in),
+            FrustumIntersection::Inside
+        );
+        assert!(frustum.intersects_sphere(sphere_tangent_in));
+
+        assert_eq!(
+            frustum.classify_sphere(sphere_tangent_out),
+            FrustumIntersection::Intersecting
+        );
+        assert!(frustum.intersects_sphere(sphere_tangent_out));
+
+        assert_eq!(
+            frustum.classify_sphere(sphere_crossing),
+            FrustumIntersection::Intersecting
+        );
+        assert!(frustum.intersects_sphere(sphere_crossing));
+
+        assert_eq!(
+            frustum.classify_sphere(sphere_outside),
+            FrustumIntersection::Outside
+        );
+        assert!(!frustum.intersects_sphere(sphere_outside));
+
+        assert!(sphere_zero_in.is_degenerate());
+        assert_eq!(
+            frustum.classify_sphere(sphere_zero_in),
+            FrustumIntersection::Inside
+        );
+        assert!(frustum.intersects_sphere(sphere_zero_in));
+
+        assert_eq!(
+            frustum.classify_sphere(sphere_zero_on_plane),
+            FrustumIntersection::Inside
+        );
+        assert!(frustum.intersects_sphere(sphere_zero_on_plane));
+
+        assert_eq!(
+            frustum.classify_sphere(sphere_zero_out),
+            FrustumIntersection::Outside
+        );
+        assert!(!frustum.intersects_sphere(sphere_zero_out));
+
+        assert!(!sphere_neg.is_valid());
+        assert_eq!(
+            frustum.classify_sphere(sphere_neg),
+            FrustumIntersection::Outside
+        );
+        assert!(!frustum.intersects_sphere(sphere_neg));
+
+        assert!(!sphere_nan.is_valid());
+        assert_eq!(
+            frustum.classify_sphere(sphere_nan),
+            FrustumIntersection::Outside
+        );
+        assert!(!frustum.intersects_sphere(sphere_nan));
+
+        // 4) BoundingSphere::from_aabb 与 transformed 校验：
+        let from_box = BoundingSphere::from_aabb(Aabb::new([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0]))
+            .expect("valid aabb sphere");
+        assert!((from_box.radius - 3.0_f32.sqrt()).abs() < 1e-5);
+        let scaled = from_box
+            .transformed(Mat4::from_scale_rotation_translation(
+                Vec3::new(2.0, 3.0, 1.0),
+                glam::Quat::IDENTITY,
+                Vec3::new(1.0, 0.0, 0.0),
+            ))
+            .expect("transformed sphere");
+        assert!((scaled.center - Vec3::new(1.0, 0.0, 0.0)).length() < 1e-5);
+        assert!((scaled.radius - 3.0 * 3.0_f32.sqrt()).abs() < 1e-4);
+        assert!(
+            from_box
+                .transformed(Mat4::from_translation(Vec3::new(f32::NAN, 0.0, 0.0)))
+                .is_none()
+        );
     }
 }

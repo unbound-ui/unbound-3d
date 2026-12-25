@@ -872,4 +872,66 @@ mod tests {
         assert!(empty.is_empty());
         assert!(empty.root_bounds().is_none());
     }
+
+    #[test]
+    fn bvh_stress_10000_nodes_including_zero_volume_and_double_run_determinism() {
+        const COUNT: u32 = 10_000;
+
+        fn build_and_query(seed: u64) -> (Vec<u32>, Vec<u32>) {
+            let mut rng = TestRng(seed);
+            let mut items = Vec::with_capacity(COUNT as usize);
+            for id in 0..COUNT {
+                let cx = rng.range_f32(-120.0, 120.0);
+                let cy = rng.range_f32(-40.0, 40.0);
+                let cz = rng.range_f32(-120.0, 120.0);
+                let bounds = if id % 16 == 0 {
+                    // 周期性混入退化零体积点包围盒，验证 SAH 构建与剔除均无 NaN/除零。
+                    Aabb::new([cx, cy, cz], [cx, cy, cz])
+                } else {
+                    let hx = rng.range_f32(0.1, 2.0);
+                    let hy = rng.range_f32(0.1, 2.0);
+                    let hz = rng.range_f32(0.1, 2.0);
+                    Aabb::new([cx - hx, cy - hy, cz - hz], [cx + hx, cy + hy, cz + hz])
+                };
+                items.push(BvhItem::new(id, bounds));
+            }
+
+            let mut bvh = Bvh::build(&items);
+            assert_eq!(bvh.len(), COUNT as usize);
+
+            // 增量更新 500 个节点并触发一次 refit，验证大规模动态维护。
+            for item in items.iter_mut().take(500) {
+                let cx = rng.range_f32(-100.0, 100.0);
+                let cy = rng.range_f32(-30.0, 30.0);
+                let cz = rng.range_f32(-100.0, 100.0);
+                item.bounds = Aabb::new(
+                    [cx - 1.0, cy - 1.0, cz - 1.0],
+                    [cx + 1.0, cy + 1.0, cz + 1.0],
+                );
+                assert!(bvh.update(item.id, item.bounds));
+            }
+            bvh.refit();
+
+            let frustum = Frustum::from_view_proj_reverse_z(
+                perspective_reverse_z(core::f32::consts::FRAC_PI_3, 16.0 / 9.0, 0.5, 160.0)
+                    * look_at_mat4(Vec3::new(0.0, 20.0, 90.0), Vec3::ZERO, Vec3::Y),
+            );
+            assert_frustum_matches_bruteforce(&bvh, &items, &frustum);
+
+            let mut hits = Vec::new();
+            bvh.query_frustum(&frustum, &mut hits);
+            let mut sorted = hits.clone();
+            sorted.sort_unstable();
+            (hits, sorted)
+        }
+
+        let (raw_a, sorted_a) = build_and_query(0xB00B_1000_DEAD_C0DE);
+        let (raw_b, sorted_b) = build_and_query(0xB00B_1000_DEAD_C0DE);
+        assert!(!raw_a.is_empty());
+        assert_eq!(
+            raw_a, raw_b,
+            "10k BVH traversal order must be deterministic"
+        );
+        assert_eq!(sorted_a, sorted_b);
+    }
 }
