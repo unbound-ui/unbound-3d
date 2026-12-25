@@ -1,5 +1,7 @@
 //! 渲染画质档位、调试着色模式、光栅化状态、光照环境源与相机状态配置。
 
+use serde::{Deserialize, Serialize};
+
 /// 引擎画质档位（控制单向主光 PCF 阴影开关、阴影分辨率与抗锯齿配置）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum RenderQualityTier {
@@ -138,7 +140,7 @@ impl DebugShadingMode {
 }
 
 /// 动态面剔除模式。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum CullMode {
     /// 不剔除（双面绘制）。
     None,
@@ -150,7 +152,7 @@ pub enum CullMode {
 }
 
 /// 三角形正面绕序约定。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum FrontFace {
     /// 逆时针为正面（默认，符合右手坐标系约定）。
     #[default]
@@ -217,7 +219,7 @@ impl Default for LightingConfig {
 }
 
 /// 相机投影模式。
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum CameraProjection {
     /// 透视投影（垂直视场角，弧度）。
     Perspective {
@@ -240,7 +242,7 @@ impl Default for CameraProjection {
 }
 
 /// 渲染内核消费的纯数据相机状态快照。
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CameraState {
     /// 相机世界空间位置。
     pub position: [f32; 3],

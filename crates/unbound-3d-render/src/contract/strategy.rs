@@ -1,0 +1,575 @@
+//! 可替换整帧渲染策略（[`RenderStrategy`]）与单帧声明式构图计划契约。
+//!
+//! 无论策略内部采用何种多 Pass 拓扑（延迟、前向、风格化卡通、Compute 粒子或自定义后处理），
+//! 均通过本模块的画风中立契约表达，并在最终出口遵守 `SrgbEncodedUnorm8` 宿主合成契约。
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+use unbound_3d_core::CameraState;
+
+use crate::contract::bindless::FrameGeneration;
+use crate::contract::pass_desc::{
+    CanvasDesc, CanvasFormat, CanvasId, CanvasLifetime, CanvasUsage, PassCommand, PassDesc,
+    PassKind, PassResourceAccess,
+};
+use crate::contract::shader_pipeline::{ShaderPipelineDesc, ShaderPipelineHandle};
+use crate::error::{RenderError, RenderResult};
+
+/// 策略最终输出色彩空间契约（对接 `unbound-3d-host` 与 `unbound-ui` 合成器）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum OutputColorContract {
+    /// 线性空间渲染后经色调映射与 `linear_to_srgb` 编码输出至 `R8G8B8A8_UNORM` 目标。
+    #[default]
+    SrgbEncodedUnorm8,
+}
+
+/// 每帧传递给 [`RenderStrategy`] 的画风中立输入上下文。
+///
+/// 不包含任何 PBR 专属参数（如粗糙度/金属度调试覆盖或固定光照模型字段），
+/// 由各策略自行持有或通过独立配置注入其业务参数。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StrategyFrameInput {
+    /// 当前视口输出宽度（像素）。
+    pub viewport_width: u32,
+    /// 当前视口输出高度（像素）。
+    pub viewport_height: u32,
+    /// 视口动态渲染缩放因子（默认 `1.0`）。
+    pub render_scale: f32,
+    /// 逻辑帧序号（单调递增）。
+    pub frame_index: u64,
+    /// 全局 Bindless 资源池当前帧世代。
+    pub frame_generation: FrameGeneration,
+    /// 距离上一帧的时间间隔（秒）。
+    pub delta_seconds: f32,
+    /// 当前视口相机状态快照。
+    pub camera: CameraState,
+    /// 宿主提供的最终输出目标画布名称。
+    pub output_canvas_name: String,
+    /// 宿主最终输出目标像素格式。
+    pub output_format: CanvasFormat,
+}
+
+impl StrategyFrameInput {
+    /// 构造给定视口尺寸的默认画风中立帧输入。
+    #[must_use]
+    pub fn new(viewport_width: u32, viewport_height: u32) -> Self {
+        Self {
+            viewport_width,
+            viewport_height,
+            render_scale: 1.0,
+            frame_index: 0,
+            frame_generation: FrameGeneration::ZERO,
+            delta_seconds: 0.0,
+            camera: CameraState::default(),
+            output_canvas_name: "output_color".to_owned(),
+            output_format: CanvasFormat::Rgba8Unorm,
+        }
+    }
+}
+
+/// [`RenderStrategy`] 为单帧生成的纯声明式构图计划。
+///
+/// 包含本帧所需画布描述符、`ShaderPipeline` 描述符、Pass 序列与最终输出画布句柄，
+/// 由 `RenderGraph` 执行器在后续编译与调度阶段统一执行屏障推导与显存管理。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StrategyFramePlan {
+    /// 本帧声明的全部画布描述符（索引即对应 [`CanvasId`]）。
+    pub canvases: Vec<CanvasDesc>,
+    /// 本帧引用的全部 `ShaderPipeline` 描述符（索引即对应 [`ShaderPipelineHandle`]）。
+    pub pipelines: Vec<ShaderPipelineDesc>,
+    /// 本帧声明的全部 Graphics / Compute Pass 描述符。
+    pub passes: Vec<PassDesc>,
+    /// 最终交付给宿主合成的输出画布句柄。
+    pub output_canvas: CanvasId,
+}
+
+impl StrategyFramePlan {
+    /// 创建以指定最终输出画布描述符为根（`CanvasId(0)`）的空构图计划。
+    #[must_use]
+    pub fn new(output_canvas_desc: CanvasDesc) -> Self {
+        Self {
+            canvases: vec![output_canvas_desc],
+            pipelines: Vec::new(),
+            passes: Vec::new(),
+            output_canvas: CanvasId::new(0),
+        }
+    }
+
+    /// 向计划中注册一张新画布并返回其 [`CanvasId`]（超出 `u32::MAX - 1` 上限时返回 [`CanvasId::INVALID`]，交由 `validate()` 拦截）。
+    pub fn add_canvas(&mut self, desc: CanvasDesc) -> CanvasId {
+        let id = u32::try_from(self.canvases.len())
+            .ok()
+            .filter(|&raw| raw < CanvasId::INVALID.raw())
+            .map_or(CanvasId::INVALID, CanvasId::new);
+        self.canvases.push(desc);
+        id
+    }
+
+    /// 向计划中注册一个 `ShaderPipeline` 描述符并返回其 [`ShaderPipelineHandle`]（超出上限时返回 [`ShaderPipelineHandle::INVALID`]，交由 `validate()` 拦截）。
+    pub fn add_pipeline(&mut self, desc: ShaderPipelineDesc) -> ShaderPipelineHandle {
+        let handle = u32::try_from(self.pipelines.len())
+            .ok()
+            .filter(|&raw| raw < ShaderPipelineHandle::INVALID.raw())
+            .map_or(ShaderPipelineHandle::INVALID, ShaderPipelineHandle::new);
+        self.pipelines.push(desc);
+        handle
+    }
+
+    /// 向计划中追加一个 Pass 描述符。
+    pub fn add_pass(&mut self, pass: PassDesc) {
+        self.passes.push(pass);
+    }
+
+    /// 纯 CPU 校验构图计划的完整性与自洽性（画布唯一性、附件与指令类型匹配、句柄边界）。
+    pub fn validate(&self) -> RenderResult<()> {
+        if self.canvases.is_empty() {
+            return Err(RenderError::InvalidInput(
+                "strategy frame plan must declare at least one canvas".to_owned(),
+            ));
+        }
+        if (self.output_canvas.raw() as usize) >= self.canvases.len() {
+            return Err(RenderError::InvalidInput(format!(
+                "strategy output_canvas {} is out of bounds",
+                self.output_canvas.raw()
+            )));
+        }
+
+        let mut seen_canvases = BTreeSet::new();
+        for canvas in &self.canvases {
+            canvas.validate()?;
+            if !seen_canvases.insert(canvas.name.as_str()) {
+                return Err(RenderError::InvalidInput(format!(
+                    "duplicate canvas name '{}'",
+                    canvas.name
+                )));
+            }
+        }
+
+        for pipeline in &self.pipelines {
+            pipeline.validate()?;
+        }
+
+        let mut seen_passes = BTreeSet::new();
+        for pass in &self.passes {
+            if pass.name.is_empty() {
+                return Err(RenderError::InvalidInput(
+                    "pass name must not be empty".to_owned(),
+                ));
+            }
+            if !seen_passes.insert(pass.name.as_str()) {
+                return Err(RenderError::InvalidInput(format!(
+                    "duplicate pass name '{}'",
+                    pass.name
+                )));
+            }
+
+            for binding in &pass.accesses {
+                let Some(canvas) = self.canvases.get(binding.canvas.raw() as usize) else {
+                    return Err(RenderError::InvalidInput(format!(
+                        "pass '{}' references out-of-bounds canvas {}",
+                        pass.name,
+                        binding.canvas.raw()
+                    )));
+                };
+                if binding.access == PassResourceAccess::HistoryPreviousRead
+                    && canvas.lifetime != CanvasLifetime::History
+                {
+                    return Err(RenderError::InvalidInput(format!(
+                        "pass '{}' requests HistoryPreviousRead on non-history canvas '{}'",
+                        pass.name, canvas.name
+                    )));
+                }
+            }
+
+            match pass.kind {
+                PassKind::Compute => {
+                    if !pass.color_attachments.is_empty() || pass.depth_stencil_attachment.is_some()
+                    {
+                        return Err(RenderError::InvalidInput(format!(
+                            "compute pass '{}' must not declare graphics attachments",
+                            pass.name
+                        )));
+                    }
+                }
+                PassKind::Graphics => {
+                    for att in &pass.color_attachments {
+                        let Some(canvas) = self.canvases.get(att.canvas.raw() as usize) else {
+                            return Err(RenderError::InvalidInput(format!(
+                                "graphics pass '{}' color attachment {} is out of bounds",
+                                pass.name,
+                                att.canvas.raw()
+                            )));
+                        };
+                        if canvas.format.is_depth_stencil()
+                            || !canvas.usage.contains(CanvasUsage::COLOR_ATTACHMENT)
+                        {
+                            return Err(RenderError::InvalidInput(format!(
+                                "graphics pass '{}' color attachment '{}' must be a color canvas with COLOR_ATTACHMENT usage",
+                                pass.name, canvas.name
+                            )));
+                        }
+                        if let Some(resolve) = att.resolve_target
+                            && (resolve.raw() as usize) >= self.canvases.len()
+                        {
+                            return Err(RenderError::InvalidInput(format!(
+                                "graphics pass '{}' resolve target {} is out of bounds",
+                                pass.name,
+                                resolve.raw()
+                            )));
+                        }
+                    }
+                    if let Some(ds) = &pass.depth_stencil_attachment {
+                        let Some(canvas) = self.canvases.get(ds.canvas.raw() as usize) else {
+                            return Err(RenderError::InvalidInput(format!(
+                                "graphics pass '{}' depth/stencil attachment {} is out of bounds",
+                                pass.name,
+                                ds.canvas.raw()
+                            )));
+                        };
+                        if !canvas.format.is_depth_stencil()
+                            || !canvas.usage.contains(CanvasUsage::DEPTH_STENCIL_ATTACHMENT)
+                        {
+                            return Err(RenderError::InvalidInput(format!(
+                                "graphics pass '{}' depth/stencil attachment '{}' must be a depth/stencil canvas with DEPTH_STENCIL_ATTACHMENT usage",
+                                pass.name, canvas.name
+                            )));
+                        }
+                    }
+                }
+            }
+
+            for cmd in &pass.commands {
+                match (pass.kind, cmd) {
+                    (PassKind::Graphics, PassCommand::Draw(draw)) => {
+                        let Some(pipeline) = self.pipelines.get(draw.pipeline.raw() as usize)
+                        else {
+                            return Err(RenderError::InvalidInput(format!(
+                                "graphics pass '{}' references out-of-bounds pipeline {}",
+                                pass.name,
+                                draw.pipeline.raw()
+                            )));
+                        };
+                        if !matches!(pipeline, ShaderPipelineDesc::Graphics(_)) {
+                            return Err(RenderError::InvalidInput(format!(
+                                "graphics pass '{}' cannot bind compute pipeline {}",
+                                pass.name,
+                                draw.pipeline.raw()
+                            )));
+                        }
+                        validate_push_constants(
+                            &pass.name,
+                            &draw.push_constants,
+                            pipeline.push_constant_size(),
+                        )?;
+                    }
+                    (PassKind::Compute, PassCommand::DispatchCompute(dispatch)) => {
+                        let Some(pipeline) = self.pipelines.get(dispatch.pipeline.raw() as usize)
+                        else {
+                            return Err(RenderError::InvalidInput(format!(
+                                "compute pass '{}' references out-of-bounds pipeline {}",
+                                pass.name,
+                                dispatch.pipeline.raw()
+                            )));
+                        };
+                        if !matches!(pipeline, ShaderPipelineDesc::Compute(_)) {
+                            return Err(RenderError::InvalidInput(format!(
+                                "compute pass '{}' cannot bind graphics pipeline {}",
+                                pass.name,
+                                dispatch.pipeline.raw()
+                            )));
+                        }
+                        validate_push_constants(
+                            &pass.name,
+                            &dispatch.push_constants,
+                            pipeline.push_constant_size(),
+                        )?;
+                    }
+                    (PassKind::Graphics, PassCommand::DispatchCompute(_)) => {
+                        return Err(RenderError::InvalidInput(format!(
+                            "graphics pass '{}' cannot execute DispatchCompute command",
+                            pass.name
+                        )));
+                    }
+                    (PassKind::Compute, PassCommand::Draw(_)) => {
+                        return Err(RenderError::InvalidInput(format!(
+                            "compute pass '{}' cannot execute Draw command",
+                            pass.name
+                        )));
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// 校验指令携带的 Push Constant 字节数组长度上限与 4 字节对齐约束。
+fn validate_push_constants(
+    pass_name: &str,
+    push_constants: &[u8],
+    max_bytes: u32,
+) -> RenderResult<()> {
+    if push_constants.len() > max_bytes as usize {
+        return Err(RenderError::InvalidInput(format!(
+            "pass '{}' push_constants size ({}) exceeds pipeline push_constant_size ({})",
+            pass_name,
+            push_constants.len(),
+            max_bytes
+        )));
+    }
+    if !push_constants.len().is_multiple_of(4) {
+        return Err(RenderError::InvalidInput(format!(
+            "pass '{}' push_constants size ({}) must be 4-byte aligned",
+            pass_name,
+            push_constants.len()
+        )));
+    }
+    Ok(())
+}
+
+/// 定义一整帧多 Pass 渲染流程的可替换策略契约。
+///
+/// 官方 `DefaultPbrStrategy` 与外部业务自定义风格化策略（如混合延迟/前向、卡通着色、
+/// 自定义描边、Compute 粒子与后处理）均通过实现本 trait 平等挂载至 `Viewport3DHostController`。
+pub trait RenderStrategy: Send + 'static {
+    /// 返回策略名称（用于诊断快照与调试观测）。
+    fn name(&self) -> &str;
+
+    /// 返回该策略最终交付给宿主合成器的色彩空间契约（默认 [`OutputColorContract::SrgbEncodedUnorm8`]）。
+    fn output_color_contract(&self) -> OutputColorContract {
+        OutputColorContract::SrgbEncodedUnorm8
+    }
+
+    /// 视口物理像素尺寸发生变化时触发的可选生命周期钩子。
+    fn on_resize(&mut self, _width: u32, _height: u32) {}
+
+    /// 策略从视口卸载或设备重建销毁前触发的可选生命周期钩子。
+    fn on_detach(&mut self) {}
+
+    /// 根据当前帧画风中立输入构建单帧声明式构图计划。
+    fn build_frame_plan(&mut self, input: &StrategyFrameInput) -> RenderResult<StrategyFramePlan>;
+}
+
+#[cfg(test)]
+mod tests {
+    use unbound_3d_core::{CullMode, FrontFace, RenderLayerMask};
+
+    use super::{OutputColorContract, RenderStrategy, StrategyFrameInput, StrategyFramePlan};
+    use crate::contract::pass_desc::{
+        CanvasDesc, CanvasDimension, CanvasExtent, CanvasFormat, CanvasLifetime, CanvasUsage,
+        ColorAttachmentDesc, DispatchComputeCommand, DrawCommand, DrawPrimitive, LoadOp,
+        PassCommand, PassDesc, PassKind, PassResourceAccess, PassResourceBinding, StoreOp,
+    };
+    use crate::contract::shader_pipeline::{
+        BlendState, ComputePipelineDesc, DepthState, GraphicsPipelineDesc, PolygonMode,
+        PrimitiveTopology, ShaderModuleDesc, ShaderPipelineDesc, ShaderReflectionDesc, ShaderStage,
+        StencilState, VertexInputLayout,
+    };
+    use crate::error::RenderResult;
+
+    /// 仅依赖底座公开契约的最小自定义风格化策略示例（零 PBR 类型、零 Vulkan 句柄）。
+    struct MinimalCustomStrategy {
+        resized_to: Option<(u32, u32)>,
+    }
+
+    impl RenderStrategy for MinimalCustomStrategy {
+        fn name(&self) -> &str {
+            "minimal_custom_stylized"
+        }
+
+        fn on_resize(&mut self, width: u32, height: u32) {
+            self.resized_to = Some((width, height));
+        }
+
+        fn build_frame_plan(
+            &mut self,
+            input: &StrategyFrameInput,
+        ) -> RenderResult<StrategyFramePlan> {
+            let output_desc = CanvasDesc {
+                name: input.output_canvas_name.clone(),
+                format: input.output_format,
+                dimension: CanvasDimension::D2,
+                extent: CanvasExtent::FULL_VIEWPORT,
+                msaa_samples: 1,
+                lifetime: CanvasLifetime::Transient,
+                usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::SAMPLED,
+            };
+            let mut plan = StrategyFramePlan::new(output_desc);
+            let output_id = plan.output_canvas;
+
+            let history_id = plan.add_canvas(CanvasDesc {
+                name: "temporal_history".to_owned(),
+                format: CanvasFormat::Rgba16Float,
+                dimension: CanvasDimension::D2,
+                extent: CanvasExtent::FULL_VIEWPORT,
+                msaa_samples: 1,
+                lifetime: CanvasLifetime::History,
+                usage: CanvasUsage::STORAGE | CanvasUsage::SAMPLED,
+            });
+
+            let compute_pso = plan.add_pipeline(ShaderPipelineDesc::Compute(ComputePipelineDesc {
+                compute_shader: ShaderModuleDesc {
+                    stage: ShaderStage::Compute,
+                    entry_point: "cs_main".to_owned(),
+                    spirv_words: vec![0x0723_0203, 0x0001_0500],
+                    source_label: "stylized_sim.comp".to_owned(),
+                    reflection: ShaderReflectionDesc {
+                        push_constant_size: 0,
+                        workgroup_size: [8, 8, 1],
+                        bindings: Vec::new(),
+                    },
+                },
+                workgroup_size: [8, 8, 1],
+                push_constant_size: 0,
+            }));
+
+            let graphics_pso =
+                plan.add_pipeline(ShaderPipelineDesc::graphics(GraphicsPipelineDesc {
+                    vertex_shader: ShaderModuleDesc {
+                        stage: ShaderStage::Vertex,
+                        entry_point: "vs_main".to_owned(),
+                        spirv_words: vec![0x0723_0203, 0x0001_0500],
+                        source_label: "stylized_pass.vert".to_owned(),
+                        reflection: ShaderReflectionDesc::default(),
+                    },
+                    fragment_shader: Some(ShaderModuleDesc {
+                        stage: ShaderStage::Fragment,
+                        entry_point: "fs_main".to_owned(),
+                        spirv_words: vec![0x0723_0203, 0x0001_0500],
+                        source_label: "stylized_pass.frag".to_owned(),
+                        reflection: ShaderReflectionDesc::default(),
+                    }),
+                    vertex_layout: VertexInputLayout::default(),
+                    topology: PrimitiveTopology::TriangleList,
+                    polygon_mode: PolygonMode::Fill,
+                    cull_mode: CullMode::Back,
+                    front_face: FrontFace::CounterClockwise,
+                    depth_state: DepthState::DISABLED,
+                    stencil_state: StencilState::default(),
+                    blend_states: vec![BlendState::OPAQUE],
+                    color_formats: vec![input.output_format],
+                    depth_stencil_format: None,
+                    msaa_samples: 1,
+                    push_constant_size: 0,
+                }));
+
+            plan.add_pass(PassDesc {
+                name: "history_compute".to_owned(),
+                kind: PassKind::Compute,
+                accesses: vec![PassResourceBinding {
+                    canvas: history_id,
+                    access: PassResourceAccess::StorageWrite,
+                }],
+                color_attachments: Vec::new(),
+                depth_stencil_attachment: None,
+                side_effect: false,
+                capture_output: false,
+                commands: vec![PassCommand::DispatchCompute(DispatchComputeCommand {
+                    pipeline: compute_pso,
+                    push_constants: Vec::new(),
+                    group_count: [
+                        input.viewport_width.div_ceil(8),
+                        input.viewport_height.div_ceil(8),
+                        1,
+                    ],
+                })],
+            });
+
+            plan.add_pass(PassDesc {
+                name: "composite_output".to_owned(),
+                kind: PassKind::Graphics,
+                accesses: vec![
+                    PassResourceBinding {
+                        canvas: history_id,
+                        access: PassResourceAccess::SampledRead,
+                    },
+                    PassResourceBinding {
+                        canvas: output_id,
+                        access: PassResourceAccess::ColorAttachmentWrite,
+                    },
+                ],
+                color_attachments: vec![ColorAttachmentDesc {
+                    canvas: output_id,
+                    load_op: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                    store_op: StoreOp::Store,
+                    resolve_target: None,
+                }],
+                depth_stencil_attachment: None,
+                side_effect: true,
+                capture_output: true,
+                commands: vec![
+                    PassCommand::Draw(DrawCommand {
+                        pipeline: graphics_pso,
+                        push_constants: Vec::new(),
+                        primitive: DrawPrimitive::FilteredInstances {
+                            layer_mask: RenderLayerMask::DEFAULT | RenderLayerMask::layer(2),
+                            material_override: None,
+                        },
+                    }),
+                    PassCommand::Draw(DrawCommand {
+                        pipeline: graphics_pso,
+                        push_constants: Vec::new(),
+                        primitive: DrawPrimitive::FullscreenTriangle,
+                    }),
+                ],
+            });
+
+            plan.validate()?;
+            Ok(plan)
+        }
+    }
+
+    #[test]
+    fn custom_render_strategy_builds_valid_hybrid_compute_and_graphics_plan() {
+        let mut strategy: Box<dyn RenderStrategy> =
+            Box::new(MinimalCustomStrategy { resized_to: None });
+        assert_eq!(strategy.name(), "minimal_custom_stylized");
+        assert_eq!(
+            strategy.output_color_contract(),
+            OutputColorContract::SrgbEncodedUnorm8
+        );
+        strategy.on_resize(640, 360);
+
+        let input = StrategyFrameInput::new(640, 360);
+        let plan = strategy
+            .build_frame_plan(&input)
+            .expect("custom strategy plan must validate");
+        assert_eq!(plan.canvases.len(), 2);
+        assert_eq!(plan.pipelines.len(), 2);
+        assert_eq!(plan.passes.len(), 2);
+
+        let json = serde_json::to_string(&plan).expect("serialize plan");
+        let decoded: StrategyFramePlan = serde_json::from_str(&json).expect("deserialize plan");
+        assert_eq!(decoded, plan);
+    }
+
+    #[test]
+    fn frame_plan_validation_rejects_mismatched_pass_commands_and_attachments() {
+        let mut strategy = MinimalCustomStrategy { resized_to: None };
+        let input = StrategyFrameInput::new(320, 180);
+        let base_plan = strategy.build_frame_plan(&input).expect("valid base plan");
+
+        // Compute Pass 不得执行 Draw 指令。
+        let mut bad_cmd = base_plan.clone();
+        let draw_cmd = bad_cmd.passes[1].commands[0].clone();
+        bad_cmd.passes[0].commands.push(draw_cmd);
+        assert!(bad_cmd.validate().is_err());
+
+        // HistoryPreviousRead 不得引用非 History 生命周期画布。
+        let mut bad_history = base_plan.clone();
+        bad_history.passes[0].accesses.push(PassResourceBinding {
+            canvas: bad_history.output_canvas,
+            access: PassResourceAccess::HistoryPreviousRead,
+        });
+        assert!(bad_history.validate().is_err());
+
+        // Push Constant 超出管线声明大小或未 4 字节对齐时必须拦截。
+        let mut bad_push = base_plan;
+        if let PassCommand::Draw(ref mut draw) = bad_push.passes[1].commands[0] {
+            draw.push_constants = vec![1, 2, 3, 4];
+        }
+        assert!(bad_push.validate().is_err());
+    }
+}

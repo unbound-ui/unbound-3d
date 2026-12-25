@@ -4,6 +4,7 @@
 //! - 通过 [`DeviceContext`] + [`PbrRenderer`] 嵌入外部宿主渲染管线（零冗余桥梁）；
 //! - 通过 [`HeadlessRenderer`] 独立创建无头 Vulkan 1.3 设备执行离屏像素回归测试。
 
+pub mod contract;
 pub mod diagnostics;
 pub mod error;
 pub mod headless;
@@ -19,6 +20,19 @@ pub mod skinning;
 pub mod texture;
 pub mod vk_helpers;
 
+pub use contract::{
+    BindlessBufferHandle, BindlessHandleKind, BindlessResourcePool, BindlessSamplerHandle,
+    BindlessTextureHandle, BlendFactor, BlendOp, BlendState, CanvasDesc, CanvasDimension,
+    CanvasExtent, CanvasFormat, CanvasId, CanvasLifetime, CanvasUsage, ColorAttachmentDesc,
+    ColorWriteMask, CompareOp, ComputePipelineDesc, DepthState, DepthStencilAttachmentDesc,
+    DispatchComputeCommand, DrawCommand, DrawPrimitive, FrameGeneration, GraphicsPipelineDesc,
+    LoadOp, MaterialHandle, OutputColorContract, PassCommand, PassDesc, PassKind,
+    PassResourceAccess, PassResourceBinding, PolygonMode, PrimitiveTopology, RenderLayerMask,
+    RenderStrategy, ShaderBindingDesc, ShaderBindingKind, ShaderModuleDesc, ShaderPipelineCacheKey,
+    ShaderPipelineDesc, ShaderPipelineHandle, ShaderReflectionDesc, ShaderStage, StencilFaceState,
+    StencilOp, StencilState, StoreOp, StrategyFrameInput, StrategyFramePlan, VertexAttributeDesc,
+    VertexAttributeFormat, VertexBindingDesc, VertexInputLayout,
+};
 pub use diagnostics::{
     CullingDiagnostics, RenderDiagnosticsSnapshot, RenderPassDiagnostics, RenderPassStatus,
     RenderResourceDiagnostics,
