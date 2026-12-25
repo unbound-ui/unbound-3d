@@ -20,7 +20,7 @@ bytemuck = { version = "1.25", features = ["derive"] }
 glam = { version = "0.33", features = ["bytemuck", "serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-unbound-updater-core = { git = "https://github.com/unbound-ui/unbound-updater.git", rev = "5d4e3f7ccefb7f1b9bcbb88d5552126d0fa6c550" }
+unbound-updater-core = { git = "https://github.com/unbound-ui/unbound-updater.git", rev = "a8299a016e82fef777816efa7f9bf79bce018c56" }
 unbound-a11y = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "cd9f05c6e2863bc6357e4e5c84a6d048eed24a8b" }
 unbound-app = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "cd9f05c6e2863bc6357e4e5c84a6d048eed24a8b" }
 unbound-gpu = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "cd9f05c6e2863bc6357e4e5c84a6d048eed24a8b" }
