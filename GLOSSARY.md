@@ -6,10 +6,15 @@
 - **DebugShadingMode**：引擎调试与预览着色模式，覆盖 11 种诊断着色（`SolidLit`、`Wireframe`、`Normals`、`PointCloud`、`Faceted`、`SolidWithWireframe`、`UvChecker`、`Tangent`、`VertexColor`、`Depth`、`Overdraw`）及单槽 `MatCap` 兼容模式，共 12 种完整模式。
 - **EnvironmentSource**：基于图像的光照（IBL）环境来源抽象；v1.0 默认提供内置 `ProceduralStudio` 程序化棚拍环境，并在 `ExternalCubemap` 变体预留外部环境贴图注入扩展口。
 - **FrameVertexUpdate**：面向 `vbo_ring` 的逐帧动画顶点热更新载荷，允许仅刷新位置、法线与切线缓冲而无需重建索引缓冲（IBO）。
+- **MaterialHandle**：指向全局材质 SSBO 中通用 `#[repr(C)]` 材质载荷与 Bindless 贴图编号的 `u32` 句柄；官方 `PbrMaterial` 与外部自定义风格化材质均通过该机制平等传递数据。
 - **OrbitCamera**：位于 `unbound-3d-core` 的纯 CPU 轨道相机单一事实源，维护目标焦点、偏航/俯仰角、视距、投影模式（透视/正交）、视野角与世界坐标系上轴约定，并通过 `to_camera_state` 输出供渲染内核消费的只读快照。
 - **ORM**：统一线性材质通道打包约定，单张线性 RGBA 贴图中 `R = Ambient Occlusion`、`G = Roughness`、`B = Metallic`。
 - **PbrVertex**：严格 64 字节对齐的 `#[repr(C)]` 标准 PBR 顶点格式，包含 `position: [f32; 3]`、`normal: [f32; 3]`、`tangent: [f32; 4]`（`w` 编码副切线手性 `+1.0`/`-1.0`）、`uv0: [f32; 2]`、`color: [f32; 3]` 与对齐填充字 `pad: f32`。
+- **RenderGraph**：`unbound-3d` 唯一归属的声明式帧图系统，统一负责纯 CPU 依赖/环路/冲突校验与 GPU 端自动 `Synchronization2` 同步屏障、图像布局转换及瞬态显存别名复用。_避免使用_：`HeadlessFrameGraph`、`FrameGraph`
+- **RenderLayerMask**：挂在可渲染实例上的 64 位（`u64`）CPU/场景级分组位掩码，用于按 Pass 过滤绘制对象（如区分场景、角色、描边目标等），与显卡 8 位硬件模板缓冲（Stencil Buffer）完全独立。_避免使用_：`RenderMask`、`StencilMask`
 - **RenderQualityTier**：引擎画质档位枚举，包含 `Preview`（无阴影、1x、0.75 缩放）、`Studio`（默认，1024² 主光 PCF 阴影、4x MSAA）与 `Ultra`（2048² 主光 PCF 阴影、4x MSAA）。
+- **RenderStrategy**：定义一整帧多 Pass 渲染流程的可替换策略（如官方 `DefaultPbrStrategy` 或业务自定义风格化方案），通过 `unbound-3d-render` 公开原语编排并按视口独立挂载。_避免使用_：裸称 `Pipeline`、`RenderPipeline`
+- **ShaderPipeline**：单个 Pass 内编译后的 GPU 着色器与管线状态对象（分 Graphics 与 Compute PSO，含 Depth/Stencil/Blend/Cull 配置）。_避免使用_：与整帧方案 `RenderStrategy` 混称 `Pipeline`
 - **SimpleMeshUpload**：单网格零材质快速上传路径，接收基础位置、法线与索引并在缺少切线或材质时自动补齐单位正交切线与默认 `PbrMaterial`。
 - **SrgbEncodedUnorm8**：v1.0 默认离屏合成色彩契约：渲染内核在线性 HDR 空间完成光照，经 ACES Filmic Tonemap 与 `linear_to_srgb` 输出至宿主 `R8G8B8A8_UNORM` 目标，与主 UI 着色器默认单次 `srgb_to_linear` 及 RGBA8 回读严格闭环。
 - **UpAxis**：世界坐标系竖直上轴约定（`YUp` 或 `ZUp`），由 `unbound-3d-core` 统一定义，决定轨道相机极轴、地面网格所在平面以及六向预设视角的方位映射。
