@@ -7,15 +7,27 @@
 //! - [`ViewPreset`]：六向标准预设视角；
 //! - [`CameraConstraints`]：带非有限值与倒置区间消毒的俯仰角/距离约束；
 //! - [`OrbitCamera`]：轨道旋转、视图平面平移、缩放、包围盒聚焦与 [`OrbitCamera::to_camera_state`] 快照转换；
+//! - [`Ray3`]：带零宽/零高视口与平行奇异点防护的拾取射线与射线-平面求交工具（基于 `glam 0.33`）；
 //! - [`CameraPresetTransition`]：基于指数衰减的帧率无关预设视角平滑过渡控制器。
+
+use glam::{Vec2, Vec3};
 
 use crate::config::{CameraProjection, CameraState};
 
 /// 轨道相机全链路尺度下限（覆盖微米级至公里级资产的统一安全地板）。
 const MIN_SCALE_FLOOR: f32 = 1e-6;
 
+/// 轨道相机近裁剪面安全上限（避免远裁剪面推导时发生 `f32` 溢出）。
+const MAX_CLIP_NEAR: f32 = 1.0e35;
+
+/// 轨道相机远裁剪面安全上限（避免极端尺度场景下溢出为 `+Inf`）。
+const MAX_CLIP_FAR: f32 = 1.0e37;
+
 /// 轨道相机非有限或非正距离时的默认回退视距。
 const FALLBACK_DISTANCE: f32 = 3.5;
+
+/// 射线与平面求交的平行奇异点判定阈值（`|dot(dir, normal)| <= eps` 视为平行无交点）。
+pub const RAY_PLANE_PARALLEL_EPSILON: f32 = 1e-6;
 
 #[inline]
 fn sanitize_finite(v: f32, fallback: f32) -> f32 {
@@ -37,6 +49,126 @@ fn sanitize_positive_distance(distance: f32) -> f32 {
         distance.max(MIN_SCALE_FLOOR)
     } else {
         FALLBACK_DISTANCE
+    }
+}
+
+#[inline]
+fn safe_dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let sum = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    if sum.is_finite() {
+        sum
+    } else {
+        let sum64 = f64::from(a[0]) * f64::from(b[0])
+            + f64::from(a[1]) * f64::from(b[1])
+            + f64::from(a[2]) * f64::from(b[2]);
+        sum64.clamp(f64::from(-f32::MAX), f64::from(f32::MAX)) as f32
+    }
+}
+
+#[inline]
+fn safe_eye_from_basis(target: [f32; 3], forward: [f32; 3], distance: f32) -> [f32; 3] {
+    let eye = [
+        target[0] - forward[0] * distance,
+        target[1] - forward[1] * distance,
+        target[2] - forward[2] * distance,
+    ];
+    if eye.iter().all(|v| v.is_finite()) {
+        eye
+    } else {
+        target
+    }
+}
+
+#[inline]
+fn safe_normalize_glam_vec3(v: Vec3) -> Option<Vec3> {
+    if !v.is_finite() {
+        return None;
+    }
+    let max_c = v.abs().max_element();
+    if !max_c.is_finite() || max_c <= 1e-12 {
+        return None;
+    }
+    let len_sq = v.length_squared();
+    if len_sq.is_finite() && len_sq > 1e-12 {
+        let inv = len_sq.sqrt().recip();
+        let out = v * inv;
+        if out.is_finite() {
+            return Some(out);
+        }
+    }
+    let scaled = v / max_c;
+    let len = scaled.length();
+    if !len.is_finite() || len <= 0.0 {
+        return None;
+    }
+    let out = scaled / len;
+    out.is_finite().then_some(out)
+}
+
+/// 三维空间拾取射线（基于 `glam::Vec3`，保证原点有限且方向为单位向量）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Ray3 {
+    /// 射线世界空间原点。
+    pub origin: Vec3,
+    /// 射线世界空间单位方向向量。
+    pub direction: Vec3,
+}
+
+impl Ray3 {
+    /// 构造并归一化三维射线；原点非有限或方向退化/非有限时返回 `None`。
+    #[must_use]
+    pub fn new(origin: Vec3, direction: Vec3) -> Option<Self> {
+        if !origin.is_finite() {
+            return None;
+        }
+        let dir = safe_normalize_glam_vec3(direction)?;
+        Some(Self {
+            origin,
+            direction: dir,
+        })
+    }
+
+    /// 计算射线上参数 `t` 处的世界空间坐标；`t` 或结果非有限时返回 `None`。
+    #[must_use]
+    pub fn point_at(&self, t: f32) -> Option<Vec3> {
+        if !t.is_finite() || !self.origin.is_finite() || !self.direction.is_finite() {
+            return None;
+        }
+        let point = self.origin + self.direction * t;
+        point.is_finite().then_some(point)
+    }
+
+    /// 计算射线与平面的有符号交点参数 `t`（`point = origin + direction * t`）。
+    ///
+    /// 当射线与平面近似平行（`|dot(dir, normal)| <= RAY_PLANE_PARALLEL_EPSILON`）、
+    /// 法线退化或任意输入包含 `NaN`/`±Inf` 时，零 panic 返回 `None`。
+    #[must_use]
+    pub fn intersect_plane(&self, plane_point: Vec3, plane_normal: Vec3) -> Option<f32> {
+        if !self.origin.is_finite() || !plane_point.is_finite() {
+            return None;
+        }
+        let dir = safe_normalize_glam_vec3(self.direction)?;
+        let normal = safe_normalize_glam_vec3(plane_normal)?;
+        let denom = dir.dot(normal);
+        if !denom.is_finite() || denom.abs() <= RAY_PLANE_PARALLEL_EPSILON {
+            return None;
+        }
+        let diff = plane_point - self.origin;
+        if !diff.is_finite() {
+            return None;
+        }
+        let t = diff.dot(normal) / denom;
+        t.is_finite().then_some(t)
+    }
+
+    /// 计算射线正向（`t >= 0.0`）与平面的交点世界坐标；平行、反向、退化或溢出时返回 `None`。
+    #[must_use]
+    pub fn intersect_plane_point(&self, plane_point: Vec3, plane_normal: Vec3) -> Option<Vec3> {
+        let t = self.intersect_plane(plane_point, plane_normal)?;
+        if t < 0.0 {
+            return None;
+        }
+        self.point_at(t)
     }
 }
 
@@ -351,23 +483,29 @@ impl OrbitCamera {
                     .filter(|r| r.is_finite() && *r > 0.0)
                     .unwrap_or(safe_distance * 0.5)
                     .max(MIN_SCALE_FLOOR);
-                let near = (safe_distance * 0.002).max(MIN_SCALE_FLOOR);
-                let far = (safe_distance + radius * 4.0)
+                let near = (safe_distance * 0.002).clamp(MIN_SCALE_FLOOR, MAX_CLIP_NEAR);
+                let min_far = near * 1.01 + MIN_SCALE_FLOOR;
+                let raw_far = (safe_distance + radius * 4.0)
                     .max(safe_distance * 20.0)
                     .max(near * 100.0);
+                let far = if raw_far.is_finite() {
+                    raw_far.min(MAX_CLIP_FAR).max(min_far)
+                } else {
+                    MAX_CLIP_FAR.max(min_far)
+                };
                 (near, far)
             }
             ClipPlaneMode::Manual { near, far } => {
                 let safe_near = if near.is_finite() {
-                    near.max(MIN_SCALE_FLOOR)
+                    near.clamp(MIN_SCALE_FLOOR, MAX_CLIP_NEAR)
                 } else {
                     MIN_SCALE_FLOOR
                 };
                 let min_far = safe_near * 1.01 + MIN_SCALE_FLOOR;
                 let safe_far = if far.is_finite() {
-                    far.max(min_far)
+                    far.clamp(min_far, MAX_CLIP_FAR)
                 } else {
-                    (safe_near * 1000.0).max(min_far)
+                    (safe_near * 1000.0).clamp(min_far, MAX_CLIP_FAR)
                 };
                 (safe_near, safe_far)
             }
@@ -428,11 +566,7 @@ impl OrbitCamera {
         let (_, _, forward) = self.basis_vectors();
         let target = sanitize_vec3(self.target, [0.0, 0.0, 0.0]);
         let distance = sanitize_positive_distance(self.distance);
-        [
-            target[0] - forward[0] * distance,
-            target[1] - forward[1] * distance,
-            target[2] - forward[2] * distance,
-        ]
+        safe_eye_from_basis(target, forward, distance)
     }
 
     /// 切换透视/正交投影模式并返回切换后的模式。
@@ -497,7 +631,11 @@ impl OrbitCamera {
         };
         let fit_distance = (safe_radius / half_fov.sin()) * 1.15;
         self.target = center;
-        self.distance = self.constraints.clamp_distance(fit_distance);
+        self.distance = if fit_distance.is_finite() {
+            self.constraints.clamp_distance(fit_distance)
+        } else {
+            self.constraints.sanitized().max_distance
+        };
     }
 
     /// 立即对齐至指定的六向预设视角。
@@ -576,22 +714,76 @@ impl OrbitCamera {
         let (s, u, f) = self.basis_vectors();
         let target = sanitize_vec3(self.target, [0.0, 0.0, 0.0]);
         let distance = sanitize_positive_distance(self.distance);
-        let eye = [
-            target[0] - f[0] * distance,
-            target[1] - f[1] * distance,
-            target[2] - f[2] * distance,
-        ];
+        let eye = safe_eye_from_basis(target, f, distance);
         [
             [s[0], u[0], -f[0], 0.0],
             [s[1], u[1], -f[1], 0.0],
             [s[2], u[2], -f[2], 0.0],
             [
-                -(s[0] * eye[0] + s[1] * eye[1] + s[2] * eye[2]),
-                -(u[0] * eye[0] + u[1] * eye[1] + u[2] * eye[2]),
-                f[0] * eye[0] + f[1] * eye[1] + f[2] * eye[2],
+                -safe_dot3(s, eye),
+                -safe_dot3(u, eye),
+                safe_dot3(f, eye),
                 1.0,
             ],
         ]
+    }
+
+    /// 将屏幕像素坐标转换为世界空间拾取射线（同时支持透视与正交投影）。
+    ///
+    /// 屏幕原点位于视口左上角 `(0, 0)`、`+X` 向右、`+Y` 向下；
+    /// 当视口为零宽/零高/负尺寸，或输入坐标包含 `NaN`/`±Inf` 时，零 panic 返回 `None`。
+    #[must_use]
+    pub fn screen_point_to_ray(&self, screen_pos: Vec2, viewport_size: Vec2) -> Option<Ray3> {
+        if !screen_pos.is_finite()
+            || !viewport_size.is_finite()
+            || viewport_size.x <= 0.0
+            || viewport_size.y <= 0.0
+        {
+            return None;
+        }
+        let ndc_x = (screen_pos.x / viewport_size.x) * 2.0 - 1.0;
+        let ndc_y = 1.0 - (screen_pos.y / viewport_size.y) * 2.0;
+        let aspect = viewport_size.x / viewport_size.y;
+        if !ndc_x.is_finite() || !ndc_y.is_finite() || !aspect.is_finite() || aspect <= 0.0 {
+            return None;
+        }
+
+        let (right_arr, up_arr, forward_arr) = self.basis_vectors();
+        let right = Vec3::from_array(right_arr);
+        let up = Vec3::from_array(up_arr);
+        let forward = Vec3::from_array(forward_arr);
+        let target = sanitize_vec3(self.target, [0.0, 0.0, 0.0]);
+        let safe_dist = sanitize_positive_distance(self.distance);
+        let eye = Vec3::from_array(safe_eye_from_basis(target, forward_arr, safe_dist));
+
+        let fov_y = if self.fov_y_rad.is_finite() {
+            self.fov_y_rad.clamp(0.05, core::f32::consts::PI - 0.05)
+        } else {
+            core::f32::consts::FRAC_PI_4
+        };
+        let tan_half_fov = (fov_y * 0.5).tan();
+
+        match self.projection {
+            ProjectionMode::Perspective => {
+                let raw_dir =
+                    forward + right * (ndc_x * aspect * tan_half_fov) + up * (ndc_y * tan_half_fov);
+                Ray3::new(eye, raw_dir)
+            }
+            ProjectionMode::Orthographic => {
+                let raw_half_h = safe_dist * tan_half_fov;
+                let half_h = if raw_half_h.is_finite() {
+                    raw_half_h.clamp(MIN_SCALE_FLOOR, MAX_CLIP_FAR)
+                } else {
+                    return None;
+                };
+                let half_w = half_h * aspect;
+                if !half_w.is_finite() {
+                    return None;
+                }
+                let origin = eye + right * (ndc_x * half_w) + up * (ndc_y * half_h);
+                Ray3::new(origin, forward)
+            }
+        }
     }
 
     /// 转换为供 `unbound-3d-render` 消费的渲染相机快照 [`CameraState`]（唯一权威转换入口）。
@@ -601,11 +793,7 @@ impl OrbitCamera {
         let (_, up, forward) = self.basis_vectors();
         let target = sanitize_vec3(self.target, [0.0, 0.0, 0.0]);
         let safe_dist = sanitize_positive_distance(self.distance);
-        let position = [
-            target[0] - forward[0] * safe_dist,
-            target[1] - forward[1] * safe_dist,
-            target[2] - forward[2] * safe_dist,
-        ];
+        let position = safe_eye_from_basis(target, forward, safe_dist);
         let fov_y = if self.fov_y_rad.is_finite() {
             self.fov_y_rad.clamp(0.05, core::f32::consts::PI - 0.05)
         } else {
@@ -614,9 +802,15 @@ impl OrbitCamera {
         let (near, far) = self.effective_clip_planes();
         let projection = match self.projection {
             ProjectionMode::Perspective => CameraProjection::Perspective { fov_y_rad: fov_y },
-            ProjectionMode::Orthographic => CameraProjection::Orthographic {
-                half_height: (safe_dist * (fov_y * 0.5).tan()).max(MIN_SCALE_FLOOR),
-            },
+            ProjectionMode::Orthographic => {
+                let raw_half_h = safe_dist * (fov_y * 0.5).tan();
+                let half_height = if raw_half_h.is_finite() {
+                    raw_half_h.clamp(MIN_SCALE_FLOOR, MAX_CLIP_FAR)
+                } else {
+                    MAX_CLIP_FAR
+                };
+                CameraProjection::Orthographic { half_height }
+            }
         };
         CameraState {
             position,
@@ -1070,5 +1264,193 @@ mod tests {
         assert!(!still_active);
         assert!(cam.orbit_yaw.is_finite());
         assert!(cam.orbit_pitch.is_finite());
+    }
+
+    #[test]
+    fn screen_point_to_ray_handles_degenerate_viewports_and_both_projections() {
+        use glam::{Vec2, Vec3};
+
+        let mut cam = OrbitCamera::default();
+        cam.snap_to_preset(ViewPreset::Front);
+        cam.target = [0.0, 0.0, 0.0];
+        cam.distance = 5.0;
+
+        // 零宽、零高、负尺寸及 NaN/±Inf 视口或屏幕坐标均必须零 panic 返回 None。
+        let degenerate_cases = [
+            (Vec2::new(100.0, 100.0), Vec2::new(0.0, 0.0)),
+            (Vec2::new(100.0, 100.0), Vec2::new(0.0, 600.0)),
+            (Vec2::new(100.0, 100.0), Vec2::new(800.0, 0.0)),
+            (Vec2::new(100.0, 100.0), Vec2::new(-800.0, 600.0)),
+            (Vec2::new(f32::NAN, 100.0), Vec2::new(800.0, 600.0)),
+            (Vec2::new(100.0, f32::INFINITY), Vec2::new(800.0, 600.0)),
+            (Vec2::new(100.0, 100.0), Vec2::new(f32::NAN, 600.0)),
+            (Vec2::new(100.0, 100.0), Vec2::new(800.0, f32::NEG_INFINITY)),
+        ];
+        for (pos, vp) in degenerate_cases {
+            cam.projection = ProjectionMode::Perspective;
+            assert!(cam.screen_point_to_ray(pos, vp).is_none());
+            cam.projection = ProjectionMode::Orthographic;
+            assert!(cam.screen_point_to_ray(pos, vp).is_none());
+        }
+
+        // 透视中心点拾取射线应从眼点出发并沿相机前向直达目标点。
+        cam.projection = ProjectionMode::Perspective;
+        let persp_ray = cam
+            .screen_point_to_ray(Vec2::new(400.0, 300.0), Vec2::new(800.0, 600.0))
+            .expect("valid perspective center ray");
+        assert!((persp_ray.origin - Vec3::new(0.0, 0.0, 5.0)).length() < 1e-5);
+        assert!((persp_ray.direction - Vec3::new(0.0, 0.0, -1.0)).length() < 1e-5);
+
+        // 正交模式右上角拾取射线应保持平行前向且原点向 +X/+Y 偏移。
+        cam.projection = ProjectionMode::Orthographic;
+        let ortho_ray = cam
+            .screen_point_to_ray(Vec2::new(800.0, 0.0), Vec2::new(800.0, 600.0))
+            .expect("valid orthographic corner ray");
+        assert!((ortho_ray.direction - Vec3::new(0.0, 0.0, -1.0)).length() < 1e-5);
+        assert!(ortho_ray.origin.x > 0.0 && ortho_ray.origin.y > 0.0);
+
+        // 含 NaN/±Inf 相机字段在有效视口下仍产出有限单位射线。
+        let dirty_cam = OrbitCamera {
+            orbit_yaw: f32::NAN,
+            orbit_pitch: f32::INFINITY,
+            distance: f32::NEG_INFINITY,
+            target: [f32::NAN, f32::INFINITY, 0.0],
+            fov_y_rad: f32::NAN,
+            ..OrbitCamera::default()
+        };
+        let dirty_ray = dirty_cam
+            .screen_point_to_ray(Vec2::new(320.0, 240.0), Vec2::new(640.0, 480.0))
+            .expect("sanitized camera must yield finite ray");
+        assert!(dirty_ray.origin.is_finite());
+        assert!(dirty_ray.direction.is_finite());
+        assert!((dirty_ray.direction.length() - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn ray_plane_intersection_guards_parallel_singularities_and_non_finite_inputs() {
+        use super::{RAY_PLANE_PARALLEL_EPSILON, Ray3};
+        use glam::Vec3;
+
+        // 退化/非有限射线构造均返回 None。
+        assert!(Ray3::new(Vec3::ZERO, Vec3::ZERO).is_none());
+        assert!(Ray3::new(Vec3::new(f32::NAN, 0.0, 0.0), Vec3::NEG_Z).is_none());
+        assert!(Ray3::new(Vec3::ZERO, Vec3::new(f32::INFINITY, 0.0, 0.0)).is_none());
+
+        // 标准垂直相交。
+        let ray = Ray3::new(Vec3::new(1.0, 2.0, 5.0), Vec3::NEG_Z).expect("valid ray");
+        let hit_t = ray
+            .intersect_plane(Vec3::ZERO, Vec3::Z)
+            .expect("perpendicular ray hits plane");
+        assert!((hit_t - 5.0).abs() < 1e-5);
+        let hit_pt = ray
+            .intersect_plane_point(Vec3::ZERO, Vec3::Z)
+            .expect("forward hit point");
+        assert!((hit_pt - Vec3::new(1.0, 2.0, 0.0)).length() < 1e-5);
+
+        // 反向相交：`intersect_plane` 返回负 t，`intersect_plane_point` 返回 None。
+        let back_ray = Ray3::new(Vec3::new(0.0, 0.0, 5.0), Vec3::Z).expect("valid ray");
+        assert!(
+            back_ray
+                .intersect_plane(Vec3::ZERO, Vec3::Z)
+                .is_some_and(|t| t < 0.0)
+        );
+        assert!(
+            back_ray
+                .intersect_plane_point(Vec3::ZERO, Vec3::Z)
+                .is_none()
+        );
+
+        // 精确平行与阈值内近平行奇异点均必须返回 None。
+        let parallel = Ray3::new(Vec3::new(0.0, 1.0, 0.0), Vec3::X).expect("parallel ray");
+        assert!(parallel.intersect_plane(Vec3::ZERO, Vec3::Y).is_none());
+        let near_parallel = Ray3::new(
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(1.0, RAY_PLANE_PARALLEL_EPSILON * 0.5, 0.0),
+        )
+        .expect("near parallel ray");
+        assert!(near_parallel.intersect_plane(Vec3::ZERO, Vec3::Y).is_none());
+
+        // 退化法线与 NaN/±Inf 平面参数均返回 None。
+        assert!(ray.intersect_plane(Vec3::ZERO, Vec3::ZERO).is_none());
+        assert!(
+            ray.intersect_plane(Vec3::splat(f32::NAN), Vec3::Z)
+                .is_none()
+        );
+        assert!(
+            ray.intersect_plane(Vec3::ZERO, Vec3::splat(f32::INFINITY))
+                .is_none()
+        );
+        assert!(ray.point_at(f32::NAN).is_none());
+        assert!(ray.point_at(f32::INFINITY).is_none());
+    }
+
+    #[test]
+    fn extreme_finite_camera_values_never_overflow_clip_planes_or_view_matrix() {
+        let extreme = OrbitCamera {
+            distance: f32::MAX,
+            target: [f32::MAX, -f32::MAX, 0.0],
+            scene_radius: Some(f32::MAX),
+            clip_mode: ClipPlaneMode::Manual {
+                near: f32::MAX,
+                far: f32::MAX,
+            },
+            projection: ProjectionMode::Orthographic,
+            ..OrbitCamera::default()
+        };
+        let (near, far) = extreme.effective_clip_planes();
+        assert!(near.is_finite() && far.is_finite() && far > near);
+
+        let eye = extreme.eye_position();
+        assert!(eye.iter().all(|v| v.is_finite()));
+
+        let view = extreme.view_matrix();
+        assert!(view.iter().flatten().all(|v| v.is_finite()));
+
+        let state = extreme.to_camera_state();
+        assert!(state.position.iter().all(|v| v.is_finite()));
+        assert!(state.near.is_finite() && state.far.is_finite() && state.far > state.near);
+        assert!(matches!(
+            state.projection,
+            CameraProjection::Orthographic { half_height } if half_height.is_finite() && half_height > 0.0
+        ));
+    }
+
+    #[test]
+    fn orbit_camera_and_picking_ray_are_bit_deterministic_across_double_runs() {
+        use glam::{Vec2, Vec3};
+
+        let run = || {
+            let mut cam = OrbitCamera::default();
+            cam.orbit([18.5, -7.25], 0.012);
+            cam.pan(0.15, -0.08);
+            cam.dolly(0.85);
+            let view = cam.view_matrix();
+            let state = cam.to_camera_state();
+            let ray = cam
+                .screen_point_to_ray(Vec2::new(612.5, 294.25), Vec2::new(1280.0, 720.0))
+                .expect("deterministic ray");
+            let hit = ray
+                .intersect_plane_point(Vec3::ZERO, Vec3::Y)
+                .expect("deterministic plane hit");
+            (view, state, ray, hit)
+        };
+
+        let (v1, s1, r1, h1) = run();
+        let (v2, s2, r2, h2) = run();
+        assert_eq!(bytemuck::bytes_of(&v1), bytemuck::bytes_of(&v2));
+        assert_eq!(s1.position.map(f32::to_bits), s2.position.map(f32::to_bits));
+        assert_eq!(s1.target.map(f32::to_bits), s2.target.map(f32::to_bits));
+        assert_eq!(s1.up.map(f32::to_bits), s2.up.map(f32::to_bits));
+        assert_eq!(s1.near.to_bits(), s2.near.to_bits());
+        assert_eq!(s1.far.to_bits(), s2.far.to_bits());
+        assert_eq!(
+            bytemuck::bytes_of(&r1.origin),
+            bytemuck::bytes_of(&r2.origin)
+        );
+        assert_eq!(
+            bytemuck::bytes_of(&r1.direction),
+            bytemuck::bytes_of(&r2.direction)
+        );
+        assert_eq!(bytemuck::bytes_of(&h1), bytemuck::bytes_of(&h2));
     }
 }

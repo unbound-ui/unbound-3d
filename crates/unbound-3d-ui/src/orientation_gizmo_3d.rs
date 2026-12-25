@@ -28,6 +28,21 @@ pub const ORIENTATION_GIZMO_DEFAULT_MARGIN: f32 = 12.0;
 /// 方向轴指示器默认绘制顺序键（位于 3D 视口内容之上）。
 pub const ORIENTATION_GIZMO_DEFAULT_Z: u16 = VIEWPORT_3D_DEFAULT_Z + 10;
 
+#[inline]
+fn is_valid_rect(rect: Rect) -> bool {
+    rect.origin.x.is_finite()
+        && rect.origin.y.is_finite()
+        && rect.size.x.is_finite()
+        && rect.size.y.is_finite()
+        && rect.size.x > 0.0
+        && rect.size.y > 0.0
+}
+
+#[inline]
+fn sanitize_finite_or(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() { value } else { fallback }
+}
+
 /// 方向轴指示器在 3D 视口内的停靠角落。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum GizmoCorner {
@@ -294,7 +309,7 @@ impl<'a> OrientationGizmo3DDesc<'a> {
         self
     }
 
-    /// 计算指示器在给定 `viewport_rect` 内的布局矩形。
+    /// 计算指示器在给定 `viewport_rect` 内的布局矩形（对非有限/负尺寸视口执行零 panic 消毒）。
     #[must_use]
     pub fn gizmo_rect(&self, viewport_rect: Rect) -> Rect {
         let size = if self.size.is_finite() && self.size > 0.0 {
@@ -307,28 +322,57 @@ impl<'a> OrientationGizmo3DDesc<'a> {
         } else {
             ORIENTATION_GIZMO_DEFAULT_MARGIN
         };
-        let x = match self.corner {
-            GizmoCorner::TopLeft | GizmoCorner::BottomLeft => viewport_rect.origin.x + margin,
-            GizmoCorner::TopRight | GizmoCorner::BottomRight => {
-                viewport_rect.origin.x + viewport_rect.size.x - margin - size
-            }
+        let ox = sanitize_finite_or(viewport_rect.origin.x, 0.0);
+        let oy = sanitize_finite_or(viewport_rect.origin.y, 0.0);
+        let vw = if viewport_rect.size.x.is_finite() && viewport_rect.size.x >= 0.0 {
+            viewport_rect.size.x
+        } else {
+            0.0
         };
-        let y = match self.corner {
-            GizmoCorner::TopLeft | GizmoCorner::TopRight => viewport_rect.origin.y + margin,
-            GizmoCorner::BottomLeft | GizmoCorner::BottomRight => {
-                viewport_rect.origin.y + viewport_rect.size.y - margin - size
-            }
+        let vh = if viewport_rect.size.y.is_finite() && viewport_rect.size.y >= 0.0 {
+            viewport_rect.size.y
+        } else {
+            0.0
         };
-        Rect::new(x, y, size, size)
+        let raw_x = match self.corner {
+            GizmoCorner::TopLeft | GizmoCorner::BottomLeft => ox + margin,
+            GizmoCorner::TopRight | GizmoCorner::BottomRight => ox + vw - margin - size,
+        };
+        let raw_y = match self.corner {
+            GizmoCorner::TopLeft | GizmoCorner::TopRight => oy + margin,
+            GizmoCorner::BottomLeft | GizmoCorner::BottomRight => oy + vh - margin - size,
+        };
+        Rect::new(
+            sanitize_finite_or(raw_x, 0.0),
+            sanitize_finite_or(raw_y, 0.0),
+            size,
+            size,
+        )
     }
 }
 
 /// 将六个世界方向轴投影到 `gizmo_rect` 屏幕空间，并按深度从后到前排序。
+///
+/// 对零宽/零高、负尺寸或含 `NaN`/`±Inf` 的 `gizmo_rect` 执行零 panic 确定性消毒。
 #[must_use]
 pub fn project_gizmo_axes(gizmo_rect: Rect, camera: &OrbitCamera) -> [ProjectedGizmoAxis; 6] {
     let (right, up, forward) = camera.basis_vectors();
-    let center = gizmo_rect.center();
-    let arm_len = (gizmo_rect.size.x.min(gizmo_rect.size.y) * 0.34).max(8.0);
+    let raw_center = gizmo_rect.center();
+    let center =
+        if is_valid_rect(gizmo_rect) && raw_center.x.is_finite() && raw_center.y.is_finite() {
+            raw_center
+        } else {
+            Vec2::new(
+                sanitize_finite_or(gizmo_rect.origin.x, 0.0),
+                sanitize_finite_or(gizmo_rect.origin.y, 0.0),
+            )
+        };
+    let min_dim = if gizmo_rect.size.x.is_finite() && gizmo_rect.size.y.is_finite() {
+        gizmo_rect.size.x.min(gizmo_rect.size.y).max(0.0)
+    } else {
+        0.0
+    };
+    let arm_len = (min_dim * 0.34).max(8.0);
     let pos_r = (arm_len * 0.24).clamp(5.0, 9.5);
     let neg_r = (arm_len * 0.17).clamp(3.5, 7.0);
 
@@ -338,10 +382,12 @@ pub fn project_gizmo_axes(gizmo_rect: Rect, camera: &OrbitCamera) -> [ProjectedG
         let sy = v[0] * up[0] + v[1] * up[1] + v[2] * up[2];
         // `forward` 指向相机观察方向；轴端越朝向相机（dot(-forward) 越大），深度越靠前。
         let depth = -(v[0] * forward[0] + v[1] * forward[1] + v[2] * forward[2]);
+        let px = sanitize_finite_or(center.x + sx * arm_len, 0.0);
+        let py = sanitize_finite_or(center.y - sy * arm_len, 0.0);
         ProjectedGizmoAxis {
             axis,
-            screen_pos: Vec2::new(center.x + sx * arm_len, center.y - sy * arm_len),
-            depth,
+            screen_pos: Vec2::new(px, py),
+            depth: sanitize_finite_or(depth, 0.0),
             radius: if axis.is_positive() { pos_r } else { neg_r },
         }
     });
@@ -350,10 +396,10 @@ pub fn project_gizmo_axes(gizmo_rect: Rect, camera: &OrbitCamera) -> [ProjectedG
     projected
 }
 
-/// 测试屏幕坐标 `pos` 命中的最前侧方向轴端（未命中返回 `None`）。
+/// 测试屏幕坐标 `pos` 命中的最前侧方向轴端（未命中、退化矩形或非有限输入均返回 `None`）。
 #[must_use]
 pub fn hit_test_gizmo_axis(gizmo_rect: Rect, camera: &OrbitCamera, pos: Vec2) -> Option<GizmoAxis> {
-    if !pos.x.is_finite() || !pos.y.is_finite() {
+    if !is_valid_rect(gizmo_rect) || !pos.x.is_finite() || !pos.y.is_finite() {
         return None;
     }
     let projected = project_gizmo_axes(gizmo_rect, camera);
@@ -361,7 +407,8 @@ pub fn hit_test_gizmo_axis(gizmo_rect: Rect, camera: &OrbitCamera, pos: Vec2) ->
         let hit_r = item.radius + 3.0;
         let dx = pos.x - item.screen_pos.x;
         let dy = pos.y - item.screen_pos.y;
-        if dx * dx + dy * dy <= hit_r * hit_r {
+        let dist_sq = dx * dx + dy * dy;
+        if dist_sq.is_finite() && dist_sq <= hit_r * hit_r {
             return Some(item.axis);
         }
     }
@@ -601,5 +648,78 @@ mod tests {
         let out = emit_orientation_gizmo_3d(500, viewport, &desc, ControlState::default());
         assert_eq!(out.sub_hits.len(), 6);
         assert!(!out.primitives.is_empty());
+    }
+
+    #[test]
+    fn gizmo_sanitizes_degenerate_viewports_and_non_finite_camera_inputs() {
+        let dirty_cam = OrbitCamera {
+            orbit_yaw: f32::NAN,
+            orbit_pitch: f32::INFINITY,
+            distance: f32::NEG_INFINITY,
+            target: [f32::NAN, f32::INFINITY, 0.0],
+            ..OrbitCamera::default()
+        };
+        let desc = OrientationGizmo3DDesc::new(dirty_cam)
+            .with_size(f32::NAN)
+            .with_margin(f32::NEG_INFINITY);
+
+        let degenerate_rects = [
+            Rect::new(0.0, 0.0, 0.0, 0.0),
+            Rect::new(0.0, 0.0, 0.0, 480.0),
+            Rect::new(0.0, 0.0, 640.0, 0.0),
+            Rect::new(-10.0, -10.0, -50.0, 50.0),
+            Rect::new(f32::NAN, 0.0, 84.0, 84.0),
+            Rect::new(0.0, f32::INFINITY, 84.0, 84.0),
+            Rect::new(0.0, 0.0, f32::NAN, f32::INFINITY),
+        ];
+
+        for rect in degenerate_rects {
+            let g_rect = desc.gizmo_rect(rect);
+            assert!(g_rect.origin.x.is_finite() && g_rect.origin.y.is_finite());
+            assert!(g_rect.size.x.is_finite() && g_rect.size.y.is_finite());
+
+            let projected = project_gizmo_axes(rect, &dirty_cam);
+            for item in projected {
+                assert!(item.screen_pos.x.is_finite() && item.screen_pos.y.is_finite());
+                assert!(item.depth.is_finite());
+                assert!(item.radius.is_finite() && item.radius > 0.0);
+            }
+
+            // 退化矩形上点击测试必须确定性返回 None。
+            assert_eq!(hit_test_gizmo_axis(rect, &dirty_cam, Vec2::ZERO), None);
+            assert_eq!(
+                hit_test_gizmo_axis(rect, &dirty_cam, Vec2::new(f32::NAN, 0.0)),
+                None
+            );
+
+            let out = emit_orientation_gizmo_3d(501, rect, &desc, ControlState::default());
+            assert!(out.primitives.is_empty());
+            assert!(out.sub_hits.is_empty());
+        }
+    }
+
+    #[test]
+    fn gizmo_projection_and_hit_test_are_bit_deterministic_across_double_runs() {
+        let mut cam = OrbitCamera::default();
+        cam.orbit([31.0, -14.0], 0.015);
+        let gizmo_rect = Rect::new(544.0, 12.0, 84.0, 84.0);
+
+        let run = || {
+            let projected = project_gizmo_axes(gizmo_rect, &cam);
+            let sample = projected[5].screen_pos;
+            let hit = hit_test_gizmo_axis(gizmo_rect, &cam, sample);
+            (projected, hit)
+        };
+
+        let (p1, h1) = run();
+        let (p2, h2) = run();
+        assert_eq!(h1, h2);
+        for (a, b) in p1.iter().zip(p2.iter()) {
+            assert_eq!(a.axis, b.axis);
+            assert_eq!(a.screen_pos.x.to_bits(), b.screen_pos.x.to_bits());
+            assert_eq!(a.screen_pos.y.to_bits(), b.screen_pos.y.to_bits());
+            assert_eq!(a.depth.to_bits(), b.depth.to_bits());
+            assert_eq!(a.radius.to_bits(), b.radius.to_bits());
+        }
     }
 }
