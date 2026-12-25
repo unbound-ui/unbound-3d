@@ -2784,7 +2784,7 @@ dependencies = [
  "unbound-text",
  "unbound-theme",
  "unbound-ui",
- "unbound-updater-core 0.1.0 (git+https://github.com/unbound-ui/unbound-updater.git?rev=5d4e3f7ccefb7f1b9bcbb88d5552126d0fa6c550)",
+ "unbound-updater-core",
  "unbound-updater-ui",
  "unbound-widgets",
 ]
@@ -3246,15 +3246,10 @@ dependencies = [
  "serde",
  "serde_json",
  "toml",
- "unbound-updater-core 0.1.0 (git+https://github.com/unbound-ui/unbound-updater.git?rev=a8299a016e82fef777816efa7f9bf79bce018c56)",
+ "unbound-updater-core",
  "url",
  "windows",
 ]
-
-[[package]]
-name = "unbound-updater-core"
-version = "0.1.0"
-source = "git+https://github.com/unbound-ui/unbound-updater.git?rev=5d4e3f7ccefb7f1b9bcbb88d5552126d0fa6c550#5d4e3f7ccefb7f1b9bcbb88d5552126d0fa6c550"
 
 [[package]]
 name = "unbound-updater-core"
@@ -3270,7 +3265,7 @@ dependencies = [
  "unbound-i18n-codegen",
  "unbound-settings",
  "unbound-updater",
- "unbound-updater-core 0.1.0 (git+https://github.com/unbound-ui/unbound-updater.git?rev=a8299a016e82fef777816efa7f9bf79bce018c56)",
+ "unbound-updater-core",
  "unbound-workspace-hack",
  "url",
 ]
