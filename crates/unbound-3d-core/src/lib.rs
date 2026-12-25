@@ -13,8 +13,8 @@ pub mod vertex;
 
 pub use bvh::{Bvh, BvhItem, aabb_intersects};
 pub use camera::{
-    CameraConstraints, CameraPresetTransition, ClipPlaneMode, OrbitCamera, ProjectionMode, UpAxis,
-    ViewPreset,
+    CameraConstraints, CameraPresetTransition, ClipPlaneMode, OrbitCamera, ProjectionMode,
+    RAY_PLANE_PARALLEL_EPSILON, Ray3, UpAxis, ViewPreset,
 };
 pub use config::{
     CameraProjection, CameraState, CullMode, DebugShadingMode, EnvironmentSource, FrontFace,

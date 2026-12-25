@@ -53,22 +53,63 @@ pub const fn mat4_to_cols_array_2d(m: Mat4) -> [[f32; 4]; 4] {
     m.to_cols_array_2d()
 }
 
-/// 通过平移、旋转四元数与缩放组合模型变换矩阵（退化或非有限四元数自动回退为单位旋转）。
+#[inline]
+fn sanitize_vec3_components(v: Vec3, fallback: Vec3) -> Vec3 {
+    Vec3::new(
+        if v.x.is_finite() { v.x } else { fallback.x },
+        if v.y.is_finite() { v.y } else { fallback.y },
+        if v.z.is_finite() { v.z } else { fallback.z },
+    )
+}
+
+#[inline]
+fn sanitize_quat(rotation: Quat) -> Quat {
+    if !rotation.is_finite() {
+        return Quat::IDENTITY;
+    }
+    let len_sq = rotation.length_squared();
+    if len_sq.is_finite() && len_sq > 1e-12 {
+        let out = rotation.normalize();
+        if out.is_finite() {
+            return out;
+        }
+    }
+    let arr = rotation.to_array();
+    let max_c = arr[0]
+        .abs()
+        .max(arr[1].abs())
+        .max(arr[2].abs())
+        .max(arr[3].abs());
+    if !max_c.is_finite() || max_c <= 1e-12 {
+        return Quat::IDENTITY;
+    }
+    let scaled = Quat::from_array([
+        arr[0] / max_c,
+        arr[1] / max_c,
+        arr[2] / max_c,
+        arr[3] / max_c,
+    ]);
+    let out = scaled.normalize();
+    if out.is_finite() { out } else { Quat::IDENTITY }
+}
+
+/// 通过平移、旋转四元数与缩放组合模型变换矩阵（自动消毒非有限平移/缩放与退化/非有限四元数）。
 #[inline]
 #[must_use]
 pub fn compose_trs(translation: Vec3, rotation: Quat, scale: Vec3) -> Mat4 {
-    let safe_rot = if rotation.is_finite() && rotation.length_squared() > 1e-12 {
-        rotation.normalize()
-    } else {
-        Quat::IDENTITY
-    };
-    Mat4::from_scale_rotation_translation(scale, safe_rot, translation)
+    let safe_translation = sanitize_vec3_components(translation, Vec3::ZERO);
+    let safe_scale = sanitize_vec3_components(scale, Vec3::ONE);
+    let safe_rot = sanitize_quat(rotation);
+    let mat = Mat4::from_scale_rotation_translation(safe_scale, safe_rot, safe_translation);
+    if mat.is_finite() { mat } else { Mat4::IDENTITY }
 }
 
 /// 将局部空间 [`Aabb`] 按给定的 [`Mat4`] 变换为世界空间紧密包围盒（Arvo 轴投影算法）。
+///
+/// 当输入包围盒无效、变换矩阵包含 `NaN`/`±Inf` 或变换结果溢出为非有限值时，安全返回原包围盒。
 #[must_use]
 pub fn transform_aabb(aabb: Aabb, model: Mat4) -> Aabb {
-    if !aabb.is_valid() {
+    if !aabb.is_valid() || !model.is_finite() {
         return aabb;
     }
     let center = aabb.center_vec3();
@@ -78,7 +119,12 @@ pub fn transform_aabb(aabb: Aabb, model: Mat4) -> Aabb {
     let abs_y = model.y_axis.truncate().abs();
     let abs_z = model.z_axis.truncate().abs();
     let world_half = abs_x * half_extents.x + abs_y * half_extents.y + abs_z * half_extents.z;
-    Aabb::from_vec3(world_center - world_half, world_center + world_half)
+    let world_min = world_center - world_half;
+    let world_max = world_center + world_half;
+    if !world_min.is_finite() || !world_max.is_finite() {
+        return aabb;
+    }
+    Aabb::from_vec3(world_min, world_max)
 }
 
 impl Aabb {
@@ -327,5 +373,70 @@ mod tests {
         assert_eq!(vert.position_vec3(), Vec3::new(1.0, 2.0, 3.0));
         assert_eq!(vert.normal_vec3(), Vec3::Y);
         assert_eq!(vert.tangent_vec4(), Vec4::new(1.0, 0.0, 0.0, 1.0));
+    }
+
+    #[test]
+    fn compose_trs_and_transform_aabb_sanitize_non_finite_and_extreme_inputs() {
+        let dirty_trs = compose_trs(
+            Vec3::new(f32::NAN, f32::INFINITY, -2.0),
+            Quat::from_xyzw(f32::NAN, f32::NEG_INFINITY, 0.0, 0.0),
+            Vec3::new(f32::INFINITY, 2.0, f32::NAN),
+        );
+        assert!(dirty_trs.is_finite());
+        assert_eq!(dirty_trs.w_axis, Vec4::new(0.0, 0.0, -2.0, 1.0));
+
+        // 极大有限四元数分量平方会溢出为 Inf，缩放归一化后仍应恢复单位旋转。
+        let huge_quat = compose_trs(
+            Vec3::ZERO,
+            Quat::from_xyzw(0.0, 1.0e20, 0.0, 1.0e20),
+            Vec3::ONE,
+        );
+        assert!(huge_quat.is_finite());
+        let expected_rot = Mat4::from_quat(Quat::from_xyzw(0.0, 1.0, 0.0, 1.0).normalize());
+        assert!(
+            (huge_quat.x_axis - expected_rot.x_axis).length() < 1e-5,
+            "huge finite quaternion must normalize accurately"
+        );
+
+        let aabb = Aabb::from_vec3(Vec3::new(-1.0, -1.0, -1.0), Vec3::new(1.0, 1.0, 1.0));
+        let nan_mat = Mat4::from_cols_array(&[f32::NAN; 16]);
+        assert_eq!(aabb.transformed(nan_mat), aabb);
+
+        let inf_mat = Mat4::from_scale(Vec3::splat(f32::INFINITY));
+        assert_eq!(aabb.transformed(inf_mat), aabb);
+
+        let overflow_mat = Mat4::from_scale(Vec3::splat(f32::MAX));
+        let safe_aabb = aabb.transformed(overflow_mat);
+        assert!(safe_aabb.min.iter().all(|v| v.is_finite()));
+        assert!(safe_aabb.max.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn trs_and_aabb_transform_are_bit_deterministic_across_double_runs() {
+        let run = || {
+            let m1 = compose_trs(
+                Vec3::new(3.5, -1.25, 7.75),
+                Quat::from_xyzw(0.1, 0.2, 0.3, 0.9),
+                Vec3::new(1.5, 0.5, 2.0),
+            );
+            let m2 = compose_trs(
+                Vec3::new(f32::NAN, 1.0, f32::INFINITY),
+                Quat::from_xyzw(0.0, 1.0e20, 0.0, 1.0e20),
+                Vec3::new(2.0, f32::NAN, 3.0),
+            );
+            let aabb = Aabb::from_vec3(Vec3::new(-2.0, -1.0, -0.5), Vec3::new(3.0, 4.0, 1.5));
+            let b1 = aabb.transformed(m1);
+            let b2 = aabb.transformed(m2);
+            (m1, m2, b1, b2)
+        };
+
+        let (m1_a, m2_a, b1_a, b2_a) = run();
+        let (m1_b, m2_b, b1_b, b2_b) = run();
+        assert_eq!(bytemuck::bytes_of(&m1_a), bytemuck::bytes_of(&m1_b));
+        assert_eq!(bytemuck::bytes_of(&m2_a), bytemuck::bytes_of(&m2_b));
+        assert_eq!(b1_a.min.map(f32::to_bits), b1_b.min.map(f32::to_bits));
+        assert_eq!(b1_a.max.map(f32::to_bits), b1_b.max.map(f32::to_bits));
+        assert_eq!(b2_a.min.map(f32::to_bits), b2_b.min.map(f32::to_bits));
+        assert_eq!(b2_a.max.map(f32::to_bits), b2_b.max.map(f32::to_bits));
     }
 }

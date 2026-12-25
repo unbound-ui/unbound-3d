@@ -18,6 +18,15 @@ pub type Mat4 = Mat4Array;
 /// 投影与裁剪面尺度安全下限，覆盖微米级到公里级全尺度资产。
 pub const MIN_CLIP_SCALE: f32 = 1e-6;
 
+/// 近裁剪面安全上限，避免 `near * 1.001` 推导远裁剪面时溢出为 `+Inf`。
+const MAX_CLIP_NEAR: f32 = 1.0e35;
+
+/// 远裁剪面与正交半高安全上限。
+const MAX_CLIP_FAR: f32 = 1.0e37;
+
+/// 视口宽高比安全上限（与 `MIN_CLIP_SCALE` 互为倒数）。
+const MAX_ASPECT_RATIO: f32 = 1.0e6;
+
 #[inline]
 fn sanitize_finite(v: f32, fallback: f32) -> f32 {
     if v.is_finite() { v } else { fallback }
@@ -33,9 +42,37 @@ fn sanitize_vec3(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
 }
 
 #[inline]
+fn safe_dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let sum = dot3(a, b);
+    if sum.is_finite() {
+        sum
+    } else {
+        let sum64 = f64::from(a[0]) * f64::from(b[0])
+            + f64::from(a[1]) * f64::from(b[1])
+            + f64::from(a[2]) * f64::from(b[2]);
+        sum64.clamp(f64::from(-f32::MAX), f64::from(f32::MAX)) as f32
+    }
+}
+
+/// 根据视口物理或逻辑宽高安全计算宽高比；零宽、零高、负值或非有限尺寸统一回退至 `1.0`。
+#[inline]
+#[must_use]
+pub fn viewport_aspect(width: f32, height: f32) -> f32 {
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return 1.0;
+    }
+    let ratio = width / height;
+    if ratio.is_finite() && ratio > 0.0 {
+        ratio.clamp(MIN_CLIP_SCALE, MAX_ASPECT_RATIO)
+    } else {
+        1.0
+    }
+}
+
+#[inline]
 fn sanitize_aspect(aspect: f32) -> f32 {
-    if aspect.is_finite() {
-        aspect.max(MIN_CLIP_SCALE)
+    if aspect.is_finite() && aspect > 0.0 {
+        aspect.clamp(MIN_CLIP_SCALE, MAX_ASPECT_RATIO)
     } else {
         1.0
     }
@@ -52,8 +89,8 @@ fn sanitize_fov_y(fov_y_rad: f32) -> f32 {
 
 #[inline]
 fn sanitize_half_height(half_height: f32) -> f32 {
-    if half_height.is_finite() {
-        half_height.max(MIN_CLIP_SCALE)
+    if half_height.is_finite() && half_height > 0.0 {
+        half_height.clamp(MIN_CLIP_SCALE, MAX_CLIP_FAR)
     } else {
         1.0
     }
@@ -81,15 +118,32 @@ pub fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
-/// 三维向量安全归一化（零长度时回落 `fallback`）。
+/// 三维向量安全归一化（零长度或非有限输入时回落 `fallback`，支持极大有限向量缩放防溢出）。
 #[must_use]
 pub fn normalize3(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
-    let len_sq = dot3(v, v);
-    if !len_sq.is_finite() || len_sq <= 1e-12 {
+    if !v[0].is_finite() || !v[1].is_finite() || !v[2].is_finite() {
         return fallback;
     }
-    let inv = len_sq.sqrt().recip();
-    [v[0] * inv, v[1] * inv, v[2] * inv]
+    let len_sq = dot3(v, v);
+    if len_sq.is_finite() {
+        if len_sq <= 1e-12 {
+            return fallback;
+        }
+        let inv = len_sq.sqrt().recip();
+        return [v[0] * inv, v[1] * inv, v[2] * inv];
+    }
+    // 极大有限分量平方溢出时，按最大绝对值分量缩放后再归一化。
+    let max_c = v[0].abs().max(v[1].abs()).max(v[2].abs());
+    if !max_c.is_finite() || max_c <= 0.0 {
+        return fallback;
+    }
+    let scaled = [v[0] / max_c, v[1] / max_c, v[2] / max_c];
+    let scaled_len_sq = dot3(scaled, scaled);
+    if !scaled_len_sq.is_finite() || scaled_len_sq <= 0.0 {
+        return fallback;
+    }
+    let inv = scaled_len_sq.sqrt().recip();
+    [scaled[0] * inv, scaled[1] * inv, scaled[2] * inv]
 }
 
 /// 列主序 4x4 矩阵乘法（`a * b`）。
@@ -107,31 +161,56 @@ pub fn mul_mat4(a: Mat4Array, b: Mat4Array) -> Mat4Array {
     out
 }
 
-/// 消毒近/远裁剪面范围，确保满足 `safe_near >= 1e-6` 且 `safe_far > safe_near`。
+/// 消毒近/远裁剪面范围，确保满足 `safe_near >= 1e-6`、`safe_far > safe_near` 且全程有限。
 #[must_use]
 pub fn sanitize_clip_range(near: f32, far: f32) -> (f32, f32) {
     let safe_near = if near.is_finite() {
-        near.max(MIN_CLIP_SCALE)
+        near.clamp(MIN_CLIP_SCALE, MAX_CLIP_NEAR)
     } else {
         MIN_CLIP_SCALE
     };
     let min_far = safe_near * 1.001 + MIN_CLIP_SCALE;
     let safe_far = if far.is_finite() {
-        far.max(min_far)
+        far.clamp(min_far, MAX_CLIP_FAR)
     } else {
         min_far
     };
     (safe_near, safe_far)
 }
 
-/// 构建右手坐标系 LookAt 视图矩阵（自动消毒非有限输入，避免 `NaN`/`Inf` 污染矩阵）。
+/// 构建右手坐标系 LookAt 视图矩阵（自动消毒非有限输入、共线奇异点与大坐标溢出）。
 #[must_use]
 pub fn look_at_rh(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> Mat4Array {
     let safe_eye = sanitize_vec3(eye, [0.0, 0.0, 3.0]);
     let safe_target = sanitize_vec3(target, [0.0, 0.0, 0.0]);
-    let f = normalize3(sub3(safe_target, safe_eye), [0.0, 0.0, -1.0]);
+    let raw_diff = sub3(safe_target, safe_eye);
+    let f = if raw_diff.iter().all(|v| v.is_finite()) {
+        normalize3(raw_diff, [0.0, 0.0, -1.0])
+    } else {
+        // 极大有限坐标相减溢出时在 f64 下归一化方向向量。
+        let dx = f64::from(safe_target[0]) - f64::from(safe_eye[0]);
+        let dy = f64::from(safe_target[1]) - f64::from(safe_eye[1]);
+        let dz = f64::from(safe_target[2]) - f64::from(safe_eye[2]);
+        let len = (dx * dx + dy * dy + dz * dz).sqrt();
+        if len.is_finite() && len > 0.0 {
+            [(dx / len) as f32, (dy / len) as f32, (dz / len) as f32]
+        } else {
+            [0.0, 0.0, -1.0]
+        }
+    };
     let up_n = normalize3(up, [0.0, 1.0, 0.0]);
-    let s = normalize3(cross3(f, up_n), [1.0, 0.0, 0.0]);
+    let raw_s = cross3(f, up_n);
+    let s = if dot3(raw_s, raw_s) > 1e-12 {
+        normalize3(raw_s, [1.0, 0.0, 0.0])
+    } else {
+        // 当观察方向与上轴共线时选取与 `f` 正交的辅助轴，避免视图矩阵退化奇异。
+        let helper_up = if f[1].abs() < 0.999 {
+            [0.0, 1.0, 0.0]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+        normalize3(cross3(f, helper_up), [1.0, 0.0, 0.0])
+    };
     let u = cross3(s, f);
 
     [
@@ -139,9 +218,9 @@ pub fn look_at_rh(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> Mat4Array {
         [s[1], u[1], -f[1], 0.0],
         [s[2], u[2], -f[2], 0.0],
         [
-            -dot3(s, safe_eye),
-            -dot3(u, safe_eye),
-            dot3(f, safe_eye),
+            -safe_dot3(s, safe_eye),
+            -safe_dot3(u, safe_eye),
+            safe_dot3(f, safe_eye),
             1.0,
         ],
     ]
@@ -191,7 +270,12 @@ pub fn perspective_rh_zo_reverse_z(fov_y_rad: f32, aspect: f32, near: f32, far: 
 #[must_use]
 pub fn orthographic_rh_zo(half_height: f32, aspect: f32, near: f32, far: f32) -> Mat4Array {
     let h = sanitize_half_height(half_height);
-    let w = (h * sanitize_aspect(aspect)).max(MIN_CLIP_SCALE);
+    let raw_w = h * sanitize_aspect(aspect);
+    let w = if raw_w.is_finite() {
+        raw_w.max(MIN_CLIP_SCALE)
+    } else {
+        MAX_CLIP_FAR
+    };
     let (safe_near, safe_far) = sanitize_clip_range(near, far);
     let inv_z = 1.0 / (safe_near - safe_far);
 
@@ -212,7 +296,12 @@ pub fn orthographic_rh_zo_reverse_z(
     far: f32,
 ) -> Mat4Array {
     let h = sanitize_half_height(half_height);
-    let w = (h * sanitize_aspect(aspect)).max(MIN_CLIP_SCALE);
+    let raw_w = h * sanitize_aspect(aspect);
+    let w = if raw_w.is_finite() {
+        raw_w.max(MIN_CLIP_SCALE)
+    } else {
+        MAX_CLIP_FAR
+    };
     let (safe_near, safe_far) = sanitize_clip_range(near, far);
     let inv_z = 1.0 / (safe_far - safe_near);
 
@@ -236,7 +325,12 @@ pub fn linearize_reverse_z_depth(ndc_z: f32, near: f32, far: f32) -> f32 {
     };
     let (near_p, far_p) = sanitize_clip_range(near, far);
     let denom = (near_p + d * (far_p - near_p)).max(1e-12);
-    (near_p * far_p) / denom
+    let num = near_p * far_p;
+    if num.is_finite() {
+        num / denom
+    } else {
+        near_p * (far_p / denom)
+    }
 }
 
 /// 单次构建主渲染通道的 `(view, proj * view)`，避免热路径重复调用 [`look_at_rh`]。
@@ -499,5 +593,97 @@ mod tests {
         let vp_arr = super::camera_view_proj(&cam, 1.5);
         let vp_glam = super::camera_view_proj_glam(&cam, 1.5);
         assert_eq!(vp_glam.to_cols_array_2d(), vp_arr);
+    }
+
+    #[test]
+    fn degenerate_viewports_tiny_near_planes_and_collinear_look_at_stay_finite_and_orthonormal() {
+        // 零宽、零高、负尺寸与非有限视口均确定性回退至 1.0 宽高比。
+        for (w, h) in [
+            (0.0_f32, 0.0_f32),
+            (0.0, 720.0),
+            (1280.0, 0.0),
+            (-640.0, 480.0),
+            (f32::NAN, 480.0),
+            (640.0, f32::INFINITY),
+            (f32::NEG_INFINITY, f32::NAN),
+        ] {
+            assert_eq!(super::viewport_aspect(w, h), 1.0);
+        }
+
+        // 零/负宽高比、极小近平面与极大近平面均保持有限且有效投影。
+        for aspect in [0.0_f32, -1.5, f32::MIN_POSITIVE, f32::NAN, f32::INFINITY] {
+            for (near, far) in [
+                (0.0_f32, 0.0_f32),
+                (-10.0, -1.0),
+                (f32::MIN_POSITIVE, 1e-9),
+                (1e-12, 1e-11),
+                (f32::MAX, f32::MAX),
+                (1e38, 1e38),
+            ] {
+                let (sn, sf) = super::sanitize_clip_range(near, far);
+                assert!(sn.is_finite() && sf.is_finite() && sn >= 1e-6 && sf > sn);
+
+                let mats = [
+                    super::perspective_rh_zo(core::f32::consts::FRAC_PI_4, aspect, near, far),
+                    perspective_rh_zo_reverse_z(core::f32::consts::FRAC_PI_4, aspect, near, far),
+                    orthographic_rh_zo(0.0, aspect, near, far),
+                    orthographic_rh_zo_reverse_z(-2.0, aspect, near, far),
+                ];
+                for m in mats {
+                    assert!(m.iter().flatten().all(|v| v.is_finite()));
+                }
+            }
+        }
+
+        // 极大尺度 Reverse-Z 深度反演不得溢出为 Inf。
+        let huge_depth = linearize_reverse_z_depth(0.5, 1e20, 1e21);
+        assert!(huge_depth.is_finite() && (1e20..=1e21).contains(&huge_depth));
+
+        // 观察方向与上轴沿 X/Y/Z 共线时，look_at_rh 必须保持满秩正交基。
+        let collinear_cases = [
+            ([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            ([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0]),
+            ([0.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 1.0, 0.0]),
+            ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]),
+            ([-f32::MAX, 0.0, 0.0], [f32::MAX, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        ];
+        for (eye, target, up) in collinear_cases {
+            let v = super::look_at_rh(eye, target, up);
+            assert!(v.iter().flatten().all(|x| x.is_finite()));
+            let r0 = [v[0][0], v[1][0], v[2][0]];
+            let r1 = [v[0][1], v[1][1], v[2][1]];
+            let r2 = [v[0][2], v[1][2], v[2][2]];
+            assert!((super::dot3(r0, r0) - 1.0).abs() < 1e-5);
+            assert!((super::dot3(r1, r1) - 1.0).abs() < 1e-5);
+            assert!((super::dot3(r2, r2) - 1.0).abs() < 1e-5);
+            assert!(super::dot3(r0, r1).abs() < 1e-5);
+            assert!(super::dot3(r0, r2).abs() < 1e-5);
+            assert!(super::dot3(r1, r2).abs() < 1e-5);
+        }
+
+        // 极大有限向量归一化防溢出。
+        let big_n = super::normalize3([1e25, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        assert!((big_n[0] - 1.0).abs() < 1e-6 && big_n[1].abs() < 1e-6 && big_n[2].abs() < 1e-6);
+    }
+
+    #[test]
+    fn render_math_double_run_is_bit_for_bit_deterministic() {
+        let run = || {
+            let aspect_zero = super::viewport_aspect(0.0, 1080.0);
+            let aspect_hd = super::viewport_aspect(1920.0, 1080.0);
+            let view = super::look_at_rh([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+            let persp =
+                perspective_rh_zo_reverse_z(core::f32::consts::FRAC_PI_3, aspect_hd, 1e-9, 1e-8);
+            let ortho = orthographic_rh_zo_reverse_z(0.0, aspect_zero, f32::NAN, f32::INFINITY);
+            let depth = linearize_reverse_z_depth(0.5, 1e20, 1e21);
+            (view, persp, ortho, depth)
+        };
+
+        let (v1, p1, o1, d1) = run();
+        let (v2, p2, o2, d2) = run();
+        assert_eq!(bytemuck::bytes_of(&v1), bytemuck::bytes_of(&v2));
+        assert_eq!(bytemuck::bytes_of(&p1), bytemuck::bytes_of(&p2));
+        assert_eq!(bytemuck::bytes_of(&o1), bytemuck::bytes_of(&o2));
+        assert_eq!(d1.to_bits(), d2.to_bits());
     }
 }

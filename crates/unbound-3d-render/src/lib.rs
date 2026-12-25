@@ -31,7 +31,7 @@ pub use instancing::{GpuInstanceData, InstanceBatch, MeshId, SceneInstance};
 pub use math::{
     Mat4Array, camera_view_and_proj_glam, camera_view_proj_glam, look_at_rh_glam,
     orthographic_rh_zo_glam, orthographic_rh_zo_reverse_z_glam, perspective_rh_zo_glam,
-    perspective_rh_zo_reverse_z_glam,
+    perspective_rh_zo_reverse_z_glam, viewport_aspect,
 };
 pub use mesh_gpu::{DEFAULT_VBO_RING_LEN, GpuMesh};
 pub use render_graph::{
