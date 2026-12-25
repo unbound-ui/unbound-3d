@@ -12,14 +12,14 @@
 //!   及 `AppRuntime::register_viewport_pass_factory` 无缝对接，在 `DeviceLost` 恢复时确定性释放旧资源
 //!   并在新设备上完整重放 CPU 影子场景。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use ash::vk;
 pub use unbound_3d_core::{BoundsMode, Mat3x4, SkinVertex};
 use unbound_3d_core::{
-    CameraState, CullMode, DebugShadingMode, FrameVertexUpdate, FrontFace, LightingConfig,
-    MeshData, OrbitCamera, RenderQualityTier, UpAxis,
+    CameraProjection, CameraState, CullMode, DebugShadingMode, EnvironmentSource,
+    FrameVertexUpdate, FrontFace, LightingConfig, MeshData, OrbitCamera, RenderQualityTier, UpAxis,
 };
 pub use unbound_3d_render::{
     CullingDiagnostics, MeshId, RenderDiagnosticsSnapshot, RenderPassDiagnostics, RenderPassStatus,
@@ -51,6 +51,340 @@ pub struct HostDiagnosticsSnapshot {
     pub last_shadow_resolution: u32,
     /// 最近一帧内部 HDR 缓冲实际像素尺寸 `(width, height)`。
     pub last_hdr_extent: Option<(u32, u32)>,
+}
+
+/// 内部 HDR 渲染缩放下限（与 `unbound-3d-render` 保持一致）。
+pub const MIN_HOST_RENDER_SCALE: f32 = 0.25;
+
+/// 内部 HDR 渲染缩放上限（与 `unbound-3d-render` 保持一致）。
+pub const MAX_HOST_RENDER_SCALE: f32 = 2.0;
+
+/// HiDPI 缩放因子最小安全值。
+pub const MIN_HOST_DPI_SCALE: f32 = 0.125;
+
+/// HiDPI 缩放因子最大安全值。
+pub const MAX_HOST_DPI_SCALE: f32 = 64.0;
+
+/// 离屏视口单边物理像素安全上限，防止极端 DPI 或超大逻辑尺寸导致乘法溢出。
+pub const MAX_HOST_VIEWPORT_DIMENSION: u32 = 16_384;
+
+const MAX_GROUND_ELEVATION: f32 = 1_000_000.0;
+const MIN_CAMERA_NEAR: f32 = 1e-6;
+const MAX_CAMERA_NEAR: f32 = 1_000_000.0;
+const MAX_CAMERA_FAR: f32 = 1_000_000_000.0;
+const MIN_CAMERA_FOV_RAD: f32 = 0.017_453_292;
+const MAX_CAMERA_FOV_RAD: f32 = 3.054_326_2;
+const MIN_ORTHO_HALF_HEIGHT: f32 = 1e-5;
+const MAX_ORTHO_HALF_HEIGHT: f32 = 1_000_000.0;
+
+#[inline]
+fn normalize_zero(v: f32) -> f32 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+/// 清洗 HiDPI 缩放因子：非有限或非正值回退 `1.0`，有效正值钳制至 `[0.125, 64.0]`。
+#[must_use]
+pub fn sanitize_dpi_scale(dpi_scale: f32) -> f32 {
+    if dpi_scale.is_finite() && dpi_scale > 0.0 {
+        dpi_scale.clamp(MIN_HOST_DPI_SCALE, MAX_HOST_DPI_SCALE)
+    } else {
+        1.0
+    }
+}
+
+/// 清洗内部 HDR 渲染缩放系数：非有限或非正值回退 `1.0`，有效正值钳制至 `[0.25, 2.0]`。
+#[must_use]
+pub fn sanitize_render_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale.clamp(MIN_HOST_RENDER_SCALE, MAX_HOST_RENDER_SCALE)
+    } else {
+        1.0
+    }
+}
+
+/// 将逻辑视口尺寸、HiDPI 缩放与渲染缩放确定性换算为安全物理像素尺寸；退化或非有限尺寸返回 `None`。
+#[must_use]
+pub fn compute_physical_viewport_extent(
+    logical_size: (f32, f32),
+    dpi_scale: f32,
+    render_scale: f32,
+) -> Option<(u32, u32)> {
+    let (logical_w, logical_h) = logical_size;
+    if !logical_w.is_finite() || !logical_h.is_finite() || logical_w <= 0.0 || logical_h <= 0.0 {
+        return None;
+    }
+    let factor =
+        f64::from(sanitize_dpi_scale(dpi_scale)) * f64::from(sanitize_render_scale(render_scale));
+    let raw_w = (f64::from(logical_w) * factor).round();
+    let raw_h = (f64::from(logical_h) * factor).round();
+    if !raw_w.is_finite() || !raw_h.is_finite() {
+        return None;
+    }
+    let max_dim = f64::from(MAX_HOST_VIEWPORT_DIMENSION);
+    let w = raw_w.clamp(1.0, max_dim) as u32;
+    let h = raw_h.clamp(1.0, max_dim) as u32;
+    Some((w, h))
+}
+
+fn sanitize_render_scale_override(scale: Option<f32>) -> Option<f32> {
+    scale
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| v.clamp(MIN_HOST_RENDER_SCALE, MAX_HOST_RENDER_SCALE))
+}
+
+fn sanitize_msaa_samples(samples: Option<u32>) -> Option<u32> {
+    match samples {
+        None | Some(0) => None,
+        Some(1..=3) => Some(1),
+        Some(_) => Some(4),
+    }
+}
+
+fn sanitize_clear_color(color: [f32; 4]) -> [f32; 4] {
+    [
+        if color[0].is_finite() {
+            normalize_zero(color[0].clamp(0.0, 1.0))
+        } else {
+            0.0
+        },
+        if color[1].is_finite() {
+            normalize_zero(color[1].clamp(0.0, 1.0))
+        } else {
+            0.0
+        },
+        if color[2].is_finite() {
+            normalize_zero(color[2].clamp(0.0, 1.0))
+        } else {
+            0.0
+        },
+        if color[3].is_finite() {
+            normalize_zero(color[3].clamp(0.0, 1.0))
+        } else {
+            1.0
+        },
+    ]
+}
+
+fn sanitize_ground_elevation(elevation: f32) -> f32 {
+    if elevation.is_finite() {
+        normalize_zero(elevation.clamp(-MAX_GROUND_ELEVATION, MAX_GROUND_ELEVATION))
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_lighting_config(lighting: LightingConfig) -> LightingConfig {
+    let defaults = LightingConfig::default();
+    let dir_len_sq = f64::from(lighting.key_light_direction[0]).powi(2)
+        + f64::from(lighting.key_light_direction[1]).powi(2)
+        + f64::from(lighting.key_light_direction[2]).powi(2);
+    let key_light_direction = if lighting.key_light_direction.iter().all(|v| v.is_finite())
+        && dir_len_sq.is_finite()
+        && dir_len_sq > 1e-12
+    {
+        lighting.key_light_direction.map(normalize_zero)
+    } else {
+        defaults.key_light_direction
+    };
+    let key_light_color = [
+        if lighting.key_light_color[0].is_finite() {
+            normalize_zero(lighting.key_light_color[0].clamp(0.0, 1.0))
+        } else {
+            defaults.key_light_color[0]
+        },
+        if lighting.key_light_color[1].is_finite() {
+            normalize_zero(lighting.key_light_color[1].clamp(0.0, 1.0))
+        } else {
+            defaults.key_light_color[1]
+        },
+        if lighting.key_light_color[2].is_finite() {
+            normalize_zero(lighting.key_light_color[2].clamp(0.0, 1.0))
+        } else {
+            defaults.key_light_color[2]
+        },
+    ];
+    let key_light_intensity = if lighting.key_light_intensity.is_finite() {
+        normalize_zero(lighting.key_light_intensity.clamp(0.0, 100.0))
+    } else {
+        defaults.key_light_intensity
+    };
+    let exposure = if lighting.exposure.is_finite() && lighting.exposure > 0.0 {
+        lighting.exposure.clamp(0.05, 16.0)
+    } else {
+        defaults.exposure
+    };
+    let sanitize_rot = |rad: f32| {
+        if rad.is_finite() {
+            normalize_zero(rad.rem_euclid(core::f32::consts::TAU))
+        } else {
+            0.0
+        }
+    };
+    let sanitize_env_intensity = |intensity: f32| {
+        if intensity.is_finite() {
+            normalize_zero(intensity.clamp(0.0, 20.0))
+        } else {
+            1.0
+        }
+    };
+    let environment = match lighting.environment {
+        EnvironmentSource::ProceduralStudio {
+            intensity,
+            rotation_rad,
+        } => EnvironmentSource::ProceduralStudio {
+            intensity: sanitize_env_intensity(intensity),
+            rotation_rad: sanitize_rot(rotation_rad),
+        },
+        EnvironmentSource::ExternalCubemap {
+            cubemap_id,
+            intensity,
+            rotation_rad,
+        } => EnvironmentSource::ExternalCubemap {
+            cubemap_id,
+            intensity: sanitize_env_intensity(intensity),
+            rotation_rad: sanitize_rot(rotation_rad),
+        },
+    };
+    LightingConfig {
+        key_light_direction,
+        key_light_color,
+        key_light_intensity,
+        environment,
+        exposure,
+    }
+}
+
+fn sanitize_camera_state(camera: CameraState) -> CameraState {
+    let defaults = CameraState::default();
+    let target = if camera.target.iter().all(|v| v.is_finite()) {
+        camera.target.map(normalize_zero)
+    } else {
+        defaults.target
+    };
+    let mut position = if camera.position.iter().all(|v| v.is_finite()) {
+        camera.position.map(normalize_zero)
+    } else {
+        defaults.position
+    };
+    let dx = f64::from(target[0]) - f64::from(position[0]);
+    let dy = f64::from(target[1]) - f64::from(position[1]);
+    let dz = f64::from(target[2]) - f64::from(position[2]);
+    let dist_sq = dx * dx + dy * dy + dz * dz;
+    if !dist_sq.is_finite() || dist_sq <= 1e-12 {
+        position = [
+            normalize_zero(target[0]),
+            normalize_zero(target[1]),
+            normalize_zero(target[2] + 4.0),
+        ];
+    }
+    let up_len_sq = f64::from(camera.up[0]).powi(2)
+        + f64::from(camera.up[1]).powi(2)
+        + f64::from(camera.up[2]).powi(2);
+    let up =
+        if camera.up.iter().all(|v| v.is_finite()) && up_len_sq.is_finite() && up_len_sq > 1e-12 {
+            camera.up.map(normalize_zero)
+        } else {
+            defaults.up
+        };
+    let near = if camera.near.is_finite() && camera.near > 0.0 {
+        camera.near.clamp(MIN_CAMERA_NEAR, MAX_CAMERA_NEAR)
+    } else {
+        defaults.near
+    };
+    let far = if camera.far.is_finite() && camera.far > near {
+        camera.far.clamp(near + MIN_CAMERA_NEAR, MAX_CAMERA_FAR)
+    } else {
+        (near * 1000.0).max(near + 1.0).min(MAX_CAMERA_FAR)
+    };
+    let projection = match camera.projection {
+        CameraProjection::Perspective { fov_y_rad } => {
+            let safe_fov = if fov_y_rad.is_finite() && fov_y_rad > 0.0 {
+                fov_y_rad.clamp(MIN_CAMERA_FOV_RAD, MAX_CAMERA_FOV_RAD)
+            } else {
+                core::f32::consts::FRAC_PI_4
+            };
+            CameraProjection::Perspective {
+                fov_y_rad: safe_fov,
+            }
+        }
+        CameraProjection::Orthographic { half_height } => {
+            let safe_half = if half_height.is_finite() && half_height > 0.0 {
+                half_height.clamp(MIN_ORTHO_HALF_HEIGHT, MAX_ORTHO_HALF_HEIGHT)
+            } else {
+                2.0
+            };
+            CameraProjection::Orthographic {
+                half_height: safe_half,
+            }
+        }
+    };
+    CameraState {
+        position,
+        target,
+        up,
+        near,
+        far,
+        projection,
+    }
+}
+
+/// 宿主 CPU 影子场景状态纯数据快照（用于纯 CPU 无头测试与确定性状态核验）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct HostSceneSnapshot {
+    /// 当前单物体网格版本号。
+    pub mesh_revision: u64,
+    /// 当前动画顶点热更新版本号。
+    pub vertex_revision: u64,
+    /// 多物体网格池中当前注册的网格数量。
+    pub pool_mesh_count: usize,
+    /// 多物体实例列表长度。
+    pub instance_count: usize,
+    /// 多物体实例列表版本号。
+    pub instances_revision: u64,
+    /// 骨骼矩阵池长度。
+    pub skin_matrix_count: usize,
+    /// 骨骼矩阵池版本号。
+    pub skin_matrices_revision: u64,
+    /// 已上传纹理逻辑 ID 列表（按升序确定性排列）。
+    pub texture_ids: Vec<u32>,
+    /// 清洗后的光照与曝光配置。
+    pub lighting: LightingConfig,
+    /// 当前画质档位。
+    pub quality_tier: RenderQualityTier,
+    /// 是否开启主光阴影。
+    pub shadows_enabled: bool,
+    /// 当前调试着色模式。
+    pub debug_mode: DebugShadingMode,
+    /// 当前面剔除模式。
+    pub cull_mode: CullMode,
+    /// 当前正面绕序约定。
+    pub front_face: FrontFace,
+    /// 当前 MatCap 纹理槽逻辑 ID。
+    pub matcap_texture_id: Option<u32>,
+    /// 是否显示世界地面参考网格。
+    pub show_ground_grid: bool,
+    /// 是否显示模型 AABB 包围盒框线。
+    pub show_aabb_bounds: bool,
+    /// 当前世界坐标系上轴。
+    pub up_axis: UpAxis,
+    /// 清洗后的地面参考网格高程。
+    pub ground_elevation: f32,
+    /// 清洗后的 HDR 离屏背景清屏色。
+    pub clear_color: [f32; 4],
+    /// 清洗后的相机覆盖快照。
+    pub camera_override: Option<CameraState>,
+    /// 清洗后的渲染缩放覆盖值（`None` 表示回退 `1.0`）。
+    pub render_scale_override: Option<f32>,
+    /// 清洗后的期望 MSAA 采样数覆盖值。
+    pub requested_msaa_override: Option<u32>,
+    /// 清洗后的线框高亮颜色。
+    pub wireframe_color: [f32; 4],
+    /// 清洗后的线框不透明度。
+    pub wireframe_opacity: f32,
+    /// 清洗后的粗糙度调试覆盖。
+    pub roughness_override: Option<f32>,
+    /// 清洗后的金属度调试覆盖。
+    pub metallic_override: Option<f32>,
 }
 
 #[derive(Clone)]
@@ -306,10 +640,10 @@ impl Viewport3DHostController {
         );
     }
 
-    /// 设置光照、环境与曝光配置。
+    /// 设置光照、环境与曝光配置（自动清洗非有限与越界标量）。
     pub fn set_lighting(&self, lighting: LightingConfig) {
         let mut state = lock_state(&self.state);
-        state.lighting = lighting;
+        state.lighting = sanitize_lighting_config(lighting);
     }
 
     /// 设置渲染画质档位（控制阴影分辨率与默认 MSAA 档位）。
@@ -348,12 +682,12 @@ impl Viewport3DHostController {
         state.matcap_texture_id = texture_id;
     }
 
-    /// 配置世界地面参考网格显隐、上轴方向与高程。
+    /// 配置世界地面参考网格显隐、上轴方向与高程（自动清洗非有限高程）。
     pub fn set_ground_grid(&self, visible: bool, up_axis: UpAxis, elevation: f32) {
         let mut state = lock_state(&self.state);
         state.show_ground_grid = visible;
         state.up_axis = up_axis;
-        state.ground_elevation = elevation;
+        state.ground_elevation = sanitize_ground_elevation(elevation);
     }
 
     /// 开关模型 AABB 包围盒框线叠加。
@@ -362,35 +696,35 @@ impl Viewport3DHostController {
         state.show_aabb_bounds = visible;
     }
 
-    /// 设置 HDR 离屏背景清屏颜色（线性 RGBA）。
+    /// 设置 HDR 离屏背景清屏颜色（线性 RGBA，自动清洗非有限与越界分量）。
     pub fn set_clear_color(&self, clear_color: [f32; 4]) {
         let mut state = lock_state(&self.state);
-        state.clear_color = clear_color;
+        state.clear_color = sanitize_clear_color(clear_color);
     }
 
-    /// 显式设置渲染相机状态快照（`None` 时回退至默认 [`CameraState`]）。
+    /// 显式设置渲染相机状态快照（`None` 时回退至默认 [`CameraState`]，自动清洗退化与非有限参数）。
     pub fn set_camera(&self, camera: Option<CameraState>) {
         let mut state = lock_state(&self.state);
-        state.camera_override = camera;
+        state.camera_override = camera.map(sanitize_camera_state);
     }
 
     /// 从 [`OrbitCamera`] 单一事实源直接同步渲染相机快照与世界坐标系上轴。
     pub fn set_orbit_camera(&self, camera: &OrbitCamera) {
         let mut state = lock_state(&self.state);
-        state.camera_override = Some(camera.to_camera_state());
+        state.camera_override = Some(sanitize_camera_state(camera.to_camera_state()));
         state.up_axis = camera.up_axis;
     }
 
-    /// 显式覆盖内部 HDR 渲染缩放系数（`None` 时默认使用 `1.0`，不再回退读取宿主 `ViewportRenderPassDesc::render_scale`）。
+    /// 显式覆盖内部 HDR 渲染缩放系数（`None` 或非有限/非正值回退 `1.0`，有效正值钳制至 `[0.25, 2.0]`）。
     pub fn set_render_scale(&self, scale: Option<f32>) {
         let mut state = lock_state(&self.state);
-        state.render_scale_override = scale;
+        state.render_scale_override = sanitize_render_scale_override(scale);
     }
 
-    /// 显式覆盖期望的 MSAA 采样数（`1` 或 `4`；`None` 时跟随画质档位默认采样数）。
+    /// 显式覆盖期望的 MSAA 采样数（`1` 或 `4`；`None` 或 `Some(0)` 时跟随画质档位默认采样数）。
     pub fn set_requested_msaa(&self, samples: Option<u32>) {
         let mut state = lock_state(&self.state);
-        state.requested_msaa_override = samples;
+        state.requested_msaa_override = sanitize_msaa_samples(samples);
     }
 
     /// 设置线框高亮颜色（线性 RGBA，同步至 `Wireframe` 与 `SolidWithWireframe` 管线）。
@@ -398,7 +732,7 @@ impl Viewport3DHostController {
         let mut state = lock_state(&self.state);
         state.wireframe_color = color.map(|c| {
             if c.is_finite() {
-                c.clamp(0.0, 1.0)
+                normalize_zero(c.clamp(0.0, 1.0))
             } else {
                 0.0
             }
@@ -409,7 +743,7 @@ impl Viewport3DHostController {
     pub fn set_wireframe_opacity(&self, opacity: f32) {
         let mut state = lock_state(&self.state);
         state.wireframe_opacity = if opacity.is_finite() {
-            opacity.clamp(0.0, 1.0)
+            normalize_zero(opacity.clamp(0.0, 1.0))
         } else {
             1.0
         };
@@ -420,7 +754,7 @@ impl Viewport3DHostController {
         let mut state = lock_state(&self.state);
         state.roughness_override = roughness
             .filter(|v| v.is_finite())
-            .map(|v| v.clamp(0.04, 1.0));
+            .map(|v| normalize_zero(v.clamp(0.04, 1.0)));
     }
 
     /// 设置或清除全局 PBR 金属度调试覆盖（`None` 回退网格原生材质，`Some(m)` 钳制至 `0.0..=1.0`）。
@@ -428,7 +762,7 @@ impl Viewport3DHostController {
         let mut state = lock_state(&self.state);
         state.metallic_override = metallic
             .filter(|v| v.is_finite())
-            .map(|v| v.clamp(0.0, 1.0));
+            .map(|v| normalize_zero(v.clamp(0.0, 1.0)));
     }
 
     /// 构造一个绑定当前控制器的 [`Unbound3DViewportPass`] 实例。
@@ -444,7 +778,7 @@ impl Viewport3DHostController {
             synced_pool_meshes: BTreeMap::new(),
             synced_instances_revision: 0,
             synced_skin_matrices_revision: 0,
-            synced_texture_revisions: HashMap::new(),
+            synced_texture_revisions: BTreeMap::new(),
             last_exposure: 1.0,
         }
     }
@@ -483,6 +817,63 @@ impl Viewport3DHostController {
     pub fn clear_last_error(&self) {
         lock_state(&self.state).last_error = None;
     }
+
+    /// 导出当前 CPU 影子场景的确定性纯数据快照（供纯 CPU 无头测试与状态校验使用）。
+    #[must_use]
+    pub fn scene_snapshot(&self) -> HostSceneSnapshot {
+        let state = lock_state(&self.state);
+        HostSceneSnapshot {
+            mesh_revision: state.mesh_revision,
+            vertex_revision: state.vertex_revision,
+            pool_mesh_count: state.pool_meshes.len(),
+            instance_count: state.instances.len(),
+            instances_revision: state.instances_revision,
+            skin_matrix_count: state.skin_matrices.len(),
+            skin_matrices_revision: state.skin_matrices_revision,
+            texture_ids: state.textures.keys().copied().collect(),
+            lighting: state.lighting,
+            quality_tier: state.quality_tier,
+            shadows_enabled: state.shadows_enabled,
+            debug_mode: state.debug_mode,
+            cull_mode: state.cull_mode,
+            front_face: state.front_face,
+            matcap_texture_id: state.matcap_texture_id,
+            show_ground_grid: state.show_ground_grid,
+            show_aabb_bounds: state.show_aabb_bounds,
+            up_axis: state.up_axis,
+            ground_elevation: state.ground_elevation,
+            clear_color: state.clear_color,
+            camera_override: state.camera_override,
+            render_scale_override: state.render_scale_override,
+            requested_msaa_override: state.requested_msaa_override,
+            wireframe_color: state.wireframe_color,
+            wireframe_opacity: state.wireframe_opacity,
+            roughness_override: state.roughness_override,
+            metallic_override: state.metallic_override,
+        }
+    }
+
+    /// 确定性重置 CPU 影子场景状态至默认值（保留诊断计数器，递增版本号确保下次帧同步零残留）。
+    pub fn reset_scene_state(&self) {
+        let mut state = lock_state(&self.state);
+        let defaults = HostSceneState::default();
+        let next_mesh_rev = state.mesh_revision.wrapping_add(1);
+        let next_vert_rev = state.vertex_revision.wrapping_add(1);
+        let next_inst_rev = state.instances_revision.wrapping_add(1);
+        let next_skin_rev = state.skin_matrices_revision.wrapping_add(1);
+        let diagnostics = state.diagnostics;
+        let last_render_diagnostics = state.last_render_diagnostics.clone();
+
+        *state = HostSceneState {
+            mesh_revision: next_mesh_rev,
+            vertex_revision: next_vert_rev,
+            instances_revision: next_inst_rev,
+            skin_matrices_revision: next_skin_rev,
+            diagnostics,
+            last_render_diagnostics,
+            ..defaults
+        };
+    }
 }
 
 /// 接入 `unbound-ui` 离屏 3D 视口管线的 PBR [`CustomViewportPass`] v2 实现。
@@ -496,7 +887,7 @@ pub struct Unbound3DViewportPass {
     synced_pool_meshes: BTreeMap<MeshId, (u64, u64)>,
     synced_instances_revision: u64,
     synced_skin_matrices_revision: u64,
-    synced_texture_revisions: HashMap<u32, u64>,
+    synced_texture_revisions: BTreeMap<u32, u64>,
     last_exposure: f32,
 }
 
@@ -765,10 +1156,8 @@ impl CustomViewportPass for Unbound3DViewportPass {
                 };
 
             let camera = state.camera_override.unwrap_or_default();
-            let render_scale = state
-                .render_scale_override
-                .filter(|scale| scale.is_finite() && *scale > 0.0)
-                .unwrap_or(1.0);
+            let render_scale =
+                sanitize_render_scale_override(state.render_scale_override).unwrap_or(1.0);
             let requested_msaa = state
                 .requested_msaa_override
                 .unwrap_or_else(|| state.quality_tier.msaa_samples());
@@ -1012,7 +1401,7 @@ fn map_gpu_to_render_error(err: GpuError) -> RenderError {
 
 #[cfg(test)]
 mod tests {
-    use unbound_3d_core::{CameraProjection, ProjectionMode};
+    use unbound_3d_core::ProjectionMode;
 
     use super::*;
 
