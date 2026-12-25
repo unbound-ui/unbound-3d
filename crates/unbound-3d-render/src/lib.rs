@@ -7,6 +7,7 @@
 pub mod bindless;
 pub mod contract;
 pub mod diagnostics;
+pub mod draw_primitives;
 pub mod error;
 pub mod headless;
 pub mod helpers;
@@ -17,6 +18,7 @@ pub mod mesh_gpu;
 mod pipeline;
 pub mod render_graph;
 pub mod renderer;
+pub mod shader_pipeline;
 pub mod skinning;
 pub mod texture;
 pub mod vk_helpers;
@@ -46,13 +48,20 @@ pub use diagnostics::{
     CullingDiagnostics, RenderDiagnosticsSnapshot, RenderPassDiagnostics, RenderPassStatus,
     RenderResourceDiagnostics,
 };
+pub use draw_primitives::{
+    DrawExecutionStats, DrawResourceResolver, FilteredDrawBatch, FilteredInstancePlan,
+    FilteredInstanceSource, MeshDrawBinding, RenderableInstanceEntry, SimpleDrawResourceTable,
+    filter_and_batch_by_layer, filter_scene_instances_by_layer, record_dispatch_compute,
+    record_draw_command, record_draw_primitive, validate_indirect_draw_params,
+    validate_push_constant_slice,
+};
 pub use error::{RenderError, RenderResult};
 pub use headless::HeadlessRenderer;
 pub use helpers::{GroundGridConfig, LineVertex, UpAxis};
 pub use ibl::{ProceduralIblResources, f32_to_f16};
 pub use instancing::{
     GpuInstanceData, InstanceBatch, InstanceSortKey, MeshId, ResolvedInstance, SceneInstance,
-    build_scene_bvh, cull_and_batch_view,
+    build_scene_bvh, cull_and_batch_view, cull_and_batch_view_with_layer_mask,
 };
 pub use math::{
     Mat4Array, camera_view_and_proj_glam, camera_view_proj_glam, look_at_rh_glam,
@@ -69,6 +78,16 @@ pub use renderer::{
     FrameUniform, HelperLinesKey, MaterialUniform, PbrPushConstants, PbrRenderer, RenderPassInput,
     TonemapPushConstants, build_main_viewport_and_scissor, build_standard_viewport_and_scissor,
     compute_light_view_proj, compute_shadow_normal_bias, resolve_hdr_extent, sanitize_clear_color,
+};
+pub use shader_pipeline::{
+    CompiledPipelineInfo, SPIRV_MAGIC_NUMBER, ShaderPipelineCache, ShaderPipelineCacheStats,
+    blend_factor_to_vk, blend_op_to_vk, blend_state_to_vk, build_pipeline_layout,
+    canvas_format_to_vk, color_write_mask_to_vk, compare_op_to_vk, cull_mode_to_vk,
+    depth_stencil_state_to_vk, front_face_to_vk, msaa_samples_to_vk, polygon_mode_to_vk,
+    primitive_topology_to_vk, shader_binding_kind_to_vk, shader_stage_to_vk, stencil_face_to_vk,
+    stencil_op_to_vk, validate_compute_pipeline_runtime_invariants,
+    validate_graphics_pipeline_runtime_invariants, vertex_attribute_format_to_vk,
+    vertex_input_layout_to_vk,
 };
 pub use skinning::{DEFAULT_SKIN_RING_LEN, SkinningPalettePool, skin_vertex_input_descriptions};
 pub use texture::{TextureRgba8, TextureStore};

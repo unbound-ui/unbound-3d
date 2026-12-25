@@ -6,7 +6,8 @@ use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use serde::{Deserialize, Serialize};
 use unbound_3d_core::{
-    Aabb, BoundsMode, Bvh, BvhItem, Frustum, Mat4, resolve_instance_world_bounds,
+    Aabb, BoundsMode, Bvh, BvhItem, Frustum, Mat4, MaterialHandle, RenderLayerMask,
+    resolve_instance_world_bounds,
 };
 
 use crate::math::{canonicalize_mat4, canonicalize_zero};
@@ -54,6 +55,12 @@ pub struct SceneInstance {
     pub skin_palette_offset: Option<u32>,
     /// 实例包围盒剔除模式（默认 `BoundsMode::ConservativeStatic { padding: 0.0 }`）。
     pub bounds_mode: BoundsMode,
+    /// 64 位 CPU/场景级渲染层掩码（默认 [`RenderLayerMask::DEFAULT`]，与硬件 Stencil 无关）。
+    #[serde(default)]
+    pub layer_mask: RenderLayerMask,
+    /// 可选通用材质句柄（默认 [`MaterialHandle::INVALID`]，供自定义策略与 Bindless 材质池索引）。
+    #[serde(default)]
+    pub material_handle: MaterialHandle,
 }
 
 impl SceneInstance {
@@ -80,6 +87,8 @@ impl SceneInstance {
             visible: true,
             skin_palette_offset: None,
             bounds_mode: BoundsMode::ConservativeStatic { padding: 0.0 },
+            layer_mask: RenderLayerMask::DEFAULT,
+            material_handle: MaterialHandle::INVALID,
         }
     }
 
@@ -127,6 +136,20 @@ impl SceneInstance {
     #[must_use]
     pub const fn with_bounds_mode(mut self, bounds_mode: BoundsMode) -> Self {
         self.bounds_mode = bounds_mode;
+        self
+    }
+
+    /// 设置实例所属的 64 位 [`RenderLayerMask`] 渲染层掩码。
+    #[must_use]
+    pub const fn with_layer_mask(mut self, layer_mask: RenderLayerMask) -> Self {
+        self.layer_mask = layer_mask;
+        self
+    }
+
+    /// 设置实例关联的通用 [`MaterialHandle`] 材质句柄。
+    #[must_use]
+    pub const fn with_material_handle(mut self, material_handle: MaterialHandle) -> Self {
+        self.material_handle = material_handle;
         self
     }
 
@@ -533,19 +556,48 @@ pub fn cull_and_batch_view(
     visible_slot_scratch: &mut Vec<u32>,
     gpu_instances_out: &mut Vec<GpuInstanceData>,
 ) -> (Vec<InstanceBatch>, u32, Option<Aabb>) {
+    cull_and_batch_view_with_layer_mask(
+        resolved,
+        bvh,
+        unbounded_slots,
+        frustum,
+        shadow_only,
+        RenderLayerMask::ALL,
+        visible_slot_scratch,
+        gpu_instances_out,
+    )
+}
+
+/// 对指定视锥执行 BVH 剔除、64 位 [`RenderLayerMask`] 分层过滤并合入 `BoundsMode::Disabled` 免剔除实例，
+/// 再按 `(MeshId, instance_id)` 确定性合批。
+///
+/// 返回 `(batches, visible_count, combined_visible_bounds)`。
+#[allow(clippy::too_many_arguments)]
+pub fn cull_and_batch_view_with_layer_mask(
+    resolved: &[ResolvedInstance],
+    bvh: &Bvh,
+    unbounded_slots: &[u32],
+    frustum: &Frustum,
+    shadow_only: bool,
+    layer_mask: RenderLayerMask,
+    visible_slot_scratch: &mut Vec<u32>,
+    gpu_instances_out: &mut Vec<GpuInstanceData>,
+) -> (Vec<InstanceBatch>, u32, Option<Aabb>) {
     visible_slot_scratch.clear();
     gpu_instances_out.clear();
+
+    if layer_mask.is_empty() {
+        return (Vec::new(), 0, None);
+    }
 
     bvh.query_frustum(frustum, visible_slot_scratch);
     visible_slot_scratch.extend_from_slice(unbounded_slots);
 
-    if shadow_only {
-        visible_slot_scratch.retain(|&slot| {
-            resolved
-                .get(slot as usize)
-                .is_some_and(|r| r.instance.cast_shadow)
-        });
-    }
+    visible_slot_scratch.retain(|&slot| {
+        resolved.get(slot as usize).is_some_and(|r| {
+            (!shadow_only || r.instance.cast_shadow) && r.instance.layer_mask.intersects(layer_mask)
+        })
+    });
 
     // 按规范化全序键排序，使同网格实例自然连续以便合并为单个 GPU Instancing 批次。
     visible_slot_scratch.sort_unstable_by(|&a, &b| {
