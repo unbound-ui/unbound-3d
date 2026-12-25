@@ -15,7 +15,9 @@ use unbound_math::{Rect, Vec2};
 use unbound_text::GlyphQuad;
 use unbound_theme::Token;
 
-use crate::viewport_3d::{VIEWPORT_3D_DEFAULT_Z, Viewport3DHudAnchor, anchor_hud_rect};
+use crate::viewport_3d::{
+    VIEWPORT_3D_DEFAULT_Z, Viewport3DHudAnchor, anchor_hud_rect, normalize_zero,
+};
 use unbound_widgets::CONTROL_LAYER;
 use unbound_widgets::primitive::{glyphs_with_opacity, instance};
 use unbound_widgets::{ControlState, OverlayElevationTier, SurfaceChrome, WidgetOutput};
@@ -312,13 +314,18 @@ impl<'a> Viewport3DStatsOverlayDesc<'a> {
     #[must_use]
     pub fn overlay_rect_for_expanded(&self, host_rect: Rect, expanded: bool) -> Rect {
         let margin = if self.margin.is_finite() && self.margin >= 0.0 {
-            self.margin
+            normalize_zero(self.margin)
         } else {
             VIEWPORT_3D_STATS_DEFAULT_MARGIN
         };
+        let safe_host_w = if host_rect.width().is_finite() && host_rect.width() > 0.0 {
+            host_rect.width()
+        } else {
+            0.0
+        };
         let size = if expanded {
             Vec2::new(
-                CARD_WIDTH.min((host_rect.width() - margin * 2.0).max(BADGE_WIDTH)),
+                CARD_WIDTH.min((safe_host_w - margin * 2.0).max(BADGE_WIDTH)),
                 self.card_height(),
             )
         } else {
@@ -330,15 +337,39 @@ impl<'a> Viewport3DStatsOverlayDesc<'a> {
     /// 按已知外框矩形与展开态推导折叠按钮矩形。
     #[must_use]
     pub fn toggle_rect_for_layout(outer: Rect, expanded: bool) -> Rect {
+        let ox = if outer.origin.x.is_finite() {
+            normalize_zero(outer.origin.x)
+        } else {
+            0.0
+        };
+        let oy = if outer.origin.y.is_finite() {
+            normalize_zero(outer.origin.y)
+        } else {
+            0.0
+        };
+        let ow = if outer.width().is_finite() && outer.width() > 0.0 {
+            normalize_zero(outer.width())
+        } else {
+            0.0
+        };
+        let oh = if outer.height().is_finite() && outer.height() > 0.0 {
+            normalize_zero(outer.height())
+        } else {
+            0.0
+        };
         if expanded {
+            let pad_x = CARD_PADDING.min(ow * 0.5);
+            let top_pad = 5.0_f32.min(oh);
+            let toggle_w = (ow - pad_x * 2.0).max(0.0);
+            let toggle_h = 18.0_f32.min((oh - top_pad).max(0.0));
             Rect::new(
-                outer.origin.x + CARD_PADDING,
-                outer.origin.y + 5.0,
-                outer.width() - CARD_PADDING * 2.0,
-                18.0,
+                normalize_zero(ox + pad_x),
+                normalize_zero(oy + top_pad),
+                normalize_zero(toggle_w),
+                normalize_zero(toggle_h),
             )
         } else {
-            outer
+            Rect::new(ox, oy, ow, oh)
         }
     }
 
@@ -361,22 +392,22 @@ impl<'a> Viewport3DStatsOverlayDesc<'a> {
     #[must_use]
     pub fn formatted_lines(&self) -> [String; 5] {
         let bx = if self.stats.bounds_size[0].is_finite() {
-            self.stats.bounds_size[0].max(0.0)
+            normalize_zero(self.stats.bounds_size[0].max(0.0))
         } else {
             0.0
         };
         let by = if self.stats.bounds_size[1].is_finite() {
-            self.stats.bounds_size[1].max(0.0)
+            normalize_zero(self.stats.bounds_size[1].max(0.0))
         } else {
             0.0
         };
         let bz = if self.stats.bounds_size[2].is_finite() {
-            self.stats.bounds_size[2].max(0.0)
+            normalize_zero(self.stats.bounds_size[2].max(0.0))
         } else {
             0.0
         };
         let scale = if self.stats.render_scale.is_finite() {
-            self.stats.render_scale.max(0.0)
+            normalize_zero(self.stats.render_scale.max(0.0))
         } else {
             1.0
         };
@@ -442,6 +473,13 @@ where
     let opacity = if state.disabled { 0.45 } else { 1.0 };
     let expanded = desc.is_expanded(host_rect);
     let outer_rect = desc.overlay_rect_for_expanded(host_rect, expanded);
+    if !outer_rect.width().is_finite()
+        || !outer_rect.height().is_finite()
+        || outer_rect.width() <= 4.0
+        || outer_rect.height() <= 4.0
+    {
+        return WidgetOutput::default();
+    }
     let toggle_rect = Viewport3DStatsOverlayDesc::toggle_rect_for_layout(outer_rect, expanded);
     let base_z = desc.z;
     let ctrl_z = base_z.saturating_add(1);
@@ -498,22 +536,22 @@ where
         );
 
         let bx = if desc.stats.bounds_size[0].is_finite() {
-            desc.stats.bounds_size[0].max(0.0)
+            normalize_zero(desc.stats.bounds_size[0].max(0.0))
         } else {
             0.0
         };
         let by = if desc.stats.bounds_size[1].is_finite() {
-            desc.stats.bounds_size[1].max(0.0)
+            normalize_zero(desc.stats.bounds_size[1].max(0.0))
         } else {
             0.0
         };
         let bz = if desc.stats.bounds_size[2].is_finite() {
-            desc.stats.bounds_size[2].max(0.0)
+            normalize_zero(desc.stats.bounds_size[2].max(0.0))
         } else {
             0.0
         };
         let scale = if desc.stats.render_scale.is_finite() {
-            desc.stats.render_scale.max(0.0)
+            normalize_zero(desc.stats.render_scale.max(0.0))
         } else {
             1.0
         };

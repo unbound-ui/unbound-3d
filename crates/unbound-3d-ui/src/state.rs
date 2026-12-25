@@ -5,7 +5,7 @@
 
 use unbound_3d_core::{
     CameraPresetTransition, DebugShadingMode, EnvironmentSource, LightingConfig, OrbitCamera,
-    UpAxis,
+    UpAxis, ViewPreset,
 };
 use unbound_app::{MotionCategory, MotionPolicy};
 use unbound_widgets::{ViewportId, clamp_render_scale};
@@ -16,7 +16,7 @@ use crate::light_direction_pad_3d::{
 };
 use crate::viewport_3d::{
     ADAPTIVE_DEGRADE_BUDGET_RATIO, ADAPTIVE_RECOVER_BUDGET_RATIO, ADAPTIVE_RESOLUTION_STEPS,
-    Viewport3DEvent, Viewport3DGesture, Viewport3DNavigationConfig,
+    Viewport3DEvent, Viewport3DGesture, Viewport3DNavigationConfig, normalize_zero,
 };
 
 /// 指针拖拽每逻辑像素对应的轨道旋转弧度。
@@ -76,6 +76,35 @@ fn camera_pose_approx_eq(a: &OrbitCamera, b: &OrbitCamera) -> bool {
         && approx_eq_f32(a.distance, b.distance, f32::EPSILON)
         && approx_eq_vec3(a.target, b.target, f32::EPSILON)
         && approx_eq_f32(a.fov_y_rad, b.fov_y_rad, f32::EPSILON)
+}
+
+#[inline]
+fn normalize_camera_zeros(cam: &mut OrbitCamera) {
+    cam.orbit_yaw = normalize_zero(cam.orbit_yaw);
+    cam.orbit_pitch = normalize_zero(cam.orbit_pitch);
+    cam.distance = normalize_zero(cam.distance);
+    cam.fov_y_rad = normalize_zero(cam.fov_y_rad);
+    for c in &mut cam.target {
+        *c = normalize_zero(*c);
+    }
+}
+
+#[inline]
+fn camera_at_preset(cam: &OrbitCamera, preset: ViewPreset) -> bool {
+    if !cam.orbit_yaw.is_finite() || !cam.orbit_pitch.is_finite() {
+        return false;
+    }
+    let (target_yaw, raw_target_pitch) = preset.yaw_pitch_for_axis(cam.up_axis);
+    let target_pitch = cam.constraints.clamp_pitch(raw_target_pitch);
+    let two_pi = core::f32::consts::TAU;
+    let mut dyaw = (target_yaw - cam.orbit_yaw) % two_pi;
+    if dyaw > core::f32::consts::PI {
+        dyaw -= two_pi;
+    } else if dyaw < -core::f32::consts::PI {
+        dyaw += two_pi;
+    }
+    let dpitch = target_pitch - cam.orbit_pitch;
+    dyaw.abs() < 1e-4 && dpitch.abs() < 1e-4
 }
 
 /// 3D 视口状态增量脏域位掩码，供宿主按变更域跳过无关的视图重建或 GPU 同步。
@@ -611,6 +640,7 @@ impl Viewport3DState {
             && let Some(transition) = self.transition.take()
         {
             self.camera.snap_to_preset(transition.target);
+            normalize_camera_zeros(&mut self.camera);
         }
         let _ = self.restore_scale_if_idle();
     }
@@ -945,6 +975,7 @@ impl Viewport3DState {
                     self.camera.target = self.default_camera.target;
                     self.camera.distance = self.default_camera.distance;
                 }
+                normalize_camera_zeros(&mut self.camera);
                 let scale_restored = self.restore_scale_if_idle();
                 let mut mask = Viewport3DDirtyMask::NONE;
                 if had_motion || self.camera != prev_camera {
@@ -969,6 +1000,7 @@ impl Viewport3DState {
                 let up_axis = self.camera.up_axis;
                 self.camera = self.default_camera;
                 self.camera.set_up_axis(up_axis);
+                normalize_camera_zeros(&mut self.camera);
                 self.is_interacting = false;
                 self.active_edit_snapshot = None;
                 self.transition = None;
@@ -1003,26 +1035,58 @@ impl Viewport3DState {
                 true
             }
             Viewport3DEvent::SnapPreset(preset) => {
+                let had_motion = self.turntable_enabled || self.angular_velocity != [0.0, 0.0];
+                let should_snap = self
+                    .motion_policy
+                    .should_snap_for(MotionCategory::Movement, false);
+
+                // 同预设重复触发且当前正在平滑过渡至同一目标：保持当前进度不抖动、不产生冗余脏标记。
+                if !should_snap
+                    && !had_motion
+                    && self
+                        .transition
+                        .is_some_and(|t| t.active && t.target == *preset)
+                    && self.camera.orbit_yaw.is_finite()
+                    && self.camera.orbit_pitch.is_finite()
+                {
+                    return false;
+                }
+
+                let prev_camera = self.camera;
+                let prev_transition = self.transition;
                 self.turntable_enabled = false;
                 self.angular_velocity = [0.0, 0.0];
-                if self
-                    .motion_policy
-                    .should_snap_for(MotionCategory::Movement, false)
-                {
+
+                if should_snap || camera_at_preset(&self.camera, *preset) {
                     self.camera.snap_to_preset(*preset);
+                    normalize_camera_zeros(&mut self.camera);
                     self.transition = None;
                 } else {
                     let mut transition = self.transition.unwrap_or_default();
+                    if !transition.speed.is_finite() || transition.speed <= 0.0 {
+                        transition.speed = CameraPresetTransition::default().speed;
+                    }
                     transition.start(*preset);
                     self.transition = Some(transition);
                 }
+
                 let scale_restored = self.restore_scale_if_idle();
-                let mut mask = Viewport3DDirtyMask::CAMERA;
+                let mut mask = Viewport3DDirtyMask::NONE;
+                if had_motion
+                    || self.transition != prev_transition
+                    || self.camera != prev_camera
+                {
+                    mask.insert(Viewport3DDirtyMask::CAMERA);
+                }
                 if scale_restored {
                     mask.insert(Viewport3DDirtyMask::RENDER_SCALE);
                 }
-                self.record_change(mask);
-                true
+                if !mask.is_empty() {
+                    self.record_change(mask);
+                    true
+                } else {
+                    false
+                }
             }
             Viewport3DEvent::SetShadingMode(mode) => {
                 if self.shading_mode == *mode {
@@ -1112,6 +1176,7 @@ impl Viewport3DState {
                 next_camera.target = *target;
                 next_camera.fov_y_rad = fov_y_rad.clamp(0.05, core::f32::consts::PI - 0.05);
                 next_camera.set_constraints(next_camera.constraints);
+                normalize_camera_zeros(&mut next_camera);
                 let had_motion = self.transition.is_some()
                     || self.turntable_enabled
                     || self.angular_velocity != [0.0, 0.0];
@@ -1413,6 +1478,7 @@ impl Viewport3DState {
                 self.transition = None;
                 self.turntable_enabled = false;
                 self.camera.orbit([-safe_dx, safe_dy], ORBIT_RAD_PER_PX);
+                normalize_camera_zeros(&mut self.camera);
                 if self.navigation.inertia_enabled
                     && self
                         .motion_policy
@@ -1427,8 +1493,16 @@ impl Viewport3DState {
                         MAX_INERTIA_SPEED_RAD_PER_SEC,
                     );
                     self.angular_velocity = [
-                        if vx.is_finite() { vx } else { 0.0 },
-                        if vy.is_finite() { vy } else { 0.0 },
+                        if vx.is_finite() {
+                            normalize_zero(vx)
+                        } else {
+                            0.0
+                        },
+                        if vy.is_finite() {
+                            normalize_zero(vy)
+                        } else {
+                            0.0
+                        },
                     ];
                 } else {
                     self.angular_velocity = [0.0, 0.0];
@@ -1446,6 +1520,7 @@ impl Viewport3DState {
                 self.angular_velocity = [0.0, 0.0];
                 self.camera
                     .pan(-safe_dx * PAN_UNITS_PER_PX, safe_dy * PAN_UNITS_PER_PX);
+                normalize_camera_zeros(&mut self.camera);
                 true
             }
             Viewport3DGesture::ZoomDelta { delta } => {
@@ -1456,6 +1531,7 @@ impl Viewport3DState {
                 self.turntable_enabled = false;
                 let factor = 0.9_f32.powf(delta.clamp(-6.0, 6.0));
                 self.camera.dolly(factor);
+                normalize_camera_zeros(&mut self.camera);
                 true
             }
         }
@@ -1475,12 +1551,14 @@ impl Viewport3DState {
         if let Some(mut transition) = self.transition {
             if policy.should_snap_for(MotionCategory::Movement, false) {
                 self.camera.snap_to_preset(transition.target);
+                normalize_camera_zeros(&mut self.camera);
                 self.transition = None;
                 changed = true;
             } else {
                 let movement_dt = policy.effective_dt_for(MotionCategory::Movement, dt);
                 if movement_dt > 0.0 {
                     let still_active = transition.step(&mut self.camera, movement_dt);
+                    normalize_camera_zeros(&mut self.camera);
                     self.transition = if still_active { Some(transition) } else { None };
                     changed = true;
                 }
@@ -1504,7 +1582,7 @@ impl Viewport3DState {
                 };
                 let next_yaw = base_yaw + delta_yaw;
                 if next_yaw.is_finite() {
-                    self.camera.orbit_yaw = next_yaw;
+                    self.camera.orbit_yaw = normalize_zero(next_yaw);
                     changed = true;
                 }
             }
@@ -1538,9 +1616,10 @@ impl Viewport3DState {
                         8.0
                     };
                     let decay = (-damping * scrolling_dt).exp();
+                    normalize_camera_zeros(&mut self.camera);
                     if decay.is_finite() {
-                        self.angular_velocity[0] *= decay;
-                        self.angular_velocity[1] *= decay;
+                        self.angular_velocity[0] = normalize_zero(self.angular_velocity[0] * decay);
+                        self.angular_velocity[1] = normalize_zero(self.angular_velocity[1] * decay);
                         let next_sq = self.angular_velocity[0] * self.angular_velocity[0]
                             + self.angular_velocity[1] * self.angular_velocity[1];
                         if !next_sq.is_finite() || next_sq <= INERTIA_STOP_EPSILON_SQ {

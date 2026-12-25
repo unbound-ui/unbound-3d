@@ -532,8 +532,17 @@ pub(crate) fn normalize_dpi_scale(dpi_scale: f32) -> f32 {
 }
 
 #[inline]
+pub(crate) fn normalize_zero(value: f32) -> f32 {
+    if value == 0.0 { 0.0 } else { value }
+}
+
+#[inline]
 fn sanitize_finite_or(value: f32, fallback: f32) -> f32 {
-    if value.is_finite() { value } else { fallback }
+    if value.is_finite() {
+        normalize_zero(value)
+    } else {
+        normalize_zero(fallback)
+    }
 }
 
 /// 3D viewport pointer capture and gesture delta tracker.
@@ -637,8 +646,8 @@ impl Viewport3DPointerTracker {
                     return None;
                 }
                 Viewport3DGesture::OrbitDelta {
-                    dx: out_dx,
-                    dy: out_dy,
+                    dx: normalize_zero(out_dx),
+                    dy: normalize_zero(out_dy),
                 }
             }
             Viewport3DDragMode::Pan => {
@@ -649,8 +658,8 @@ impl Viewport3DPointerTracker {
                     return None;
                 }
                 Viewport3DGesture::PanDelta {
-                    dx: out_dx,
-                    dy: out_dy,
+                    dx: normalize_zero(out_dx),
+                    dy: normalize_zero(out_dy),
                 }
             }
             Viewport3DDragMode::Zoom => {
@@ -659,7 +668,9 @@ impl Viewport3DPointerTracker {
                 if !delta.is_finite() || delta == 0.0 {
                     return None;
                 }
-                Viewport3DGesture::ZoomDelta { delta }
+                Viewport3DGesture::ZoomDelta {
+                    delta: normalize_zero(delta),
+                }
             }
         };
         Some(Viewport3DGestureEvent {
@@ -718,7 +729,9 @@ impl Viewport3DPointerTracker {
         }
         Some(Viewport3DGestureEvent {
             viewport_id,
-            gesture: Viewport3DGesture::ZoomDelta { delta },
+            gesture: Viewport3DGesture::ZoomDelta {
+                delta: normalize_zero(delta),
+            },
         })
     }
 
@@ -800,28 +813,35 @@ pub(crate) fn anchor_hud_rect(
     } else {
         0.0
     };
-    let avail_w = (host_w - safe_margin * 2.0).max(0.0);
-    let avail_h = (host_h - safe_margin * 2.0).max(0.0);
-    let w = sanitize_finite_or(req_w.min(avail_w), 0.0).max(0.0);
-    let h = sanitize_finite_or(req_h.min(avail_h), 0.0).max(0.0);
+    let eff_margin_x = safe_margin.min(host_w * 0.5);
+    let eff_margin_y = safe_margin.min(host_h * 0.5);
+    let avail_w = (host_w - eff_margin_x * 2.0).max(0.0);
+    let avail_h = (host_h - eff_margin_y * 2.0).max(0.0);
+    let w = normalize_zero(sanitize_finite_or(req_w.min(avail_w), 0.0).max(0.0));
+    let h = normalize_zero(sanitize_finite_or(req_h.min(avail_h), 0.0).max(0.0));
     let x = match anchor {
-        Viewport3DHudAnchor::TopLeft | Viewport3DHudAnchor::BottomLeft => ox + safe_margin,
+        Viewport3DHudAnchor::TopLeft | Viewport3DHudAnchor::BottomLeft => ox + eff_margin_x,
         Viewport3DHudAnchor::TopCenter | Viewport3DHudAnchor::BottomCenter => {
             ox + (host_w - w) * 0.5
         }
         Viewport3DHudAnchor::TopRight | Viewport3DHudAnchor::BottomRight => {
-            ox + host_w - safe_margin - w
+            ox + host_w - eff_margin_x - w
         }
     };
     let y = match anchor {
         Viewport3DHudAnchor::TopLeft
         | Viewport3DHudAnchor::TopCenter
-        | Viewport3DHudAnchor::TopRight => oy + safe_margin,
+        | Viewport3DHudAnchor::TopRight => oy + eff_margin_y,
         Viewport3DHudAnchor::BottomLeft
         | Viewport3DHudAnchor::BottomCenter
-        | Viewport3DHudAnchor::BottomRight => oy + host_h - safe_margin - h,
+        | Viewport3DHudAnchor::BottomRight => oy + host_h - eff_margin_y - h,
     };
-    Rect::new(sanitize_finite_or(x, 0.0), sanitize_finite_or(y, 0.0), w, h)
+    Rect::new(
+        normalize_zero(sanitize_finite_or(x, 0.0)),
+        normalize_zero(sanitize_finite_or(y, 0.0)),
+        w,
+        h,
+    )
 }
 
 /// Declarative slot configuration for built-in HUD decorations hosted on a single `Viewport3D`.
@@ -1178,6 +1198,141 @@ pub fn emit_viewport_3d(
     emit_viewport_3d_with_shaper(node, rect, desc, state, |_, _, _| Vec::new())
 }
 
+/// 同屏内置 HUD 控件之间保持的最小安全间距（逻辑像素）。
+const HUD_SLOT_MIN_GAP: f32 = 8.0;
+
+#[inline]
+fn hud_rect_is_visible(rect: Rect) -> bool {
+    rect.origin.x.is_finite()
+        && rect.origin.y.is_finite()
+        && rect.size.x.is_finite()
+        && rect.size.y.is_finite()
+        && rect.size.x > 4.0
+        && rect.size.y > 4.0
+}
+
+#[inline]
+fn hud_rects_overlap(a: Rect, b: Rect) -> bool {
+    a.origin.x < b.max().x
+        && a.max().x > b.origin.x
+        && a.origin.y < b.max().y
+        && a.max().y > b.origin.y
+}
+
+#[inline]
+fn rect_inside_host(inner: Rect, host: Rect) -> bool {
+    const EPS: f32 = 1e-3;
+    inner.origin.x >= host.origin.x - EPS
+        && inner.origin.y >= host.origin.y - EPS
+        && inner.max().x <= host.max().x + EPS
+        && inner.max().y <= host.max().y + EPS
+}
+
+/// 在 `host_rect` 内为当前 HUD 槽位解析不与已占用矩形重叠的可用子宿主矩形。
+///
+/// 常规视口尺寸下若默认位置已无重叠则零开销直接返回原始 `host_rect`；
+/// 在超窄/超矮等极端纵横比下按确定性方位裁切可用区域，若仍无法避免重叠则返回 `None`。
+fn resolve_non_overlapping_hud_host<F>(
+    host_rect: Rect,
+    occupied: &[Rect],
+    mut compute_rect: F,
+) -> Option<(Rect, Rect)>
+where
+    F: FnMut(Rect) -> Rect,
+{
+    let initial = compute_rect(host_rect);
+    if !hud_rect_is_visible(initial) || !rect_inside_host(initial, host_rect) {
+        return None;
+    }
+    if occupied
+        .iter()
+        .all(|occ| !hud_rects_overlap(initial, *occ))
+    {
+        return Some((host_rect, initial));
+    }
+
+    // 针对所有冲突矩形按固定顺序（左、右、上、下）收缩可用子宿主区域。
+    let mut regions = Vec::with_capacity(16);
+    regions.push(host_rect);
+    for occ in occupied {
+        let mut next_regions = Vec::with_capacity(regions.len() * 2);
+        for region in regions {
+            if !hud_rects_overlap(region, *occ) {
+                next_regions.push(region);
+                continue;
+            }
+            let left_w = occ.origin.x - HUD_SLOT_MIN_GAP - region.origin.x;
+            if left_w > 4.0 {
+                next_regions.push(Rect::new(
+                    normalize_zero(region.origin.x),
+                    normalize_zero(region.origin.y),
+                    normalize_zero(left_w),
+                    normalize_zero(region.size.y),
+                ));
+            }
+            let right_x = occ.max().x + HUD_SLOT_MIN_GAP;
+            let right_w = region.max().x - right_x;
+            if right_w > 4.0 {
+                next_regions.push(Rect::new(
+                    normalize_zero(right_x),
+                    normalize_zero(region.origin.y),
+                    normalize_zero(right_w),
+                    normalize_zero(region.size.y),
+                ));
+            }
+            let top_h = occ.origin.y - HUD_SLOT_MIN_GAP - region.origin.y;
+            if top_h > 4.0 {
+                next_regions.push(Rect::new(
+                    normalize_zero(region.origin.x),
+                    normalize_zero(region.origin.y),
+                    normalize_zero(region.size.x),
+                    normalize_zero(top_h),
+                ));
+            }
+            let bottom_y = occ.max().y + HUD_SLOT_MIN_GAP;
+            let bottom_h = region.max().y - bottom_y;
+            if bottom_h > 4.0 {
+                next_regions.push(Rect::new(
+                    normalize_zero(region.origin.x),
+                    normalize_zero(bottom_y),
+                    normalize_zero(region.size.x),
+                    normalize_zero(bottom_h),
+                ));
+            }
+        }
+        regions = next_regions;
+        if regions.is_empty() {
+            return None;
+        }
+    }
+
+    let mut best: Option<(Rect, Rect, f32)> = None;
+    for sub_host in regions {
+        if !hud_rect_is_visible(sub_host) {
+            continue;
+        }
+        let candidate = compute_rect(sub_host);
+        if !hud_rect_is_visible(candidate) || !rect_inside_host(candidate, host_rect) {
+            continue;
+        }
+        if occupied
+            .iter()
+            .any(|occ| hud_rects_overlap(candidate, *occ))
+        {
+            continue;
+        }
+        let area = candidate.size.x * candidate.size.y;
+        if !area.is_finite() {
+            continue;
+        }
+        let better = best.is_none_or(|(_, _, best_area)| area > best_area + 1e-3);
+        if better {
+            best = Some((sub_host, candidate, area));
+        }
+    }
+    best.map(|(sub_host, candidate, _)| (sub_host, candidate))
+}
+
 fn merge_hud_output(
     primitives: &mut Vec<GpuPrimitiveInstance>,
     payloads: &mut Vec<GpuPayload>,
@@ -1332,69 +1487,113 @@ where
     let mut sub_hits = Vec::new();
     let mut surfaces = Vec::new();
     let mut overlays = Vec::new();
+    let mut occupied_hud: Vec<Rect> = Vec::with_capacity(4);
     let min_hud_z = desc.z.saturating_add(10);
     if let Some(gizmo) = &desc.gizmo {
         let mut gizmo_desc = gizmo.clone();
         if gizmo_desc.z < min_hud_z {
             gizmo_desc.z = min_hud_z;
         }
-        let gizmo_out = emit_orientation_gizmo_3d(node, rect, &gizmo_desc, state);
-        merge_hud_output(
-            &mut primitives,
-            &mut payloads,
-            &mut sub_hits,
-            &mut surfaces,
-            &mut overlays,
-            gizmo_out,
-        );
+        if let Some((slot_host, gizmo_bounds)) =
+            resolve_non_overlapping_hud_host(rect, &occupied_hud, |h| gizmo_desc.gizmo_rect(h))
+        {
+            let gizmo_out = emit_orientation_gizmo_3d(node, slot_host, &gizmo_desc, state);
+            if !gizmo_out.primitives.is_empty() || !gizmo_out.surfaces.is_empty() {
+                occupied_hud.push(gizmo_bounds);
+            }
+            merge_hud_output(
+                &mut primitives,
+                &mut payloads,
+                &mut sub_hits,
+                &mut surfaces,
+                &mut overlays,
+                gizmo_out,
+            );
+        }
     }
     if let Some(toolbar) = &desc.toolbar {
         let mut toolbar_desc = *toolbar;
         if toolbar_desc.z < min_hud_z {
             toolbar_desc.z = min_hud_z;
         }
-        let toolbar_out =
-            emit_viewport_3d_toolbar_with_shaper(node, rect, &toolbar_desc, state, &mut shape);
-        merge_hud_output(
-            &mut primitives,
-            &mut payloads,
-            &mut sub_hits,
-            &mut surfaces,
-            &mut overlays,
-            toolbar_out,
-        );
-    }
-    if let Some(stats) = &desc.stats_overlay {
-        let mut stats_desc = *stats;
-        if stats_desc.z < min_hud_z {
-            stats_desc.z = min_hud_z;
+        if let Some((slot_host, toolbar_bounds)) =
+            resolve_non_overlapping_hud_host(rect, &occupied_hud, |h| toolbar_desc.toolbar_rect(h))
+        {
+            let toolbar_out = emit_viewport_3d_toolbar_with_shaper(
+                node,
+                slot_host,
+                &toolbar_desc,
+                state,
+                &mut shape,
+            );
+            if !toolbar_out.primitives.is_empty() || !toolbar_out.surfaces.is_empty() {
+                occupied_hud.push(toolbar_bounds);
+            }
+            merge_hud_output(
+                &mut primitives,
+                &mut payloads,
+                &mut sub_hits,
+                &mut surfaces,
+                &mut overlays,
+                toolbar_out,
+            );
         }
-        let stats_out =
-            emit_viewport_3d_stats_overlay_with_shaper(node, rect, &stats_desc, state, &mut shape);
-        merge_hud_output(
-            &mut primitives,
-            &mut payloads,
-            &mut sub_hits,
-            &mut surfaces,
-            &mut overlays,
-            stats_out,
-        );
     }
     if let Some(scale_bar) = &desc.scale_bar {
         let mut scale_desc = *scale_bar;
         if scale_desc.z < min_hud_z {
             scale_desc.z = min_hud_z;
         }
-        let scale_out =
-            emit_viewport_3d_scale_bar_with_shaper(node, rect, &scale_desc, state, &mut shape);
-        merge_hud_output(
-            &mut primitives,
-            &mut payloads,
-            &mut sub_hits,
-            &mut surfaces,
-            &mut overlays,
-            scale_out,
-        );
+        if let Some((slot_host, scale_bounds)) =
+            resolve_non_overlapping_hud_host(rect, &occupied_hud, |h| scale_desc.scale_bar_rect(h))
+        {
+            let scale_out = emit_viewport_3d_scale_bar_with_shaper(
+                node,
+                slot_host,
+                &scale_desc,
+                state,
+                &mut shape,
+            );
+            if !scale_out.primitives.is_empty() || !scale_out.surfaces.is_empty() {
+                occupied_hud.push(scale_bounds);
+            }
+            merge_hud_output(
+                &mut primitives,
+                &mut payloads,
+                &mut sub_hits,
+                &mut surfaces,
+                &mut overlays,
+                scale_out,
+            );
+        }
+    }
+    if let Some(stats) = &desc.stats_overlay {
+        let mut stats_desc = *stats;
+        if stats_desc.z < min_hud_z {
+            stats_desc.z = min_hud_z;
+        }
+        if let Some((slot_host, stats_bounds)) =
+            resolve_non_overlapping_hud_host(rect, &occupied_hud, |h| stats_desc.overlay_rect(h))
+        {
+            let stats_out = emit_viewport_3d_stats_overlay_with_shaper(
+                node,
+                slot_host,
+                &stats_desc,
+                state,
+                &mut shape,
+            );
+            if !stats_out.primitives.is_empty() || !stats_out.surfaces.is_empty() {
+                occupied_hud.push(stats_bounds);
+            }
+            merge_hud_output(
+                &mut primitives,
+                &mut payloads,
+                &mut sub_hits,
+                &mut surfaces,
+                &mut overlays,
+                stats_out,
+            );
+        }
     }
 
     let mut a11y = A11yNode::new(Role::Image, desc.alt.to_owned(), rect).disabled(state.disabled);
