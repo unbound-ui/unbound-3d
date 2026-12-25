@@ -12,20 +12,35 @@
 //!   及 `AppRuntime::register_viewport_pass_factory` 无缝对接，在 `DeviceLost` 恢复时确定性释放旧资源
 //!   并在新设备上完整重放 CPU 影子场景。
 
+pub mod shared_assets;
+pub mod strategy;
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use ash::vk;
+pub use shared_assets::{SharedAssetDiagnostics, SharedHostAssetPool};
+pub use strategy::{DEFAULT_PBR_STRATEGY_NAME, DefaultPbrStrategy};
+use strategy::{
+    ViewportTransientCanvases, build_strategy_diagnostics, extract_output_clear_color_srgb,
+    validate_strategy_output_contract,
+};
 pub use unbound_3d_core::{BoundsMode, Mat3x4, SkinVertex};
 use unbound_3d_core::{
     CameraProjection, CameraState, CullMode, DebugShadingMode, EnvironmentSource,
     FrameVertexUpdate, FrontFace, LightingConfig, MeshData, OrbitCamera, RenderQualityTier, UpAxis,
 };
 pub use unbound_3d_render::{
-    CullingDiagnostics, MeshId, RenderDiagnosticsSnapshot, RenderPassDiagnostics, RenderPassStatus,
-    RenderResourceDiagnostics, SceneInstance,
+    BindlessBufferHandle, BindlessResourcePool, BindlessSamplerHandle, BindlessTextureHandle,
+    CullingDiagnostics, FrameGeneration, MaterialHandle, MeshId, OutputColorContract,
+    RenderDiagnosticsSnapshot, RenderLayerMask, RenderPassDiagnostics, RenderPassStatus,
+    RenderResourceDiagnostics, RenderStrategy, SceneInstance, StrategyFrameInput,
+    StrategyFramePlan,
 };
-use unbound_3d_render::{DeviceContext, PbrRenderer, RenderError, RenderPassInput, TextureRgba8};
+use unbound_3d_render::{
+    CanvasFormat, DeviceContext, PbrRenderer, RenderError, RenderPassInput, TextureRgba8,
+};
 use unbound_app::ViewportPassFactory;
 use unbound_gpu::{
     CustomViewportPass, GpuError, RenderTargetMode, ViewportColorSpace, ViewportDeviceContext,
@@ -51,6 +66,10 @@ pub struct HostDiagnosticsSnapshot {
     pub last_shadow_resolution: u32,
     /// 最近一帧内部 HDR 缓冲实际像素尺寸 `(width, height)`。
     pub last_hdr_extent: Option<(u32, u32)>,
+    /// 最近一次观测到的跨视口共享全局资产池 GPU 显存占用（字节）。
+    pub shared_vram_bytes: u64,
+    /// 运行期按视口动态替换 `RenderStrategy` 的累计次数。
+    pub strategy_swap_count: u64,
 }
 
 /// 内部 HDR 渲染缩放下限（与 `unbound-3d-render` 保持一致）。
@@ -385,20 +404,12 @@ pub struct HostSceneSnapshot {
     pub roughness_override: Option<f32>,
     /// 清洗后的金属度调试覆盖。
     pub metallic_override: Option<f32>,
-}
-
-#[derive(Clone)]
-struct ShadowTextureEntry {
-    data: Arc<TextureRgba8>,
-    revision: u64,
-}
-
-#[derive(Clone)]
-struct ShadowPoolMeshEntry {
-    mesh: MeshData,
-    mesh_revision: u64,
-    latest_vertex_update: Option<Arc<FrameVertexUpdate>>,
-    vertex_revision: u64,
+    /// 当前视口挂载的 `RenderStrategy` 名称。
+    pub active_strategy_name: String,
+    /// 当前视口 `RenderStrategy` 替换修订号。
+    pub strategy_revision: u64,
+    /// 共享资产池中当前注册的通用材质数量。
+    pub material_count: usize,
 }
 
 struct HostSceneState {
@@ -406,14 +417,8 @@ struct HostSceneState {
     mesh_revision: u64,
     latest_vertex_update: Option<Arc<FrameVertexUpdate>>,
     vertex_revision: u64,
-    pool_meshes: BTreeMap<MeshId, ShadowPoolMeshEntry>,
-    pool_mesh_revision_seq: u64,
     instances: Arc<Vec<SceneInstance>>,
     instances_revision: u64,
-    skin_matrices: Arc<Vec<Mat3x4>>,
-    skin_matrices_revision: u64,
-    textures: BTreeMap<u32, ShadowTextureEntry>,
-    texture_revision_seq: u64,
     lighting: LightingConfig,
     quality_tier: RenderQualityTier,
     shadows_enabled: bool,
@@ -433,6 +438,10 @@ struct HostSceneState {
     wireframe_opacity: f32,
     roughness_override: Option<f32>,
     metallic_override: Option<f32>,
+    strategy: Box<dyn RenderStrategy>,
+    is_default_pbr_strategy: bool,
+    strategy_revision: u64,
+    last_strategy_plan: Option<StrategyFramePlan>,
     diagnostics: HostDiagnosticsSnapshot,
     last_render_diagnostics: RenderDiagnosticsSnapshot,
     last_error: Option<String>,
@@ -451,14 +460,8 @@ impl Default for HostSceneState {
             mesh_revision: 0,
             latest_vertex_update: None,
             vertex_revision: 0,
-            pool_meshes: BTreeMap::new(),
-            pool_mesh_revision_seq: 0,
             instances: Arc::new(Vec::new()),
             instances_revision: 0,
-            skin_matrices: Arc::new(Vec::new()),
-            skin_matrices_revision: 0,
-            textures: BTreeMap::new(),
-            texture_revision_seq: 0,
             lighting: LightingConfig::default(),
             quality_tier: RenderQualityTier::Studio,
             shadows_enabled: true,
@@ -478,6 +481,10 @@ impl Default for HostSceneState {
             wireframe_opacity: 0.75,
             roughness_override: None,
             metallic_override: None,
+            strategy: Box::new(DefaultPbrStrategy::new()),
+            is_default_pbr_strategy: true,
+            strategy_revision: 0,
+            last_strategy_plan: None,
             diagnostics: HostDiagnosticsSnapshot::default(),
             last_render_diagnostics: RenderDiagnosticsSnapshot::default(),
             last_error: None,
@@ -485,14 +492,17 @@ impl Default for HostSceneState {
     }
 }
 
-/// 线程安全的 3D 视口宿主控制器：维护 CPU 影子状态并驱动 [`Unbound3DViewportPass`]。
+/// 线程安全的 3D 视口宿主控制器：维护 CPU 影子状态、按视口独立挂载的 [`RenderStrategy`] 并驱动 [`Unbound3DViewportPass`]。
 ///
-/// 下游应用可在 UI 线程或后台加载线程随时提交网格、纹理、动画顶点热更新与渲染参数；
-/// 即使发生 `DeviceLost`，新重建的 Pass 实例也会在 `on_attach` 阶段自动重放全部影子状态。
+/// 下游应用可在 UI 线程或后台加载线程随时提交网格、纹理、动画顶点热更新、渲染参数与自定义 [`RenderStrategy`]；
+/// 多个视口可通过 [`Self::with_shared_assets`] 共享同一 [`SharedHostAssetPool`] 实现零重复显存分配；
+/// 即使发生 `DeviceLost`，新重建的 Pass 实例也会在 `on_attach` 阶段自动重放全部影子状态与挂载策略。
 #[derive(Clone)]
 pub struct Viewport3DHostController {
     viewport_id: ViewportId,
     debug_label: Arc<String>,
+    asset_pool: SharedHostAssetPool,
+    owns_private_asset_pool: bool,
     state: Arc<Mutex<HostSceneState>>,
 }
 
@@ -501,20 +511,96 @@ impl core::fmt::Debug for Viewport3DHostController {
         f.debug_struct("Viewport3DHostController")
             .field("viewport_id", &self.viewport_id)
             .field("debug_label", &self.debug_label)
+            .field("active_strategy", &self.active_strategy_name())
             .finish_non_exhaustive()
     }
 }
 
 impl Viewport3DHostController {
-    /// 为指定 [`ViewportId`] 创建新的宿主控制器。
+    /// 为指定 [`ViewportId`] 创建使用独立资产池与默认 [`DefaultPbrStrategy`] 的宿主控制器。
     #[must_use]
     pub fn new(viewport_id: ViewportId) -> Self {
         let label = format!("unbound-3d-viewport-{}", viewport_id.raw());
         Self {
             viewport_id,
             debug_label: Arc::new(label),
+            asset_pool: SharedHostAssetPool::new(),
+            owns_private_asset_pool: true,
             state: Arc::new(Mutex::new(HostSceneState::default())),
         }
+    }
+
+    /// 为指定 [`ViewportId`] 创建绑定到共享 [`SharedHostAssetPool`] 的宿主控制器。
+    ///
+    /// 同一进程内多个控制器传入同一 `asset_pool` 时，Mesh 显存池、贴图池、通用材质 SSBO 与骨骼矩阵 SSBO
+    /// 在相同 Vulkan 设备上仅存一份，而每个视口的相机、渲染策略与瞬态画布完全隔离。
+    #[must_use]
+    pub fn with_shared_assets(viewport_id: ViewportId, asset_pool: SharedHostAssetPool) -> Self {
+        let label = format!("unbound-3d-viewport-{}", viewport_id.raw());
+        Self {
+            viewport_id,
+            debug_label: Arc::new(label),
+            asset_pool,
+            owns_private_asset_pool: false,
+            state: Arc::new(Mutex::new(HostSceneState::default())),
+        }
+    }
+
+    /// 返回当前视口绑定的共享全局资产池句柄（可用于将更多视口接入同一显存池）。
+    #[must_use]
+    pub const fn shared_assets(&self) -> &SharedHostAssetPool {
+        &self.asset_pool
+    }
+
+    /// 返回当前共享全局资产池的运行时诊断快照。
+    #[must_use]
+    pub fn shared_asset_diagnostics(&self) -> SharedAssetDiagnostics {
+        self.asset_pool.diagnostics()
+    }
+
+    /// 按视口动态替换为任意自定义 [`RenderStrategy`]（热切换时先触发旧策略 `on_detach`）。
+    ///
+    /// 无论替换为哪种风格化或自定义策略，宿主合成出口均统一强制遵守 `SrgbEncodedUnorm8` 契约，
+    /// 且该策略在 `DeviceLost` 恢复后自动保持挂载，不会回退丢失。
+    pub fn set_render_strategy<S: RenderStrategy>(&self, strategy: S) {
+        let mut state = lock_state(&self.state);
+        state.strategy.on_detach();
+        state.strategy = Box::new(strategy);
+        state.is_default_pbr_strategy = false;
+        state.strategy_revision = state.strategy_revision.wrapping_add(1);
+        state.last_strategy_plan = None;
+        state.diagnostics.strategy_swap_count =
+            state.diagnostics.strategy_swap_count.saturating_add(1);
+    }
+
+    /// 将当前视口的渲染策略重置为官方默认 [`DefaultPbrStrategy`]。
+    pub fn reset_default_render_strategy(&self) {
+        let mut state = lock_state(&self.state);
+        state.strategy.on_detach();
+        state.strategy = Box::new(DefaultPbrStrategy::new());
+        state.is_default_pbr_strategy = true;
+        state.strategy_revision = state.strategy_revision.wrapping_add(1);
+        state.last_strategy_plan = None;
+        state.diagnostics.strategy_swap_count =
+            state.diagnostics.strategy_swap_count.saturating_add(1);
+    }
+
+    /// 返回当前视口挂载的 [`RenderStrategy`] 名称。
+    #[must_use]
+    pub fn active_strategy_name(&self) -> String {
+        lock_state(&self.state).strategy.name().to_owned()
+    }
+
+    /// 返回当前视口挂载策略声明的出口色彩空间契约。
+    #[must_use]
+    pub fn output_color_contract(&self) -> OutputColorContract {
+        lock_state(&self.state).strategy.output_color_contract()
+    }
+
+    /// 返回最近一帧由当前视口 [`RenderStrategy`] 生成并通过校验的声明式构图计划。
+    #[must_use]
+    pub fn last_strategy_plan(&self) -> Option<StrategyFramePlan> {
+        lock_state(&self.state).last_strategy_plan.clone()
     }
 
     /// 自定义 DevTools VRAM 盘点使用的调试标签。
@@ -559,43 +645,24 @@ impl Viewport3DHostController {
         state.vertex_revision = state.vertex_revision.wrapping_add(1);
     }
 
-    /// 向多物体网格池注册或替换指定 [`MeshId`] 的网格资产（存入 CPU 影子状态供 `DeviceLost` 重放）。
+    /// 向多物体网格池注册或替换指定 [`MeshId`] 的网格资产（存入共享资产池供多视口复用与 `DeviceLost` 重放）。
     pub fn set_pool_mesh(&self, mesh_id: MeshId, mesh: MeshData) {
-        let mut state = lock_state(&self.state);
-        state.pool_mesh_revision_seq = state.pool_mesh_revision_seq.wrapping_add(1);
-        let rev = state.pool_mesh_revision_seq;
-        state.pool_meshes.insert(
-            mesh_id,
-            ShadowPoolMeshEntry {
-                mesh,
-                mesh_revision: rev,
-                latest_vertex_update: None,
-                vertex_revision: 0,
-            },
-        );
+        self.asset_pool.set_pool_mesh(mesh_id, mesh);
     }
 
     /// 从多物体网格池移除指定 [`MeshId`] 的网格资产；若存在则返回 `true`。
     pub fn remove_pool_mesh(&self, mesh_id: MeshId) -> bool {
-        let mut state = lock_state(&self.state);
-        state.pool_meshes.remove(&mesh_id).is_some()
+        self.asset_pool.remove_pool_mesh(mesh_id)
     }
 
     /// 清空多物体网格池中的全部网格资产。
     pub fn clear_pool_meshes(&self) {
-        let mut state = lock_state(&self.state);
-        state.pool_meshes.clear();
+        self.asset_pool.clear_pool_meshes();
     }
 
     /// 对多物体网格池中指定 [`MeshId`] 的网格提交帧间动画顶点热更新。
     pub fn update_pool_mesh_vertices(&self, mesh_id: MeshId, update: FrameVertexUpdate) -> bool {
-        let mut state = lock_state(&self.state);
-        let Some(entry) = state.pool_meshes.get_mut(&mesh_id) else {
-            return false;
-        };
-        entry.latest_vertex_update = Some(Arc::new(update));
-        entry.vertex_revision = entry.vertex_revision.wrapping_add(1);
-        true
+        self.asset_pool.update_pool_mesh_vertices(mesh_id, update)
     }
 
     /// 提交多物体 / GPU 实例化场景实例列表（非空时启用 BVH 视锥剔除与实例化合批渲染）。
@@ -612,32 +679,34 @@ impl Viewport3DHostController {
         state.instances_revision = state.instances_revision.wrapping_add(1);
     }
 
-    /// 提交本帧全局 SSBO 48B [`Mat3x4`] 骨骼矩阵池（存入 CPU 影子状态供 `DeviceLost` 重放）。
+    /// 提交本帧全局 SSBO 48B [`Mat3x4`] 骨骼矩阵池（存入共享资产池供多视口复用与 `DeviceLost` 重放）。
     pub fn set_skin_matrices(&self, matrices: Vec<Mat3x4>) {
-        let mut state = lock_state(&self.state);
-        state.skin_matrices = Arc::new(matrices);
-        state.skin_matrices_revision = state.skin_matrices_revision.wrapping_add(1);
+        self.asset_pool.set_skin_matrices(matrices);
     }
 
     /// 清空全局骨骼矩阵池。
     pub fn clear_skin_matrices(&self) {
-        let mut state = lock_state(&self.state);
-        state.skin_matrices = Arc::new(Vec::new());
-        state.skin_matrices_revision = state.skin_matrices_revision.wrapping_add(1);
+        self.asset_pool.clear_skin_matrices();
     }
 
-    /// 提交或替换指定逻辑 ID 的 RGBA8 纹理（可用于 PBR 贴图槽或单槽 `MatCap`）。
+    /// 提交或替换指定逻辑 ID 的 RGBA8 纹理（存入共享贴图池供多视口复用，可用于 PBR 贴图槽或单槽 `MatCap`）。
     pub fn upload_texture(&self, texture_id: u32, texture: TextureRgba8) {
-        let mut state = lock_state(&self.state);
-        state.texture_revision_seq = state.texture_revision_seq.wrapping_add(1);
-        let rev = state.texture_revision_seq;
-        state.textures.insert(
-            texture_id,
-            ShadowTextureEntry {
-                data: Arc::new(texture),
-                revision: rev,
-            },
-        );
+        let _ = self.asset_pool.upload_texture(texture_id, texture);
+    }
+
+    /// 向全局共享材质 SSBO 池写入或更新指定 [`MaterialHandle`] 的通用字节块载荷。
+    pub fn set_material_bytes(&self, handle: MaterialHandle, bytes: Vec<u8>) {
+        self.asset_pool.set_material_bytes(handle, bytes);
+    }
+
+    /// 从全局共享材质 SSBO 池移除指定 [`MaterialHandle`]；若存在则返回 `true`。
+    pub fn remove_material(&self, handle: MaterialHandle) -> bool {
+        self.asset_pool.remove_material(handle)
+    }
+
+    /// 清空全局共享材质 SSBO 池中的全部材质条目。
+    pub fn clear_materials(&self) {
+        self.asset_pool.clear_materials();
     }
 
     /// 设置光照、环境与曝光配置（自动清洗非有限与越界标量）。
@@ -771,8 +840,17 @@ impl Viewport3DHostController {
         Unbound3DViewportPass {
             viewport_id: self.viewport_id,
             debug_label: Arc::clone(&self.debug_label),
+            asset_pool: self.asset_pool.clone(),
             state: Arc::clone(&self.state),
+            attached_device_raw: None,
+            device_ctx: None,
             renderer: None,
+            transient_canvases: ViewportTransientCanvases::default(),
+            last_extent: None,
+            synced_strategy_revision: u64::MAX,
+            last_frame_instant: None,
+            last_custom_clear_srgb: None,
+            last_frame_used_default_pbr: true,
             synced_mesh_revision: 0,
             synced_vertex_revision: 0,
             synced_pool_meshes: BTreeMap::new(),
@@ -821,16 +899,23 @@ impl Viewport3DHostController {
     /// 导出当前 CPU 影子场景的确定性纯数据快照（供纯 CPU 无头测试与状态校验使用）。
     #[must_use]
     pub fn scene_snapshot(&self) -> HostSceneSnapshot {
+        let (
+            pool_mesh_count,
+            material_count,
+            skin_matrix_count,
+            skin_matrices_revision,
+            texture_ids,
+        ) = self.asset_pool.snapshot_summary();
         let state = lock_state(&self.state);
         HostSceneSnapshot {
             mesh_revision: state.mesh_revision,
             vertex_revision: state.vertex_revision,
-            pool_mesh_count: state.pool_meshes.len(),
+            pool_mesh_count,
             instance_count: state.instances.len(),
             instances_revision: state.instances_revision,
-            skin_matrix_count: state.skin_matrices.len(),
-            skin_matrices_revision: state.skin_matrices_revision,
-            texture_ids: state.textures.keys().copied().collect(),
+            skin_matrix_count,
+            skin_matrices_revision,
+            texture_ids,
             lighting: state.lighting,
             quality_tier: state.quality_tier,
             shadows_enabled: state.shadows_enabled,
@@ -850,17 +935,28 @@ impl Viewport3DHostController {
             wireframe_opacity: state.wireframe_opacity,
             roughness_override: state.roughness_override,
             metallic_override: state.metallic_override,
+            active_strategy_name: state.strategy.name().to_owned(),
+            strategy_revision: state.strategy_revision,
+            material_count,
         }
     }
 
-    /// 确定性重置 CPU 影子场景状态至默认值（保留诊断计数器，递增版本号确保下次帧同步零残留）。
+    /// 确定性重置当前视口的 CPU 影子场景状态至默认值（保留诊断计数器，递增版本号确保下次帧同步零残留）。
+    ///
+    /// 当本控制器通过 [`Self::with_shared_assets`] 挂载至跨视口共享资产池时，
+    /// 仅重置当前视口私有状态而不会清空共享池，避免干扰同池其他存活视口；
+    /// 如需全局清空共享资产池，请显式调用 [`SharedHostAssetPool::clear_all_assets`]。
     pub fn reset_scene_state(&self) {
+        if self.owns_private_asset_pool {
+            self.asset_pool.reset_shadow_assets();
+        }
         let mut state = lock_state(&self.state);
+        state.strategy.on_detach();
         let defaults = HostSceneState::default();
         let next_mesh_rev = state.mesh_revision.wrapping_add(1);
         let next_vert_rev = state.vertex_revision.wrapping_add(1);
         let next_inst_rev = state.instances_revision.wrapping_add(1);
-        let next_skin_rev = state.skin_matrices_revision.wrapping_add(1);
+        let next_strategy_rev = state.strategy_revision.wrapping_add(1);
         let diagnostics = state.diagnostics;
         let last_render_diagnostics = state.last_render_diagnostics.clone();
 
@@ -868,7 +964,7 @@ impl Viewport3DHostController {
             mesh_revision: next_mesh_rev,
             vertex_revision: next_vert_rev,
             instances_revision: next_inst_rev,
-            skin_matrices_revision: next_skin_rev,
+            strategy_revision: next_strategy_rev,
             diagnostics,
             last_render_diagnostics,
             ..defaults
@@ -876,12 +972,21 @@ impl Viewport3DHostController {
     }
 }
 
-/// 接入 `unbound-ui` 离屏 3D 视口管线的 PBR [`CustomViewportPass`] v2 实现。
+/// 接入 `unbound-ui` 离屏 3D 视口管线的 [`CustomViewportPass`] v2 实现（支持多视口共享资产与独立 `RenderStrategy`）。
 pub struct Unbound3DViewportPass {
     viewport_id: ViewportId,
     debug_label: Arc<String>,
+    asset_pool: SharedHostAssetPool,
     state: Arc<Mutex<HostSceneState>>,
+    attached_device_raw: Option<u64>,
+    device_ctx: Option<DeviceContext>,
     renderer: Option<PbrRenderer>,
+    transient_canvases: ViewportTransientCanvases,
+    last_extent: Option<(u32, u32)>,
+    synced_strategy_revision: u64,
+    last_frame_instant: Option<Instant>,
+    last_custom_clear_srgb: Option<[f32; 4]>,
+    last_frame_used_default_pbr: bool,
     synced_mesh_revision: u64,
     synced_vertex_revision: u64,
     synced_pool_meshes: BTreeMap<MeshId, (u64, u64)>,
@@ -896,7 +1001,8 @@ impl core::fmt::Debug for Unbound3DViewportPass {
         f.debug_struct("Unbound3DViewportPass")
             .field("viewport_id", &self.viewport_id)
             .field("debug_label", &self.debug_label)
-            .field("attached", &self.renderer.is_some())
+            .field("attached", &self.attached_device_raw.is_some())
+            .field("transient_canvas_count", &self.transient_canvases.len())
             .field("synced_mesh_revision", &self.synced_mesh_revision)
             .field("synced_vertex_revision", &self.synced_vertex_revision)
             .finish()
@@ -922,9 +1028,18 @@ impl CustomViewportPass for Unbound3DViewportPass {
     }
 
     fn on_attach(&mut self, dev: &ViewportDeviceContext<'_>) -> Result<(), GpuError> {
-        // 如重复挂载，先幂等释放旧渲染器资源。
+        // 如重复挂载，先幂等释放旧视口资源并从旧设备共享池卸载。
+        if let Some(ref device_ctx) = self.device_ctx {
+            self.transient_canvases.destroy(&device_ctx.device);
+        }
         if let Some(mut old) = self.renderer.take() {
             old.destroy();
+        }
+        self.device_ctx = None;
+        if let Some(old_device_raw) = self.attached_device_raw.take() {
+            let _ = self
+                .asset_pool
+                .detach_viewport(self.viewport_id, old_device_raw);
         }
         self.synced_mesh_revision = 0;
         self.synced_vertex_revision = 0;
@@ -932,6 +1047,13 @@ impl CustomViewportPass for Unbound3DViewportPass {
         self.synced_instances_revision = 0;
         self.synced_skin_matrices_revision = 0;
         self.synced_texture_revisions.clear();
+        self.last_extent = None;
+        self.synced_strategy_revision = u64::MAX;
+        self.last_frame_instant = None;
+        self.last_custom_clear_srgb = None;
+
+        // 1. 先接入同设备共享全局资产池（多视口同设备仅初始化与上传一份显存）。
+        let (device_raw, shared_vram) = self.asset_pool.attach_viewport(self.viewport_id, dev)?;
 
         let ctx = unsafe {
             DeviceContext::from_external(
@@ -941,9 +1063,17 @@ impl CustomViewportPass for Unbound3DViewportPass {
                 dev.graphics_queue_family,
             )
         };
+        let renderer_ctx = unsafe {
+            DeviceContext::from_external(
+                dev.instance,
+                dev.physical,
+                dev.device.clone(),
+                dev.graphics_queue_family,
+            )
+        };
 
-        let mut renderer = PbrRenderer::new_with_submit(
-            ctx,
+        let mut renderer = match PbrRenderer::new_with_submit(
+            renderer_ctx,
             ViewportColorSpace::SrgbEncodedUnorm8.vk_format(),
             &mut |record| {
                 dev.with_single_time_cmd(|_device, cmd| {
@@ -952,156 +1082,232 @@ impl CustomViewportPass for Unbound3DViewportPass {
                 })
                 .map_err(map_gpu_to_render_error)
             },
-        )
-        .map_err(map_render_error)?;
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                let _ = self
+                    .asset_pool
+                    .detach_viewport(self.viewport_id, device_raw);
+                return Err(map_render_error(err));
+            }
+        };
 
-        // 从 CPU 影子状态提取零拷贝纹理/顶点/实例句柄快照，避免持锁期间执行 Vulkan 上传。
+        // 仅当当前挂载默认 PBR 策略时才向 PBR 后端重放共享资产，自定义策略不重复占用 PBR 资产槽。
         let (
-            textures_snapshot,
+            is_default_pbr,
             mesh_snapshot,
             mesh_rev,
             vert_snapshot,
             vert_rev,
-            pool_meshes_snapshot,
             instances_snapshot,
             instances_rev,
-            skin_matrices_snapshot,
-            skin_matrices_rev,
         ) = {
             let state = lock_state(&self.state);
-            let textures: Vec<(u32, u64, Arc<TextureRgba8>)> = state
-                .textures
-                .iter()
-                .map(|(&id, entry)| (id, entry.revision, Arc::clone(&entry.data)))
-                .collect();
-            let pool_meshes: Vec<(MeshId, ShadowPoolMeshEntry)> = state
-                .pool_meshes
-                .iter()
-                .map(|(&id, entry)| (id, entry.clone()))
-                .collect();
             (
-                textures,
+                state.is_default_pbr_strategy,
                 state.mesh.clone(),
                 state.mesh_revision,
                 state.latest_vertex_update.as_ref().map(Arc::clone),
                 state.vertex_revision,
-                pool_meshes,
                 Arc::clone(&state.instances),
                 state.instances_revision,
-                Arc::clone(&state.skin_matrices),
-                state.skin_matrices_revision,
             )
         };
 
-        for (tex_id, tex_rev, tex_data) in textures_snapshot {
-            renderer
-                .upload_texture_with_submit(tex_id, &tex_data, &mut |record| {
-                    dev.with_single_time_cmd(|_device, cmd| {
-                        record(cmd);
-                        Ok(())
-                    })
-                    .map_err(map_gpu_to_render_error)
-                })
-                .map_err(map_render_error)?;
-            self.synced_texture_revisions.insert(tex_id, tex_rev);
-        }
+        if is_default_pbr {
+            let (
+                textures_snapshot,
+                pool_meshes_snapshot,
+                skin_matrices_snapshot,
+                skin_matrices_rev,
+            ) = self.asset_pool.collect_shadow_assets_for_attach();
 
-        if let Some(mesh) = mesh_snapshot {
-            renderer.upload_mesh(mesh).map_err(map_render_error)?;
-            self.synced_mesh_revision = mesh_rev;
-            if let Some(update) = vert_snapshot {
-                let _ = renderer
-                    .update_frame_vertices(&update)
-                    .map_err(map_render_error)?;
-                self.synced_vertex_revision = vert_rev;
+            let replay_res: Result<(), GpuError> = (|| {
+                for (tex_id, tex_rev, tex_data) in textures_snapshot {
+                    renderer
+                        .upload_texture_with_submit(tex_id, &tex_data, &mut |record| {
+                            dev.with_single_time_cmd(|_device, cmd| {
+                                record(cmd);
+                                Ok(())
+                            })
+                            .map_err(map_gpu_to_render_error)
+                        })
+                        .map_err(map_render_error)?;
+                    self.synced_texture_revisions.insert(tex_id, tex_rev);
+                }
+
+                if let Some(mesh) = mesh_snapshot {
+                    renderer.upload_mesh(mesh).map_err(map_render_error)?;
+                    self.synced_mesh_revision = mesh_rev;
+                    if let Some(update) = vert_snapshot {
+                        let _ = renderer
+                            .update_frame_vertices(&update)
+                            .map_err(map_render_error)?;
+                        self.synced_vertex_revision = vert_rev;
+                    }
+                } else {
+                    self.synced_mesh_revision = mesh_rev;
+                    self.synced_vertex_revision = vert_rev;
+                }
+
+                for (mesh_id, entry) in pool_meshes_snapshot {
+                    renderer
+                        .upload_pool_mesh(mesh_id, entry.mesh)
+                        .map_err(map_render_error)?;
+                    if let Some(update) = entry.latest_vertex_update {
+                        let _ = renderer
+                            .update_pool_mesh_vertices(mesh_id, &update)
+                            .map_err(map_render_error)?;
+                    }
+                    self.synced_pool_meshes
+                        .insert(mesh_id, (entry.mesh_revision, entry.vertex_revision));
+                }
+                if !instances_snapshot.is_empty() {
+                    renderer.set_instances(&instances_snapshot);
+                }
+                self.synced_instances_revision = instances_rev;
+                if !skin_matrices_snapshot.is_empty() {
+                    renderer.set_skin_matrices(&skin_matrices_snapshot);
+                }
+                self.synced_skin_matrices_revision = skin_matrices_rev;
+                Ok(())
+            })();
+
+            if let Err(err) = replay_res {
+                renderer.destroy();
+                let _ = self
+                    .asset_pool
+                    .detach_viewport(self.viewport_id, device_raw);
+                return Err(err);
             }
-        } else {
-            self.synced_mesh_revision = mesh_rev;
-            self.synced_vertex_revision = vert_rev;
         }
 
-        for (mesh_id, entry) in pool_meshes_snapshot {
-            renderer
-                .upload_pool_mesh(mesh_id, entry.mesh)
-                .map_err(map_render_error)?;
-            if let Some(update) = entry.latest_vertex_update {
-                let _ = renderer
-                    .update_pool_mesh_vertices(mesh_id, &update)
-                    .map_err(map_render_error)?;
-            }
-            self.synced_pool_meshes
-                .insert(mesh_id, (entry.mesh_revision, entry.vertex_revision));
-        }
-        if !instances_snapshot.is_empty() {
-            renderer.set_instances(&instances_snapshot);
-        }
-        self.synced_instances_revision = instances_rev;
-        if !skin_matrices_snapshot.is_empty() {
-            renderer.set_skin_matrices(&skin_matrices_snapshot);
-        }
-        self.synced_skin_matrices_revision = skin_matrices_rev;
-
-        let vram = renderer.vram_bytes();
+        let vram = renderer.vram_bytes() + self.transient_canvases.vram_bytes();
+        self.attached_device_raw = Some(device_raw);
+        self.device_ctx = Some(ctx);
         self.renderer = Some(renderer);
+        self.last_frame_used_default_pbr = is_default_pbr;
 
         let mut state = lock_state(&self.state);
         state.diagnostics.attach_count = state.diagnostics.attach_count.saturating_add(1);
         state.diagnostics.last_vram_bytes = vram;
+        state.diagnostics.shared_vram_bytes = shared_vram;
         state.last_error = None;
         Ok(())
     }
 
     fn on_detach(&mut self, _dev: &ViewportDeviceContext<'_>) {
+        if let Some(ref device_ctx) = self.device_ctx {
+            self.transient_canvases.destroy(&device_ctx.device);
+        }
         if let Some(mut renderer) = self.renderer.take() {
             renderer.destroy();
         }
+        self.device_ctx = None;
+        let remaining_shared_vram = if let Some(device_raw) = self.attached_device_raw.take() {
+            self.asset_pool
+                .detach_viewport(self.viewport_id, device_raw)
+        } else {
+            self.asset_pool.shared_vram_bytes()
+        };
+
         self.synced_mesh_revision = 0;
         self.synced_vertex_revision = 0;
         self.synced_pool_meshes.clear();
         self.synced_instances_revision = 0;
         self.synced_skin_matrices_revision = 0;
         self.synced_texture_revisions.clear();
+        self.last_extent = None;
+        self.synced_strategy_revision = u64::MAX;
+        self.last_frame_instant = None;
+        self.last_custom_clear_srgb = None;
 
         let mut state = lock_state(&self.state);
+        // 仅触发策略 `on_detach` 生命周期钩子而不丢弃策略实例，保证 `DeviceLost` 重建后自动恢复原策略。
+        state.strategy.on_detach();
         state.diagnostics.detach_count = state.diagnostics.detach_count.saturating_add(1);
         state.diagnostics.last_vram_bytes = 0;
+        state.diagnostics.shared_vram_bytes = remaining_shared_vram;
         state.last_render_diagnostics = RenderDiagnosticsSnapshot::default();
     }
 
     fn vram_bytes(&self) -> u64 {
         self.renderer.as_ref().map_or(0, PbrRenderer::vram_bytes)
+            + self.transient_canvases.vram_bytes()
     }
 
     fn pre_render(&mut self, ctx: &ViewportPrePassContext<'_>) {
-        let Some(renderer) = self.renderer.as_mut() else {
+        let Some(device_raw) = self.attached_device_raw else {
             return;
         };
         if ctx.extent.0 == 0 || ctx.extent.1 == 0 {
             return;
         }
 
-        renderer.set_frame_generation(ctx.frame.frame_index, ctx.frame.completed_generation);
+        // 1. 增量同步跨视口共享全局资产池（同帧多视口仅首视口触发 GPU 上传）。
+        let (shared_vram, shared_error) = self.asset_pool.sync_on_pre_render(
+            device_raw,
+            ctx.cmd,
+            ctx.frame.frame_index,
+            ctx.frame.completed_generation,
+        );
 
+        let now = Instant::now();
+        let delta_seconds = self.last_frame_instant.map_or(0.0, |prev| {
+            now.saturating_duration_since(prev).as_secs_f32()
+        });
+        self.last_frame_instant = Some(now);
+
+        // 2. 构建画风中立帧输入并驱动本视口独立挂载的 `RenderStrategy` 产图与校验。
         let (
-            pending_textures,
+            is_default_pbr,
+            strategy_rev,
+            plan_result,
+            render_input,
             pending_mesh,
             mesh_rev,
             pending_vertices,
             vert_rev,
-            removed_pool_meshes,
-            pending_pool_meshes,
-            pending_pool_vertices,
             pending_instances,
-            pending_skin_matrices,
-            render_input,
         ) = {
-            let state = lock_state(&self.state);
-            let mut textures = Vec::new();
-            for (&tex_id, entry) in &state.textures {
-                if self.synced_texture_revisions.get(&tex_id).copied() != Some(entry.revision) {
-                    textures.push((tex_id, entry.revision, Arc::clone(&entry.data)));
-                }
+            let mut state = lock_state(&self.state);
+            let camera = state.camera_override.unwrap_or_default();
+            let render_scale =
+                sanitize_render_scale_override(state.render_scale_override).unwrap_or(1.0);
+            let requested_msaa = state
+                .requested_msaa_override
+                .unwrap_or_else(|| state.quality_tier.msaa_samples());
+
+            let extent_changed = self.last_extent != Some(ctx.extent);
+            let strategy_changed = self.synced_strategy_revision != state.strategy_revision;
+            if extent_changed || strategy_changed {
+                state.strategy.on_resize(ctx.extent.0, ctx.extent.1);
             }
+
+            let strategy_input = StrategyFrameInput {
+                viewport_width: ctx.extent.0,
+                viewport_height: ctx.extent.1,
+                render_scale,
+                frame_index: ctx.frame.frame_index,
+                frame_generation: FrameGeneration::new(ctx.frame.frame_index),
+                delta_seconds,
+                camera,
+                output_canvas_name: "output_color".to_owned(),
+                output_format: CanvasFormat::Rgba8Unorm,
+            };
+
+            let plan_res = state
+                .strategy
+                .build_frame_plan(&strategy_input)
+                .and_then(|plan| {
+                    plan.validate()?;
+                    validate_strategy_output_contract(state.strategy.as_ref(), &plan)?;
+                    Ok(plan)
+                });
+            if let Ok(ref plan) = plan_res {
+                state.last_strategy_plan = Some(plan.clone());
+            }
+
             let mesh_change = if state.mesh_revision != self.synced_mesh_revision {
                 Some(state.mesh.clone())
             } else {
@@ -1112,55 +1318,11 @@ impl CustomViewportPass for Unbound3DViewportPass {
             } else {
                 None
             };
-
-            let removed_pools: Vec<MeshId> = self
-                .synced_pool_meshes
-                .keys()
-                .copied()
-                .filter(|id| !state.pool_meshes.contains_key(id))
-                .collect();
-            let mut pool_uploads = Vec::new();
-            let mut pool_vert_updates = Vec::new();
-            for (&mesh_id, entry) in &state.pool_meshes {
-                match self.synced_pool_meshes.get(&mesh_id).copied() {
-                    Some((synced_mrev, synced_vrev)) if synced_mrev == entry.mesh_revision => {
-                        if synced_vrev != entry.vertex_revision
-                            && let Some(update) = entry.latest_vertex_update.as_ref()
-                        {
-                            pool_vert_updates.push((
-                                mesh_id,
-                                entry.mesh_revision,
-                                entry.vertex_revision,
-                                Arc::clone(update),
-                            ));
-                        }
-                    }
-                    _ => {
-                        pool_uploads.push((mesh_id, entry.clone()));
-                    }
-                }
-            }
             let instances_change = if state.instances_revision != self.synced_instances_revision {
                 Some((Arc::clone(&state.instances), state.instances_revision))
             } else {
                 None
             };
-            let skin_matrices_change =
-                if state.skin_matrices_revision != self.synced_skin_matrices_revision {
-                    Some((
-                        Arc::clone(&state.skin_matrices),
-                        state.skin_matrices_revision,
-                    ))
-                } else {
-                    None
-                };
-
-            let camera = state.camera_override.unwrap_or_default();
-            let render_scale =
-                sanitize_render_scale_override(state.render_scale_override).unwrap_or(1.0);
-            let requested_msaa = state
-                .requested_msaa_override
-                .unwrap_or_else(|| state.quality_tier.msaa_samples());
 
             let input = RenderPassInput {
                 camera,
@@ -1186,21 +1348,101 @@ impl CustomViewportPass for Unbound3DViewportPass {
                 wireframe_opacity: state.wireframe_opacity,
             };
             (
-                textures,
+                state.is_default_pbr_strategy,
+                state.strategy_revision,
+                plan_res,
+                input,
                 mesh_change,
                 state.mesh_revision,
                 vert_change,
                 state.vertex_revision,
-                removed_pools,
-                pool_uploads,
-                pool_vert_updates,
                 instances_change,
-                skin_matrices_change,
-                input,
             )
         };
 
-        let mut frame_error: Option<String> = None;
+        self.last_extent = Some(ctx.extent);
+        self.synced_strategy_revision = strategy_rev;
+        self.last_frame_used_default_pbr = is_default_pbr;
+
+        let mut frame_error: Option<String> = shared_error;
+
+        if !is_default_pbr {
+            // 自定义 RenderStrategy 路径：分配本视口独立瞬态/历史画布并准备 SrgbEncodedUnorm8 输出。
+            let plan = match plan_result {
+                Ok(plan) => plan,
+                Err(err) => {
+                    let mut state = lock_state(&self.state);
+                    state.diagnostics.shared_vram_bytes = shared_vram;
+                    state.last_error = Some(format!("render strategy plan failed: {err}"));
+                    self.last_custom_clear_srgb = None;
+                    return;
+                }
+            };
+
+            if let Some(ref device_ctx) = self.device_ctx
+                && let Err(err) = self.transient_canvases.sync_plan(
+                    device_ctx,
+                    &plan,
+                    ctx.extent,
+                    render_input.render_scale,
+                    ctx.frame.frame_index,
+                    ctx.frame.completed_generation,
+                )
+            {
+                frame_error = Some(format!("transient canvas sync failed: {err}"));
+            }
+
+            let clear_srgb = extract_output_clear_color_srgb(&plan, render_input.clear_color);
+            self.last_custom_clear_srgb = Some(clear_srgb);
+
+            let vram = self.vram_bytes();
+            let render_diag = build_strategy_diagnostics(
+                &plan,
+                ctx.extent.0,
+                ctx.extent.1,
+                render_input.render_scale,
+                vram,
+            );
+            let mut state = lock_state(&self.state);
+            state.diagnostics.last_vram_bytes = vram;
+            state.diagnostics.shared_vram_bytes = shared_vram;
+            state.diagnostics.last_shadow_resolution = 0;
+            state.diagnostics.last_hdr_extent = render_diag.hdr_extent;
+            state.last_render_diagnostics = render_diag;
+            if let Some(err) = frame_error {
+                state.last_error = Some(err);
+            }
+            return;
+        }
+
+        // 默认 DefaultPbrStrategy 路径：按帧代数延迟回收可能残留的自定义策略瞬态画布并由 PBR 渲染器执行。
+        if let Some(ref device_ctx) = self.device_ctx {
+            self.transient_canvases.retire_all(ctx.frame.frame_index);
+            self.transient_canvases
+                .reclaim_retired(&device_ctx.device, ctx.frame.completed_generation);
+        }
+        self.last_custom_clear_srgb = None;
+
+        if let Err(err) = plan_result {
+            frame_error = Some(format!("default pbr strategy plan failed: {err}"));
+        }
+
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        renderer.set_frame_generation(ctx.frame.frame_index, ctx.frame.completed_generation);
+
+        let (
+            pending_textures,
+            removed_pool_meshes,
+            pending_pool_meshes,
+            pending_pool_vertices,
+            pending_skin_matrices,
+        ) = self.asset_pool.collect_pending_assets_for_viewport(
+            &self.synced_texture_revisions,
+            &self.synced_pool_meshes,
+            self.synced_skin_matrices_revision,
+        );
 
         for (tex_id, tex_rev, tex_data) in pending_textures {
             match renderer.upload_texture_on_cmd(ctx.cmd, tex_id, &tex_data) {
@@ -1310,12 +1552,13 @@ impl CustomViewportPass for Unbound3DViewportPass {
         self.last_exposure = render_input.lighting.exposure;
         match renderer.pre_render(ctx.cmd, &render_input) {
             Ok(()) => {
-                let vram = renderer.vram_bytes();
+                let vram = renderer.vram_bytes() + self.transient_canvases.vram_bytes();
                 let shadow_res = renderer.shadow_map_resolution();
                 let hdr_extent = renderer.hdr_extent();
                 let render_diag = renderer.diagnostics_snapshot().clone();
                 let mut state = lock_state(&self.state);
                 state.diagnostics.last_vram_bytes = vram;
+                state.diagnostics.shared_vram_bytes = shared_vram;
                 state.diagnostics.last_shadow_resolution = shadow_res;
                 state.diagnostics.last_hdr_extent = hdr_extent;
                 state.last_render_diagnostics = render_diag;
@@ -1325,18 +1568,54 @@ impl CustomViewportPass for Unbound3DViewportPass {
             }
             Err(err) => {
                 let mut state = lock_state(&self.state);
+                state.diagnostics.shared_vram_bytes = shared_vram;
                 state.last_error = Some(format!("pre_render failed: {err}"));
             }
         }
     }
 
     fn record_pass(&mut self, ctx: &ViewportPassContext<'_>) {
-        let Some(renderer) = self.renderer.as_mut() else {
-            return;
-        };
         if ctx.extent.0 == 0 || ctx.extent.1 == 0 {
             return;
         }
+
+        if !self.last_frame_used_default_pbr {
+            if let Some(clear_srgb) = self.last_custom_clear_srgb {
+                let clear_attachment = vk::ClearAttachment {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    color_attachment: 0,
+                    clear_value: vk::ClearValue {
+                        color: vk::ClearColorValue {
+                            float32: clear_srgb,
+                        },
+                    },
+                };
+                let clear_rect = vk::ClearRect {
+                    rect: vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: vk::Extent2D {
+                            width: ctx.extent.0,
+                            height: ctx.extent.1,
+                        },
+                    },
+                    base_array_layer: 0,
+                    layer_count: 1,
+                };
+                // SAFETY: 宿主 `HostManaged` 动态渲染通道已开启，附件 0 绑定至本视口 `R8G8B8A8_UNORM` 输出目标。
+                unsafe {
+                    ctx.device
+                        .cmd_clear_attachments(ctx.cmd, &[clear_attachment], &[clear_rect]);
+                }
+                let mut state = lock_state(&self.state);
+                state.diagnostics.rendered_frames =
+                    state.diagnostics.rendered_frames.saturating_add(1);
+            }
+            return;
+        }
+
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
 
         let extent = vk::Extent2D {
             width: ctx.extent.0,
@@ -1493,11 +1772,11 @@ mod tests {
         ]);
 
         {
-            let state = lock_state(&controller.state);
-            assert_eq!(state.pool_meshes.len(), 2);
-            assert_eq!(state.instances.len(), 2);
-            assert_eq!(state.instances_revision, 1);
-            assert_eq!(state.pool_meshes[&mesh_a].vertex_revision, 1);
+            let snap = controller.scene_snapshot();
+            assert_eq!(snap.pool_mesh_count, 2);
+            assert_eq!(snap.instance_count, 2);
+            assert_eq!(snap.instances_revision, 1);
+            assert_eq!(controller.shared_asset_diagnostics().pool_mesh_count, 2);
         }
 
         assert!(controller.remove_pool_mesh(mesh_b));
@@ -1506,10 +1785,146 @@ mod tests {
         controller.clear_pool_meshes();
 
         {
-            let state = lock_state(&controller.state);
-            assert!(state.pool_meshes.is_empty());
-            assert!(state.instances.is_empty());
-            assert_eq!(state.instances_revision, 2);
+            let snap = controller.scene_snapshot();
+            assert_eq!(snap.pool_mesh_count, 0);
+            assert_eq!(snap.instance_count, 0);
+            assert_eq!(snap.instances_revision, 2);
         }
+    }
+
+    #[test]
+    fn shared_asset_pool_shares_meshes_textures_materials_and_isolates_strategies() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use unbound_3d_render::{
+            CanvasDesc, CanvasDimension, CanvasExtent, CanvasLifetime, CanvasUsage,
+            ColorAttachmentDesc, LoadOp, PassDesc, PassKind, PassResourceAccess,
+            PassResourceBinding, RenderResult, StoreOp,
+        };
+
+        struct StubCustomStrategy {
+            label: &'static str,
+            detach_counter: Arc<AtomicU64>,
+        }
+
+        impl RenderStrategy for StubCustomStrategy {
+            fn name(&self) -> &str {
+                self.label
+            }
+
+            fn on_detach(&mut self) {
+                self.detach_counter.fetch_add(1, Ordering::Relaxed);
+            }
+
+            fn build_frame_plan(
+                &mut self,
+                input: &StrategyFrameInput,
+            ) -> RenderResult<StrategyFramePlan> {
+                let output_desc = CanvasDesc {
+                    name: input.output_canvas_name.clone(),
+                    format: input.output_format,
+                    dimension: CanvasDimension::D2,
+                    extent: CanvasExtent::FULL_VIEWPORT,
+                    msaa_samples: 1,
+                    lifetime: CanvasLifetime::Transient,
+                    usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::SAMPLED,
+                };
+                let mut plan = StrategyFramePlan::new(output_desc);
+                let out_id = plan.output_canvas;
+                plan.add_pass(PassDesc {
+                    name: "custom_clear".to_owned(),
+                    kind: PassKind::Graphics,
+                    accesses: vec![PassResourceBinding {
+                        canvas: out_id,
+                        access: PassResourceAccess::ColorAttachmentWrite,
+                    }],
+                    color_attachments: vec![ColorAttachmentDesc {
+                        canvas: out_id,
+                        load_op: LoadOp::Clear([0.1, 0.7, 0.3, 1.0]),
+                        store_op: StoreOp::Store,
+                        resolve_target: None,
+                    }],
+                    depth_stencil_attachment: None,
+                    side_effect: true,
+                    capture_output: true,
+                    commands: Vec::new(),
+                });
+                plan.validate()?;
+                Ok(plan)
+            }
+        }
+
+        let shared_pool = SharedHostAssetPool::new();
+        let vp_a = shared_pool.create_viewport_controller(ViewportId::new(201));
+        let vp_b = Viewport3DHostController::with_shared_assets(
+            ViewportId::new(202),
+            vp_a.shared_assets().clone(),
+        );
+
+        // 两视口默认挂载 DefaultPbrStrategy 且遵守 SrgbEncodedUnorm8 契约。
+        assert_eq!(vp_a.active_strategy_name(), DEFAULT_PBR_STRATEGY_NAME);
+        assert_eq!(vp_b.active_strategy_name(), DEFAULT_PBR_STRATEGY_NAME);
+        assert_eq!(
+            vp_a.output_color_contract(),
+            OutputColorContract::SrgbEncodedUnorm8
+        );
+        assert_eq!(
+            vp_b.output_color_contract(),
+            OutputColorContract::SrgbEncodedUnorm8
+        );
+
+        // 任一视口写入共享资产池后，另一视口立即可见同一资产与 Bindless 句柄状态。
+        let mesh = MeshData::new(
+            vec![
+                unbound_3d_core::PbrVertex::new([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+                unbound_3d_core::PbrVertex::new([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+                unbound_3d_core::PbrVertex::new([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+            ],
+            vec![0, 1, 2],
+            vec![unbound_3d_core::Submesh::new(0, 3, 0)],
+            vec![unbound_3d_core::PbrMaterial::default()],
+        );
+        vp_a.set_pool_mesh(MeshId::new(10), mesh);
+        let tex = TextureRgba8::new(2, 2, vec![255; 16]).expect("valid 2x2 texture");
+        let tex_handle = shared_pool.upload_texture(42, tex);
+        let mat_handle = MaterialHandle::new(7);
+        vp_a.set_material_bytes(mat_handle, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        vp_a.set_skin_matrices(vec![Mat3x4::IDENTITY]);
+
+        assert!(shared_pool.is_texture_valid(tex_handle));
+        assert!(shared_pool.is_material_valid(mat_handle));
+        assert!(shared_pool.is_buffer_valid(BindlessBufferHandle::new(0)));
+        assert!(shared_pool.is_sampler_valid(BindlessSamplerHandle::new(0)));
+        assert_eq!(vp_b.scene_snapshot().pool_mesh_count, 1);
+        assert_eq!(vp_b.scene_snapshot().texture_ids, vec![42]);
+        assert_eq!(vp_b.scene_snapshot().material_count, 1);
+        assert_eq!(vp_b.scene_snapshot().skin_matrix_count, 1);
+
+        // 动态替换 vp_b 的 RenderStrategy 不影响 vp_a，且热切换触发旧策略 on_detach。
+        let detach_a = Arc::new(AtomicU64::new(0));
+        vp_b.set_render_strategy(StubCustomStrategy {
+            label: "stylized_toon_v1",
+            detach_counter: Arc::clone(&detach_a),
+        });
+        assert_eq!(vp_a.active_strategy_name(), DEFAULT_PBR_STRATEGY_NAME);
+        assert_eq!(vp_b.active_strategy_name(), "stylized_toon_v1");
+        assert_eq!(vp_b.diagnostics().strategy_swap_count, 1);
+        assert_eq!(vp_a.diagnostics().strategy_swap_count, 0);
+
+        vp_b.reset_default_render_strategy();
+        assert_eq!(detach_a.load(Ordering::Relaxed), 1);
+        assert_eq!(vp_b.active_strategy_name(), DEFAULT_PBR_STRATEGY_NAME);
+        assert_eq!(vp_b.diagnostics().strategy_swap_count, 2);
+
+        // 单视口调用 reset_scene_state 不应清空跨视口共享资产池，避免影响同池其他视口。
+        vp_b.reset_scene_state();
+        assert_eq!(vp_a.scene_snapshot().pool_mesh_count, 1);
+        assert_eq!(vp_a.scene_snapshot().texture_ids, vec![42]);
+        assert_eq!(vp_a.scene_snapshot().material_count, 1);
+
+        // 显式调用 clear_all_assets 时才清空共享资产池。
+        shared_pool.clear_all_assets();
+        assert_eq!(vp_a.scene_snapshot().pool_mesh_count, 0);
+        assert_eq!(vp_b.scene_snapshot().material_count, 0);
     }
 }
