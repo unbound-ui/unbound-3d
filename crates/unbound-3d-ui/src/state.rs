@@ -46,6 +46,9 @@ pub const DEFAULT_UNDO_HISTORY_LIMIT: usize = 64;
 /// 高频属性更新无变化去重容差（用于抑制滑块夹紧重复与浮点舍入抖动导致的冗余重建）。
 const PROPERTY_CHANGE_EPSILON: f32 = 1e-6;
 
+/// 单次轨道/平移手势增量安全上限（逻辑像素），防止极端有限增量导致相机参数溢出。
+const MAX_GESTURE_DELTA_PX: f32 = 100_000.0;
+
 #[inline]
 fn approx_eq_f32(a: f32, b: f32, eps: f32) -> bool {
     (a - b).abs() <= eps
@@ -959,12 +962,15 @@ impl Viewport3DState {
             }
             Viewport3DEvent::ResetCamera => {
                 let prev_camera = self.camera;
-                let had_motion = self.transition.is_some()
+                let had_motion = self.is_interacting
+                    || self.transition.is_some()
                     || self.turntable_enabled
                     || self.angular_velocity != [0.0, 0.0];
                 let up_axis = self.camera.up_axis;
                 self.camera = self.default_camera;
                 self.camera.set_up_axis(up_axis);
+                self.is_interacting = false;
+                self.active_edit_snapshot = None;
                 self.transition = None;
                 self.turntable_enabled = false;
                 self.angular_velocity = [0.0, 0.0];
@@ -1402,23 +1408,28 @@ impl Viewport3DState {
                 if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
                     return false;
                 }
+                let safe_dx = dx.clamp(-MAX_GESTURE_DELTA_PX, MAX_GESTURE_DELTA_PX);
+                let safe_dy = dy.clamp(-MAX_GESTURE_DELTA_PX, MAX_GESTURE_DELTA_PX);
                 self.transition = None;
                 self.turntable_enabled = false;
-                self.camera.orbit([-dx, dy], ORBIT_RAD_PER_PX);
+                self.camera.orbit([-safe_dx, safe_dy], ORBIT_RAD_PER_PX);
                 if self.navigation.inertia_enabled
                     && self
                         .motion_policy
                         .effective_enabled(MotionCategory::Scrolling)
                 {
-                    let vx = (-dx * ORBIT_RAD_PER_PX * INERTIA_VELOCITY_FPS).clamp(
+                    let vx = (-safe_dx * ORBIT_RAD_PER_PX * INERTIA_VELOCITY_FPS).clamp(
                         -MAX_INERTIA_SPEED_RAD_PER_SEC,
                         MAX_INERTIA_SPEED_RAD_PER_SEC,
                     );
-                    let vy = (dy * ORBIT_RAD_PER_PX * INERTIA_VELOCITY_FPS).clamp(
+                    let vy = (safe_dy * ORBIT_RAD_PER_PX * INERTIA_VELOCITY_FPS).clamp(
                         -MAX_INERTIA_SPEED_RAD_PER_SEC,
                         MAX_INERTIA_SPEED_RAD_PER_SEC,
                     );
-                    self.angular_velocity = [vx, vy];
+                    self.angular_velocity = [
+                        if vx.is_finite() { vx } else { 0.0 },
+                        if vy.is_finite() { vy } else { 0.0 },
+                    ];
                 } else {
                     self.angular_velocity = [0.0, 0.0];
                 }
@@ -1428,11 +1439,13 @@ impl Viewport3DState {
                 if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
                     return false;
                 }
+                let safe_dx = dx.clamp(-MAX_GESTURE_DELTA_PX, MAX_GESTURE_DELTA_PX);
+                let safe_dy = dy.clamp(-MAX_GESTURE_DELTA_PX, MAX_GESTURE_DELTA_PX);
                 self.transition = None;
                 self.turntable_enabled = false;
                 self.angular_velocity = [0.0, 0.0];
                 self.camera
-                    .pan(-dx * PAN_UNITS_PER_PX, dy * PAN_UNITS_PER_PX);
+                    .pan(-safe_dx * PAN_UNITS_PER_PX, safe_dy * PAN_UNITS_PER_PX);
                 true
             }
             Viewport3DGesture::ZoomDelta { delta } => {
@@ -1482,8 +1495,19 @@ impl Viewport3DState {
             && self.turntable_speed_rad_per_sec.is_finite()
             && self.turntable_speed_rad_per_sec.abs() > 1e-6
         {
-            self.camera.orbit_yaw += self.turntable_speed_rad_per_sec * decorative_dt;
-            changed = true;
+            let delta_yaw = self.turntable_speed_rad_per_sec * decorative_dt;
+            if delta_yaw.is_finite() {
+                let base_yaw = if self.camera.orbit_yaw.is_finite() {
+                    self.camera.orbit_yaw
+                } else {
+                    0.0
+                };
+                let next_yaw = base_yaw + delta_yaw;
+                if next_yaw.is_finite() {
+                    self.camera.orbit_yaw = next_yaw;
+                    changed = true;
+                }
+            }
         }
 
         // 3. 轨道拖拽惯性阻尼（MotionCategory::Scrolling）。
@@ -1491,11 +1515,14 @@ impl Viewport3DState {
         {
             self.angular_velocity = [0.0, 0.0];
         } else if !self.is_interacting {
+            if !self.angular_velocity[0].is_finite() || !self.angular_velocity[1].is_finite() {
+                self.angular_velocity = [0.0, 0.0];
+            }
             let scrolling_dt = policy.effective_dt_for(MotionCategory::Scrolling, dt);
             if scrolling_dt > 0.0 {
                 let speed_sq = self.angular_velocity[0] * self.angular_velocity[0]
                     + self.angular_velocity[1] * self.angular_velocity[1];
-                if speed_sq > INERTIA_STOP_EPSILON_SQ {
+                if speed_sq.is_finite() && speed_sq > INERTIA_STOP_EPSILON_SQ {
                     self.camera.orbit(
                         [
                             self.angular_velocity[0] * scrolling_dt,
@@ -1511,11 +1538,15 @@ impl Viewport3DState {
                         8.0
                     };
                     let decay = (-damping * scrolling_dt).exp();
-                    self.angular_velocity[0] *= decay;
-                    self.angular_velocity[1] *= decay;
-                    let next_sq = self.angular_velocity[0] * self.angular_velocity[0]
-                        + self.angular_velocity[1] * self.angular_velocity[1];
-                    if next_sq <= INERTIA_STOP_EPSILON_SQ {
+                    if decay.is_finite() {
+                        self.angular_velocity[0] *= decay;
+                        self.angular_velocity[1] *= decay;
+                        let next_sq = self.angular_velocity[0] * self.angular_velocity[0]
+                            + self.angular_velocity[1] * self.angular_velocity[1];
+                        if !next_sq.is_finite() || next_sq <= INERTIA_STOP_EPSILON_SQ {
+                            self.angular_velocity = [0.0, 0.0];
+                        }
+                    } else {
                         self.angular_velocity = [0.0, 0.0];
                     }
                     changed = true;

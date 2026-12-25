@@ -512,14 +512,28 @@ struct ActiveDrag {
     last_pos: Vec2,
 }
 
-/// Normalizes `dpi_scale` to a safe positive finite value, falling back to `1.0`.
+/// 有效 HiDPI 缩放因子安全下限（防止极小正值引发除法溢出）。
+const MIN_DPI_SCALE: f32 = 0.125;
+
+/// 有效 HiDPI 缩放因子安全上限（防止极端值导致增量下溢失效）。
+const MAX_DPI_SCALE: f32 = 64.0;
+
+/// 单次指针/滚轮手势归一化增量安全上限（逻辑像素），防止极大有限位移引发浮点溢出。
+const MAX_NORMALIZED_GESTURE_DELTA: f32 = 100_000.0;
+
+/// Normalizes `dpi_scale` to a safe positive finite value in `[0.125, 64.0]`, falling back to `1.0`.
 #[inline]
-fn normalize_dpi_scale(dpi_scale: f32) -> f32 {
+pub(crate) fn normalize_dpi_scale(dpi_scale: f32) -> f32 {
     if dpi_scale.is_finite() && dpi_scale > 0.0 {
-        dpi_scale
+        dpi_scale.clamp(MIN_DPI_SCALE, MAX_DPI_SCALE)
     } else {
         1.0
     }
+}
+
+#[inline]
+fn sanitize_finite_or(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() { value } else { fallback }
 }
 
 /// 3D viewport pointer capture and gesture delta tracker.
@@ -568,6 +582,9 @@ impl Viewport3DPointerTracker {
         alt: bool,
         pos: Vec2,
     ) -> Option<Viewport3DDragMode> {
+        if !pos.x.is_finite() || !pos.y.is_finite() {
+            return None;
+        }
         let mode = self.config.resolve_drag_mode(button, shift, ctrl, alt)?;
         self.active = Some(ActiveDrag {
             viewport_id,
@@ -594,33 +611,51 @@ impl Viewport3DPointerTracker {
     ///
     /// Returns `None` when not capturing, when the delta is zero, or when coordinates are non-finite.
     pub fn on_pointer_move(&mut self, pos: Vec2, dpi_scale: f32) -> Option<Viewport3DGestureEvent> {
+        if !pos.x.is_finite() || !pos.y.is_finite() {
+            return None;
+        }
         let active = self.active.as_mut()?;
-        let scale = normalize_dpi_scale(dpi_scale);
-        let dx = (pos.x - active.last_pos.x) / scale;
-        let dy = (pos.y - active.last_pos.y) / scale;
+        if !active.last_pos.x.is_finite() || !active.last_pos.y.is_finite() {
+            active.last_pos = pos;
+            return None;
+        }
+        let scale = f64::from(normalize_dpi_scale(dpi_scale));
+        let limit = f64::from(MAX_NORMALIZED_GESTURE_DELTA);
+        let dx = ((f64::from(pos.x) - f64::from(active.last_pos.x)) / scale).clamp(-limit, limit);
+        let dy = ((f64::from(pos.y) - f64::from(active.last_pos.y)) / scale).clamp(-limit, limit);
         active.last_pos = pos;
         if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
             return None;
         }
         let gesture = match active.mode {
             Viewport3DDragMode::Orbit => {
-                let sens = sanitize_positive(self.config.orbit_sensitivity, 1.0);
+                let sens = f64::from(sanitize_positive(self.config.orbit_sensitivity, 1.0));
                 let vertical = if self.config.invert_y { -dy } else { dy };
+                let out_dx = (dx * sens).clamp(-limit, limit) as f32;
+                let out_dy = (vertical * sens).clamp(-limit, limit) as f32;
+                if !out_dx.is_finite() || !out_dy.is_finite() || (out_dx == 0.0 && out_dy == 0.0) {
+                    return None;
+                }
                 Viewport3DGesture::OrbitDelta {
-                    dx: dx * sens,
-                    dy: vertical * sens,
+                    dx: out_dx,
+                    dy: out_dy,
                 }
             }
             Viewport3DDragMode::Pan => {
-                let sens = sanitize_positive(self.config.pan_sensitivity, 1.0);
+                let sens = f64::from(sanitize_positive(self.config.pan_sensitivity, 1.0));
+                let out_dx = (dx * sens).clamp(-limit, limit) as f32;
+                let out_dy = (dy * sens).clamp(-limit, limit) as f32;
+                if !out_dx.is_finite() || !out_dy.is_finite() || (out_dx == 0.0 && out_dy == 0.0) {
+                    return None;
+                }
                 Viewport3DGesture::PanDelta {
-                    dx: dx * sens,
-                    dy: dy * sens,
+                    dx: out_dx,
+                    dy: out_dy,
                 }
             }
             Viewport3DDragMode::Zoom => {
-                let sens = sanitize_positive(self.config.zoom_sensitivity, 1.0);
-                let delta = dy * sens;
+                let sens = f64::from(sanitize_positive(self.config.zoom_sensitivity, 1.0));
+                let delta = (dy * sens).clamp(-limit, limit) as f32;
                 if !delta.is_finite() || delta == 0.0 {
                     return None;
                 }
@@ -671,9 +706,13 @@ impl Viewport3DPointerTracker {
         dpi_scale: f32,
         config: Viewport3DNavigationConfig,
     ) -> Option<Viewport3DGestureEvent> {
-        let scale = normalize_dpi_scale(dpi_scale);
-        let sens = sanitize_positive(config.zoom_sensitivity, 1.0);
-        let delta = (delta_y / scale) * sens;
+        if !delta_y.is_finite() || delta_y == 0.0 {
+            return None;
+        }
+        let scale = f64::from(normalize_dpi_scale(dpi_scale));
+        let sens = f64::from(sanitize_positive(config.zoom_sensitivity, 1.0));
+        let limit = f64::from(MAX_NORMALIZED_GESTURE_DELTA);
+        let delta = ((f64::from(delta_y) / scale) * sens).clamp(-limit, limit) as f32;
         if !delta.is_finite() || delta == 0.0 {
             return None;
         }
@@ -734,34 +773,60 @@ pub(crate) fn anchor_hud_rect(
     anchor: Viewport3DHudAnchor,
     margin: f32,
 ) -> Rect {
-    let w = size
-        .x
-        .max(0.0)
-        .min((host_rect.width() - margin * 2.0).max(0.0));
-    let h = size
-        .y
-        .max(0.0)
-        .min((host_rect.height() - margin * 2.0).max(0.0));
+    let ox = sanitize_finite_or(host_rect.origin.x, 0.0);
+    let oy = sanitize_finite_or(host_rect.origin.y, 0.0);
+    let host_w = if host_rect.size.x.is_finite() && host_rect.size.x > 0.0 {
+        host_rect.size.x
+    } else {
+        0.0
+    };
+    let host_h = if host_rect.size.y.is_finite() && host_rect.size.y > 0.0 {
+        host_rect.size.y
+    } else {
+        0.0
+    };
+    let safe_margin = if margin.is_finite() && margin >= 0.0 {
+        margin
+    } else {
+        0.0
+    };
+    let req_w = if size.x.is_finite() && size.x > 0.0 {
+        size.x
+    } else {
+        0.0
+    };
+    let req_h = if size.y.is_finite() && size.y > 0.0 {
+        size.y
+    } else {
+        0.0
+    };
+    let avail_w = (host_w - safe_margin * 2.0).max(0.0);
+    let avail_h = (host_h - safe_margin * 2.0).max(0.0);
+    let w = sanitize_finite_or(req_w.min(avail_w), 0.0).max(0.0);
+    let h = sanitize_finite_or(req_h.min(avail_h), 0.0).max(0.0);
     let x = match anchor {
-        Viewport3DHudAnchor::TopLeft | Viewport3DHudAnchor::BottomLeft => {
-            host_rect.origin.x + margin
-        }
+        Viewport3DHudAnchor::TopLeft | Viewport3DHudAnchor::BottomLeft => ox + safe_margin,
         Viewport3DHudAnchor::TopCenter | Viewport3DHudAnchor::BottomCenter => {
-            host_rect.origin.x + (host_rect.width() - w) * 0.5
+            ox + (host_w - w) * 0.5
         }
         Viewport3DHudAnchor::TopRight | Viewport3DHudAnchor::BottomRight => {
-            host_rect.max().x - margin - w
+            ox + host_w - safe_margin - w
         }
     };
     let y = match anchor {
         Viewport3DHudAnchor::TopLeft
         | Viewport3DHudAnchor::TopCenter
-        | Viewport3DHudAnchor::TopRight => host_rect.origin.y + margin,
+        | Viewport3DHudAnchor::TopRight => oy + safe_margin,
         Viewport3DHudAnchor::BottomLeft
         | Viewport3DHudAnchor::BottomCenter
-        | Viewport3DHudAnchor::BottomRight => host_rect.max().y - margin - h,
+        | Viewport3DHudAnchor::BottomRight => oy + host_h - safe_margin - h,
     };
-    Rect::new(x, y, w, h)
+    Rect::new(
+        sanitize_finite_or(x, 0.0),
+        sanitize_finite_or(y, 0.0),
+        w,
+        h,
+    )
 }
 
 /// Declarative slot configuration for built-in HUD decorations hosted on a single `Viewport3D`.
@@ -1169,6 +1234,14 @@ where
     } else {
         1.0
     };
+    let radius = desc
+        .radius
+        .map(|r| if r.is_finite() && r >= 0.0 { r } else { 0.0 });
+    let border_width = if desc.border_width.is_finite() && desc.border_width >= 0.0 {
+        desc.border_width
+    } else {
+        0.0
+    };
     let z_content = desc.z;
     let z_border = desc.z.saturating_add(1);
 
@@ -1179,7 +1252,7 @@ where
     if let Some(slot) = desc.texture_slot {
         let mut content = instance(
             rect,
-            desc.radius,
+            radius,
             desc.tint,
             Token::NONE,
             0.0,
@@ -1204,7 +1277,7 @@ where
     } else {
         let mut placeholder = instance(
             rect,
-            desc.radius,
+            radius,
             desc.placeholder_color,
             Token::NONE,
             0.0,
@@ -1240,10 +1313,10 @@ where
     };
     let mut border = instance(
         rect,
-        desc.radius,
+        radius,
         Token::NONE,
         border_token,
-        desc.border_width.max(0.0),
+        border_width,
         0.0,
         PrimType::RoundedRect,
         SubElement::Border,
@@ -1255,7 +1328,7 @@ where
     let hit = (desc.interactive && !state.disabled).then(|| {
         HitRegion::new(node, CONTROL_LAYER, u32::from(desc.z), rect)
             .with_shape(Shape::Rounded {
-                radii: desc.radius,
+                radii: radius,
                 corner_n: 2.0,
             })
             .with_cursor(CursorKind::Grab)
@@ -1335,7 +1408,7 @@ where
     }
 
     let focus_visual = (desc.interactive && state.focus_visible && !state.disabled)
-        .then(|| FocusVisualSpec::standard(rect, desc.radius[0]));
+        .then(|| FocusVisualSpec::standard(rect, radius[0]));
 
     WidgetOutput {
         primitives,
