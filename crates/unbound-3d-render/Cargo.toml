@@ -10,7 +10,8 @@ ash.workspace = true
 bytemuck.workspace = true
 glam.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 unbound-3d-core = { path = "../unbound-3d-core" }
 
-[dev-dependencies]
+[build-dependencies]
 serde_json.workspace = true

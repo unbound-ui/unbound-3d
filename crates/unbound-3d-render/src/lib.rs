@@ -19,6 +19,7 @@ mod pipeline;
 pub mod render_graph;
 pub mod renderer;
 pub mod shader_pipeline;
+pub mod shader_toolchain;
 pub mod skinning;
 pub mod texture;
 pub mod vk_helpers;
@@ -90,6 +91,15 @@ pub use shader_pipeline::{
     stencil_op_to_vk, validate_compute_pipeline_runtime_invariants,
     validate_graphics_pipeline_runtime_invariants, vertex_attribute_format_to_vk,
     vertex_input_layout_to_vk,
+};
+pub use shader_toolchain::{
+    DiagnosticSeverity, SPIRV_MIN_WORD_COUNT, ShaderDiagnostic, ShaderHotReloader,
+    ShaderReloadEvent, ShaderReloadPolicy, ShaderToolchainError, ShaderWatchSpec,
+    SlangOptimizationLevel, SlangcCompileRequest, SlangcCompiledArtifact, SlangcToolchain,
+    builtin_slang_module_root, load_reflection_desc_from_file, load_spirv_module_from_bytes,
+    load_spirv_module_from_files, parse_slang_reflection_json, parse_slangc_diagnostics,
+    save_reflection_desc_to_file, spirv_bytes_to_words, spirv_words_to_bytes, stage_mask_for,
+    stage_to_slang_name, validate_spirv_words,
 };
 pub use skinning::{DEFAULT_SKIN_RING_LEN, SkinningPalettePool, skin_vertex_input_descriptions};
 pub use texture::{TextureRgba8, TextureStore};
