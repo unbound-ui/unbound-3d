@@ -865,7 +865,7 @@ mod nav_preset_tests {
                 assert_eq!(sub_indices.len() % 3, 0);
 
                 let mut checked = 0usize;
-                for tri in sub_indices.chunks_exact(3) {
+                for tri in sub_indices.as_chunks::<3>().0 {
                     let v0 = &mesh.vertices[tri[0] as usize];
                     let v1 = &mesh.vertices[tri[1] as usize];
                     let v2 = &mesh.vertices[tri[2] as usize];
