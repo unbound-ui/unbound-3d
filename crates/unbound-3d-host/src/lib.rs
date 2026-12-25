@@ -21,11 +21,11 @@ use std::time::Instant;
 
 use ash::vk;
 pub use shared_assets::{SharedAssetDiagnostics, SharedHostAssetPool};
-pub use strategy::{DEFAULT_PBR_STRATEGY_NAME, DefaultPbrStrategy};
 use strategy::{
-    ViewportTransientCanvases, build_strategy_diagnostics, extract_output_clear_color_srgb,
-    validate_strategy_output_contract,
+    CustomStrategyRunner, ViewportTransientCanvases, build_strategy_diagnostics,
+    extract_output_clear_color_srgb, validate_strategy_output_contract,
 };
+pub use strategy::{DEFAULT_PBR_STRATEGY_NAME, DefaultPbrStrategy};
 pub use unbound_3d_core::{BoundsMode, Mat3x4, SkinVertex};
 use unbound_3d_core::{
     CameraProjection, CameraState, CullMode, DebugShadingMode, EnvironmentSource,
@@ -844,12 +844,15 @@ impl Viewport3DHostController {
             attached_device_raw: None,
             device_ctx: None,
             renderer: None,
+            custom_runner: None,
             transient_canvases: ViewportTransientCanvases::default(),
             last_extent: None,
             synced_strategy_revision: u64::MAX,
             last_frame_instant: None,
             last_custom_clear_srgb: None,
             last_frame_used_default_pbr: true,
+            last_frame_used_custom_runner: false,
+            last_frame_index: 0,
             synced_mesh_revision: 0,
             synced_vertex_revision: 0,
             synced_pool_meshes: BTreeMap::new(),
@@ -980,12 +983,15 @@ pub struct Unbound3DViewportPass {
     attached_device_raw: Option<u64>,
     device_ctx: Option<DeviceContext>,
     renderer: Option<PbrRenderer>,
+    custom_runner: Option<CustomStrategyRunner>,
     transient_canvases: ViewportTransientCanvases,
     last_extent: Option<(u32, u32)>,
     synced_strategy_revision: u64,
     last_frame_instant: Option<Instant>,
     last_custom_clear_srgb: Option<[f32; 4]>,
     last_frame_used_default_pbr: bool,
+    last_frame_used_custom_runner: bool,
+    last_frame_index: u64,
     synced_mesh_revision: u64,
     synced_vertex_revision: u64,
     synced_pool_meshes: BTreeMap<MeshId, (u64, u64)>,
@@ -1028,6 +1034,9 @@ impl CustomViewportPass for Unbound3DViewportPass {
 
     fn on_attach(&mut self, dev: &ViewportDeviceContext<'_>) -> Result<(), GpuError> {
         // 如重复挂载，先幂等释放旧视口资源并从旧设备共享池卸载。
+        if let Some(mut runner) = self.custom_runner.take() {
+            runner.destroy();
+        }
         if let Some(ref device_ctx) = self.device_ctx {
             self.transient_canvases.destroy(&device_ctx.device);
         }
@@ -1050,6 +1059,8 @@ impl CustomViewportPass for Unbound3DViewportPass {
         self.synced_strategy_revision = u64::MAX;
         self.last_frame_instant = None;
         self.last_custom_clear_srgb = None;
+        self.last_frame_used_custom_runner = false;
+        self.last_frame_index = 0;
 
         // 1. 先接入同设备共享全局资产池（多视口同设备仅初始化与上传一份显存）。
         let (device_raw, shared_vram) = self.asset_pool.attach_viewport(self.viewport_id, dev)?;
@@ -1181,11 +1192,26 @@ impl CustomViewportPass for Unbound3DViewportPass {
             }
         }
 
-        let vram = renderer.vram_bytes() + self.transient_canvases.vram_bytes();
+        let custom_runner = match CustomStrategyRunner::new(ctx.clone()) {
+            Ok(runner) => runner,
+            Err(err) => {
+                renderer.destroy();
+                let _ = self
+                    .asset_pool
+                    .detach_viewport(self.viewport_id, device_raw);
+                return Err(map_render_error(err));
+            }
+        };
+
+        let vram = renderer.vram_bytes()
+            + self.transient_canvases.vram_bytes()
+            + custom_runner.vram_bytes();
         self.attached_device_raw = Some(device_raw);
         self.device_ctx = Some(ctx);
         self.renderer = Some(renderer);
+        self.custom_runner = Some(custom_runner);
         self.last_frame_used_default_pbr = is_default_pbr;
+        self.last_frame_used_custom_runner = false;
 
         let mut state = lock_state(&self.state);
         state.diagnostics.attach_count = state.diagnostics.attach_count.saturating_add(1);
@@ -1196,6 +1222,9 @@ impl CustomViewportPass for Unbound3DViewportPass {
     }
 
     fn on_detach(&mut self, _dev: &ViewportDeviceContext<'_>) {
+        if let Some(mut runner) = self.custom_runner.take() {
+            runner.destroy();
+        }
         if let Some(ref device_ctx) = self.device_ctx {
             self.transient_canvases.destroy(&device_ctx.device);
         }
@@ -1220,6 +1249,8 @@ impl CustomViewportPass for Unbound3DViewportPass {
         self.synced_strategy_revision = u64::MAX;
         self.last_frame_instant = None;
         self.last_custom_clear_srgb = None;
+        self.last_frame_used_custom_runner = false;
+        self.last_frame_index = 0;
 
         let mut state = lock_state(&self.state);
         // 仅触发策略 `on_detach` 生命周期钩子而不丢弃策略实例，保证 `DeviceLost` 重建后自动恢复原策略。
@@ -1233,6 +1264,10 @@ impl CustomViewportPass for Unbound3DViewportPass {
     fn vram_bytes(&self) -> u64 {
         self.renderer.as_ref().map_or(0, PbrRenderer::vram_bytes)
             + self.transient_canvases.vram_bytes()
+            + self
+                .custom_runner
+                .as_ref()
+                .map_or(0, CustomStrategyRunner::vram_bytes)
     }
 
     fn pre_render(&mut self, ctx: &ViewportPrePassContext<'_>) {
@@ -1362,21 +1397,84 @@ impl CustomViewportPass for Unbound3DViewportPass {
         self.last_extent = Some(ctx.extent);
         self.synced_strategy_revision = strategy_rev;
         self.last_frame_used_default_pbr = is_default_pbr;
+        self.last_frame_index = ctx.frame.frame_index;
 
         let mut frame_error: Option<String> = shared_error;
 
         if !is_default_pbr {
-            // 自定义 RenderStrategy 路径：分配本视口独立瞬态/历史画布并准备 SrgbEncodedUnorm8 输出。
+            // 自定义 RenderStrategy 路径：若构图计划包含真实管线与绘制/计算指令，则由 RenderGraphExecutor 执行；
+            // 否则走轻量瞬态画布同步 + 清屏兼容路径。
             let plan = match plan_result {
                 Ok(plan) => plan,
                 Err(err) => {
+                    if let Some(runner) = self.custom_runner.as_mut() {
+                        runner.clear_last_output();
+                    }
                     let mut state = lock_state(&self.state);
                     state.diagnostics.shared_vram_bytes = shared_vram;
                     state.last_error = Some(format!("render strategy plan failed: {err}"));
                     self.last_custom_clear_srgb = None;
+                    self.last_frame_used_custom_runner = false;
                     return;
                 }
             };
+
+            let has_gpu_commands =
+                !plan.pipelines.is_empty() && plan.passes.iter().any(|p| !p.commands.is_empty());
+
+            if has_gpu_commands {
+                if let Some(ref device_ctx) = self.device_ctx {
+                    self.transient_canvases.retire_all(ctx.frame.frame_index);
+                    self.transient_canvases
+                        .reclaim_retired(&device_ctx.device, ctx.frame.completed_generation);
+                }
+                self.last_custom_clear_srgb = None;
+
+                let current_instances = {
+                    let state = lock_state(&self.state);
+                    Arc::clone(&state.instances)
+                };
+                let resource_table = self
+                    .asset_pool
+                    .build_draw_resource_table(device_raw, &current_instances);
+
+                if let Some(runner) = self.custom_runner.as_mut() {
+                    match runner.execute_plan(
+                        ctx.cmd,
+                        &plan,
+                        ctx.extent,
+                        &resource_table,
+                        ctx.frame.frame_index,
+                        ctx.frame.completed_generation,
+                    ) {
+                        Ok(render_diag) => {
+                            self.last_frame_used_custom_runner = true;
+                            let vram = self.vram_bytes();
+                            let mut state = lock_state(&self.state);
+                            state.diagnostics.last_vram_bytes = vram;
+                            state.diagnostics.shared_vram_bytes = shared_vram;
+                            state.diagnostics.last_shadow_resolution = 0;
+                            state.diagnostics.last_hdr_extent = render_diag.target_extent;
+                            state.last_render_diagnostics = render_diag;
+                            state.last_error = frame_error;
+                        }
+                        Err(err) => {
+                            self.last_frame_used_custom_runner = false;
+                            let mut state = lock_state(&self.state);
+                            state.diagnostics.shared_vram_bytes = shared_vram;
+                            state.last_error =
+                                Some(format!("custom strategy execution failed: {err}"));
+                        }
+                    }
+                }
+                return;
+            }
+
+            self.last_frame_used_custom_runner = false;
+            if let Some(runner) = self.custom_runner.as_mut() {
+                runner.reclaim_retired(ctx.frame.completed_generation);
+                runner.clear_last_output();
+            }
 
             if let Some(ref device_ctx) = self.device_ctx
                 && let Err(err) = self.transient_canvases.sync_plan(
@@ -1415,6 +1513,11 @@ impl CustomViewportPass for Unbound3DViewportPass {
         }
 
         // 默认 DefaultPbrStrategy 路径：按帧代数延迟回收可能残留的自定义策略瞬态画布并由 PBR 渲染器执行。
+        self.last_frame_used_custom_runner = false;
+        if let Some(runner) = self.custom_runner.as_mut() {
+            runner.reclaim_retired(ctx.frame.completed_generation);
+            runner.clear_last_output();
+        }
         if let Some(ref device_ctx) = self.device_ctx {
             self.transient_canvases.retire_all(ctx.frame.frame_index);
             self.transient_canvases
@@ -1579,6 +1682,29 @@ impl CustomViewportPass for Unbound3DViewportPass {
         }
 
         if !self.last_frame_used_default_pbr {
+            if self.last_frame_used_custom_runner {
+                if let Some(runner) = self.custom_runner.as_mut() {
+                    match runner.record_present(
+                        ctx.cmd,
+                        ctx.color_format,
+                        ctx.depth_format,
+                        ctx.sample_count.vk_sample_count(),
+                        ctx.extent,
+                        self.last_frame_index,
+                    ) {
+                        Ok(()) => {
+                            let mut state = lock_state(&self.state);
+                            state.diagnostics.rendered_frames =
+                                state.diagnostics.rendered_frames.saturating_add(1);
+                        }
+                        Err(err) => {
+                            let mut state = lock_state(&self.state);
+                            state.last_error = Some(format!("custom record_pass failed: {err}"));
+                        }
+                    }
+                }
+                return;
+            }
             if let Some(clear_srgb) = self.last_custom_clear_srgb {
                 let clear_attachment = vk::ClearAttachment {
                     aspect_mask: vk::ImageAspectFlags::COLOR,
