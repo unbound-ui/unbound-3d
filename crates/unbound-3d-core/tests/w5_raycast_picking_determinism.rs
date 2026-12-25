@@ -7,7 +7,9 @@
 
 use core::f32::consts::FRAC_PI_4;
 
-use unbound_3d_core::{Aabb, Bvh, BvhItem, Quat, Vec3, aabb_intersects, compose_trs, transform_aabb};
+use unbound_3d_core::{
+    Aabb, Bvh, BvhItem, Quat, Vec3, aabb_intersects, compose_trs, transform_aabb,
+};
 
 /// 射线与几何原语求交的数值容差阈值。
 const EPSILON: f32 = 1e-6;
@@ -127,12 +129,7 @@ fn ray_intersects_aabb(origin: Vec3, direction: Vec3, aabb: Aabb) -> Option<f32>
 }
 
 /// 射线与球体求交（解析二次方程，覆盖相切、内部起点与退化半径防护）。
-fn ray_intersects_sphere(
-    origin: Vec3,
-    direction: Vec3,
-    center: Vec3,
-    radius: f32,
-) -> Option<f32> {
+fn ray_intersects_sphere(origin: Vec3, direction: Vec3, center: Vec3, radius: f32) -> Option<f32> {
     let ray = Ray::try_new(origin, direction)?;
     if !center.is_finite() || !radius.is_finite() || radius < 0.0 {
         return None;
@@ -361,8 +358,13 @@ fn ray_sphere_exact_hit_tangent_reverse_inside_and_degenerate_inputs() {
     assert!(ray_intersects_sphere(Vec3::ZERO, Vec3::Z, center, f32::INFINITY).is_none());
     assert!(ray_intersects_sphere(Vec3::splat(f32::NAN), Vec3::Z, center, radius).is_none());
     assert!(
-        ray_intersects_sphere(Vec3::ZERO, Vec3::Z, Vec3::new(0.0, f32::NEG_INFINITY, 0.0), radius)
-            .is_none()
+        ray_intersects_sphere(
+            Vec3::ZERO,
+            Vec3::Z,
+            Vec3::new(0.0, f32::NEG_INFINITY, 0.0),
+            radius
+        )
+        .is_none()
     );
 }
 
@@ -445,7 +447,10 @@ fn bvh_aabb_bounds_and_invalid_input_zero_panic_invariants() {
     bvh.query_aabb(Aabb::new([f32::NAN, 0.0, 0.0], [1.0, 1.0, 1.0]), &mut out);
     bvh.query_aabb(Aabb::new([3.0, 3.0, 3.0], [1.0, 1.0, 1.0]), &mut out);
     assert!(out.is_empty());
-    assert!(!bvh.update(10, Aabb::new([f32::NEG_INFINITY, 0.0, 0.0], [1.0, 1.0, 1.0])));
+    assert!(!bvh.update(
+        10,
+        Aabb::new([f32::NEG_INFINITY, 0.0, 0.0], [1.0, 1.0, 1.0])
+    ));
     assert_eq!(bvh.bounds_of(10), Some(base));
 
     // `transform_aabb` 经旋转+平移+缩放后必须严格包含全部 8 个变换后角点。
