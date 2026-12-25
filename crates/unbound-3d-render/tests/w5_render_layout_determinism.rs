@@ -29,9 +29,9 @@ use unbound_3d_render::{
     SceneInstance, TonemapPushConstants, UpAxis, build_main_viewport_and_scissor, build_scene_bvh,
     build_standard_viewport_and_scissor, compute_light_view_proj, compute_shadow_normal_bias,
     compute_submesh_draw_order, cull_and_batch_view, f32_to_f16, look_at_rh_glam,
-    orthographic_rh_zo_glam, resolve_hdr_extent,
-    resolve_msaa_sample_count, resolve_pbr_pipeline_key, sanitize_clear_color,
-    skin_vertex_input_descriptions, viewport_aspect,
+    orthographic_rh_zo_glam, resolve_hdr_extent, resolve_msaa_sample_count,
+    resolve_pbr_pipeline_key, sanitize_clear_color, skin_vertex_input_descriptions,
+    viewport_aspect,
 };
 
 const NEG_ZERO_BITS: u32 = (-0.0_f32).to_bits();
@@ -43,8 +43,8 @@ fn assert_all_f32_finite_and_no_neg_zero(bytes: &[u8], label: &str) {
         "{label}: byte length {} must be 4-byte aligned",
         bytes.len()
     );
-    for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
-        let bits = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for (idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        let bits = u32::from_ne_bytes(*chunk);
         let val = f32::from_bits(bits);
         assert!(
             val.is_finite(),
@@ -283,21 +283,25 @@ fn non_finite_and_negative_zero_sanitization_never_panics() {
     assert_eq!(u_extreme.light_view_proj, Mat4::IDENTITY.to_cols_array_2d());
 
     // 3. MaterialUniform：非有限与 -0.0 清洗。
-    let mut mat_a = PbrMaterial::default();
-    mat_a.base_color = [-0.0, f32::NAN, f32::NEG_INFINITY, f32::INFINITY];
-    mat_a.emissive = [f32::NAN, -1.0, -0.0];
-    mat_a.emissive_strength = f32::INFINITY;
-    mat_a.metallic = f32::NAN;
-    mat_a.roughness = f32::NEG_INFINITY;
-    mat_a.normal_scale = f32::NAN;
-    mat_a.occlusion_strength = f32::INFINITY;
-    mat_a.alpha_mode = AlphaMode::Mask { cutoff: -0.0 };
+    let mat_a = PbrMaterial {
+        base_color: [-0.0, f32::NAN, f32::NEG_INFINITY, f32::INFINITY],
+        emissive: [f32::NAN, -1.0, -0.0],
+        emissive_strength: f32::INFINITY,
+        metallic: f32::NAN,
+        roughness: f32::NEG_INFINITY,
+        normal_scale: f32::NAN,
+        occlusion_strength: f32::INFINITY,
+        alpha_mode: AlphaMode::Mask { cutoff: -0.0 },
+        ..Default::default()
+    };
     let mu_a = MaterialUniform::from_pbr_material(&mat_a, true, false, true, false);
     assert_all_f32_finite_and_no_neg_zero(bytemuck::bytes_of(&mu_a), "MaterialUniform(extreme)");
     assert_eq!(mu_a.alpha_flags[0].to_bits(), 0.0_f32.to_bits());
 
-    let mut mat_b = PbrMaterial::default();
-    mat_b.alpha_mode = AlphaMode::Mask { cutoff: f32::NAN };
+    let mat_b = PbrMaterial {
+        alpha_mode: AlphaMode::Mask { cutoff: f32::NAN },
+        ..Default::default()
+    };
     let mu_b = MaterialUniform::from_pbr_material(&mat_b, false, true, false, true);
     assert_all_f32_finite_and_no_neg_zero(bytemuck::bytes_of(&mu_b), "MaterialUniform(nan_cutoff)");
     assert_eq!(mu_b.alpha_flags[0], 0.5);
@@ -645,15 +649,27 @@ fn batch_pipeline_submesh_helper_and_render_graph_order_determinism() {
     ];
     let indices = vec![0, 1, 2, 3, 4, 5, 6, 7, 8];
     let opaque_mat = PbrMaterial::default();
-    let mut blend_mat = PbrMaterial::default();
-    blend_mat.alpha_mode = AlphaMode::Blend;
+    let blend_mat = PbrMaterial {
+        alpha_mode: AlphaMode::Blend,
+        ..Default::default()
+    };
     let mesh = MeshData::new(
         verts,
         indices,
         vec![
-            Submesh::new(6, 3, 1),
+            Submesh {
+                index_offset: 6,
+                index_count: 3,
+                material_index: 1,
+                bounds: Some(Aabb::new([0.0, 0.0, -1e20], [1.0, 1.0, -1e20])),
+            },
             Submesh::new(0, 3, 0),
-            Submesh::new(3, 3, 1),
+            Submesh {
+                index_offset: 3,
+                index_count: 3,
+                material_index: 1,
+                bounds: Some(Aabb::new([0.0, 0.0, -2e20], [1.0, 1.0, -2e20])),
+            },
         ],
         vec![opaque_mat, blend_mat],
     );
