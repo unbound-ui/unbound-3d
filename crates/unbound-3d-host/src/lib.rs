@@ -113,8 +113,8 @@ pub fn compute_physical_viewport_extent(
     if !logical_w.is_finite() || !logical_h.is_finite() || logical_w <= 0.0 || logical_h <= 0.0 {
         return None;
     }
-    let factor = f64::from(sanitize_dpi_scale(dpi_scale))
-        * f64::from(sanitize_render_scale(render_scale));
+    let factor =
+        f64::from(sanitize_dpi_scale(dpi_scale)) * f64::from(sanitize_render_scale(render_scale));
     let raw_w = (f64::from(logical_w) * factor).round();
     let raw_h = (f64::from(logical_h) * factor).round();
     if !raw_w.is_finite() || !raw_h.is_finite() {
@@ -280,14 +280,12 @@ fn sanitize_camera_state(camera: CameraState) -> CameraState {
     let up_len_sq = f64::from(camera.up[0]).powi(2)
         + f64::from(camera.up[1]).powi(2)
         + f64::from(camera.up[2]).powi(2);
-    let up = if camera.up.iter().all(|v| v.is_finite())
-        && up_len_sq.is_finite()
-        && up_len_sq > 1e-12
-    {
-        camera.up.map(normalize_zero)
-    } else {
-        defaults.up
-    };
+    let up =
+        if camera.up.iter().all(|v| v.is_finite()) && up_len_sq.is_finite() && up_len_sq > 1e-12 {
+            camera.up.map(normalize_zero)
+        } else {
+            defaults.up
+        };
     let near = if camera.near.is_finite() && camera.near > 0.0 {
         camera.near.clamp(MIN_CAMERA_NEAR, MAX_CAMERA_NEAR)
     } else {
@@ -1158,8 +1156,8 @@ impl CustomViewportPass for Unbound3DViewportPass {
                 };
 
             let camera = state.camera_override.unwrap_or_default();
-            let render_scale = sanitize_render_scale_override(state.render_scale_override)
-                .unwrap_or(1.0);
+            let render_scale =
+                sanitize_render_scale_override(state.render_scale_override).unwrap_or(1.0);
             let requested_msaa = state
                 .requested_msaa_override
                 .unwrap_or_else(|| state.quality_tier.msaa_samples());

@@ -69,10 +69,7 @@ fn assert_host_snapshots_bit_eq(a: &HostSceneSnapshot, b: &HostSceneSnapshot) {
         a.lighting.key_light_intensity.to_bits(),
         b.lighting.key_light_intensity.to_bits()
     );
-    assert_eq!(
-        a.lighting.exposure.to_bits(),
-        b.lighting.exposure.to_bits()
-    );
+    assert_eq!(a.lighting.exposure.to_bits(), b.lighting.exposure.to_bits());
     let ca = a.camera_override.expect("camera_override a");
     let cb = b.camera_override.expect("camera_override b");
     assert_vec3_bits_eq(ca.position, cb.position, "camera.position");
@@ -109,7 +106,10 @@ fn bridge_viewport_dpi_and_pointer_wheel_mapping_handle_extreme_boundaries() {
     for rect in degenerate_rects {
         assert!(!is_valid_viewport_rect(rect));
         assert_eq!(compute_bridge_viewport_extent(rect, 2.0, 1.0), None);
-        assert_eq!(map_pointer_to_viewport_uv(Vec2::new(10.0, 10.0), rect), None);
+        assert_eq!(
+            map_pointer_to_viewport_uv(Vec2::new(10.0, 10.0), rect),
+            None
+        );
         assert_eq!(
             map_pointer_to_physical_pixels(Vec2::new(10.0, 10.0), rect, 2.0, 1.0),
             None
@@ -210,7 +210,12 @@ fn sync_state_to_host_controller_sanitizes_corrupted_state_without_panicking() {
     assert_eq!(snap.ground_elevation.to_bits(), 0);
     assert_vec4_bits_eq(snap.clear_color, [0.0, 0.0, 1.0, 1.0], "clear_color");
     assert!(snap.lighting.exposure.is_finite() && snap.lighting.exposure > 0.0);
-    assert!(snap.lighting.key_light_direction.iter().all(|v| v.is_finite()));
+    assert!(
+        snap.lighting
+            .key_light_direction
+            .iter()
+            .all(|v| v.is_finite())
+    );
     assert_eq!(snap.roughness_override, None);
     assert_eq!(snap.metallic_override, None);
 

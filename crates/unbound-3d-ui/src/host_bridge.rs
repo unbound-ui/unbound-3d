@@ -120,12 +120,12 @@ pub fn sync_state_to_host_controller(state: &Viewport3DState, host: &Viewport3DH
     host.set_wireframe_opacity(state.display.wireframe_opacity);
     host.set_roughness_override(state.display.roughness_override);
     host.set_metallic_override(state.display.metallic_override);
-    let sanitized_scale = if state.active_render_scale.is_finite() && state.active_render_scale > 0.0
-    {
-        Some(sanitize_render_scale(state.active_render_scale))
-    } else {
-        None
-    };
+    let sanitized_scale =
+        if state.active_render_scale.is_finite() && state.active_render_scale > 0.0 {
+            Some(sanitize_render_scale(state.active_render_scale))
+        } else {
+            None
+        };
     host.set_render_scale(sanitized_scale);
 }
 
