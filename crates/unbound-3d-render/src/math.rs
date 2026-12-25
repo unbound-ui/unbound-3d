@@ -637,7 +637,7 @@ mod tests {
 
         // 极大尺度 Reverse-Z 深度反演不得溢出为 Inf。
         let huge_depth = linearize_reverse_z_depth(0.5, 1e20, 1e21);
-        assert!(huge_depth.is_finite() && huge_depth >= 1e20 && huge_depth <= 1e21);
+        assert!(huge_depth.is_finite() && (1e20..=1e21).contains(&huge_depth));
 
         // 观察方向与上轴沿 X/Y/Z 共线时，look_at_rh 必须保持满秩正交基。
         let collinear_cases = [
