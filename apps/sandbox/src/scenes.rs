@@ -269,7 +269,7 @@ fn append_torus_knot(
             let b = base_vertex + (i + 1) * stride + j;
             let c = base_vertex + (i + 1) * stride + (j + 1);
             let d = base_vertex + i * stride + (j + 1);
-            indices.extend_from_slice(&[a, b, d, b, c, d]);
+            indices.extend_from_slice(&[a, d, b, b, d, c]);
         }
     }
 }
@@ -312,7 +312,7 @@ fn append_uv_sphere(
             let b = base_vertex + (i + 1) * stride + j;
             let c = base_vertex + (i + 1) * stride + (j + 1);
             let d = base_vertex + i * stride + (j + 1);
-            indices.extend_from_slice(&[a, b, d, b, c, d]);
+            indices.extend_from_slice(&[a, d, b, b, d, c]);
         }
     }
 }
@@ -327,12 +327,12 @@ fn append_beveled_cube(
     let inner = (half_extent - bevel).max(0.1);
     let steps = 8_u32;
     let faces: [([f32; 3], [f32; 3], [f32; 3]); 6] = [
-        ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
-        ([-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]),
+        ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]),
+        ([-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
         ([0.0, 1.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]),
         ([0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
-        ([0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]),
-        ([0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+        ([0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+        ([0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]),
     ];
 
     for (axis_n, axis_v, axis_u) in faces {
@@ -471,7 +471,7 @@ fn append_torus_ring(
             let b = base_vertex + (i + 1) * stride + j;
             let c = base_vertex + (i + 1) * stride + (j + 1);
             let d = base_vertex + i * stride + (j + 1);
-            indices.extend_from_slice(&[a, b, d, b, c, d]);
+            indices.extend_from_slice(&[a, d, b, b, d, c]);
         }
     }
 }
@@ -850,6 +850,59 @@ mod nav_preset_tests {
                 mesh.indices.iter().all(|&idx| (idx as usize) < vertex_len),
                 "preset {preset:?} contains out-of-bounds index"
             );
+        }
+    }
+
+    #[test]
+    fn all_preset_geometries_have_outward_ccw_winding() {
+        for preset in super::GeometryPreset::ALL {
+            let mesh = super::build_preset_scene(preset);
+            assert_eq!(mesh.submeshes.len(), 3);
+            for (sub_idx, submesh) in mesh.submeshes.iter().enumerate() {
+                let start = submesh.index_offset as usize;
+                let end = start + submesh.index_count as usize;
+                let sub_indices = &mesh.indices[start..end];
+                assert_eq!(sub_indices.len() % 3, 0);
+
+                let mut checked = 0usize;
+                for tri in sub_indices.chunks_exact(3) {
+                    let v0 = &mesh.vertices[tri[0] as usize];
+                    let v1 = &mesh.vertices[tri[1] as usize];
+                    let v2 = &mesh.vertices[tri[2] as usize];
+                    let e1 = [
+                        v1.position[0] - v0.position[0],
+                        v1.position[1] - v0.position[1],
+                        v1.position[2] - v0.position[2],
+                    ];
+                    let e2 = [
+                        v2.position[0] - v0.position[0],
+                        v2.position[1] - v0.position[1],
+                        v2.position[2] - v0.position[2],
+                    ];
+                    let face_n = super::cross3(e1, e2);
+                    let area2_sq =
+                        face_n[0] * face_n[0] + face_n[1] * face_n[1] + face_n[2] * face_n[2];
+                    if area2_sq <= 1e-18 {
+                        continue;
+                    }
+                    let avg_n = [
+                        v0.normal[0] + v1.normal[0] + v2.normal[0],
+                        v0.normal[1] + v1.normal[1] + v2.normal[1],
+                        v0.normal[2] + v1.normal[2] + v2.normal[2],
+                    ];
+                    let alignment =
+                        face_n[0] * avg_n[0] + face_n[1] * avg_n[1] + face_n[2] * avg_n[2];
+                    assert!(
+                        alignment > 0.0,
+                        "preset {preset:?} submesh {sub_idx} triangle {tri:?} has inward winding (dot={alignment})"
+                    );
+                    checked += 1;
+                }
+                assert!(
+                    checked > 0,
+                    "preset {preset:?} submesh {sub_idx} had no non-degenerate triangles"
+                );
+            }
         }
     }
 }
