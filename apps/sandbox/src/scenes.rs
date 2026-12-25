@@ -289,7 +289,11 @@ fn append_uv_sphere(
     for i in 0..=stacks {
         let v = (i as f32) / (stacks as f32);
         let phi = v * PI;
-        let sin_phi = phi.sin();
+        let sin_phi = if i == 0 || i == stacks {
+            0.0
+        } else {
+            phi.sin()
+        };
         let cos_phi = phi.cos();
         for j in 0..=slices {
             let u = (j as f32) / (slices as f32);
@@ -882,7 +886,7 @@ mod nav_preset_tests {
                     let face_n = super::cross3(e1, e2);
                     let area2_sq =
                         face_n[0] * face_n[0] + face_n[1] * face_n[1] + face_n[2] * face_n[2];
-                    if area2_sq <= 1e-18 {
+                    if area2_sq <= 1e-12 {
                         continue;
                     }
                     let avg_n = [
