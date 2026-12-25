@@ -6,6 +6,7 @@
 
 use ash::vk;
 
+use crate::bindless::{BindlessDeviceCapabilities, probe_bindless_capabilities};
 use crate::error::{RenderError, RenderResult};
 
 /// 纯 CPU 解析实际可用的 MSAA 采样数（最高 4x，颜色或深度附件不支持时确定性回退 1x）。
@@ -37,6 +38,8 @@ pub struct DeviceContext {
     pub device_properties: vk::PhysicalDeviceProperties,
     /// 物理设备基础特性缓存（用于探测 `fill_mode_non_solid` / `large_points`）。
     pub device_features: vk::PhysicalDeviceFeatures,
+    /// 单轨 Vulkan 1.3 Bindless Descriptor Indexing 能力快照。
+    pub bindless_caps: BindlessDeviceCapabilities,
     /// 图形与传输队列句柄。
     pub graphics_queue: vk::Queue,
     /// 图形队列族索引。
@@ -60,11 +63,13 @@ impl DeviceContext {
             unsafe { instance.get_physical_device_memory_properties(physical_device) };
         let device_properties = unsafe { instance.get_physical_device_properties(physical_device) };
         let device_features = unsafe { instance.get_physical_device_features(physical_device) };
+        let bindless_caps = unsafe { probe_bindless_capabilities(instance, physical_device) };
         Self {
             device,
             memory_properties,
             device_properties,
             device_features,
+            bindless_caps,
             graphics_queue,
             graphics_queue_family,
         }
@@ -223,24 +228,42 @@ impl GpuBuffer {
 
     /// 将字节切片写入 `HOST_VISIBLE | HOST_COHERENT` 缓冲区（优先复用持久映射指针）。
     pub fn write_bytes(&self, device: &ash::Device, data: &[u8]) -> RenderResult<()> {
+        self.write_bytes_at(device, 0, data)
+    }
+
+    /// 按指定字节偏移将字节切片写入 `HOST_VISIBLE | HOST_COHERENT` 缓冲区（优先复用持久映射指针）。
+    pub fn write_bytes_at(
+        &self,
+        device: &ash::Device,
+        offset: vk::DeviceSize,
+        data: &[u8],
+    ) -> RenderResult<()> {
         if data.is_empty() {
             return Ok(());
         }
         let byte_len = data.len() as vk::DeviceSize;
-        if byte_len > self.size {
+        let end = offset.checked_add(byte_len).ok_or_else(|| {
+            RenderError::InvalidInput("buffer write offset + length overflow".to_owned())
+        })?;
+        if end > self.size {
             return Err(RenderError::InvalidInput(format!(
-                "buffer write overflow: {byte_len} > {}",
+                "buffer write overflow: offset {offset} + len {byte_len} > {}",
                 self.size
             )));
         }
         if let Some(mapped) = self.mapped {
+            let offset_usize = usize::try_from(offset).map_err(|_| {
+                RenderError::InvalidInput("buffer write offset exceeds usize".to_owned())
+            })?;
             unsafe {
-                std::ptr::copy_nonoverlapping(data.as_ptr(), mapped.0.as_ptr(), data.len());
+                let dst = mapped.0.as_ptr().add(offset_usize);
+                std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
             }
             return Ok(());
         }
         unsafe {
-            let ptr = device.map_memory(self.memory, 0, byte_len, vk::MemoryMapFlags::empty())?;
+            let ptr =
+                device.map_memory(self.memory, offset, byte_len, vk::MemoryMapFlags::empty())?;
             std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.cast::<u8>(), data.len());
             device.unmap_memory(self.memory);
         }

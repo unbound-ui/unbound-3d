@@ -6,6 +6,7 @@ use std::ffi::CStr;
 use ash::vk;
 use unbound_3d_core::{FrameVertexUpdate, Mat3x4, MeshData};
 
+use crate::bindless::{required_bindless_vulkan12_features, validate_bindless_vulkan12_features};
 use crate::diagnostics::RenderDiagnosticsSnapshot;
 use crate::error::{RenderError, RenderResult};
 use crate::instancing::{MeshId, SceneInstance};
@@ -116,10 +117,12 @@ impl HeadlessRenderer {
             .fill_mode_non_solid(supported_features.fill_mode_non_solid == vk::TRUE)
             .large_points(supported_features.large_points == vk::TRUE);
 
+        let mut vk12_features = required_bindless_vulkan12_features();
         let mut vk13_features = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
             .synchronization2(true);
         let device_info = vk::DeviceCreateInfo::default()
+            .push_next(&mut vk12_features)
             .push_next(&mut vk13_features)
             .queue_create_infos(std::slice::from_ref(&queue_info))
             .enabled_features(&enabled_features);
@@ -168,6 +171,18 @@ impl HeadlessRenderer {
     #[must_use]
     pub fn device_name(&self) -> &str {
         &self.device_name
+    }
+
+    /// 返回已启用 Vulkan 1.3 与 Bindless 能力集的设备上下文只读引用。
+    #[must_use]
+    pub const fn device_context(&self) -> &DeviceContext {
+        &self.ctx
+    }
+
+    /// 返回无头渲染器内部的一次性提交命令池句柄。
+    #[must_use]
+    pub const fn command_pool(&self) -> vk::CommandPool {
+        self.command_pool
     }
 
     /// 返回内部 [`PbrRenderer`] 只读引用。
@@ -394,10 +409,16 @@ fn select_physical_device(
         if props.api_version < vk::API_VERSION_1_3 {
             continue;
         }
+        let mut vk12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut vk13 = vk::PhysicalDeviceVulkan13Features::default();
-        let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut vk13);
+        let mut features2 = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut vk12)
+            .push_next(&mut vk13);
         unsafe { instance.get_physical_device_features2(pd, &mut features2) };
-        if vk13.dynamic_rendering == vk::FALSE || vk13.synchronization2 == vk::FALSE {
+        if vk13.dynamic_rendering == vk::FALSE
+            || vk13.synchronization2 == vk::FALSE
+            || validate_bindless_vulkan12_features(&vk12).is_err()
+        {
             continue;
         }
 
@@ -431,9 +452,11 @@ fn select_physical_device(
 
     best.map(|(_, pd, q, name)| (pd, q, name)).ok_or_else(|| {
         RenderError::NoSuitableDevice(if force_cpu {
-            "no Vulkan 1.3 CPU device (Lavapipe) available for UNBOUND_TEST_GPU=cpu".to_owned()
+            "no Vulkan 1.3 Bindless CPU device (Lavapipe) available for UNBOUND_TEST_GPU=cpu"
+                .to_owned()
         } else {
-            "no Vulkan 1.3 device with dynamic_rendering and synchronization2".to_owned()
+            "no Vulkan 1.3 device with dynamic_rendering, synchronization2, and Bindless Descriptor Indexing"
+                .to_owned()
         })
     })
 }

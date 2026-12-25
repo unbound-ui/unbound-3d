@@ -4,6 +4,7 @@
 //! - 通过 [`DeviceContext`] + [`PbrRenderer`] 嵌入外部宿主渲染管线（零冗余桥梁）；
 //! - 通过 [`HeadlessRenderer`] 独立创建无头 Vulkan 1.3 设备执行离屏像素回归测试。
 
+pub mod bindless;
 pub mod contract;
 pub mod diagnostics;
 pub mod error;
@@ -20,6 +21,14 @@ pub mod skinning;
 pub mod texture;
 pub mod vk_helpers;
 
+pub use bindless::{
+    BINDLESS_MATERIALS_BINDING, BINDLESS_SAMPLERS_BINDING, BINDLESS_SET_INDEX,
+    BINDLESS_STORAGE_BUFFERS_BINDING, BINDLESS_TEXTURES_BINDING, BindlessDeviceCapabilities,
+    BindlessPoolConfig, BindlessPoolStats, BindlessReclaimStats, BindlessSamplerDesc,
+    MATERIAL_SLOT_ALIGNMENT, VulkanBindlessPool, probe_bindless_capabilities,
+    query_bindless_support, required_bindless_vulkan12_features,
+    validate_bindless_vulkan12_features,
+};
 pub use contract::{
     BindlessBufferHandle, BindlessHandleKind, BindlessResourcePool, BindlessSamplerHandle,
     BindlessTextureHandle, BlendFactor, BlendOp, BlendState, CanvasDesc, CanvasDimension,
