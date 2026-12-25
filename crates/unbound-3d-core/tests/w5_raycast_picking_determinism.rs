@@ -76,12 +76,8 @@ impl DeterministicRng {
     }
 }
 
-/// 射线与轴对齐包围盒（AABB）求交（Kay-Kajiya Slab 算法，含平行轴与非有限值防护）。
-///
-/// - 命中时返回最近非负参数距离 `t >= 0.0`（起点位于 AABB 内部或表面时返回 `0.0`）；
-/// - 反向射线、未命中或非法输入返回 `None`，绝不触发 panic。
-fn ray_intersects_aabb(origin: Vec3, direction: Vec3, aabb: Aabb) -> Option<f32> {
-    let ray = Ray::try_new(origin, direction)?;
+/// 已归一化射线与轴对齐包围盒（AABB）求交（Kay-Kajiya Slab 算法，避免重复归一化引入 ULP 漂移）。
+fn ray_intersects_aabb_normalized(ray: Ray, aabb: Aabb) -> Option<f32> {
     if !aabb.is_valid() {
         return None;
     }
@@ -126,6 +122,15 @@ fn ray_intersects_aabb(origin: Vec3, direction: Vec3, aabb: Aabb) -> Option<f32>
         return None;
     }
     Some(t_min.max(0.0))
+}
+
+/// 射线与轴对齐包围盒（AABB）求交（Kay-Kajiya Slab 算法，含平行轴与非有限值防护）。
+///
+/// - 命中时返回最近非负参数距离 `t >= 0.0`（起点位于 AABB 内部或表面时返回 `0.0`）；
+/// - 反向射线、未命中或非法输入返回 `None`，绝不触发 panic。
+fn ray_intersects_aabb(origin: Vec3, direction: Vec3, aabb: Aabb) -> Option<f32> {
+    let ray = Ray::try_new(origin, direction)?;
+    ray_intersects_aabb_normalized(ray, aabb)
 }
 
 /// 射线与球体求交（解析二次方程，覆盖相切、内部起点与退化半径防护）。
@@ -208,10 +213,13 @@ fn ray_intersects_triangle(
 
 /// 对有序/无序候选列表执行确定性全量射线拾取（按距离升序 + 稳定 ID 升序）。
 fn pick_aabbs_bruteforce(items: &[BvhItem], origin: Vec3, direction: Vec3) -> Vec<PickHit> {
+    let Some(ray) = Ray::try_new(origin, direction) else {
+        return Vec::new();
+    };
     let mut hits: Vec<PickHit> = items
         .iter()
         .filter_map(|item| {
-            ray_intersects_aabb(origin, direction, item.bounds).map(|distance| PickHit {
+            ray_intersects_aabb_normalized(ray, item.bounds).map(|distance| PickHit {
                 id: item.id,
                 distance,
             })
@@ -229,7 +237,7 @@ fn pick_aabbs_via_bvh(bvh: &Bvh, origin: Vec3, direction: Vec3) -> Vec<PickHit> 
     let Some(root_bounds) = bvh.root_bounds() else {
         return Vec::new();
     };
-    let Some(t_enter) = ray_intersects_aabb(ray.origin, ray.direction, root_bounds) else {
+    let Some(t_enter) = ray_intersects_aabb_normalized(ray, root_bounds) else {
         return Vec::new();
     };
 
@@ -247,8 +255,7 @@ fn pick_aabbs_via_bvh(bvh: &Bvh, origin: Vec3, direction: Vec3) -> Vec<PickHit> 
         .into_iter()
         .filter_map(|id| {
             let bounds = bvh.bounds_of(id)?;
-            ray_intersects_aabb(ray.origin, ray.direction, bounds)
-                .map(|distance| PickHit { id, distance })
+            ray_intersects_aabb_normalized(ray, bounds).map(|distance| PickHit { id, distance })
         })
         .collect();
     hits.sort_by(PickHit::cmp_deterministic);
