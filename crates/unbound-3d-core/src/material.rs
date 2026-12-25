@@ -1,6 +1,68 @@
-//! Metallic-Roughness PBR 材质模型、贴图色彩空间与 UV 寻址模式定义。
+//! 通用材质句柄（[`MaterialHandle`]）及 Metallic-Roughness PBR 材质模型、贴图色彩空间与 UV 寻址模式定义。
+
+use core::fmt;
+
+use bytemuck::{Pod, Zeroable};
+use serde::{Deserialize, Serialize};
 
 use crate::geometry::canonicalize_f32;
+
+/// 指向全局材质 SSBO 中通用 `#[repr(C)]` 材质载荷与 Bindless 贴图编号的 `u32` 句柄。
+///
+/// 官方 [`PbrMaterial`] 与外部自定义风格化材质均通过该句柄平等传递数据，
+/// 不包含任何 PBR 专属字段或底层 Vulkan 内部句柄。
+#[repr(transparent)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Pod, Zeroable, Serialize, Deserialize,
+)]
+pub struct MaterialHandle(pub u32);
+
+impl Default for MaterialHandle {
+    /// 默认返回 [`Self::INVALID`]，避免未赋值句柄静默引用槽位 0。
+    #[inline]
+    fn default() -> Self {
+        Self::INVALID
+    }
+}
+
+impl MaterialHandle {
+    /// 无效/哨兵句柄（`u32::MAX`），表示尚未分配或绑定材质。
+    pub const INVALID: Self = Self(u32::MAX);
+
+    /// 槽位 0 句柄常量（供下游资源池在需要时约定为回退材质槽位）。
+    pub const DEFAULT: Self = Self(0);
+
+    /// 从原始 `u32` 句柄值构造。
+    #[inline]
+    #[must_use]
+    pub const fn new(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    /// 返回底层 `u32` 句柄值。
+    #[inline]
+    #[must_use]
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+
+    /// 判断当前句柄是否为有效句柄（不等于 [`Self::INVALID`]）。
+    #[inline]
+    #[must_use]
+    pub const fn is_valid(self) -> bool {
+        self.0 != Self::INVALID.0
+    }
+}
+
+impl fmt::Display for MaterialHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_valid() {
+            write!(f, "MaterialHandle({})", self.0)
+        } else {
+            f.write_str("MaterialHandle(INVALID)")
+        }
+    }
+}
 
 /// 纹理采样的色彩空间约定。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -416,7 +478,54 @@ fn sanitize_finite(v: f32, fallback: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{AlphaMode, PbrMaterial, TextureColorSpace, TextureSlot};
+    use core::mem::{align_of, size_of};
+
+    use bytemuck::{Pod, Zeroable};
+
+    use super::{AlphaMode, MaterialHandle, PbrMaterial, TextureColorSpace, TextureSlot};
+    use crate::render_layer::RenderLayerMask;
+
+    #[test]
+    fn material_handle_constants_validity_pod_and_display_are_consistent() {
+        assert_eq!(MaterialHandle::new(0), MaterialHandle::DEFAULT);
+        assert_eq!(MaterialHandle::new(u32::MAX), MaterialHandle::INVALID);
+        assert_eq!(MaterialHandle::default(), MaterialHandle::INVALID);
+        assert_eq!(MaterialHandle::new(42).raw(), 42);
+
+        assert!(MaterialHandle::DEFAULT.is_valid());
+        assert!(MaterialHandle::new(42).is_valid());
+        assert!(MaterialHandle::new(u32::MAX - 1).is_valid());
+        assert!(!MaterialHandle::INVALID.is_valid());
+
+        assert_eq!(size_of::<MaterialHandle>(), 4);
+        assert_eq!(align_of::<MaterialHandle>(), 4);
+        assert_eq!(MaterialHandle::zeroed(), MaterialHandle::new(0));
+
+        #[repr(C)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
+        struct TestGpuHeader {
+            layer: RenderLayerMask,
+            material: MaterialHandle,
+            pad: u32,
+        }
+
+        assert_eq!(size_of::<TestGpuHeader>(), 16);
+        let header = TestGpuHeader {
+            layer: RenderLayerMask::layer(3),
+            material: MaterialHandle::new(7),
+            pad: 0,
+        };
+        let bytes = bytemuck::bytes_of(&header);
+        assert_eq!(bytes.len(), 16);
+        let decoded: &TestGpuHeader = bytemuck::from_bytes(bytes);
+        assert_eq!(*decoded, header);
+
+        assert_eq!(MaterialHandle::new(7).to_string(), "MaterialHandle(7)");
+        assert_eq!(
+            MaterialHandle::INVALID.to_string(),
+            "MaterialHandle(INVALID)"
+        );
+    }
 
     #[test]
     fn clamped_roughness_and_metallic_sanitize_nan_and_inf() {
