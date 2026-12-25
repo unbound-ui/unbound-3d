@@ -29,8 +29,15 @@ pub struct GpuMesh {
 
 impl GpuMesh {
     /// 上传 [`MeshData`] 至 GPU：初始化持久化 IBO 与 `DEFAULT_VBO_RING_LEN` 槽位 `vbo_ring`。
-    pub fn upload(ctx: &DeviceContext, mesh_data: MeshData) -> RenderResult<Self> {
+    pub fn upload(ctx: &DeviceContext, mut mesh_data: MeshData) -> RenderResult<Self> {
         validate_mesh_bounds(&mesh_data)?;
+
+        for mat in &mut mesh_data.materials {
+            *mat = mat.sanitized();
+        }
+        if mesh_data.bounds.is_none_or(|b| !b.is_valid()) {
+            mesh_data.bounds = Aabb::from_vertices(&mesh_data.vertices);
+        }
 
         let vbo_bytes: &[u8] = bytemuck::cast_slice(&mesh_data.vertices);
         let ibo_bytes: &[u8] = bytemuck::cast_slice(&mesh_data.indices);
@@ -327,15 +334,28 @@ fn dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
     dx * dx + dy * dy + dz * dz
 }
 
-/// 校验上传网格的顶点、索引与子网格区间边界，防止 GPU 越界索引读取或绘制调用。
+/// 校验上传网格的顶点有限性、索引对齐与子网格区间边界，防止 GPU 越界读取或 `NaN` 污染。
 pub(crate) fn validate_mesh_bounds(mesh_data: &MeshData) -> RenderResult<()> {
     if mesh_data.vertices.is_empty() || mesh_data.indices.is_empty() {
         return Err(RenderError::InvalidInput(
             "mesh upload requires non-empty vertices and indices".to_owned(),
         ));
     }
+    if !mesh_data.indices.len().is_multiple_of(3) {
+        return Err(RenderError::InvalidInput(format!(
+            "mesh index count {} is not a multiple of 3",
+            mesh_data.indices.len()
+        )));
+    }
 
     let vertex_count = mesh_data.vertices.len();
+    for (v_idx, vertex) in mesh_data.vertices.iter().enumerate() {
+        if !vertex.is_finite() {
+            return Err(RenderError::InvalidInput(format!(
+                "mesh vertex[{v_idx}] contains non-finite attributes"
+            )));
+        }
+    }
     if let Some(skin_vertices) = &mesh_data.skin_vertices
         && skin_vertices.len() != vertex_count
     {
@@ -456,5 +476,45 @@ mod tests {
         )
         .with_skin_vertices(vec![unbound_3d_core::SkinVertex::rigid(0); 3]);
         assert!(validate_mesh_bounds(&good).is_ok());
+    }
+
+    #[test]
+    fn validate_mesh_bounds_rejects_non_finite_vertices_and_unaligned_indices() {
+        let bad_pos = MeshData::new(
+            vec![
+                PbrVertex::new([f32::NAN, 0.0, 0.0], [0.0, 1.0, 0.0]),
+                PbrVertex::new([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+                PbrVertex::new([0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+            ],
+            vec![0, 1, 2],
+            vec![Submesh::new(0, 3, 0)],
+            vec![PbrMaterial::default()],
+        );
+        let err = validate_mesh_bounds(&bad_pos).expect_err("non-finite vertex must fail");
+        assert!(err.to_string().contains("non-finite"));
+
+        let bad_uv = MeshData::new(
+            vec![
+                PbrVertex::new([0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).with_uv0([f32::INFINITY, 0.0]),
+                PbrVertex::new([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+                PbrVertex::new([0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+            ],
+            vec![0, 1, 2],
+            vec![Submesh::new(0, 3, 0)],
+            vec![PbrMaterial::default()],
+        );
+        assert!(validate_mesh_bounds(&bad_uv).is_err());
+
+        let unaligned = MeshData::new(
+            vec![
+                PbrVertex::new([0.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+                PbrVertex::new([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+                PbrVertex::new([0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+            ],
+            vec![0, 1],
+            vec![Submesh::new(0, 2, 0)],
+            vec![PbrMaterial::default()],
+        );
+        assert!(validate_mesh_bounds(&unaligned).is_err());
     }
 }
