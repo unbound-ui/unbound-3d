@@ -28,7 +28,8 @@ use unbound_3d_render::{
     PbrPipelineVariant, PbrPushConstants, RenderGraphBuilder, RenderPassInput, ResourceState,
     SceneInstance, TonemapPushConstants, UpAxis, build_main_viewport_and_scissor, build_scene_bvh,
     build_standard_viewport_and_scissor, compute_light_view_proj, compute_shadow_normal_bias,
-    compute_submesh_draw_order, cull_and_batch_view, f32_to_f16, resolve_hdr_extent,
+    compute_submesh_draw_order, cull_and_batch_view, f32_to_f16, look_at_rh_glam,
+    orthographic_rh_zo_glam, resolve_hdr_extent,
     resolve_msaa_sample_count, resolve_pbr_pipeline_key, sanitize_clear_color,
     skin_vertex_input_descriptions, viewport_aspect,
 };
@@ -348,7 +349,7 @@ fn non_finite_and_negative_zero_sanitization_never_panics() {
         "GpuInstanceData.color_tint",
     );
     assert_all_f32_finite_and_no_neg_zero(
-        bytemuck::bytes_of(&gpu_skinned.material_params[0..3]),
+        bytemuck::cast_slice(&gpu_skinned.material_params[0..3]),
         "GpuInstanceData.material_params[0..3]",
     );
     assert_eq!(gpu_skinned.material_params[3].to_bits(), 42_u32);
@@ -594,8 +595,8 @@ fn batch_pipeline_submesh_helper_and_render_graph_order_determinism() {
     let mut rotated_instances = base_instances.clone();
     rotated_instances.rotate_left(3);
 
-    let view = Mat4::look_at_rh(Vec3::new(0.0, 0.0, 10.0), Vec3::ZERO, Vec3::Y);
-    let proj = Mat4::orthographic_rh(-5.0, 5.0, -5.0, 5.0, 0.1, 30.0);
+    let view = look_at_rh_glam(Vec3::new(0.0, 0.0, 10.0), Vec3::ZERO, Vec3::Y);
+    let proj = orthographic_rh_zo_glam(5.0, 1.0, 0.1, 30.0);
     let frustum = Frustum::from_view_proj(proj * view);
 
     let run_cull = |input: &[SceneInstance], shadow_only: bool| {
@@ -684,7 +685,7 @@ fn batch_pipeline_submesh_helper_and_render_graph_order_determinism() {
     let mut keys_fwd = Vec::new();
     for skinned in [false, true] {
         for mode in [
-            DebugShadingMode::Lit,
+            DebugShadingMode::SolidLit,
             DebugShadingMode::Wireframe,
             DebugShadingMode::PointCloud,
             DebugShadingMode::Overdraw,
@@ -722,7 +723,7 @@ fn batch_pipeline_submesh_helper_and_render_graph_order_determinism() {
     assert_eq!(
         resolve_pbr_pipeline_key(
             false,
-            DebugShadingMode::Lit,
+            DebugShadingMode::SolidLit,
             AlphaMode::Blend,
             false,
             CullMode::Back,
@@ -797,8 +798,8 @@ fn batch_pipeline_submesh_helper_and_render_graph_order_determinism() {
 fn double_run_bit_for_bit_determinism_across_full_cpu_frame_prep() {
     let run_once = || {
         let mut input = RenderPassInput::new(1280, 720);
-        input.quality_tier = RenderQualityTier::Balanced;
-        input.debug_mode = DebugShadingMode::Lit;
+        input.quality_tier = RenderQualityTier::Studio;
+        input.debug_mode = DebugShadingMode::SolidLit;
         input.show_ground_grid = true;
         input.show_aabb_bounds = true;
         input.ground_elevation = -0.0;

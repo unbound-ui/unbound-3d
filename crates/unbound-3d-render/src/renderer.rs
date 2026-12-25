@@ -3060,7 +3060,6 @@ pub fn resolve_hdr_extent(
 /// 构造主 PBR 通道的负高度视口与剪裁矩形（世界 `+Y` 朝向图像顶部且保持逆时针正面绕序）。
 ///
 /// 零尺寸输入安全钳制至 `1x1`，避免生成退化或非有限视口参数。
-#[must_use]
 pub fn build_main_viewport_and_scissor(width: u32, height: u32) -> (vk::Viewport, vk::Rect2D) {
     let w = width.max(1);
     let h = height.max(1);
@@ -3083,7 +3082,6 @@ pub fn build_main_viewport_and_scissor(width: u32, height: u32) -> (vk::Viewport
 }
 
 /// 构造阴影深度与全屏 Tonemap 通道的标准正向视口与剪裁矩形（零尺寸安全钳制至 `1x1`）。
-#[must_use]
 pub fn build_standard_viewport_and_scissor(width: u32, height: u32) -> (vk::Viewport, vk::Rect2D) {
     let w = width.max(1);
     let h = height.max(1);
