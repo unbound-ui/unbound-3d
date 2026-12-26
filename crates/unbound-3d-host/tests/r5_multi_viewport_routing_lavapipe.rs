@@ -20,7 +20,7 @@ use unbound_3d_render::{
     DispatchComputeCommand, DrawCommand, DrawPrimitive, GraphicsPipelineDesc, LoadOp,
     PassCaptureTarget, PassCommand, PassDesc, PassKind, PassResourceAccess, PassResourceBinding,
     PolygonMode, PrimitiveTopology, RenderResult, ShaderBindingDesc, ShaderBindingKind,
-    ShaderModuleDesc, ShaderPipelineDesc, ShaderReflectionSummary, ShaderStage,
+    ShaderModuleDesc, ShaderPipelineDesc, ShaderReflectionDesc, ShaderStage,
     SimpleDrawResourceTable, StencilState, StoreOp, VertexInputLayout,
     load_spirv_module_from_files,
 };
@@ -1187,9 +1187,9 @@ fn pipeline_hot_reload_failure_graceful_fallback_and_recovery_zero_vvl() {
         ShaderModuleDesc {
             stage: ShaderStage::Fragment,
             entry_point: "main".to_owned(),
-            spirv: vec![0xDEAD_BEEF, 0x1234_5678],
+            spirv_words: vec![0xDEAD_BEEF, 0x1234_5678],
             source_label: "stylized_tint.frag".to_owned(),
-            reflection: ShaderReflectionSummary::default(),
+            reflection: ShaderReflectionDesc::default(),
         },
     );
 
@@ -1235,19 +1235,18 @@ fn pipeline_hot_reload_failure_graceful_fallback_and_recovery_zero_vvl() {
         ShaderModuleDesc {
             stage: ShaderStage::Fragment,
             entry_point: "main".to_owned(),
-            spirv: vec![0x0723_0203, 0x0001_0000, 0, 0, 0],
+            spirv_words: vec![0x0723_0203, 0x0001_0000, 0, 0, 0],
             source_label: "stylized_tint.frag".to_owned(),
-            reflection: ShaderReflectionSummary {
+            reflection: ShaderReflectionDesc {
                 bindings: vec![ShaderBindingDesc {
                     set: 2,
                     binding: 0,
                     kind: ShaderBindingKind::SampledImage,
                     count: 1,
                     stage_mask: 0b010,
-                    name: "invalid_set2".to_owned(),
                 }],
                 push_constant_size: 16,
-                ..ShaderReflectionSummary::default()
+                ..ShaderReflectionDesc::default()
             },
         },
     );

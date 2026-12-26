@@ -2616,9 +2616,9 @@ mod tests {
                 ShaderModuleDesc {
                     stage: ShaderStage::Fragment,
                     entry_point: "main".to_owned(),
-                    spirv: vec![0x0723_0203],
+                    spirv_words: vec![0x0723_0203],
                     source_label: "stylized_tint.frag".to_owned(),
-                    reflection: unbound_3d_render::ShaderReflectionSummary::default(),
+                    reflection: unbound_3d_render::ShaderReflectionDesc::default(),
                 },
             );
         }
