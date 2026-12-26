@@ -20,7 +20,8 @@ use crate::render_graph::PassExecutionStats;
 use crate::render_graph::capture::{CapturedFrameReport, PassCaptureTarget};
 use crate::render_graph::executor::{PassExecutionContext, RenderGraphExecutor};
 use crate::shader_pipeline::{
-    ShaderPipelineCache, build_pipeline_layout, shader_binding_kind_to_vk,
+    ShaderPipelineCache, build_pipeline_layout, default_push_constant_stages,
+    shader_binding_kind_to_vk,
 };
 use crate::vk_helpers::{GpuBuffer, ImageSubresourceBarrierDesc, cmd_transition_image_subresource};
 
@@ -260,16 +261,7 @@ impl OffscreenGraphSession {
         bindings.sort_by_key(|b| b.binding);
 
         let push_constant_size = desc.push_constant_size();
-        let push_constant_stages = match desc {
-            ShaderPipelineDesc::Graphics(g) => {
-                if g.fragment_shader.is_some() {
-                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT
-                } else {
-                    vk::ShaderStageFlags::VERTEX
-                }
-            }
-            ShaderPipelineDesc::Compute(_) => vk::ShaderStageFlags::COMPUTE,
-        };
+        let push_constant_stages = default_push_constant_stages(desc);
 
         let key = PipelineLayoutCacheKey {
             set0_bindings: bindings

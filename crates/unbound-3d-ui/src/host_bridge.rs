@@ -136,6 +136,7 @@ pub fn remap_display_label(remap: PassChannelRemap) -> &'static str {
         PassChannelRemap::ShadowCascade { .. } => "Shadow Cascade",
         PassChannelRemap::AoGrayscale => "AO Grayscale",
         PassChannelRemap::HdrFalseColor => "HDR False Color",
+        PassChannelRemap::OctahedralNormal => "Octahedral Normal",
     }
 }
 
@@ -179,7 +180,7 @@ pub fn build_buffer_options_from_entries(
 
         let category = match entry.default_remap {
             PassChannelRemap::LinearDepth => "Depth",
-            PassChannelRemap::WorldNormal => "Normal",
+            PassChannelRemap::WorldNormal | PassChannelRemap::OctahedralNormal => "Normal",
             PassChannelRemap::ShadowCascade { .. } => "CSM Cascade",
             PassChannelRemap::AoGrayscale => {
                 if lower_canvas.contains("gtao") || lower_pass.contains("gtao") {
