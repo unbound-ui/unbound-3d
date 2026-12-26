@@ -10,6 +10,7 @@ use unbound_3d_render::{
 
 use crate::hdri::HdriImage;
 use crate::ibl_bake::IblRuntime;
+use crate::passes::sky_atmosphere::SkyAtmosphereCouplingParams;
 use crate::renderer::{PbrRenderer, RenderPassInput};
 
 struct OffscreenTarget {
@@ -116,6 +117,11 @@ impl HeadlessPbrRenderer {
     #[must_use]
     pub const fn ibl_runtime(&self) -> &IblRuntime {
         self.renderer.ibl_runtime()
+    }
+
+    #[must_use]
+    pub fn sky_coupling_params(&self) -> Option<SkyAtmosphereCouplingParams> {
+        self.renderer.sky_coupling_params()
     }
 
     #[must_use]

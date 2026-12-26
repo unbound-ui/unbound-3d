@@ -76,7 +76,34 @@ pub use shadow_cascades::{
     CsmCameraInput, CsmCascadeSet, CsmConfig, MAX_SHADOW_CASCADES, ShadowCascade,
     compute_practical_splits,
 };
-pub use strategy::{DEFAULT_PBR_STRATEGY_NAME, DefaultPbrConfig, DefaultPbrStrategy};
+pub use passes::ddgi::{
+    DDGI_IRRADIANCE_BINDING_FLAG_HAS_PROBE_META,
+    DDGI_IRRADIANCE_BINDING_FLAG_PROBE_RELOCATION_ENABLED, DdgiIrradianceVolumeBinding,
+    DdgiProbeRelocationConfig, DdgiProbeStateSummary, GpuDdgiIrradianceBinding,
+};
+pub use passes::hiz_occlusion_cull::{
+    DrawIndexedIndirectCommand, GpuMdiBatchCounters, GpuMdiVisibleInstanceMeta, MdiBatchMeta,
+    MdiCompactionBufferSet, MdiCompactionParamsGpu, MdiCompactionPlan, MdiCpuCompactionBatch,
+    MdiCpuCompactionResult, build_mdi_compaction_plan, evaluate_mdi_compaction_cpu,
+};
+pub use passes::sky_atmosphere::{
+    SkyAtmosphereCouplingParams, evaluate_sky_coupling, evaluate_sky_transmittance,
+};
+pub use passes::volumetric_cloud::{
+    VolumetricCloudShadowBindlessHandles, VolumetricCloudShadowConfig,
+    VolumetricCloudShadowOutputs, VolumetricCloudShadowProjection,
+    VolumetricCloudShadowPushConstants, VolumetricCloudShadowUniform,
+};
+pub use passes::volumetric_fog::{
+    VOLUMETRIC_FOG_DEFAULT_GI_INDIRECT_WEIGHT, VOLUMETRIC_FOG_FLAG_USE_DDGI,
+    VOLUMETRIC_FOG_MAX_GI_INDIRECT_WEIGHT, VolumetricFogDdgiCouplingUniform,
+    volumetric_fog_ddgi_inscatter_cpu,
+};
+pub use strategy::{
+    DEFAULT_PBR_STRATEGY_NAME, DefaultPbrConfig, DefaultPbrStrategy, R5AssemblyConfig,
+    R5ComputeVfxRuntime, R5DdgiRuntime, R5HiZCullRuntime, R5VolumetricCloudRuntime,
+    R5VolumetricFogRuntime, R6HiZMdiRuntime, R6VolumetricCloudShadowRuntime,
+};
 pub use unbound_3d_core::{
     GpuDirectionalLight, GpuLightBuffer, GpuLightBufferHeader, GpuPointLight, GpuSpotLight,
     LightValidationError, MAX_GPU_DIRECTIONAL_LIGHTS, MAX_GPU_POINT_LIGHTS, MAX_GPU_SPOT_LIGHTS,

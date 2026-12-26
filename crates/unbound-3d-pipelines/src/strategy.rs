@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use unbound_3d_core::{
     AntiAliasingConfig, AntiAliasingMode, DebugShadingMode, GpuLightBuffer, GtaoConfig,
     HeightFogConfig, RenderLayerMask, RenderQualityTier, SurfaceShadingFlags,
@@ -7,20 +8,22 @@ use unbound_3d_render::math::camera_view_and_proj;
 use unbound_3d_render::{
     BindlessBufferHandle, CanvasDesc, CanvasDimension, CanvasExtent, CanvasFormat, CanvasLifetime,
     CanvasUsage, ColorAttachmentDesc, DepthStencilAttachmentDesc, HistoryResetReason, LoadOp,
-    OutputColorContract, PassDesc, PassKind, PassResourceAccess, PassResourceBinding, RenderResult,
-    RenderStrategy, StoreOp, StrategyFrameInput, StrategyFramePlan,
+    OutputColorContract, PassBufferAccess, PassBufferBinding, PassDesc, PassKind,
+    PassResourceAccess, PassResourceBinding, RenderError, RenderResult, RenderStrategy, StoreOp,
+    StrategyFrameInput, StrategyFramePlan,
 };
 
 use crate::ibl_bake::GiProbeBindings;
 use crate::passes::anti_aliasing::{AntiAliasingPart, AntiAliasingPassConfig};
 use crate::passes::bloom_tonemap::{BloomTonemapConfig, BloomTonemapPart, MAX_BLOOM_MIP_LEVELS};
 use crate::passes::csm_shadow::{CsmPcfKernel, CsmShadowConfig, CsmShadowPart};
-use crate::passes::ddgi::{DdgiPart, DdgiPassConfig};
+use crate::passes::ddgi::{DdgiPart, DdgiPassConfig, DdgiProbeRelocationConfig};
 use crate::passes::decal_cluster::{
     DecalClusterConfig, DecalClusterCullPushConstants, DecalClusterPart,
 };
 use crate::passes::depth_normal_prepass::{
-    DepthNormalPrepassConfig, DepthNormalPrepassPart, PrepassStencilWriteGroup,
+    DepthNormalIndirectBucket, DepthNormalPrepassConfig, DepthNormalPrepassPart,
+    DepthNormalPrepassTarget, PrepassStencilWriteGroup,
 };
 use crate::passes::gpu_particles::{
     ComputeVfxBuffers, ComputeVfxConfig, ComputeVfxFrameParams, ComputeVfxPart,
@@ -29,13 +32,16 @@ use crate::passes::gtao::{GtaoCameraParams, GtaoPart, GtaoPassConfig};
 use crate::passes::height_fog::{HeightFogPart, HeightFogPassConfig};
 use crate::passes::hiz_occlusion_cull::{
     HiZCullBucketMeta, HiZCullBufferSet, HiZOcclusionCullConfig, HiZOcclusionCullPart,
+    MdiBatchMeta, MdiCompactionBufferSet,
 };
 use crate::passes::hiz_pyramid::{HiZPyramidConfig, HiZPyramidPart};
 use crate::passes::motion_vectors::{
     DynamicMotionDraw, MotionVectorsConfig, MotionVectorsFrameParams, MotionVectorsPart,
 };
 use crate::passes::scene_snapshot::{SceneSnapshotConfig, SceneSnapshotPart};
-use crate::passes::sky_atmosphere::{SkyAtmosphereConfig, SkyAtmospherePart};
+use crate::passes::sky_atmosphere::{
+    SkyAtmosphereConfig, SkyAtmosphereCouplingParams, SkyAtmospherePart,
+};
 use crate::passes::ssgi::{SsgiConfig, SsgiFrameParams, SsgiInputs, SsgiPart};
 use crate::passes::ssr::{SsrConfig, SsrFrameParams, SsrInputs, SsrPart};
 use crate::passes::transparent_refraction::{
@@ -43,13 +49,14 @@ use crate::passes::transparent_refraction::{
     TransparentRefractionPart,
 };
 use crate::passes::volumetric_cloud::{
-    VolumetricCloudBindlessHandles, VolumetricCloudConfig, VolumetricCloudFrameInput,
-    VolumetricCloudInputs, VolumetricCloudPart,
+    VolumetricCloudAtmosphereInput, VolumetricCloudBindlessHandles, VolumetricCloudConfig,
+    VolumetricCloudFrameInput, VolumetricCloudInputs, VolumetricCloudPart,
+    VolumetricCloudShadowBindlessHandles, VolumetricCloudShadowConfig,
 };
 use crate::passes::volumetric_fog::{
-    FogMode, VolumetricFogCompositePushConstants, VolumetricFogConfig,
-    VolumetricFogInjectPushConstants, VolumetricFogInputs, VolumetricFogIntegratePushConstants,
-    VolumetricFogPart,
+    FogMode, VOLUMETRIC_FOG_FLAG_USE_DDGI, VolumetricFogCompositePushConstants,
+    VolumetricFogConfig, VolumetricFogInjectPushConstants, VolumetricFogInputs,
+    VolumetricFogIntegratePushConstants, VolumetricFogPart,
 };
 
 pub const DEFAULT_PBR_STRATEGY_NAME: &str = "default_pbr";
@@ -176,18 +183,94 @@ pub struct R5ComputeVfxRuntime {
     pub params: ComputeVfxFrameParams,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
+pub struct R6HiZMdiRuntime {
+    pub mdi_buffers: MdiCompactionBufferSet,
+    pub mdi_batches: Vec<MdiBatchMeta>,
+    pub mdi_draw_indirect_buf: BindlessBufferHandle,
+    pub mdi_batch_counters_buf: BindlessBufferHandle,
+}
+
+impl R6HiZMdiRuntime {
+    #[must_use]
+    pub fn new(
+        mdi_buffers: MdiCompactionBufferSet,
+        mdi_batches: Vec<MdiBatchMeta>,
+        mdi_draw_indirect_buf: BindlessBufferHandle,
+        mdi_batch_counters_buf: BindlessBufferHandle,
+    ) -> Self {
+        Self {
+            mdi_buffers,
+            mdi_batches,
+            mdi_draw_indirect_buf,
+            mdi_batch_counters_buf,
+        }
+    }
+
+    pub fn validate(&self) -> RenderResult<()> {
+        self.mdi_buffers.validate()?;
+        if !self.mdi_draw_indirect_buf.is_valid() || !self.mdi_batch_counters_buf.is_valid() {
+            return Err(RenderError::InvalidInput(
+                "R6HiZMdiRuntime requires valid mdi_draw_indirect_buf and mdi_batch_counters_buf"
+                    .to_owned(),
+            ));
+        }
+        if self.mdi_batches.is_empty() {
+            return Err(RenderError::InvalidInput(
+                "R6HiZMdiRuntime requires at least one MdiBatchMeta".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct R6VolumetricCloudShadowRuntime {
+    pub shadow_handles: VolumetricCloudShadowBindlessHandles,
+    pub shadow_world_center: [f32; 3],
+}
+
+impl R6VolumetricCloudShadowRuntime {
+    #[must_use]
+    pub const fn new(
+        shadow_handles: VolumetricCloudShadowBindlessHandles,
+        shadow_world_center: [f32; 3],
+    ) -> Self {
+        Self {
+            shadow_handles,
+            shadow_world_center,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct R5AssemblyConfig {
+    #[serde(default)]
     pub hiz_cull: Option<HiZOcclusionCullConfig>,
+    #[serde(default)]
     pub decal_cluster: Option<DecalClusterConfig>,
+    #[serde(default)]
     pub ddgi: Option<DdgiPassConfig>,
+    #[serde(default)]
     pub ssgi: Option<SsgiConfig>,
+    #[serde(default)]
     pub volumetric_fog: Option<VolumetricFogConfig>,
+    #[serde(default)]
     pub volumetric_cloud: Option<VolumetricCloudConfig>,
+    #[serde(default)]
     pub compute_vfx: Option<ComputeVfxConfig>,
+    #[serde(default)]
     pub stencil_bit_table_enabled: bool,
+    #[serde(default)]
     pub decal_receiver_mask: Option<RenderLayerMask>,
+    #[serde(default)]
     pub stencil_write_groups: Vec<PrepassStencilWriteGroup>,
+    #[serde(default)]
+    pub hiz_mdi_enabled: bool,
+    #[serde(default)]
+    pub sky_cloud_coupling_enabled: bool,
+    #[serde(default)]
+    pub volumetric_cloud_shadow: Option<VolumetricCloudShadowConfig>,
 }
 
 #[derive(Debug, Clone)]
@@ -210,6 +293,10 @@ pub struct DefaultPbrStrategy {
     r5_volumetric_fog_runtime: Option<R5VolumetricFogRuntime>,
     r5_volumetric_cloud_runtime: Option<R5VolumetricCloudRuntime>,
     r5_compute_vfx_runtime: Option<R5ComputeVfxRuntime>,
+    r6_hiz_mdi_runtime: Option<R6HiZMdiRuntime>,
+    r6_cloud_shadow_runtime: Option<R6VolumetricCloudShadowRuntime>,
+    r6_ddgi_relocation: Option<DdgiProbeRelocationConfig>,
+    r6_volumetric_fog_ddgi_coupling_buf: Option<BindlessBufferHandle>,
     last_extent: Option<(u32, u32)>,
     detach_count: u64,
 }
@@ -249,6 +336,10 @@ impl DefaultPbrStrategy {
             r5_volumetric_fog_runtime: None,
             r5_volumetric_cloud_runtime: None,
             r5_compute_vfx_runtime: None,
+            r6_hiz_mdi_runtime: None,
+            r6_cloud_shadow_runtime: None,
+            r6_ddgi_relocation: None,
+            r6_volumetric_fog_ddgi_coupling_buf: None,
             last_extent: None,
             detach_count: 0,
         }
@@ -351,6 +442,109 @@ impl DefaultPbrStrategy {
         self.r5.stencil_bit_table_enabled = enabled;
         self.r5.decal_receiver_mask = decal_receiver_mask;
         self.r5.stencil_write_groups = stencil_write_groups;
+    }
+
+    pub fn set_r6_hiz_mdi(
+        &mut self,
+        enabled: bool,
+        runtime: Option<R6HiZMdiRuntime>,
+    ) -> RenderResult<()> {
+        if let Some(rt) = &runtime {
+            rt.validate()?;
+        }
+        self.r5.hiz_mdi_enabled = enabled;
+        self.r6_hiz_mdi_runtime = runtime;
+        Ok(())
+    }
+
+    pub fn set_r6_sky_cloud_coupling_enabled(&mut self, enabled: bool) {
+        self.r5.sky_cloud_coupling_enabled = enabled;
+    }
+
+    pub fn set_r6_volumetric_cloud_shadow(
+        &mut self,
+        config: Option<VolumetricCloudShadowConfig>,
+        runtime: Option<R6VolumetricCloudShadowRuntime>,
+    ) -> RenderResult<()> {
+        if let Some(cfg) = &config {
+            cfg.validate()?;
+        }
+        self.r5.volumetric_cloud_shadow = config;
+        self.r6_cloud_shadow_runtime = runtime;
+        Ok(())
+    }
+
+    pub fn set_r6_ddgi_relocation(
+        &mut self,
+        relocation: Option<DdgiProbeRelocationConfig>,
+    ) -> RenderResult<()> {
+        if let Some(reloc) = &relocation {
+            reloc.validate()?;
+        }
+        self.r6_ddgi_relocation = relocation;
+        Ok(())
+    }
+
+    #[must_use]
+    pub const fn r6_ddgi_relocation(&self) -> Option<DdgiProbeRelocationConfig> {
+        self.r6_ddgi_relocation
+    }
+
+    pub fn set_r6_volumetric_fog_ddgi_coupling_buf(
+        &mut self,
+        buf: Option<BindlessBufferHandle>,
+    ) -> RenderResult<()> {
+        if let Some(handle) = buf
+            && !handle.is_valid()
+        {
+            return Err(RenderError::InvalidInput(
+                "volumetric fog DDGI coupling buffer handle must be valid".to_owned(),
+            ));
+        }
+        self.r6_volumetric_fog_ddgi_coupling_buf = buf;
+        Ok(())
+    }
+
+    #[must_use]
+    pub const fn r6_volumetric_fog_ddgi_coupling_buf(&self) -> Option<BindlessBufferHandle> {
+        self.r6_volumetric_fog_ddgi_coupling_buf
+    }
+
+    #[must_use]
+    pub fn effective_hiz_mdi_enabled_for_role(&self, role: ViewportRole) -> bool {
+        self.effective_hiz_cull_enabled_for_role(role)
+            && self.r5.hiz_mdi_enabled
+            && self.r6_hiz_mdi_runtime.is_some()
+    }
+
+    #[must_use]
+    pub fn effective_volumetric_cloud_shadow_enabled_for_role(&self, role: ViewportRole) -> bool {
+        self.effective_volumetric_cloud_enabled_for_role(role)
+            && self
+                .r5
+                .volumetric_cloud_shadow
+                .as_ref()
+                .is_some_and(|c| c.enabled)
+            && self.r6_cloud_shadow_runtime.is_some()
+    }
+
+    #[must_use]
+    pub fn effective_volumetric_fog_ddgi_coupling_enabled_for_role(
+        &self,
+        role: ViewportRole,
+    ) -> bool {
+        let ddgi_available = self.effective_ddgi_update_enabled_for_role(role)
+            || self.effective_ddgi_shared_read_for_role(role);
+        ddgi_available
+            && self.effective_volumetric_fog_enabled_for_role(role)
+            && self
+                .r5
+                .volumetric_fog
+                .as_ref()
+                .is_some_and(|c| c.gi_indirect_weight > 0.0)
+            && self
+                .r6_volumetric_fog_ddgi_coupling_buf
+                .is_some_and(BindlessBufferHandle::is_valid)
     }
 
     #[must_use]
@@ -520,6 +714,13 @@ impl DefaultPbrStrategy {
     #[must_use]
     pub const fn sky_atmosphere(&self) -> Option<&SkyAtmosphereConfig> {
         self.sky_atmosphere.as_ref()
+    }
+
+    #[must_use]
+    pub fn sky_coupling_params(&self) -> Option<SkyAtmosphereCouplingParams> {
+        self.sky_atmosphere
+            .as_ref()
+            .map(SkyAtmosphereConfig::to_coupling_params)
     }
 
     pub fn set_sky_atmosphere(&mut self, config: Option<SkyAtmosphereConfig>) -> RenderResult<()> {
@@ -744,6 +945,9 @@ impl RenderStrategy for DefaultPbrStrategy {
         let sky_enabled = self.effective_sky_enabled();
         let ssr_enabled = self.effective_ssr_enabled();
         let hiz_cull_enabled = self.effective_hiz_cull_enabled_for_role(role);
+        let hiz_mdi_enabled = self.effective_hiz_mdi_enabled_for_role(role);
+        let volumetric_cloud_shadow_enabled =
+            self.effective_volumetric_cloud_shadow_enabled_for_role(role);
         let decal_cluster_enabled = self.effective_decal_cluster_enabled();
         let ddgi_update_enabled = self.effective_ddgi_update_enabled_for_role(role);
         let ddgi_shared_read = self.effective_ddgi_shared_read_for_role(role);
@@ -836,7 +1040,78 @@ impl RenderStrategy for DefaultPbrStrategy {
             }
             let prepass_part = DepthNormalPrepassPart::new(prepass_cfg)?;
 
-            let prepass_outputs = if hiz_cull_enabled
+            let prepass_outputs = if hiz_mdi_enabled
+                && let Some(hiz_cull_cfg) = &self.r5.hiz_cull
+                && let Some(rt) = &self.r5_hiz_cull_runtime
+                && let Some(mdi_rt) = &self.r6_hiz_mdi_runtime
+            {
+                let hiz_cull_part = HiZOcclusionCullPart::new(hiz_cull_cfg.clone())?;
+                let pass1_idx = plan.passes.len();
+                let _mdi_cull = hiz_cull_part
+                    .attach_mdi_compaction_pass(
+                        &mut plan,
+                        "hiz_cull_mdi_compact",
+                        &mdi_rt.mdi_buffers,
+                        None,
+                        rt.instance_count,
+                    )?
+                    .ok_or_else(|| {
+                        RenderError::InvalidInput(
+                            "hiz_cull_mdi_compact unexpectedly returned None while enabled"
+                                .to_owned(),
+                        )
+                    })?;
+                let mdi_buckets: Vec<DepthNormalIndirectBucket> = mdi_rt
+                    .mdi_batches
+                    .iter()
+                    .map(|b| {
+                        b.to_indirect_bucket(
+                            mdi_rt.mdi_draw_indirect_buf,
+                            mdi_rt.mdi_batch_counters_buf,
+                        )
+                    })
+                    .collect();
+                let prepass_mdi = prepass_part.attach_instanced_indirect_count(
+                    &mut plan,
+                    "prepass_mdi",
+                    DepthNormalPrepassTarget::ClearNewCanvases,
+                    camera_view_proj,
+                    rt.instance_buffer,
+                    &mdi_buckets,
+                    rt.roughness,
+                    rt.surface_flags,
+                )?;
+                let mut final_hiz_cfg = HiZPyramidConfig::standard();
+                final_hiz_cfg.source_depth_canvas = prepass_part.config().depth_canvas_name.clone();
+                final_hiz_cfg.target_hiz_canvas = hiz_cull_cfg.final_hiz_canvas_name.clone();
+                final_hiz_cfg.is_history = true;
+                final_hiz_cfg.pass_name_prefix = hiz_cull_cfg.final_hiz_pass_prefix.clone();
+                final_hiz_cfg.side_effect = hiz_cull_cfg.side_effect;
+                final_hiz_cfg.capture_output = hiz_cull_cfg.capture_output;
+                let hiz_final_part = HiZPyramidPart::new(final_hiz_cfg)?;
+                let hiz_final = hiz_final_part
+                    .attach(
+                        &mut plan,
+                        prepass_mdi.depth_canvas,
+                        viewport_width,
+                        viewport_height,
+                    )?
+                    .ok_or_else(|| {
+                        RenderError::InvalidInput(
+                            "hiz_build_final unexpectedly disabled in MDI path".to_owned(),
+                        )
+                    })?;
+                if input.history_valid
+                    && let Some(pass1) = plan.passes.get_mut(pass1_idx)
+                {
+                    pass1.accesses.push(PassResourceBinding::new(
+                        hiz_final.hiz_canvas,
+                        PassResourceAccess::HistoryPreviousRead,
+                    ));
+                }
+                two_pass_hiz_out = Some(hiz_final);
+                prepass_mdi
+            } else if hiz_cull_enabled
                 && let Some(hiz_cull_cfg) = &self.r5.hiz_cull
                 && let Some(rt) = &self.r5_hiz_cull_runtime
             {
@@ -858,7 +1133,7 @@ impl RenderStrategy for DefaultPbrStrategy {
                         rt.surface_flags,
                     )?
                     .ok_or_else(|| {
-                        unbound_3d_render::RenderError::InvalidInput(
+                        RenderError::InvalidInput(
                             "hiz_occlusion_cull unexpectedly returned None while enabled"
                                 .to_owned(),
                         )
@@ -1066,10 +1341,43 @@ impl RenderStrategy for DefaultPbrStrategy {
             })
         };
 
+        let sky_coupling = if self.r5.sky_cloud_coupling_enabled {
+            self.sky_coupling_params()
+        } else {
+            None
+        };
+
+        let mut cloud_shadow_canvas = None;
+        if volumetric_cloud_shadow_enabled
+            && let Some(cloud_cfg) = &self.r5.volumetric_cloud
+            && let Some(shadow_cfg) = &self.r5.volumetric_cloud_shadow
+            && let Some(shadow_rt) = &self.r6_cloud_shadow_runtime
+        {
+            let sun_dir = sky_coupling.map_or_else(
+                || {
+                    self.sky_atmosphere
+                        .as_ref()
+                        .map_or([0.28, 0.88, -0.38], |sky| sky.sun_direction)
+                },
+                |coupling| coupling.sun_direction,
+            );
+            let cloud_part = VolumetricCloudPart::new(cloud_cfg.clone())?;
+            if let Some(shadow_out) = cloud_part.attach_shadow_map(
+                &mut plan,
+                shadow_cfg,
+                shadow_rt.shadow_world_center,
+                sun_dir,
+                shadow_rt.shadow_handles,
+            )? {
+                cloud_shadow_canvas = Some(shadow_out.shadow_canvas);
+            }
+        }
+
         let mut main_accesses = Vec::with_capacity(
             csm_shadow_canvases.len()
                 + usize::from(gtao_ao_canvas.is_some())
                 + usize::from(ddgi_irradiance_canvas.is_some())
+                + usize::from(cloud_shadow_canvas.is_some())
                 + 3,
         );
         for &shadow_canvas in &csm_shadow_canvases {
@@ -1087,6 +1395,12 @@ impl RenderStrategy for DefaultPbrStrategy {
         if let Some(ddgi_irr) = ddgi_irradiance_canvas {
             main_accesses.push(PassResourceBinding {
                 canvas: ddgi_irr,
+                access: PassResourceAccess::SampledRead,
+            });
+        }
+        if let Some(cs_canvas) = cloud_shadow_canvas {
+            main_accesses.push(PassResourceBinding {
+                canvas: cs_canvas,
                 access: PassResourceAccess::SampledRead,
             });
         }
@@ -1273,6 +1587,11 @@ impl RenderStrategy for DefaultPbrStrategy {
             && let Some(rt) = &self.r5_volumetric_cloud_runtime
         {
             let cloud_part = VolumetricCloudPart::new(cloud_cfg.clone())?;
+            let mut effective_frame = rt.frame;
+            if let Some(coupling) = &sky_coupling {
+                effective_frame.atmosphere =
+                    VolumetricCloudAtmosphereInput::from_sky_coupling(coupling);
+            }
             let _cloud_out = cloud_part.attach(
                 &mut plan,
                 viewport_width,
@@ -1281,7 +1600,7 @@ impl RenderStrategy for DefaultPbrStrategy {
                     target_hdr: post_hdr_canvas,
                     scene_depth: hdr_depth_id,
                 },
-                &rt.frame,
+                &effective_frame,
                 rt.bindless,
             )?;
         }
@@ -1291,19 +1610,57 @@ impl RenderStrategy for DefaultPbrStrategy {
             && let Some(rt) = &self.r5_volumetric_fog_runtime
         {
             let vf_part = VolumetricFogPart::new(vf_cfg.clone())?;
+            let ddgi_coupling_buf = if ddgi_irradiance_canvas.is_some()
+                && vf_cfg.gi_indirect_weight > 0.0
+            {
+                self.r6_volumetric_fog_ddgi_coupling_buf
+                    .filter(|h| h.is_valid())
+            } else {
+                None
+            };
+            let mut inject_pc = rt.inject_push_constants;
+            let mut integrate_pc = rt.integrate_push_constants;
+            if let Some(buf) = ddgi_coupling_buf {
+                inject_pc = inject_pc.with_ddgi_coupling_buf(buf.raw());
+                integrate_pc.flags |= VOLUMETRIC_FOG_FLAG_USE_DDGI;
+            }
             if let Some(vf_out) = vf_part.attach(
                 &mut plan,
                 VolumetricFogInputs {
                     scene_hdr: post_hdr_canvas,
                     scene_depth: hdr_depth_id,
-                    inject_push_constants: rt.inject_push_constants,
-                    integrate_push_constants: rt.integrate_push_constants,
+                    inject_push_constants: inject_pc,
+                    integrate_push_constants: integrate_pc,
                     composite_push_constants: rt.composite_push_constants,
                 },
                 rt.history_reset,
                 rt.frame_index,
                 rt.dt,
             )? {
+                if let Some(inject_pass) = plan
+                    .passes
+                    .iter_mut()
+                    .find(|p| p.name == vf_out.inject_pass_name)
+                {
+                    if let Some(cs_canvas) = cloud_shadow_canvas {
+                        inject_pass.accesses.push(PassResourceBinding::new(
+                            cs_canvas,
+                            PassResourceAccess::SampledRead,
+                        ));
+                    }
+                    if let (Some(ddgi_irr), Some(buf)) =
+                        (ddgi_irradiance_canvas, ddgi_coupling_buf)
+                    {
+                        inject_pass.accesses.push(PassResourceBinding::new(
+                            ddgi_irr,
+                            PassResourceAccess::SampledRead,
+                        ));
+                        inject_pass.buffer_accesses.push(PassBufferBinding::whole(
+                            buf,
+                            PassBufferAccess::ShaderRead,
+                        ));
+                    }
+                }
                 post_hdr_canvas = vf_out.output_hdr_canvas;
             }
         }

@@ -48,7 +48,9 @@ use crate::passes::csm_shadow::{
 };
 use crate::passes::gtao::GtaoPassConfig;
 use crate::passes::height_fog::HeightFogPassConfig;
-use crate::passes::sky_atmosphere::{SkyAtmosphereConfig, SkyAtmospherePart};
+use crate::passes::sky_atmosphere::{
+    SkyAtmosphereConfig, SkyAtmosphereCouplingParams, SkyAtmospherePart,
+};
 use crate::pipeline::{
     PbrPipelineSet, TonemapPipelineKey, build_shadow_pipeline, build_skinned_shadow_pipeline,
     build_tonemap_pipeline,
@@ -1798,6 +1800,13 @@ impl PbrRenderer {
     #[must_use]
     pub const fn sky_atmosphere(&self) -> Option<&SkyAtmosphereConfig> {
         self.sky_config.as_ref()
+    }
+
+    #[must_use]
+    pub fn sky_coupling_params(&self) -> Option<SkyAtmosphereCouplingParams> {
+        self.sky_config
+            .as_ref()
+            .map(SkyAtmosphereConfig::to_coupling_params)
     }
 
     pub fn set_sky_atmosphere(&mut self, config: Option<SkyAtmosphereConfig>) -> RenderResult<()> {
