@@ -1,6 +1,6 @@
 ---
 id: 2026-12-27-r6-fix1-cloud-shadow-consume
-kind: bugfix
+kind: new-system
 crates:
   - unbound-3d-pipelines
 summary: "R6-FIX-1：在主 PBR 片元着色器与体积雾注入计算着色器中接入 W1-C 2D 云影 Bindless 真实采样消费，配套 Uniform 绑定构造器、SPIR-V 重编与 Lavapipe VVL 数值回归测试。"
