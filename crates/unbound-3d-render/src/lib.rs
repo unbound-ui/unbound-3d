@@ -76,12 +76,12 @@ pub use material::{
     PbrMaterialSlot,
 };
 pub use math::{
-    CAMERA_HISTORY_VALID, CameraUniform, Mat4Array, camera_view_and_proj,
-    camera_view_and_proj_glam, camera_view_proj_glam, canonicalize_mat4, canonicalize_zero,
-    compute_motion_vector, compute_motion_vector_from_clip, look_at_rh_glam, ndc_to_uv,
-    orthographic_rh_zo_glam, orthographic_rh_zo_reverse_z_glam, perspective_rh_zo_glam,
-    perspective_rh_zo_reverse_z_glam, reconstruct_view_pos, reconstruct_world_pos, uv_to_ndc,
-    viewport_aspect, world_to_view_normal,
+    CAMERA_HISTORY_VALID, CameraUniform, Mat4Array, camera_projection, camera_view_and_proj,
+    camera_view_and_proj_glam, camera_view_and_projection, camera_view_proj_glam,
+    canonicalize_mat4, canonicalize_zero, compute_motion_vector, compute_motion_vector_from_clip,
+    look_at_rh_glam, ndc_to_uv, orthographic_rh_zo_glam, orthographic_rh_zo_reverse_z_glam,
+    perspective_rh_zo_glam, perspective_rh_zo_reverse_z_glam, reconstruct_view_pos,
+    reconstruct_world_pos, uv_to_ndc, viewport_aspect, world_to_view_normal,
 };
 pub use mesh_gpu::{DEFAULT_VBO_RING_LEN, GpuMesh, compute_submesh_draw_order};
 pub use offscreen_qa::{
