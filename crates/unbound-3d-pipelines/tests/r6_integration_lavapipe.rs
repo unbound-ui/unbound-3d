@@ -622,8 +622,8 @@ fn find_compute_spirv(plan: &StrategyFramePlan, source_label: &str) -> Vec<u32> 
 
 #[test]
 fn r6_wave2_end_to_end_lavapipe_zero_vvl_sync2() {
-    let config = VvlHarnessConfig::new("unbound-3d-r6-integration-lavapipe")
-        .with_draw_indirect_count(true);
+    let config =
+        VvlHarnessConfig::new("unbound-3d-r6-integration-lavapipe").with_draw_indirect_count(true);
     let Some(harness) = VvlLavapipeHarness::try_new(config) else {
         return;
     };
