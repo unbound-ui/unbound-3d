@@ -15,7 +15,7 @@ verification:
 ## 变更摘要
 
 - **`unbound-3d-render::vvl_test_support` 共享测试底座**：
-  - 在 `crates/unbound-3d-render/Cargo.toml` 新增可选 feature `vvl-test-support = []`，并在 `[dev-dependencies]` 中对自身启用该 feature。
+  - 在 `crates/unbound-3d-render/Cargo.toml` 新增可选 feature `vvl-test-support = []`。
   - 在 `crates/unbound-3d-render/src/lib.rs` 中仅通过 `#[cfg(any(test, feature = "vvl-test-support"))] pub mod vvl_test_support;` 导出，不影响生产构建产物。
   - 实现 `VvlHarnessConfig`、`VvlLog` 与 `VvlLavapipeHarness`，统一收敛全仓既有 VVL + Lavapipe 测试副本的能力差异：
     - 枚举并启用层级别 `VK_EXT_validation_features`（`SYNCHRONIZATION_VALIDATION`）；

@@ -235,6 +235,7 @@ fn select_physical_device(
             .push_next(&mut vk13);
         // SAFETY: Querying supported Vulkan 1.1/1.2/1.3 features from valid physical device.
         unsafe { instance.get_physical_device_features2(pdev, &mut features2) };
+        let supported_features = features2.features;
 
         if vk13.dynamic_rendering == vk::FALSE || vk13.synchronization2 == vk::FALSE {
             continue;
@@ -245,13 +246,13 @@ fn select_physical_device(
         if config.enable_shader_draw_parameters && vk11.shader_draw_parameters == vk::FALSE {
             continue;
         }
-        if config.enable_image_cube_array && features2.features.image_cube_array == vk::FALSE {
+        if config.enable_image_cube_array && supported_features.image_cube_array == vk::FALSE {
             continue;
         }
         if config.enable_draw_indirect_count && vk12.draw_indirect_count == vk::FALSE {
             continue;
         }
-        if config.enable_multi_draw_indirect && features2.features.multi_draw_indirect == vk::FALSE
+        if config.enable_multi_draw_indirect && supported_features.multi_draw_indirect == vk::FALSE
         {
             continue;
         }
@@ -281,7 +282,7 @@ fn select_physical_device(
             physical_device: pdev,
             queue_family: q_idx as u32,
             device_name,
-            supported_features: features2.features,
+            supported_features,
             supported_vk13: vk::PhysicalDeviceVulkan13Features {
                 p_next: std::ptr::null_mut(),
                 ..vk13
