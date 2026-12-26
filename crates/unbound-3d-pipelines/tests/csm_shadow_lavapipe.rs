@@ -446,10 +446,8 @@ fn csm_slang_module_and_shadow_shaders_are_style_neutral_and_compute_friendly() 
         return;
     };
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "unbound_3d_csm_slang_check_{}",
-        std::process::id()
-    ));
+    let tmp_dir =
+        std::env::temp_dir().join(format!("unbound_3d_csm_slang_check_{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(&tmp_dir).expect("create temp dir for slang compile test");
 
