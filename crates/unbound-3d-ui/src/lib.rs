@@ -3,6 +3,7 @@ pub mod controller;
 pub mod host_bridge;
 pub mod light_direction_pad_3d;
 pub mod orientation_gizmo_3d;
+pub mod r5_inspector;
 pub mod state;
 pub mod viewport_3d;
 pub mod viewport_3d_camera_inspector;
@@ -38,6 +39,13 @@ pub use orientation_gizmo_3d::{
     GizmoAxis, GizmoCorner, ORIENTATION_GIZMO_DEFAULT_MARGIN, ORIENTATION_GIZMO_DEFAULT_SIZE,
     ORIENTATION_GIZMO_DEFAULT_Z, OrientationGizmo3DDesc, ProjectedGizmoAxis,
     emit_orientation_gizmo_3d, hit_test_gizmo_axis, project_gizmo_axes,
+};
+pub use r5_inspector::{
+    R5_DEFAULT_INTENSITY_SCALE, R5_DEFAULT_RESOLUTION_SCALE, R5_MAX_INTENSITY_SCALE,
+    R5_MAX_RESOLUTION_SCALE, R5_MIN_INTENSITY_SCALE, R5_MIN_RESOLUTION_SCALE,
+    R5_PRESET_SCHEMA_VERSION, R5DiagnosticSnapshot, R5DiagnosticViewId, R5DiagnosticViewMetadata,
+    R5FeatureDiagnosticEntry, R5FeatureDiagnosticStatus, R5FeatureId, R5FeatureToggleState,
+    R5InspectorPresetId, R5InspectorSettings, R5PresetParseError, R5QualityLevel,
 };
 pub use state::{
     DEFAULT_TURNTABLE_SPEED_RAD_PER_SEC, DEFAULT_UNDO_HISTORY_LIMIT, EscapeOutcome,

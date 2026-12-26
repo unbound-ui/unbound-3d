@@ -10,6 +10,7 @@ use unbound_widgets::CONTROL_LAYER;
 use unbound_widgets::primitive::{glyphs_with_opacity, outlined, surface};
 use unbound_widgets::{ControlState, OverlayElevationTier, SurfaceChrome, WidgetOutput};
 
+use crate::r5_inspector::R5DiagnosticSnapshot;
 use crate::viewport_3d::VIEWPORT_3D_DEFAULT_Z;
 
 pub const DEBUG_INSPECTOR_DEFAULT_WIDTH: f32 = 280.0;
@@ -353,6 +354,20 @@ impl Viewport3DDebugInspectorPanel {
         self.buffer_options = options;
         if self.selected_buffer_index >= self.buffer_options.len() {
             self.selected_buffer_index = 0;
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn with_r5_diagnostic_snapshot(mut self, snapshot: &R5DiagnosticSnapshot) -> Self {
+        let options = snapshot.build_debug_buffer_options();
+        self = self.with_buffer_options(options);
+        if let Some(active_view) = snapshot.active_view
+            && let Some(index) = self.buffer_options.iter().position(|opt| {
+                R5DiagnosticSnapshot::find_view_for_buffer_option(opt) == Some(active_view)
+            })
+        {
+            self.selected_buffer_index = index;
         }
         self
     }
