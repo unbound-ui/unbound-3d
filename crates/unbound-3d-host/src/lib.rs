@@ -25,6 +25,7 @@ use unbound_3d_core::{
 };
 use unbound_3d_pipelines::{PbrRenderer, RenderPassInput};
 pub use unbound_3d_render::contract::strategy::ViewportRole;
+use unbound_3d_render::math::camera_view_and_proj;
 pub use unbound_3d_render::render_graph::{
     InspectablePassEntry, PassChannelRemap, PassInspectionTarget,
 };
@@ -40,7 +41,9 @@ pub use unbound_3d_render::{
     ShaderReloadEvent, ShaderReloadPolicy, ShaderStage, ShaderToolchainError, ShaderWatchSpec,
     SlangOptimizationLevel, SlangcToolchain, StrategyFrameInput, StrategyFramePlan,
 };
-use unbound_3d_render::{CanvasFormat, DeviceContext, RenderError, TextureRgba8};
+use unbound_3d_render::{
+    CanvasFormat, DeviceContext, HistoryResetReason, RenderError, TextureRgba8,
+};
 use unbound_app::ViewportPassFactory;
 use unbound_gpu::{
     CustomViewportPass, GpuError, RenderTargetMode, ViewportColorSpace, ViewportDeviceContext,
@@ -415,6 +418,8 @@ struct HostSceneState {
     last_strategy_plan: Option<StrategyFramePlan>,
     viewport_role: ViewportRole,
     scene_domain_id: u64,
+    routing_revision: u64,
+    scene_reset_revision: u64,
     diagnostics: HostDiagnosticsSnapshot,
     last_render_diagnostics: RenderDiagnosticsSnapshot,
     last_error: Option<String>,
@@ -497,6 +502,8 @@ impl Default for HostSceneState {
             last_strategy_plan: None,
             viewport_role: ViewportRole::Primary,
             scene_domain_id: 0,
+            routing_revision: 0,
+            scene_reset_revision: 0,
             diagnostics: HostDiagnosticsSnapshot::default(),
             last_render_diagnostics: RenderDiagnosticsSnapshot::default(),
             last_error: None,
@@ -579,7 +586,11 @@ impl Viewport3DHostController {
     }
 
     pub fn set_viewport_role(&self, role: ViewportRole) {
-        lock_state(&self.state).viewport_role = role;
+        let mut state = lock_state(&self.state);
+        if state.viewport_role != role {
+            state.viewport_role = role;
+            state.routing_revision = state.routing_revision.wrapping_add(1);
+        }
     }
 
     #[must_use]
@@ -588,7 +599,11 @@ impl Viewport3DHostController {
     }
 
     pub fn set_scene_domain_id(&self, scene_domain_id: u64) {
-        lock_state(&self.state).scene_domain_id = scene_domain_id;
+        let mut state = lock_state(&self.state);
+        if state.scene_domain_id != scene_domain_id {
+            state.scene_domain_id = scene_domain_id;
+            state.routing_revision = state.routing_revision.wrapping_add(1);
+        }
     }
 
     #[must_use]
@@ -745,6 +760,7 @@ impl Viewport3DHostController {
 
     pub fn attach_shader_hot_reloader(&self, reloader: ShaderHotReloader) {
         let mut state = lock_state(&self.state);
+        state.hot_reloaded_shaders.clear();
         state.last_shader_reload_status = reloader.status();
         state.shader_reloader = Some(reloader);
     }
@@ -859,6 +875,19 @@ impl Viewport3DHostController {
         } else {
             state.last_shader_reload_status.clone()
         }
+    }
+
+    #[must_use]
+    pub fn active_shader_override(&self, id: &str) -> Option<ShaderModuleDesc> {
+        lock_state(&self.state)
+            .hot_reloaded_shaders
+            .get(id)
+            .cloned()
+    }
+
+    #[must_use]
+    pub fn active_shader_override_count(&self) -> usize {
+        lock_state(&self.state).hot_reloaded_shaders.len()
     }
 
     #[must_use]
@@ -1070,7 +1099,13 @@ impl Viewport3DHostController {
             custom_runner: None,
             transient_canvases: ViewportTransientCanvases::default(),
             last_extent: None,
+            last_render_scale: None,
+            last_effective_role: None,
+            last_scene_domain_id: None,
+            prev_view_proj: None,
             synced_strategy_revision: u64::MAX,
+            synced_routing_revision: u64::MAX,
+            synced_scene_reset_revision: 0,
             last_frame_instant: None,
             last_custom_clear_srgb: None,
             last_frame_used_default_pbr: true,
@@ -1172,6 +1207,8 @@ impl Viewport3DHostController {
         let next_vert_rev = state.vertex_revision.wrapping_add(1);
         let next_inst_rev = state.instances_revision.wrapping_add(1);
         let next_strategy_rev = state.strategy_revision.wrapping_add(1);
+        let next_routing_rev = state.routing_revision.wrapping_add(1);
+        let next_scene_reset_rev = state.scene_reset_revision.wrapping_add(1);
         let diagnostics = state.diagnostics;
         let last_render_diagnostics = state.last_render_diagnostics.clone();
 
@@ -1180,6 +1217,8 @@ impl Viewport3DHostController {
             vertex_revision: next_vert_rev,
             instances_revision: next_inst_rev,
             strategy_revision: next_strategy_rev,
+            routing_revision: next_routing_rev,
+            scene_reset_revision: next_scene_reset_rev,
             diagnostics,
             last_render_diagnostics,
             ..defaults
@@ -1199,7 +1238,13 @@ pub struct Unbound3DViewportPass {
     custom_runner: Option<CustomStrategyRunner>,
     transient_canvases: ViewportTransientCanvases,
     last_extent: Option<(u32, u32)>,
+    last_render_scale: Option<f32>,
+    last_effective_role: Option<ViewportRole>,
+    last_scene_domain_id: Option<u64>,
+    prev_view_proj: Option<[[f32; 4]; 4]>,
     synced_strategy_revision: u64,
+    synced_routing_revision: u64,
+    synced_scene_reset_revision: u64,
     last_frame_instant: Option<Instant>,
     last_custom_clear_srgb: Option<[f32; 4]>,
     last_frame_used_default_pbr: bool,
@@ -1271,7 +1316,13 @@ impl CustomViewportPass for Unbound3DViewportPass {
         self.synced_skin_matrices_revision = 0;
         self.synced_texture_revisions.clear();
         self.last_extent = None;
+        self.last_render_scale = None;
+        self.last_effective_role = None;
+        self.last_scene_domain_id = None;
+        self.prev_view_proj = None;
         self.synced_strategy_revision = u64::MAX;
+        self.synced_routing_revision = u64::MAX;
+        self.synced_scene_reset_revision = 0;
         self.last_frame_instant = None;
         self.last_custom_clear_srgb = None;
         self.last_frame_used_custom_runner = false;
@@ -1438,6 +1489,10 @@ impl CustomViewportPass for Unbound3DViewportPass {
             state.viewport_role,
         );
         state.viewport_role = registered_role;
+        self.synced_routing_revision = state.routing_revision;
+        self.synced_scene_reset_revision = state.scene_reset_revision;
+        self.last_effective_role = Some(registered_role);
+        self.last_scene_domain_id = Some(state.scene_domain_id);
         state.diagnostics.attach_count = state.diagnostics.attach_count.saturating_add(1);
         state.diagnostics.last_vram_bytes = vram;
         state.diagnostics.shared_vram_bytes = shared_vram;
@@ -1475,7 +1530,13 @@ impl CustomViewportPass for Unbound3DViewportPass {
         self.synced_skin_matrices_revision = 0;
         self.synced_texture_revisions.clear();
         self.last_extent = None;
+        self.last_render_scale = None;
+        self.last_effective_role = None;
+        self.last_scene_domain_id = None;
+        self.prev_view_proj = None;
         self.synced_strategy_revision = u64::MAX;
+        self.synced_routing_revision = u64::MAX;
+        self.synced_scene_reset_revision = 0;
         self.last_frame_instant = None;
         self.last_custom_clear_srgb = None;
         self.last_frame_used_custom_runner = false;
@@ -1516,6 +1577,33 @@ impl CustomViewportPass for Unbound3DViewportPass {
             return;
         };
         if ctx.extent.0 == 0 || ctx.extent.1 == 0 {
+            if let Some(runner) = self.custom_runner.as_mut() {
+                runner.clear_last_output();
+            }
+            self.last_custom_clear_srgb = None;
+            self.last_frame_used_custom_runner = false;
+            return;
+        }
+        if ctx.extent.0 > MAX_HOST_VIEWPORT_DIMENSION || ctx.extent.1 > MAX_HOST_VIEWPORT_DIMENSION
+        {
+            if let Some(runner) = self.custom_runner.as_mut() {
+                runner.clear_last_output();
+            }
+            self.last_custom_clear_srgb = None;
+            self.last_frame_used_custom_runner = false;
+            self.prev_view_proj = None;
+            let mut state = lock_state(&self.state);
+            if state.viewport_role.is_primary() {
+                let _ = self.world_state_pool.invalidate_publisher(
+                    device_raw,
+                    state.scene_domain_id,
+                    self.viewport_id,
+                );
+            }
+            state.last_error = Some(format!(
+                "viewport extent {}x{} exceeds maximum supported dimension {}",
+                ctx.extent.0, ctx.extent.1, MAX_HOST_VIEWPORT_DIMENSION
+            ));
             return;
         }
 
@@ -1562,6 +1650,8 @@ impl CustomViewportPass for Unbound3DViewportPass {
         let (
             is_default_pbr,
             strategy_rev,
+            routing_rev,
+            scene_reset_rev,
             plan_result,
             render_input,
             pending_mesh,
@@ -1573,17 +1663,29 @@ impl CustomViewportPass for Unbound3DViewportPass {
             active_inspection,
             effective_viewport_role,
             active_scene_domain_id,
+            current_view_proj,
+            should_invalidate_world_state,
         ) = {
             let mut state = lock_state(&self.state);
             state.last_viewport_extent = Some(ctx.extent);
             let scene_domain_id = state.scene_domain_id;
             let requested_role = state.viewport_role;
-            let effective_role = self.world_state_pool.register_viewport(
-                device_raw,
-                scene_domain_id,
-                self.viewport_id,
-                requested_role,
-            );
+            let routing_changed = self.synced_routing_revision != state.routing_revision;
+            let effective_role = if routing_changed {
+                self.world_state_pool.register_viewport(
+                    device_raw,
+                    scene_domain_id,
+                    self.viewport_id,
+                    requested_role,
+                )
+            } else {
+                self.world_state_pool.effective_role(
+                    device_raw,
+                    scene_domain_id,
+                    self.viewport_id,
+                    requested_role,
+                )
+            };
             state.viewport_role = effective_role;
             let camera = state.camera_override.unwrap_or_default();
             let render_scale =
@@ -1594,16 +1696,47 @@ impl CustomViewportPass for Unbound3DViewportPass {
 
             let extent_changed = self.last_extent != Some(ctx.extent);
             let strategy_changed = self.synced_strategy_revision != state.strategy_revision;
+            let render_scale_changed = self
+                .last_render_scale
+                .is_some_and(|prev| (prev - render_scale).abs() > 1e-6);
+            let domain_changed = self
+                .last_scene_domain_id
+                .is_some_and(|prev| prev != scene_domain_id);
+            let role_changed = self
+                .last_effective_role
+                .is_some_and(|prev| prev != effective_role);
+            let scene_reset = self.synced_scene_reset_revision != state.scene_reset_revision;
+
+            let mut reset_reason = HistoryResetReason::NONE;
+            if extent_changed || render_scale_changed {
+                reset_reason |= HistoryResetReason::RESIZE;
+            }
+            if strategy_changed || scene_reset || domain_changed || role_changed {
+                reset_reason |= HistoryResetReason::MANUAL_RESET;
+            }
+            if strategy_changed {
+                if let Some(runner) = self.custom_runner.as_mut() {
+                    runner.reset_strategy_state(reset_reason);
+                }
+            } else if !reset_reason.is_empty()
+                && let Some(runner) = self.custom_runner.as_mut()
+            {
+                runner.invalidate_history(reset_reason);
+            }
+            if !reset_reason.is_empty() {
+                self.prev_view_proj = None;
+            }
             if extent_changed || strategy_changed {
                 state.strategy.on_resize(ctx.extent.0, ctx.extent.1);
             }
 
-            let history_valid = !extent_changed
-                && !strategy_changed
+            let history_valid = reset_reason.is_empty()
                 && self
                     .custom_runner
                     .as_ref()
                     .is_some_and(CustomStrategyRunner::is_history_valid);
+            let aspect = (ctx.extent.0 as f32) / (ctx.extent.1 as f32);
+            let (_, current_view_proj) = camera_view_and_proj(&camera, aspect);
             let strategy_input = StrategyFrameInput {
                 viewport_width: ctx.extent.0,
                 viewport_height: ctx.extent.1,
@@ -1614,7 +1747,7 @@ impl CustomViewportPass for Unbound3DViewportPass {
                 camera,
                 output_canvas_name: "output_color".to_owned(),
                 output_format: CanvasFormat::Rgba8Unorm,
-                prev_view_proj: None,
+                prev_view_proj: self.prev_view_proj,
                 jitter_ndc: [0.0, 0.0],
                 prev_jitter_ndc: [0.0, 0.0],
                 history_valid,
@@ -1673,9 +1806,17 @@ impl CustomViewportPass for Unbound3DViewportPass {
                 wireframe_color: state.wireframe_color,
                 wireframe_opacity: state.wireframe_opacity,
             };
+            let invalidate_world = effective_role.is_primary()
+                && (extent_changed
+                    || strategy_changed
+                    || scene_reset
+                    || domain_changed
+                    || state.is_default_pbr_strategy);
             (
                 state.is_default_pbr_strategy,
                 state.strategy_revision,
+                state.routing_revision,
+                state.scene_reset_revision,
                 plan_res,
                 input,
                 mesh_change,
@@ -1687,13 +1828,27 @@ impl CustomViewportPass for Unbound3DViewportPass {
                 state.active_pass_inspection.clone(),
                 effective_role,
                 scene_domain_id,
+                current_view_proj,
+                invalidate_world,
             )
         };
 
         self.last_extent = Some(ctx.extent);
+        self.last_render_scale = Some(render_input.render_scale);
+        self.last_effective_role = Some(effective_viewport_role);
+        self.last_scene_domain_id = Some(active_scene_domain_id);
         self.synced_strategy_revision = strategy_rev;
+        self.synced_routing_revision = routing_rev;
+        self.synced_scene_reset_revision = scene_reset_rev;
         self.last_frame_used_default_pbr = is_default_pbr;
         self.last_frame_index = ctx.frame.frame_index;
+        if should_invalidate_world_state {
+            let _ = self.world_state_pool.invalidate_publisher(
+                device_raw,
+                active_scene_domain_id,
+                self.viewport_id,
+            );
+        }
 
         let mut frame_error: Option<String> = shared_error;
 
@@ -1704,6 +1859,14 @@ impl CustomViewportPass for Unbound3DViewportPass {
                     if let Some(runner) = self.custom_runner.as_mut() {
                         runner.clear_last_output();
                     }
+                    if effective_viewport_role.is_primary() {
+                        let _ = self.world_state_pool.invalidate_publisher(
+                            device_raw,
+                            active_scene_domain_id,
+                            self.viewport_id,
+                        );
+                    }
+                    self.prev_view_proj = None;
                     let mut state = lock_state(&self.state);
                     state.diagnostics.shared_vram_bytes = shared_vram;
                     state.last_error = Some(format!("render strategy plan failed: {err}"));
@@ -1764,6 +1927,7 @@ impl CustomViewportPass for Unbound3DViewportPass {
                                 frame_error = Some(warn);
                             }
                             self.last_frame_used_custom_runner = true;
+                            self.prev_view_proj = Some(current_view_proj);
                             let vram = self.vram_bytes();
                             let mut state = lock_state(&self.state);
                             state.diagnostics.last_vram_bytes = vram;
@@ -1775,6 +1939,7 @@ impl CustomViewportPass for Unbound3DViewportPass {
                         }
                         Err(err) => {
                             self.last_frame_used_custom_runner = false;
+                            self.prev_view_proj = None;
                             let mut state = lock_state(&self.state);
                             state.diagnostics.shared_vram_bytes = shared_vram;
                             state.last_error =
@@ -1806,6 +1971,7 @@ impl CustomViewportPass for Unbound3DViewportPass {
 
             let clear_srgb = extract_output_clear_color_srgb(&plan, render_input.clear_color);
             self.last_custom_clear_srgb = Some(clear_srgb);
+            self.prev_view_proj = Some(current_view_proj);
 
             let vram = self.vram_bytes();
             let render_diag = build_strategy_diagnostics(
@@ -1969,6 +2135,7 @@ impl CustomViewportPass for Unbound3DViewportPass {
         self.last_exposure = render_input.lighting.exposure;
         match renderer.pre_render(ctx.cmd, &render_input) {
             Ok(()) => {
+                self.prev_view_proj = Some(current_view_proj);
                 let vram = renderer.vram_bytes() + self.transient_canvases.vram_bytes();
                 let shadow_res = renderer.shadow_map_resolution();
                 let hdr_extent = renderer.hdr_extent();
@@ -1992,7 +2159,11 @@ impl CustomViewportPass for Unbound3DViewportPass {
     }
 
     fn record_pass(&mut self, ctx: &ViewportPassContext<'_>) {
-        if ctx.extent.0 == 0 || ctx.extent.1 == 0 {
+        if ctx.extent.0 == 0
+            || ctx.extent.1 == 0
+            || ctx.extent.0 > MAX_HOST_VIEWPORT_DIMENSION
+            || ctx.extent.1 > MAX_HOST_VIEWPORT_DIMENSION
+        {
             return;
         }
 
@@ -2361,5 +2532,109 @@ mod tests {
         shared_pool.clear_all_assets();
         assert_eq!(vp_a.scene_snapshot().pool_mesh_count, 0);
         assert_eq!(vp_b.scene_snapshot().material_count, 0);
+    }
+
+    #[test]
+    fn multi_viewport_camera_layer_and_routing_isolation_on_shared_pools() {
+        let assets = SharedHostAssetPool::new();
+        let world_state = SharedWorldStatePool::new();
+        let primary = Viewport3DHostController::with_shared_pools(
+            ViewportId::new(301),
+            assets.clone(),
+            world_state.clone(),
+        );
+        let secondary = Viewport3DHostController::with_shared_pools(
+            ViewportId::new(302),
+            assets.clone(),
+            world_state.clone(),
+        );
+        let preview =
+            Viewport3DHostController::with_shared_pools(ViewportId::new(303), assets, world_state);
+
+        primary.set_viewport_role(ViewportRole::Primary);
+        primary.set_scene_domain_id(10);
+        secondary.set_viewport_role(ViewportRole::Secondary);
+        secondary.set_scene_domain_id(10);
+        preview.set_viewport_role(ViewportRole::Preview);
+        preview.set_scene_domain_id(10);
+
+        let cam_primary = CameraState {
+            position: [0.0, 2.0, 5.0],
+            target: [0.0, 0.0, 0.0],
+            ..CameraState::default()
+        };
+        let cam_secondary = CameraState {
+            position: [8.0, 4.0, -3.0],
+            target: [1.0, 0.5, 0.0],
+            ..CameraState::default()
+        };
+        let cam_preview = CameraState {
+            position: [-4.0, 1.0, 2.0],
+            target: [0.0, 1.0, 0.0],
+            ..CameraState::default()
+        };
+
+        primary.set_camera(Some(cam_primary));
+        secondary.set_camera(Some(cam_secondary));
+        preview.set_camera(Some(cam_preview));
+
+        let layer0 = RenderLayerMask::from_layer_index(0).expect("layer 0");
+        let layer1 = RenderLayerMask::from_layer_index(1).expect("layer 1");
+        primary.set_debug_layer_visibility_mask(layer0);
+        secondary.set_debug_layer_visibility_mask(layer1);
+        preview.set_debug_layer_visibility_mask(RenderLayerMask::ALL);
+
+        assert_eq!(primary.scene_snapshot().camera_override, Some(cam_primary));
+        assert_eq!(
+            secondary.scene_snapshot().camera_override,
+            Some(cam_secondary)
+        );
+        assert_eq!(preview.scene_snapshot().camera_override, Some(cam_preview));
+        assert_eq!(primary.debug_layer_visibility_mask(), layer0);
+        assert_eq!(secondary.debug_layer_visibility_mask(), layer1);
+        assert_eq!(preview.debug_layer_visibility_mask(), RenderLayerMask::ALL);
+
+        primary.reset_scene_state();
+        assert_eq!(primary.scene_snapshot().camera_override, None);
+        assert_eq!(
+            secondary.scene_snapshot().camera_override,
+            Some(cam_secondary)
+        );
+        assert_eq!(preview.scene_snapshot().camera_override, Some(cam_preview));
+    }
+
+    #[test]
+    fn shader_hot_reloader_lifecycle_and_override_inspection_reset_cleanly() {
+        let controller = Viewport3DHostController::new(ViewportId::new(304));
+        assert_eq!(controller.active_shader_override_count(), 0);
+        assert!(controller.active_shader_override("missing").is_none());
+
+        {
+            let mut state = lock_state(&controller.state);
+            state.hot_reloaded_shaders.insert(
+                "stylized_tint.frag".to_owned(),
+                ShaderModuleDesc {
+                    stage: ShaderStage::Fragment,
+                    entry_point: "main".to_owned(),
+                    spirv: vec![0x0723_0203],
+                    source_label: "stylized_tint.frag".to_owned(),
+                    reflection: unbound_3d_render::ShaderReflectionSummary::default(),
+                },
+            );
+        }
+        assert_eq!(controller.active_shader_override_count(), 1);
+        assert!(
+            controller
+                .active_shader_override("stylized_tint.frag")
+                .is_some()
+        );
+
+        controller.detach_shader_hot_reloader();
+        assert_eq!(controller.active_shader_override_count(), 0);
+        assert!(
+            controller
+                .active_shader_override("stylized_tint.frag")
+                .is_none()
+        );
     }
 }

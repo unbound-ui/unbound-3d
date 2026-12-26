@@ -7,9 +7,9 @@ use unbound_3d_render::render_graph::{InspectablePassEntry, PassInspectionTarget
 use unbound_3d_render::vk_helpers::{GpuImage, ImageBarrierDesc, ImageDesc, cmd_transition_image};
 use unbound_3d_render::{
     CanvasDimension, CanvasFormat, CanvasLifetime, CanvasUsage, CapturedCanvas,
-    CompiledPipelineInfo, CompiledRenderGraph, CullingDiagnostics, DeviceContext, LoadOp,
-    OutputColorContract, PassCaptureTarget, PassCommand, PassDesc, PassExecutionContext,
-    PassExecutionStats, PassKind, PassResourceAccess, PendingCaptureReadback,
+    CompiledPipelineInfo, CompiledRenderGraph, CullingDiagnostics, DeviceContext,
+    HistoryResetReason, LoadOp, OutputColorContract, PassCaptureTarget, PassCommand, PassDesc,
+    PassExecutionContext, PassExecutionStats, PassKind, PassResourceAccess, PendingCaptureReadback,
     RenderDiagnosticsSnapshot, RenderError, RenderGraphExecutor, RenderPassDiagnostics,
     RenderPassStatus, RenderResourceDiagnostics, RenderResult, RenderStrategy, ShaderBindingDesc,
     ShaderBindingKind, ShaderModuleDesc, ShaderPipelineCache, ShaderPipelineCacheKey,
@@ -20,8 +20,8 @@ use unbound_gpu::ViewportId;
 
 pub use unbound_3d_pipelines::{DEFAULT_PBR_STRATEGY_NAME, DefaultPbrStrategy};
 
-use crate::sanitize_render_scale;
 use crate::shared_world_state::{ExternalCanvasBinding, SharedWorldStatePool};
+use crate::{MAX_HOST_VIEWPORT_DIMENSION, sanitize_render_scale};
 
 #[derive(Debug, Clone, Copy)]
 pub struct StrategyExecutionRouting<'a> {
@@ -128,6 +128,16 @@ impl ViewportTransientCanvases {
         frame_index: u64,
         completed_generation: u64,
     ) -> RenderResult<()> {
+        if extent.0 == 0
+            || extent.1 == 0
+            || extent.0 > MAX_HOST_VIEWPORT_DIMENSION
+            || extent.1 > MAX_HOST_VIEWPORT_DIMENSION
+        {
+            return Err(RenderError::InvalidInput(format!(
+                "viewport extent {}x{} out of valid bounds (1..={})",
+                extent.0, extent.1, MAX_HOST_VIEWPORT_DIMENSION
+            )));
+        }
         self.reclaim_retired(&ctx.device, completed_generation);
         let scale = sanitize_render_scale(render_scale);
         let scaled_w =
@@ -271,7 +281,7 @@ fn allocate_canvas_image(ctx: &DeviceContext, key: &CanvasAllocKey) -> RenderRes
     )
 }
 
-fn canvas_format_to_vk(format: CanvasFormat) -> vk::Format {
+pub(crate) fn canvas_format_to_vk(format: CanvasFormat) -> vk::Format {
     match format {
         CanvasFormat::Rgba8Unorm => vk::Format::R8G8B8A8_UNORM,
         CanvasFormat::Rgba8Srgb => vk::Format::R8G8B8A8_SRGB,
@@ -586,6 +596,12 @@ struct PendingHostCapture {
     pending: PendingCaptureReadback,
 }
 
+#[derive(Debug, Clone)]
+struct ActivePipelineEntry {
+    cache_key: ShaderPipelineCacheKey,
+    layout_key: CustomLayoutCacheKey,
+}
+
 pub struct CustomStrategyRunner {
     ctx: DeviceContext,
     executor: RenderGraphExecutor,
@@ -594,7 +610,7 @@ pub struct CustomStrategyRunner {
     layouts: BTreeMap<CustomLayoutCacheKey, CachedCustomLayout>,
     retired_pools: Vec<(u64, vk::DescriptorPool)>,
     pending_captures: Vec<PendingHostCapture>,
-    active_pipeline_keys: BTreeMap<usize, ShaderPipelineCacheKey>,
+    active_pipelines: BTreeMap<usize, ActivePipelineEntry>,
     present_set_layout: vk::DescriptorSetLayout,
     present_pipeline_layout: vk::PipelineLayout,
     present_pipelines: BTreeMap<(vk::Format, vk::Format, vk::SampleCountFlags), vk::Pipeline>,
@@ -669,7 +685,7 @@ impl CustomStrategyRunner {
             layouts: BTreeMap::new(),
             retired_pools: Vec::new(),
             pending_captures: Vec::new(),
-            active_pipeline_keys: BTreeMap::new(),
+            active_pipelines: BTreeMap::new(),
             present_set_layout,
             present_pipeline_layout,
             present_pipelines: BTreeMap::new(),
@@ -743,6 +759,44 @@ impl CustomStrategyRunner {
         self.executor.is_history_valid()
     }
 
+    pub(crate) fn invalidate_history(&mut self, reason: HistoryResetReason) {
+        self.executor.invalidate_history(reason);
+    }
+
+    pub(crate) fn reset_strategy_state(&mut self, reason: HistoryResetReason) {
+        self.active_pipelines.clear();
+        self.last_output_view = None;
+        self.executor.invalidate_history(reason);
+    }
+
+    fn resolve_fallback_pipeline(
+        &mut self,
+        p_idx: usize,
+        base_desc: &ShaderPipelineDesc,
+    ) -> RenderResult<(CompiledPipelineInfo, CustomLayoutCacheKey)> {
+        if let Some(prev) = self.active_pipelines.get(&p_idx).cloned()
+            && let Some(prev_cached) = self.layouts.get(&prev.layout_key)
+            && let Some(prev_info) = self
+                .pipeline_cache
+                .lookup(prev.cache_key, prev_cached.pipeline_layout)
+        {
+            return Ok((prev_info, prev.layout_key));
+        }
+        let base_key = self.ensure_layout(base_desc)?;
+        let base_layout = self.layouts[&base_key].pipeline_layout;
+        let fallback = self
+            .pipeline_cache
+            .get_or_create(&self.ctx, base_desc, base_layout)?;
+        self.active_pipelines.insert(
+            p_idx,
+            ActivePipelineEntry {
+                cache_key: base_desc.cache_key(),
+                layout_key: base_key.clone(),
+            },
+        );
+        Ok((fallback, base_key))
+    }
+
     #[expect(clippy::too_many_arguments)]
     pub fn execute_plan(
         &mut self,
@@ -759,6 +813,17 @@ impl CustomStrategyRunner {
         self.reclaim_retired(completed_generation);
         self.last_output_view = None;
 
+        if extent.0 == 0
+            || extent.1 == 0
+            || extent.0 > MAX_HOST_VIEWPORT_DIMENSION
+            || extent.1 > MAX_HOST_VIEWPORT_DIMENSION
+        {
+            return Err(RenderError::InvalidInput(format!(
+                "custom strategy extent {}x{} out of valid bounds (1..={})",
+                extent.0, extent.1, MAX_HOST_VIEWPORT_DIMENSION
+            )));
+        }
+
         let output_desc = plan
             .canvases
             .get(plan.output_canvas.raw() as usize)
@@ -772,56 +837,95 @@ impl CustomStrategyRunner {
             )));
         }
 
+        self.active_pipelines
+            .retain(|&idx, _| idx < plan.pipelines.len());
+
         let mut compiled_pipelines: Vec<CompiledPipelineInfo> =
             Vec::with_capacity(plan.pipelines.len());
         let mut layout_keys: Vec<CustomLayoutCacheKey> = Vec::with_capacity(plan.pipelines.len());
-        let mut hot_swap_warning: Option<String> = None;
+        let mut hot_swap_warnings: Vec<String> = Vec::new();
 
         for (p_idx, desc) in plan.pipelines.iter().enumerate() {
-            let effective_desc = apply_shader_overrides(desc, shader_overrides);
-            let key = self.ensure_layout(&effective_desc)?;
-            let layout = self.layouts[&key].pipeline_layout;
-            let desired_cache_key = effective_desc.cache_key();
+            let (effective_desc, had_override, override_warning) =
+                apply_shader_overrides_checked(desc, shader_overrides);
+            if let Some(warn) = override_warning {
+                hot_swap_warnings.push(format!("pipeline #{p_idx} override rejected: {warn}"));
+            }
 
-            let info = if let Some(&prev_cache_key) = self.active_pipeline_keys.get(&p_idx)
-                && prev_cache_key != desired_cache_key
-            {
-                match self.pipeline_cache.try_hot_swap_pipeline(
-                    &self.ctx,
-                    prev_cache_key,
-                    layout,
-                    &effective_desc,
-                    None,
-                ) {
-                    Ok(swapped) => {
-                        self.active_pipeline_keys.insert(p_idx, desired_cache_key);
-                        swapped.active
-                    }
-                    Err(err) => {
-                        hot_swap_warning = Some(format!(
-                            "pipeline #{p_idx} hot-swap failed (retained previous PSO): {err}"
-                        ));
-                        if let Some(prev_info) = self.pipeline_cache.lookup(prev_cache_key, layout)
+            let prev_entry = self.active_pipelines.get(&p_idx).cloned();
+            let (info, resolved_key) = match self.ensure_layout(&effective_desc) {
+                Ok(key) => {
+                    let layout = self.layouts[&key].pipeline_layout;
+                    let desired_cache_key = effective_desc.cache_key();
+                    if let Some(prev) = prev_entry
+                        && prev.cache_key != desired_cache_key
+                    {
+                        match self.pipeline_cache.try_hot_swap_pipeline(
+                            &self.ctx,
+                            prev.cache_key,
+                            layout,
+                            &effective_desc,
+                            None,
+                        ) {
+                            Ok(swapped) => {
+                                self.active_pipelines.insert(
+                                    p_idx,
+                                    ActivePipelineEntry {
+                                        cache_key: desired_cache_key,
+                                        layout_key: key.clone(),
+                                    },
+                                );
+                                (swapped.active, key)
+                            }
+                            Err(err) => {
+                                hot_swap_warnings.push(format!(
+                                    "pipeline #{p_idx} hot-swap failed (retained previous PSO): {err}"
+                                ));
+                                self.resolve_fallback_pipeline(p_idx, desc)?
+                            }
+                        }
+                    } else {
+                        match self
+                            .pipeline_cache
+                            .get_or_create(&self.ctx, &effective_desc, layout)
                         {
-                            prev_info
-                        } else {
-                            let fallback =
-                                self.pipeline_cache.get_or_create(&self.ctx, desc, layout)?;
-                            self.active_pipeline_keys.insert(p_idx, desc.cache_key());
-                            fallback
+                            Ok(compiled) => {
+                                self.active_pipelines.insert(
+                                    p_idx,
+                                    ActivePipelineEntry {
+                                        cache_key: desired_cache_key,
+                                        layout_key: key.clone(),
+                                    },
+                                );
+                                (compiled, key)
+                            }
+                            Err(err) if had_override => {
+                                hot_swap_warnings.push(format!(
+                                    "pipeline #{p_idx} override compile failed (fell back to base PSO): {err}"
+                                ));
+                                self.resolve_fallback_pipeline(p_idx, desc)?
+                            }
+                            Err(err) => return Err(err),
                         }
                     }
                 }
-            } else {
-                let compiled =
-                    self.pipeline_cache
-                        .get_or_create(&self.ctx, &effective_desc, layout)?;
-                self.active_pipeline_keys.insert(p_idx, desired_cache_key);
-                compiled
+                Err(err) if had_override || prev_entry.is_some() => {
+                    hot_swap_warnings.push(format!(
+                        "pipeline #{p_idx} layout reflection failed (retained previous PSO): {err}"
+                    ));
+                    self.resolve_fallback_pipeline(p_idx, desc)?
+                }
+                Err(err) => return Err(err),
             };
             compiled_pipelines.push(info);
-            layout_keys.push(key);
+            layout_keys.push(resolved_key);
         }
+
+        let hot_swap_warning = if hot_swap_warnings.is_empty() {
+            None
+        } else {
+            Some(hot_swap_warnings.join("; "))
+        };
 
         let present_sampler = self.present_sampler;
         let layouts_ref = &self.layouts;
@@ -908,15 +1012,26 @@ impl CustomStrategyRunner {
             self.retired_pools.push((frame_index, pool));
         }
 
-        let (snap, pending_readbacks) = snap_res?;
+        let (snap, pending_readbacks) = match snap_res {
+            Ok(result) => result,
+            Err(err) => {
+                if should_publish_world_state
+                    && let Some(r) = routing
+                    && let Some(pool) = r.world_state_pool
+                {
+                    let _ = pool.invalidate_publisher(device_raw, r.scene_domain_id, r.viewport_id);
+                }
+                return Err(err);
+            }
+        };
         if should_publish_world_state
-            && !published_bindings.is_empty()
             && let Some(r) = routing
             && let Some(pool) = r.world_state_pool
         {
-            pool.publish_canvases(
+            pool.replace_publisher_canvases(
                 device_raw,
                 r.scene_domain_id,
+                r.viewport_id,
                 published_bindings.into_values(),
             );
         }
@@ -987,6 +1102,13 @@ impl CustomStrategyRunner {
         extent: (u32, u32),
         frame_index: u64,
     ) -> RenderResult<()> {
+        if extent.0 == 0
+            || extent.1 == 0
+            || extent.0 > MAX_HOST_VIEWPORT_DIMENSION
+            || extent.1 > MAX_HOST_VIEWPORT_DIMENSION
+        {
+            return Ok(());
+        }
         let Some(output_view) = self.last_output_view else {
             return Ok(());
         };
@@ -1259,7 +1381,7 @@ impl CustomStrategyRunner {
         for pending in core::mem::take(&mut self.pending_captures) {
             pending.pending.destroy(device);
         }
-        self.active_pipeline_keys.clear();
+        self.active_pipelines.clear();
         for (_, pipeline) in core::mem::take(&mut self.present_pipelines) {
             unsafe {
                 device.destroy_pipeline(pipeline, None);
@@ -1593,32 +1715,64 @@ fn custom_stage_mask_to_vk(mask: u32) -> vk::ShaderStageFlags {
     }
 }
 
-fn apply_shader_overrides(
+fn apply_shader_overrides_checked(
     desc: &ShaderPipelineDesc,
     overrides: &BTreeMap<String, ShaderModuleDesc>,
-) -> ShaderPipelineDesc {
+) -> (ShaderPipelineDesc, bool, Option<String>) {
     if overrides.is_empty() {
-        return desc.clone();
+        return (desc.clone(), false, None);
     }
-    match desc {
+    let mut applied = false;
+    let mut warnings = Vec::new();
+    let updated_desc = match desc {
         ShaderPipelineDesc::Graphics(g) => {
             let mut next = g.clone();
             if let Some(updated) = overrides.get(&next.vertex_shader.source_label) {
-                next.vertex_shader = updated.clone();
+                if updated.stage == next.vertex_shader.stage {
+                    next.vertex_shader = updated.clone();
+                    applied = true;
+                } else {
+                    warnings.push(format!(
+                        "shader '{}' stage mismatch (expected {:?}, got {:?})",
+                        next.vertex_shader.source_label, next.vertex_shader.stage, updated.stage
+                    ));
+                }
             }
             if let Some(ref mut frag) = next.fragment_shader
                 && let Some(updated) = overrides.get(&frag.source_label)
             {
-                *frag = updated.clone();
+                if updated.stage == frag.stage {
+                    *frag = updated.clone();
+                    applied = true;
+                } else {
+                    warnings.push(format!(
+                        "shader '{}' stage mismatch (expected {:?}, got {:?})",
+                        frag.source_label, frag.stage, updated.stage
+                    ));
+                }
             }
             ShaderPipelineDesc::Graphics(next)
         }
         ShaderPipelineDesc::Compute(c) => {
             let mut next = c.clone();
             if let Some(updated) = overrides.get(&next.compute_shader.source_label) {
-                next.compute_shader = updated.clone();
+                if updated.stage == next.compute_shader.stage {
+                    next.compute_shader = updated.clone();
+                    applied = true;
+                } else {
+                    warnings.push(format!(
+                        "shader '{}' stage mismatch (expected {:?}, got {:?})",
+                        next.compute_shader.source_label, next.compute_shader.stage, updated.stage
+                    ));
+                }
             }
             ShaderPipelineDesc::Compute(next)
         }
-    }
+    };
+    let warning = if warnings.is_empty() {
+        None
+    } else {
+        Some(warnings.join("; "))
+    };
+    (updated_desc, applied, warning)
 }

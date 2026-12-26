@@ -9,9 +9,9 @@ use ash::vk::Handle;
 use unbound_3d_core::{CullMode, FrontFace};
 use unbound_3d_host::strategy::{CustomStrategyRunner, ViewportTransientCanvases};
 use unbound_3d_host::{
-    OutputColorContract, RenderStrategy, SharedHostAssetPool, SharedWorldStatePool,
-    StrategyExecutionRouting, StrategyFrameInput, StrategyFramePlan, Viewport3DHostController,
-    ViewportRole,
+    MAX_HOST_VIEWPORT_DIMENSION, OutputColorContract, RenderStrategy, SharedHostAssetPool,
+    SharedWorldStatePool, StrategyExecutionRouting, StrategyFrameInput, StrategyFramePlan,
+    Viewport3DHostController, ViewportRole,
 };
 use unbound_3d_render::vk_helpers::{ImageBarrierDesc, cmd_transition_image, submit_one_time};
 use unbound_3d_render::{
@@ -19,8 +19,9 @@ use unbound_3d_render::{
     CanvasUsage, ColorAttachmentDesc, ComputePipelineDesc, DepthState, DeviceContext,
     DispatchComputeCommand, DrawCommand, DrawPrimitive, GraphicsPipelineDesc, LoadOp,
     PassCaptureTarget, PassCommand, PassDesc, PassKind, PassResourceAccess, PassResourceBinding,
-    PolygonMode, PrimitiveTopology, RenderResult, ShaderModuleDesc, ShaderPipelineDesc,
-    ShaderStage, SimpleDrawResourceTable, StencilState, StoreOp, VertexInputLayout,
+    PolygonMode, PrimitiveTopology, RenderResult, ShaderBindingDesc, ShaderBindingKind,
+    ShaderModuleDesc, ShaderPipelineDesc, ShaderReflectionSummary, ShaderStage,
+    SimpleDrawResourceTable, StencilState, StoreOp, VertexInputLayout,
     load_spirv_module_from_files,
 };
 use unbound_gpu::ViewportId;
@@ -74,6 +75,15 @@ unsafe extern "system" fn vvl_debug_callback(
 }
 
 impl VvlHarness {
+    fn require_or_skip() -> Option<Self> {
+        if !should_run_gpu_tests() {
+            return None;
+        }
+        Some(Self::try_new().expect(
+            "UNBOUND_TEST_GPU is set but Vulkan/Lavapipe harness failed to initialize (no silent skip allowed)",
+        ))
+    }
+
     fn try_new() -> Option<Self> {
         if !should_run_gpu_tests() {
             return None;
@@ -453,7 +463,7 @@ impl RenderStrategy for MultiViewportProbeStrategy {
 
 #[test]
 fn d3_and_cube_array_transient_canvas_allocation_zero_vvl() {
-    let Some(harness) = VvlHarness::try_new() else {
+    let Some(harness) = VvlHarness::require_or_skip() else {
         eprintln!(
             "skipping d3_and_cube_array_transient_canvas_allocation_zero_vvl (no UNBOUND_TEST_GPU / Vulkan ICD)"
         );
@@ -514,7 +524,7 @@ fn d3_and_cube_array_transient_canvas_allocation_zero_vvl() {
 
 #[test]
 fn primary_and_secondary_share_external_bindings_and_skip_recompute_pass_zero_vvl() {
-    let Some(harness) = VvlHarness::try_new() else {
+    let Some(harness) = VvlHarness::require_or_skip() else {
         eprintln!(
             "skipping primary_and_secondary_share_external_bindings_and_skip_recompute_pass_zero_vvl (no UNBOUND_TEST_GPU / Vulkan ICD)"
         );
@@ -730,5 +740,646 @@ fn controller_and_pool_route_roles_domains_and_promotion() {
     assert_eq!(
         world_state.effective_role(99, 5, vp3, ViewportRole::Preview),
         ViewportRole::Preview
+    );
+}
+
+#[test]
+fn three_roles_primary_secondary_preview_isolation_and_failover_zero_vvl() {
+    let Some(harness) = VvlHarness::require_or_skip() else {
+        return;
+    };
+
+    let extent = (32u32, 32u32);
+    let domain_a = 88u64;
+    let domain_b = 99u64;
+    let vp_primary_a = ViewportId::new(401);
+    let vp_secondary_a = ViewportId::new(402);
+    let vp_preview_a = ViewportId::new(403);
+    let vp_primary_b = ViewportId::new(404);
+    let device_raw = harness.ctx.device.handle().as_raw();
+
+    let world_state = SharedWorldStatePool::new();
+    assert_eq!(
+        world_state.register_viewport(device_raw, domain_a, vp_primary_a, ViewportRole::Primary),
+        ViewportRole::Primary
+    );
+    assert_eq!(
+        world_state.register_viewport(
+            device_raw,
+            domain_a,
+            vp_secondary_a,
+            ViewportRole::Secondary
+        ),
+        ViewportRole::Secondary
+    );
+    assert_eq!(
+        world_state.register_viewport(device_raw, domain_a, vp_preview_a, ViewportRole::Preview),
+        ViewportRole::Preview
+    );
+    assert_eq!(
+        world_state.register_viewport(device_raw, domain_b, vp_primary_b, ViewportRole::Primary),
+        ViewportRole::Primary
+    );
+
+    let mut strategy_primary_a = MultiViewportProbeStrategy::new([0.20, 0.80, 0.40, 1.0]);
+    let mut strategy_preview_a = MultiViewportProbeStrategy::new([0.85, 0.15, 0.25, 1.0]);
+    let mut strategy_primary_b = MultiViewportProbeStrategy::new([0.10, 0.25, 0.90, 1.0]);
+    let mut strategy_secondary_promoted = MultiViewportProbeStrategy::new([0.50, 0.50, 0.90, 1.0]);
+
+    let plan_primary_a = strategy_primary_a
+        .build_frame_plan(
+            &StrategyFrameInput::new(extent.0, extent.1)
+                .with_viewport_role(ViewportRole::Primary)
+                .with_scene_domain_id(domain_a),
+        )
+        .expect("primary_a plan");
+    let plan_secondary_a = strategy_primary_a
+        .build_frame_plan(
+            &StrategyFrameInput::new(extent.0, extent.1)
+                .with_viewport_role(ViewportRole::Secondary)
+                .with_scene_domain_id(domain_a),
+        )
+        .expect("secondary_a plan");
+    let plan_preview_a = strategy_preview_a
+        .build_frame_plan(
+            &StrategyFrameInput::new(extent.0, extent.1)
+                .with_viewport_role(ViewportRole::Preview)
+                .with_scene_domain_id(domain_a),
+        )
+        .expect("preview_a plan");
+    let plan_primary_b = strategy_primary_b
+        .build_frame_plan(
+            &StrategyFrameInput::new(extent.0, extent.1)
+                .with_viewport_role(ViewportRole::Primary)
+                .with_scene_domain_id(domain_b),
+        )
+        .expect("primary_b plan");
+
+    let mut runner_primary_a = CustomStrategyRunner::new(harness.ctx.clone()).expect("runner pa");
+    let mut runner_secondary_a = CustomStrategyRunner::new(harness.ctx.clone()).expect("runner sa");
+    let mut runner_preview_a = CustomStrategyRunner::new(harness.ctx.clone()).expect("runner pra");
+    let mut runner_primary_b = CustomStrategyRunner::new(harness.ctx.clone()).expect("runner pb");
+    let resource_table = SimpleDrawResourceTable::default();
+    let empty_overrides = BTreeMap::new();
+
+    submit_one_time(&harness.ctx, harness.command_pool, |cmd| {
+        let _ = runner_primary_a.execute_plan(
+            cmd,
+            &plan_primary_a,
+            extent,
+            &resource_table,
+            &[],
+            &empty_overrides,
+            1,
+            0,
+            Some(StrategyExecutionRouting::primary(
+                vp_primary_a,
+                domain_a,
+                Some(&world_state),
+            )),
+        )?;
+        let _ = runner_primary_b.execute_plan(
+            cmd,
+            &plan_primary_b,
+            extent,
+            &resource_table,
+            &[(
+                2u64,
+                PassCaptureTarget::pass_canvas("compose_output", "output_color"),
+            )],
+            &empty_overrides,
+            1,
+            0,
+            Some(StrategyExecutionRouting::primary(
+                vp_primary_b,
+                domain_b,
+                Some(&world_state),
+            )),
+        )?;
+        let _ = runner_preview_a.execute_plan(
+            cmd,
+            &plan_preview_a,
+            extent,
+            &resource_table,
+            &[(
+                3u64,
+                PassCaptureTarget::pass_canvas("compose_output", "output_color"),
+            )],
+            &empty_overrides,
+            1,
+            0,
+            Some(StrategyExecutionRouting::preview(
+                vp_preview_a,
+                domain_a,
+                Some(&world_state),
+            )),
+        )?;
+        Ok(())
+    })
+    .expect("initial multi-domain submit");
+
+    let preview_cap = runner_preview_a
+        .drain_all_captures_idle()
+        .into_iter()
+        .next()
+        .expect("preview capture")
+        .2
+        .expect("preview readback");
+    let domain_b_cap = runner_primary_b
+        .drain_all_captures_idle()
+        .into_iter()
+        .next()
+        .expect("domain_b capture")
+        .2
+        .expect("domain_b readback");
+
+    let center_idx = (((extent.1 / 2) * extent.0 + (extent.0 / 2)) * 4) as usize;
+    let preview_px = &preview_cap.raw_bytes[center_idx..center_idx + 4];
+    let domain_b_px = &domain_b_cap.raw_bytes[center_idx..center_idx + 4];
+    assert!(
+        preview_px[0] > preview_px[1] && preview_px[0] > 180,
+        "preview viewport must render isolated red-dominant color, got {preview_px:?}"
+    );
+    assert!(
+        domain_b_px[2] > domain_b_px[0] && domain_b_px[2] > 180,
+        "domain_b primary must render isolated blue-dominant color, got {domain_b_px:?}"
+    );
+
+    let published_a = world_state.lookup_bindings(device_raw, domain_a);
+    assert_eq!(published_a.len(), 1);
+    assert_eq!(published_a[0].publisher_viewport_id, Some(vp_primary_a));
+    let published_b = world_state.lookup_bindings(device_raw, domain_b);
+    assert_eq!(published_b.len(), 1);
+    assert_eq!(published_b[0].publisher_viewport_id, Some(vp_primary_b));
+
+    let promoted = world_state.unregister_viewport(device_raw, vp_primary_a);
+    assert_eq!(promoted, Some(vp_secondary_a));
+    assert!(world_state.lookup_bindings(device_raw, domain_a).is_empty());
+    assert_eq!(world_state.lookup_bindings(device_raw, domain_b).len(), 1);
+    assert_eq!(
+        world_state.effective_role(
+            device_raw,
+            domain_a,
+            vp_secondary_a,
+            ViewportRole::Secondary
+        ),
+        ViewportRole::Primary
+    );
+    assert_eq!(
+        world_state.effective_role(device_raw, domain_a, vp_preview_a, ViewportRole::Preview),
+        ViewportRole::Preview
+    );
+
+    runner_primary_a.destroy();
+
+    let plan_promoted = strategy_secondary_promoted
+        .build_frame_plan(
+            &StrategyFrameInput::new(extent.0, extent.1)
+                .with_viewport_role(ViewportRole::Primary)
+                .with_scene_domain_id(domain_a),
+        )
+        .expect("promoted primary plan");
+    submit_one_time(&harness.ctx, harness.command_pool, |cmd| {
+        let _ = runner_secondary_a.execute_plan(
+            cmd,
+            &plan_promoted,
+            extent,
+            &resource_table,
+            &[],
+            &empty_overrides,
+            2,
+            1,
+            Some(StrategyExecutionRouting::primary(
+                vp_secondary_a,
+                domain_a,
+                Some(&world_state),
+            )),
+        )?;
+        Ok(())
+    })
+    .expect("promoted secondary-as-primary submit");
+
+    let republished = world_state.lookup_bindings(device_raw, domain_a);
+    assert_eq!(republished.len(), 1);
+    assert_eq!(republished[0].publisher_viewport_id, Some(vp_secondary_a));
+
+    let _ = plan_secondary_a;
+    runner_secondary_a.destroy();
+    runner_preview_a.destroy();
+    runner_primary_b.destroy();
+
+    let vvl_errors = harness.take_vvl_errors();
+    assert!(
+        vvl_errors.is_empty(),
+        "expected 0 VVL errors for three-role isolation and failover, got: {vvl_errors:#?}"
+    );
+}
+
+#[test]
+fn viewport_resize_and_extent_boundary_protection_zero_vvl() {
+    let Some(harness) = VvlHarness::require_or_skip() else {
+        return;
+    };
+
+    let mut strategy = MultiViewportProbeStrategy::new([0.30, 0.70, 0.50, 1.0]);
+    let mut runner = CustomStrategyRunner::new(harness.ctx.clone()).expect("runner");
+    let resource_table = SimpleDrawResourceTable::default();
+    let empty_overrides = BTreeMap::new();
+
+    let plan_32 = strategy
+        .build_frame_plan(&StrategyFrameInput::new(32, 32))
+        .expect("32x32 plan");
+    submit_one_time(&harness.ctx, harness.command_pool, |cmd| {
+        let _ = runner.execute_plan(
+            cmd,
+            &plan_32,
+            (32, 32),
+            &resource_table,
+            &[],
+            &empty_overrides,
+            1,
+            0,
+            None,
+        )?;
+        Ok(())
+    })
+    .expect("32x32 submit");
+
+    let plan_64x48 = strategy
+        .build_frame_plan(&StrategyFrameInput::new(64, 48))
+        .expect("64x48 plan");
+    submit_one_time(&harness.ctx, harness.command_pool, |cmd| {
+        let _ = runner.execute_plan(
+            cmd,
+            &plan_64x48,
+            (64, 48),
+            &resource_table,
+            &[(
+                10u64,
+                PassCaptureTarget::pass_canvas("compose_output", "output_color"),
+            )],
+            &empty_overrides,
+            2,
+            1,
+            None,
+        )?;
+        Ok(())
+    })
+    .expect("64x48 resize submit");
+
+    let resized_cap = runner
+        .drain_all_captures_idle()
+        .into_iter()
+        .next()
+        .expect("resized capture")
+        .2
+        .expect("resized readback");
+    assert_eq!((resized_cap.width, resized_cap.height), (64, 48));
+
+    submit_one_time(&harness.ctx, harness.command_pool, |cmd| {
+        let zero_w = runner.execute_plan(
+            cmd,
+            &plan_64x48,
+            (0, 48),
+            &resource_table,
+            &[],
+            &empty_overrides,
+            3,
+            2,
+            None,
+        );
+        assert!(zero_w.is_err(), "zero width must be rejected");
+
+        let zero_h = runner.execute_plan(
+            cmd,
+            &plan_64x48,
+            (64, 0),
+            &resource_table,
+            &[],
+            &empty_overrides,
+            3,
+            2,
+            None,
+        );
+        assert!(zero_h.is_err(), "zero height must be rejected");
+
+        let oversized = runner.execute_plan(
+            cmd,
+            &plan_64x48,
+            (MAX_HOST_VIEWPORT_DIMENSION + 1, 48),
+            &resource_table,
+            &[],
+            &empty_overrides,
+            3,
+            2,
+            None,
+        );
+        assert!(oversized.is_err(), "oversized extent must be rejected");
+
+        let plan_48x32 = strategy
+            .build_frame_plan(&StrategyFrameInput::new(48, 32))
+            .expect("48x32 recovery plan");
+        let _ = runner.execute_plan(
+            cmd,
+            &plan_48x32,
+            (48, 32),
+            &resource_table,
+            &[(
+                11u64,
+                PassCaptureTarget::pass_canvas("compose_output", "output_color"),
+            )],
+            &empty_overrides,
+            4,
+            2,
+            None,
+        )?;
+        Ok(())
+    })
+    .expect("boundary rejection and recovery submit");
+
+    let recovery_cap = runner
+        .drain_all_captures_idle()
+        .into_iter()
+        .next()
+        .expect("recovery capture")
+        .2
+        .expect("recovery readback");
+    assert_eq!((recovery_cap.width, recovery_cap.height), (48, 32));
+
+    let mut transient = ViewportTransientCanvases::default();
+    assert!(
+        transient
+            .sync_plan(&harness.ctx, &plan_32, (0, 32), 1.0, 1, 0)
+            .is_err()
+    );
+    assert!(
+        transient
+            .sync_plan(
+                &harness.ctx,
+                &plan_32,
+                (MAX_HOST_VIEWPORT_DIMENSION + 1, 32),
+                1.0,
+                1,
+                0,
+            )
+            .is_err()
+    );
+    transient.destroy(&harness.ctx.device);
+
+    runner.destroy();
+
+    let vvl_errors = harness.take_vvl_errors();
+    assert!(
+        vvl_errors.is_empty(),
+        "expected 0 VVL errors for resize and boundary protection, got: {vvl_errors:#?}"
+    );
+}
+
+#[test]
+fn pipeline_hot_reload_failure_graceful_fallback_and_recovery_zero_vvl() {
+    let Some(harness) = VvlHarness::require_or_skip() else {
+        return;
+    };
+
+    let extent = (32u32, 32u32);
+    let mut strategy = MultiViewportProbeStrategy::new([0.20, 0.80, 0.30, 1.0]);
+    let plan = strategy
+        .build_frame_plan(&StrategyFrameInput::new(extent.0, extent.1))
+        .expect("base plan");
+
+    let mut runner = CustomStrategyRunner::new(harness.ctx.clone()).expect("runner");
+    let resource_table = SimpleDrawResourceTable::default();
+    let empty_overrides = BTreeMap::new();
+
+    submit_one_time(&harness.ctx, harness.command_pool, |cmd| {
+        let (_, warn) = runner.execute_plan(
+            cmd,
+            &plan,
+            extent,
+            &resource_table,
+            &[(
+                20u64,
+                PassCaptureTarget::pass_canvas("compose_output", "output_color"),
+            )],
+            &empty_overrides,
+            1,
+            0,
+            None,
+        )?;
+        assert!(
+            warn.is_none(),
+            "baseline frame must have no hot-swap warning"
+        );
+        Ok(())
+    })
+    .expect("baseline submit");
+    let baseline_cap = runner
+        .drain_all_captures_idle()
+        .into_iter()
+        .next()
+        .expect("baseline capture")
+        .2
+        .expect("baseline readback");
+
+    let mut broken_spirv_overrides = BTreeMap::new();
+    broken_spirv_overrides.insert(
+        "stylized_tint.frag".to_owned(),
+        ShaderModuleDesc {
+            stage: ShaderStage::Fragment,
+            entry_point: "main".to_owned(),
+            spirv: vec![0xDEAD_BEEF, 0x1234_5678],
+            source_label: "stylized_tint.frag".to_owned(),
+            reflection: ShaderReflectionSummary::default(),
+        },
+    );
+
+    let mut warn_broken_spirv = None;
+    submit_one_time(&harness.ctx, harness.command_pool, |cmd| {
+        let (_, warn) = runner.execute_plan(
+            cmd,
+            &plan,
+            extent,
+            &resource_table,
+            &[(
+                21u64,
+                PassCaptureTarget::pass_canvas("compose_output", "output_color"),
+            )],
+            &broken_spirv_overrides,
+            2,
+            1,
+            None,
+        )?;
+        warn_broken_spirv = warn;
+        Ok(())
+    })
+    .expect("broken spirv hot-reload must fall back cleanly");
+    assert!(
+        warn_broken_spirv.is_some(),
+        "corrupted SPIR-V hot-reload must surface a hot-swap warning"
+    );
+    let fallback_spirv_cap = runner
+        .drain_all_captures_idle()
+        .into_iter()
+        .next()
+        .expect("fallback capture")
+        .2
+        .expect("fallback readback");
+    assert_eq!(
+        fallback_spirv_cap.raw_bytes, baseline_cap.raw_bytes,
+        "retained PSO after corrupted SPIR-V hot-reload must produce identical pixels"
+    );
+
+    let mut bad_reflection_overrides = BTreeMap::new();
+    bad_reflection_overrides.insert(
+        "stylized_tint.frag".to_owned(),
+        ShaderModuleDesc {
+            stage: ShaderStage::Fragment,
+            entry_point: "main".to_owned(),
+            spirv: vec![0x0723_0203, 0x0001_0000, 0, 0, 0],
+            source_label: "stylized_tint.frag".to_owned(),
+            reflection: ShaderReflectionSummary {
+                bindings: vec![ShaderBindingDesc {
+                    set: 2,
+                    binding: 0,
+                    kind: ShaderBindingKind::SampledImage,
+                    count: 1,
+                    stage_mask: 0b010,
+                    name: "invalid_set2".to_owned(),
+                }],
+                push_constant_size: 16,
+                ..ShaderReflectionSummary::default()
+            },
+        },
+    );
+
+    let mut warn_bad_refl = None;
+    submit_one_time(&harness.ctx, harness.command_pool, |cmd| {
+        let (_, warn) = runner.execute_plan(
+            cmd,
+            &plan,
+            extent,
+            &resource_table,
+            &[(
+                22u64,
+                PassCaptureTarget::pass_canvas("compose_output", "output_color"),
+            )],
+            &bad_reflection_overrides,
+            3,
+            2,
+            None,
+        )?;
+        warn_bad_refl = warn;
+        Ok(())
+    })
+    .expect("invalid set reflection hot-reload must fall back cleanly");
+    assert!(
+        warn_bad_refl.is_some(),
+        "invalid reflection hot-reload must surface a warning"
+    );
+    let fallback_refl_cap = runner
+        .drain_all_captures_idle()
+        .into_iter()
+        .next()
+        .expect("refl fallback capture")
+        .2
+        .expect("refl fallback readback");
+    assert_eq!(
+        fallback_refl_cap.raw_bytes, baseline_cap.raw_bytes,
+        "retained PSO after reflection failure must preserve identical pixels"
+    );
+
+    let mut stage_mismatch_overrides = BTreeMap::new();
+    stage_mismatch_overrides.insert(
+        "stylized_tint.frag".to_owned(),
+        load_prebuilt_shader("stylized_fullscreen.vert", ShaderStage::Vertex),
+    );
+    let mut warn_stage = None;
+    submit_one_time(&harness.ctx, harness.command_pool, |cmd| {
+        let (_, warn) = runner.execute_plan(
+            cmd,
+            &plan,
+            extent,
+            &resource_table,
+            &[],
+            &stage_mismatch_overrides,
+            4,
+            3,
+            None,
+        )?;
+        warn_stage = warn;
+        Ok(())
+    })
+    .expect("stage mismatch override must fall back cleanly");
+    assert!(
+        warn_stage
+            .as_deref()
+            .is_some_and(|msg| msg.contains("stage mismatch")),
+        "stage mismatch override must report stage mismatch warning, got {warn_stage:?}"
+    );
+
+    submit_one_time(&harness.ctx, harness.command_pool, |cmd| {
+        let (_, warn) = runner.execute_plan(
+            cmd,
+            &plan,
+            extent,
+            &resource_table,
+            &[],
+            &empty_overrides,
+            5,
+            4,
+            None,
+        )?;
+        assert!(
+            warn.is_none(),
+            "recovery frame must clear hot-swap warnings"
+        );
+        Ok(())
+    })
+    .expect("recovery submit");
+
+    let mut cold_runner = CustomStrategyRunner::new(harness.ctx.clone()).expect("cold runner");
+    let mut warn_cold = None;
+    submit_one_time(&harness.ctx, harness.command_pool, |cmd| {
+        let (_, warn) = cold_runner.execute_plan(
+            cmd,
+            &plan,
+            extent,
+            &resource_table,
+            &[(
+                23u64,
+                PassCaptureTarget::pass_canvas("compose_output", "output_color"),
+            )],
+            &broken_spirv_overrides,
+            1,
+            0,
+            None,
+        )?;
+        warn_cold = warn;
+        Ok(())
+    })
+    .expect("cold-start broken override must fall back to base PSO");
+    assert!(
+        warn_cold.is_some(),
+        "cold-start broken override must emit fallback warning"
+    );
+    let cold_cap = cold_runner
+        .drain_all_captures_idle()
+        .into_iter()
+        .next()
+        .expect("cold capture")
+        .2
+        .expect("cold readback");
+    assert_eq!(
+        cold_cap.raw_bytes, baseline_cap.raw_bytes,
+        "cold-start fallback must render identical baseline pixels"
+    );
+
+    cold_runner.destroy();
+    runner.destroy();
+
+    let vvl_errors = harness.take_vvl_errors();
+    assert!(
+        vvl_errors.is_empty(),
+        "expected 0 VVL errors for hot-reload fallback and recovery, got: {vvl_errors:#?}"
     );
 }
