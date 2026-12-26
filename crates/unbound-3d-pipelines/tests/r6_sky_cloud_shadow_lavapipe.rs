@@ -1,6 +1,4 @@
-use std::ffi::{CStr, c_void};
 use std::mem::size_of;
-use std::sync::{Arc, Mutex};
 
 use ash::vk;
 use unbound_3d_pipelines::passes::sky_atmosphere::{
@@ -15,53 +13,11 @@ use unbound_3d_pipelines::passes::volumetric_cloud::{
 use unbound_3d_render::vk_helpers::{
     GpuBuffer, GpuImage, ImageDesc, cmd_transition_image, create_shader_module, submit_one_time,
 };
+use unbound_3d_render::vvl_test_support::{VvlHarnessConfig, VvlLavapipeHarness};
 use unbound_3d_render::{
     BindlessPoolConfig, CanvasDesc, CanvasDimension, CanvasExtent, CanvasFormat, CanvasLifetime,
     CanvasUsage, DeviceContext, ImageBarrierDesc, StrategyFramePlan, VulkanBindlessPool,
-    required_bindless_vulkan12_features, validate_bindless_vulkan12_features,
 };
-
-#[derive(Default)]
-struct VvlLog {
-    errors: Vec<String>,
-}
-
-unsafe extern "system" fn vvl_debug_callback(
-    severity: vk::DebugUtilsMessageSeverityFlagsEXT,
-    _ty: vk::DebugUtilsMessageTypeFlagsEXT,
-    callback_data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
-    user_data: *mut c_void,
-) -> vk::Bool32 {
-    if callback_data.is_null() || user_data.is_null() {
-        return vk::FALSE;
-    }
-    // SAFETY: Vulkan loader guarantees callback_data and user_data match registered messenger.
-    let msg = unsafe {
-        let data = &*callback_data;
-        if data.p_message.is_null() {
-            String::new()
-        } else {
-            CStr::from_ptr(data.p_message)
-                .to_string_lossy()
-                .into_owned()
-        }
-    };
-    // SAFETY: user_data points to Arc-backed Mutex<VvlLog> alive for the lifetime of the messenger.
-    let log = unsafe { &*(user_data as *const Mutex<VvlLog>) };
-    if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR)
-        && let Ok(mut guard) = log.lock()
-    {
-        guard.errors.push(msg);
-    }
-    vk::FALSE
-}
-
-fn gpu_test_env_requested() -> Option<String> {
-    std::env::var("UNBOUND_TEST_GPU")
-        .ok()
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
-}
 
 fn f16_to_f32(bits: u16) -> f32 {
     let sign = u32::from((bits >> 15) & 1);
@@ -104,226 +60,20 @@ fn decode_rgba16f(raw: &[u8]) -> Vec<[f32; 4]> {
 }
 
 struct CloudShadowVulkanHarness {
-    _entry: ash::Entry,
-    instance: ash::Instance,
-    debug_utils: Option<ash::ext::debug_utils::Instance>,
-    debug_messenger: vk::DebugUtilsMessengerEXT,
-    vvl_log: Arc<Mutex<VvlLog>>,
+    harness: VvlLavapipeHarness,
     ctx: DeviceContext,
     command_pool: vk::CommandPool,
     shadow_pipeline: vk::Pipeline,
     shadow_layout: vk::PipelineLayout,
     shadow_shader: vk::ShaderModule,
-    destroyed: bool,
 }
 
 impl CloudShadowVulkanHarness {
     fn try_new() -> Option<(Self, VulkanBindlessPool)> {
-        let env_gpu = gpu_test_env_requested();
-        let force_cpu = env_gpu
-            .as_deref()
-            .map(|v| v.eq_ignore_ascii_case("cpu") || v.eq_ignore_ascii_case("lavapipe"))
-            .unwrap_or(false);
-
-        // SAFETY: Loading Vulkan loader shared library.
-        let entry = match unsafe { ash::Entry::load() } {
-            Ok(e) => e,
-            Err(err) => {
-                if env_gpu.is_some() {
-                    panic!("UNBOUND_TEST_GPU is set, failed to load Vulkan loader: {err}");
-                }
-                eprintln!("[skip] Vulkan loader unavailable without UNBOUND_TEST_GPU: {err}");
-                return None;
-            }
-        };
-
-        let validation_layer = c"VK_LAYER_KHRONOS_validation";
-        // SAFETY: Entry is validly loaded.
-        let available_layers =
-            unsafe { entry.enumerate_instance_layer_properties() }.unwrap_or_default();
-        let has_vvl = available_layers.iter().any(|l| {
-            // SAFETY: Layer name is null-terminated C string.
-            let name = unsafe { CStr::from_ptr(l.layer_name.as_ptr()) };
-            name == validation_layer
-        });
-        // SAFETY: Entry is validly loaded.
-        let available_exts =
-            unsafe { entry.enumerate_instance_extension_properties(None) }.unwrap_or_default();
-        let vvl_exts = if has_vvl {
-            // SAFETY: Enumerating layer-level instance extensions for VK_LAYER_KHRONOS_validation.
-            unsafe { entry.enumerate_instance_extension_properties(Some(validation_layer)) }
-                .expect("enumerate validation layer extensions")
-        } else {
-            Vec::new()
-        };
-        let has_debug_utils = available_exts.iter().chain(vvl_exts.iter()).any(|e| {
-            // SAFETY: Extension name is null-terminated C string.
-            let name = unsafe { CStr::from_ptr(e.extension_name.as_ptr()) };
-            name == ash::ext::debug_utils::NAME
-        });
-        let has_val_features = available_exts.iter().chain(vvl_exts.iter()).any(|e| {
-            // SAFETY: Extension name is null-terminated C string.
-            let name = unsafe { CStr::from_ptr(e.extension_name.as_ptr()) };
-            name == ash::ext::validation_features::NAME
-        });
-        if has_vvl {
-            assert!(
-                has_val_features,
-                "VK_EXT_validation_features must be available when VK_LAYER_KHRONOS_validation is present"
-            );
-        }
-
-        let app_info = vk::ApplicationInfo::default()
-            .application_name(c"unbound-3d-r6-sky-cloud-shadow-lavapipe")
-            .api_version(vk::API_VERSION_1_3);
-
-        let mut layers = Vec::new();
-        let mut extensions = Vec::new();
-        if has_vvl {
-            layers.push(validation_layer.as_ptr());
-        }
-        if has_debug_utils {
-            extensions.push(ash::ext::debug_utils::NAME.as_ptr());
-        }
-        if has_vvl && has_val_features {
-            extensions.push(ash::ext::validation_features::NAME.as_ptr());
-        }
-
-        let enabled_val_features = [vk::ValidationFeatureEnableEXT::SYNCHRONIZATION_VALIDATION];
-        let mut val_features =
-            vk::ValidationFeaturesEXT::default().enabled_validation_features(&enabled_val_features);
-
-        let mut create_info = vk::InstanceCreateInfo::default()
-            .application_info(&app_info)
-            .enabled_layer_names(&layers)
-            .enabled_extension_names(&extensions);
-        if has_vvl && has_val_features {
-            create_info = create_info.push_next(&mut val_features);
-        }
-
-        // SAFETY: Instance create info and pointers are valid for the call.
-        let instance = match unsafe { entry.create_instance(&create_info, None) } {
-            Ok(inst) => inst,
-            Err(err) => {
-                if env_gpu.is_some() {
-                    panic!("UNBOUND_TEST_GPU is set, failed to create Vulkan instance: {err}");
-                }
-                eprintln!("[skip] Vulkan instance creation failed without UNBOUND_TEST_GPU: {err}");
-                return None;
-            }
-        };
-
-        let vvl_log = Arc::new(Mutex::new(VvlLog::default()));
-        let (debug_utils, debug_messenger) = if has_debug_utils {
-            let loader = ash::ext::debug_utils::Instance::new(&entry, &instance);
-            let msg_info = vk::DebugUtilsMessengerCreateInfoEXT::default()
-                .message_severity(
-                    vk::DebugUtilsMessageSeverityFlagsEXT::ERROR
-                        | vk::DebugUtilsMessageSeverityFlagsEXT::WARNING,
-                )
-                .message_type(
-                    vk::DebugUtilsMessageTypeFlagsEXT::GENERAL
-                        | vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
-                        | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE,
-                )
-                .pfn_user_callback(Some(vvl_debug_callback))
-                .user_data(Arc::as_ptr(&vvl_log) as *mut c_void);
-            // SAFETY: Debug utils instance and callback user_data are valid.
-            let messenger = unsafe { loader.create_debug_utils_messenger(&msg_info, None) }
-                .expect("create debug utils messenger");
-            (Some(loader), messenger)
-        } else {
-            (None, vk::DebugUtilsMessengerEXT::null())
-        };
-
-        // SAFETY: Instance is valid.
-        let physical_devices = unsafe { instance.enumerate_physical_devices() }.unwrap_or_default();
-        let selected = physical_devices
-            .into_iter()
-            .filter_map(|pd| {
-                // SAFETY: Physical device handle is valid.
-                let props = unsafe { instance.get_physical_device_properties(pd) };
-                if props.api_version < vk::API_VERSION_1_3 {
-                    return None;
-                }
-                // SAFETY: Physical device handle is valid.
-                let queues = unsafe { instance.get_physical_device_queue_family_properties(pd) };
-                let family = queues.iter().position(|q| {
-                    q.queue_flags
-                        .contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
-                })?;
-                let is_cpu = props.device_type == vk::PhysicalDeviceType::CPU;
-                if force_cpu && !is_cpu {
-                    return None;
-                }
-                let score = if is_cpu { 100 } else { 10 };
-                Some((score, pd, family as u32))
-            })
-            .max_by_key(|(score, _, _)| *score);
-
-        let Some((_, physical_device, queue_family)) = selected else {
-            if env_gpu.is_some() {
-                panic!("UNBOUND_TEST_GPU is set, no Vulkan 1.3 graphics+compute device found");
-            }
-            eprintln!("[skip] No Vulkan 1.3 device available without UNBOUND_TEST_GPU");
-            if let Some(ref du) = debug_utils {
-                // SAFETY: Destroying messenger before instance.
-                unsafe { du.destroy_debug_utils_messenger(debug_messenger, None) };
-            }
-            // SAFETY: Destroying instance on early skip.
-            unsafe { instance.destroy_instance(None) };
-            return None;
-        };
-
-        let mut avail_v12 = vk::PhysicalDeviceVulkan12Features::default();
-        let mut avail_v13 = vk::PhysicalDeviceVulkan13Features::default();
-        let mut avail_feats2 = vk::PhysicalDeviceFeatures2::default()
-            .push_next(&mut avail_v12)
-            .push_next(&mut avail_v13);
-        // SAFETY: Physical device handle and feature chain are valid.
-        unsafe { instance.get_physical_device_features2(physical_device, &mut avail_feats2) };
-        validate_bindless_vulkan12_features(&avail_v12).expect("bindless Vulkan 1.2 support");
-        assert_eq!(avail_v13.synchronization2, vk::TRUE);
-        assert_eq!(avail_v13.dynamic_rendering, vk::TRUE);
-
-        let mut req_v12 = required_bindless_vulkan12_features();
-        let mut req_v13 = vk::PhysicalDeviceVulkan13Features::default()
-            .synchronization2(true)
-            .dynamic_rendering(true);
-        let mut req_feats2 = vk::PhysicalDeviceFeatures2::default()
-            .push_next(&mut req_v12)
-            .push_next(&mut req_v13);
-
-        let priority = [1.0_f32];
-        let queue_info = vk::DeviceQueueCreateInfo::default()
-            .queue_family_index(queue_family)
-            .queue_priorities(&priority);
-        let dev_info = vk::DeviceCreateInfo::default()
-            .queue_create_infos(core::slice::from_ref(&queue_info))
-            .push_next(&mut req_feats2);
-
-        // SAFETY: Physical device and create info are valid.
-        let device = unsafe { instance.create_device(physical_device, &dev_info, None) }
-            .expect("create Vulkan 1.3 device");
-        // SAFETY: Queue family index 0 was requested.
-        let queue = unsafe { device.get_device_queue(queue_family, 0) };
-        // SAFETY: instance, physical_device, device, and queue are valid and belong together.
-        let ctx = unsafe {
-            DeviceContext::from_vulkan(
-                &instance,
-                physical_device,
-                device.clone(),
-                queue,
-                queue_family,
-            )
-        };
-
-        let pool_info = vk::CommandPoolCreateInfo::default()
-            .queue_family_index(queue_family)
-            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
-        // SAFETY: Device and queue family are valid.
-        let command_pool =
-            unsafe { device.create_command_pool(&pool_info, None) }.expect("create command pool");
+        let config = VvlHarnessConfig::new("unbound-3d-r6-sky-cloud-shadow-lavapipe");
+        let harness = VvlLavapipeHarness::try_new(config)?;
+        let ctx = harness.device_context().clone();
+        let command_pool = harness.command_pool();
 
         let bindless = VulkanBindlessPool::new(ctx.clone(), BindlessPoolConfig::standard())
             .expect("create VulkanBindlessPool");
@@ -360,17 +110,12 @@ impl CloudShadowVulkanHarness {
 
         Some((
             Self {
-                _entry: entry,
-                instance,
-                debug_utils,
-                debug_messenger,
-                vvl_log,
+                harness,
                 ctx,
                 command_pool,
                 shadow_pipeline,
                 shadow_layout,
                 shadow_shader,
-                destroyed: false,
             },
             bindless,
         ))
@@ -540,20 +285,11 @@ impl CloudShadowVulkanHarness {
     }
 
     fn assert_zero_vvl_errors(&self) {
-        let errors = self.vvl_log.lock().expect("lock vvl log").errors.clone();
-        assert!(
-            errors.is_empty(),
-            "expected 0 VVL errors, got {}:\n{}",
-            errors.len(),
-            errors.join("\n---\n")
-        );
+        self.harness
+            .assert_zero_vvl_errors("r6_sky_cloud_shadow_lavapipe");
     }
 
-    fn destroy(mut self, mut bindless: VulkanBindlessPool) {
-        if self.destroyed {
-            return;
-        }
-        self.destroyed = true;
+    fn destroy(self, mut bindless: VulkanBindlessPool) {
         // SAFETY: Waiting for GPU idle before destroying all Vulkan resources.
         unsafe {
             let _ = self.ctx.device.device_wait_idle();
@@ -566,17 +302,7 @@ impl CloudShadowVulkanHarness {
                 .destroy_shader_module(self.shadow_shader, None);
         }
         bindless.destroy();
-        // SAFETY: Destroying command pool, device, debug messenger, and instance in reverse creation order.
-        unsafe {
-            self.ctx
-                .device
-                .destroy_command_pool(self.command_pool, None);
-            self.ctx.device.destroy_device(None);
-            if let Some(ref du) = self.debug_utils {
-                du.destroy_debug_utils_messenger(self.debug_messenger, None);
-            }
-            self.instance.destroy_instance(None);
-        }
+        let _ = self.harness.destroy_device_and_assert_clean();
     }
 }
 

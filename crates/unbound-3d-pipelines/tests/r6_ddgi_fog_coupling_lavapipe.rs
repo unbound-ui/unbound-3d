@@ -1,6 +1,4 @@
 use core::mem::size_of;
-use std::ffi::{CStr, c_void};
-use std::sync::{Arc, Mutex};
 
 use ash::vk;
 use glam::{Mat4, Vec3};
@@ -23,61 +21,13 @@ use unbound_3d_render::math::{camera_view_and_proj, viewport_aspect};
 use unbound_3d_render::vk_helpers::{
     GpuBuffer, GpuImage, ImageBarrierDesc, cmd_transition_image, submit_one_time,
 };
+use unbound_3d_render::vvl_test_support::{
+    VvlHarnessConfig, VvlLavapipeHarness, gpu_test_is_explicitly_requested,
+};
 use unbound_3d_render::{
     BindlessPoolConfig, BindlessSamplerDesc, CameraUniform, DeviceContext, GpuMesh,
-    HistoryResetReason, PbrMaterialSlot, RenderError, RenderResult, VulkanBindlessPool,
-    required_bindless_vulkan12_features, validate_bindless_vulkan12_features,
+    HistoryResetReason, PbrMaterialSlot, VulkanBindlessPool,
 };
-
-#[derive(Default)]
-struct VvlCapture {
-    errors: Vec<String>,
-}
-
-unsafe extern "system" fn vvl_debug_callback(
-    severity: vk::DebugUtilsMessageSeverityFlagsEXT,
-    _ty: vk::DebugUtilsMessageTypeFlagsEXT,
-    callback_data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
-    user_data: *mut c_void,
-) -> vk::Bool32 {
-    if callback_data.is_null() || user_data.is_null() {
-        return vk::FALSE;
-    }
-    if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) {
-        // SAFETY: Vulkan guarantees callback_data and user_data remain valid during callback.
-        let data = unsafe { &*callback_data };
-        let msg = if data.p_message.is_null() {
-            "<null validation message>".to_owned()
-        } else {
-            // SAFETY: Vulkan guarantees p_message is a valid NUL-terminated C string.
-            unsafe { CStr::from_ptr(data.p_message) }
-                .to_string_lossy()
-                .into_owned()
-        };
-        // SAFETY: user_data points to the pinned Mutex<VvlCapture> owned by LavapipeCouplingHarness.
-        let log = unsafe { &*(user_data as *const Mutex<VvlCapture>) };
-        if let Ok(mut guard) = log.lock() {
-            guard.errors.push(msg);
-        }
-    }
-    vk::FALSE
-}
-
-fn vulkan_required_by_env() -> bool {
-    std::env::var("UNBOUND_TEST_GPU")
-        .ok()
-        .map(|v| v.trim().to_ascii_lowercase())
-        .is_some_and(|v| matches!(v.as_str(), "cpu" | "gpu" | "vulkan"))
-}
-
-fn is_vulkan_unavailable(err: &RenderError) -> bool {
-    matches!(
-        err,
-        RenderError::VulkanLoad(_)
-            | RenderError::NoSuitableDevice(_)
-            | RenderError::Vulkan(vk::Result::ERROR_INCOMPATIBLE_DRIVER)
-    )
-}
 
 fn f16_to_f32(bits: u16) -> f32 {
     let sign = u32::from((bits >> 15) & 1) << 31;
@@ -139,239 +89,6 @@ fn create_compute_pipeline(
     (module, pipe_layout, pipelines[0])
 }
 
-struct LavapipeCouplingHarness {
-    _entry: ash::Entry,
-    instance: ash::Instance,
-    debug_utils: Option<ash::ext::debug_utils::Instance>,
-    debug_messenger: vk::DebugUtilsMessengerEXT,
-    vvl_capture: Arc<Mutex<VvlCapture>>,
-    ctx: DeviceContext,
-    command_pool: vk::CommandPool,
-    vvl_sync2_enabled: bool,
-}
-
-impl LavapipeCouplingHarness {
-    #[track_caller]
-    fn try_new() -> Option<Self> {
-        match Self::new() {
-            Ok(harness) => Some(harness),
-            Err(err) if is_vulkan_unavailable(&err) && !vulkan_required_by_env() => {
-                eprintln!("[r6_ddgi_fog_coupling_lavapipe] skipping GPU test: {err}");
-                None
-            }
-            Err(err) => panic!("Lavapipe Vulkan init failed: {err}"),
-        }
-    }
-
-    fn new() -> RenderResult<Self> {
-        // SAFETY: Loading the Vulkan shared library via ash::Entry is safe.
-        let entry =
-            unsafe { ash::Entry::load() }.map_err(|e| RenderError::VulkanLoad(e.to_string()))?;
-
-        // SAFETY: Querying instance layer properties on a valid Entry is safe.
-        let layer_props =
-            unsafe { entry.enumerate_instance_layer_properties() }.unwrap_or_default();
-        let has_vvl = layer_props.iter().any(|l| {
-            // SAFETY: Vulkan guarantees layer_name is NUL-terminated.
-            let name = unsafe { CStr::from_ptr(l.layer_name.as_ptr()) };
-            name == c"VK_LAYER_KHRONOS_validation"
-        });
-
-        // SAFETY: Querying instance extension properties on a valid Entry is safe.
-        let ext_props =
-            unsafe { entry.enumerate_instance_extension_properties(None) }.unwrap_or_default();
-        let vvl_ext_props = if has_vvl {
-            // SAFETY: Querying layer-scoped extension properties on a valid Entry is safe.
-            unsafe {
-                entry.enumerate_instance_extension_properties(Some(c"VK_LAYER_KHRONOS_validation"))
-            }
-            .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let has_ext = |target: &CStr| {
-            ext_props.iter().chain(vvl_ext_props.iter()).any(|e| {
-                // SAFETY: Vulkan guarantees extension_name is NUL-terminated.
-                let name = unsafe { CStr::from_ptr(e.extension_name.as_ptr()) };
-                name == target
-            })
-        };
-        let has_debug_utils = has_ext(ash::ext::debug_utils::NAME);
-        let has_val_features = has_ext(ash::ext::validation_features::NAME);
-        if has_vvl {
-            assert!(
-                has_val_features,
-                "VK_LAYER_KHRONOS_validation is present but VK_EXT_validation_features was not discovered"
-            );
-        }
-
-        let app_info = vk::ApplicationInfo::default()
-            .application_name(c"unbound-3d-r6-ddgi-fog-coupling")
-            .api_version(vk::API_VERSION_1_3);
-
-        let mut layers = Vec::new();
-        let mut extensions = Vec::new();
-        if has_vvl {
-            layers.push(c"VK_LAYER_KHRONOS_validation".as_ptr());
-        }
-        if has_vvl && has_debug_utils {
-            extensions.push(ash::ext::debug_utils::NAME.as_ptr());
-        }
-        if has_vvl && has_val_features {
-            extensions.push(ash::ext::validation_features::NAME.as_ptr());
-        }
-
-        let sync_features = [vk::ValidationFeatureEnableEXT::SYNCHRONIZATION_VALIDATION];
-        let mut val_features_ext =
-            vk::ValidationFeaturesEXT::default().enabled_validation_features(&sync_features);
-
-        let mut instance_info = vk::InstanceCreateInfo::default()
-            .application_info(&app_info)
-            .enabled_layer_names(&layers)
-            .enabled_extension_names(&extensions);
-        if has_vvl && has_val_features {
-            instance_info = instance_info.push_next(&mut val_features_ext);
-        }
-
-        // SAFETY: instance_info pointers remain valid for create_instance.
-        let instance = unsafe { entry.create_instance(&instance_info, None) }?;
-
-        let vvl_capture = Arc::new(Mutex::new(VvlCapture::default()));
-        let (debug_utils, debug_messenger) = if has_vvl && has_debug_utils {
-            let du = ash::ext::debug_utils::Instance::new(&entry, &instance);
-            let messenger_info = vk::DebugUtilsMessengerCreateInfoEXT::default()
-                .message_severity(
-                    vk::DebugUtilsMessageSeverityFlagsEXT::ERROR
-                        | vk::DebugUtilsMessageSeverityFlagsEXT::WARNING,
-                )
-                .message_type(
-                    vk::DebugUtilsMessageTypeFlagsEXT::GENERAL
-                        | vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
-                        | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE,
-                )
-                .pfn_user_callback(Some(vvl_debug_callback))
-                .user_data(Arc::as_ptr(&vvl_capture) as *mut c_void);
-            // SAFETY: vvl_capture lives until after destroy_debug_utils_messenger.
-            let messenger = unsafe { du.create_debug_utils_messenger(&messenger_info, None) }?;
-            (Some(du), messenger)
-        } else {
-            (None, vk::DebugUtilsMessengerEXT::null())
-        };
-
-        // SAFETY: Enumerating physical devices on a valid Instance is safe.
-        let physical_devices = unsafe { instance.enumerate_physical_devices() }?;
-        let prefer_cpu = std::env::var("UNBOUND_TEST_GPU")
-            .ok()
-            .is_none_or(|v| v.trim().eq_ignore_ascii_case("cpu"));
-
-        let mut chosen = None;
-        for &pd in &physical_devices {
-            // SAFETY: Querying properties on a valid physical device is safe.
-            let props = unsafe { instance.get_physical_device_properties(pd) };
-            let is_cpu = props.device_type == vk::PhysicalDeviceType::CPU;
-            if props.api_version < vk::API_VERSION_1_3 {
-                continue;
-            }
-            let mut supported_vk12 = vk::PhysicalDeviceVulkan12Features::default();
-            let mut supported_features2 =
-                vk::PhysicalDeviceFeatures2::default().push_next(&mut supported_vk12);
-            // SAFETY: Querying physical device features2 is safe.
-            unsafe { instance.get_physical_device_features2(pd, &mut supported_features2) };
-            if validate_bindless_vulkan12_features(&supported_vk12).is_err() {
-                continue;
-            }
-            // SAFETY: Querying queue family properties is safe.
-            let queues = unsafe { instance.get_physical_device_queue_family_properties(pd) };
-            let Some(q_idx) = queues
-                .iter()
-                .position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE))
-            else {
-                continue;
-            };
-            if prefer_cpu && is_cpu {
-                chosen = Some((pd, q_idx as u32));
-                break;
-            }
-            if chosen.is_none() {
-                chosen = Some((pd, q_idx as u32));
-            }
-        }
-
-        let (physical_device, queue_family_index) = chosen.ok_or_else(|| {
-            RenderError::NoSuitableDevice("no Vulkan 1.3 compute+bindless device found".to_owned())
-        })?;
-
-        let priorities = [1.0_f32];
-        let queue_infos = [vk::DeviceQueueCreateInfo::default()
-            .queue_family_index(queue_family_index)
-            .queue_priorities(&priorities)];
-        let mut features12 = required_bindless_vulkan12_features();
-        let mut features13 = vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
-        let mut features2 = vk::PhysicalDeviceFeatures2::default()
-            .push_next(&mut features12)
-            .push_next(&mut features13);
-
-        let device_info = vk::DeviceCreateInfo::default()
-            .queue_create_infos(&queue_infos)
-            .push_next(&mut features2);
-        // SAFETY: device_info and chained structs remain valid during create_device.
-        let device = unsafe { instance.create_device(physical_device, &device_info, None) }?;
-        // SAFETY: queue_family_index was validated above.
-        let queue = unsafe { device.get_device_queue(queue_family_index, 0) };
-        // SAFETY: Vulkan handles are valid and matched.
-        let ctx = unsafe {
-            DeviceContext::from_vulkan(
-                &instance,
-                physical_device,
-                device,
-                queue,
-                queue_family_index,
-            )
-        };
-
-        let pool_info = vk::CommandPoolCreateInfo::default()
-            .queue_family_index(queue_family_index)
-            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
-        // SAFETY: device and pool_info are valid.
-        let command_pool = unsafe { ctx.device.create_command_pool(&pool_info, None) }?;
-
-        Ok(Self {
-            _entry: entry,
-            instance,
-            debug_utils,
-            debug_messenger,
-            vvl_capture,
-            ctx,
-            command_pool,
-            vvl_sync2_enabled: has_vvl && has_val_features,
-        })
-    }
-
-    fn take_vvl_errors(&self) -> Vec<String> {
-        self.vvl_capture
-            .lock()
-            .map(|mut guard| std::mem::take(&mut guard.errors))
-            .unwrap_or_default()
-    }
-
-    fn destroy(self) {
-        // SAFETY: Wait idle before destroying command pool, device, and instance.
-        unsafe {
-            let _ = self.ctx.device.device_wait_idle();
-            self.ctx
-                .device
-                .destroy_command_pool(self.command_pool, None);
-            self.ctx.device.destroy_device(None);
-        }
-        if let Some(du) = self.debug_utils {
-            // SAFETY: debug_messenger belongs to instance.
-            unsafe { du.destroy_debug_utils_messenger(self.debug_messenger, None) };
-        }
-        // SAFETY: instance is no longer used.
-        unsafe { self.instance.destroy_instance(None) };
-    }
-}
-
 fn make_quad_mesh(
     p0: Vec3,
     p1: Vec3,
@@ -393,14 +110,14 @@ fn make_quad_mesh(
 }
 
 fn upload_mesh_and_register(
-    harness: &LavapipeCouplingHarness,
+    ctx: &DeviceContext,
     pool: &mut VulkanBindlessPool,
     bvh: &mut DdgiGpuBvh,
     instance_id: u32,
     mesh_data: &MeshData,
     material: PbrMaterial,
 ) -> (GpuMesh, DdgiBvhInstanceInput) {
-    let mut gpu_mesh = GpuMesh::upload(&harness.ctx, mesh_data.clone()).expect("upload mesh");
+    let mut gpu_mesh = GpuMesh::upload(ctx, mesh_data.clone()).expect("upload mesh");
     gpu_mesh
         .register_bindless_ssbos(pool)
         .expect("register mesh SSBOs");
@@ -569,18 +286,22 @@ fn readback_volume_3d(
 
 #[test]
 fn r6_w1d_ddgi_volumetric_fog_coupling_monotonic_and_vvl_clean() {
-    let Some(harness) = LavapipeCouplingHarness::try_new() else {
+    let config = VvlHarnessConfig::new("unbound-3d-r6-ddgi-fog-coupling");
+    let Some(harness) = VvlLavapipeHarness::try_new(config) else {
         return;
     };
 
-    if vulkan_required_by_env() {
+    if gpu_test_is_explicitly_requested() {
         assert!(
-            harness.vvl_sync2_enabled,
+            harness.sync_validation_enabled(),
             "CI/Lavapipe regression requires VK_LAYER_KHRONOS_validation + Sync2 validation"
         );
     }
 
-    let mut pool = VulkanBindlessPool::new(harness.ctx.clone(), BindlessPoolConfig::standard())
+    let ctx = harness.device_context().clone();
+    let command_pool = harness.command_pool();
+
+    let mut pool = VulkanBindlessPool::new(ctx.clone(), BindlessPoolConfig::standard())
         .expect("create bindless pool");
     let linear_sampler = pool
         .create_sampler(BindlessSamplerDesc::linear_clamp())
@@ -651,7 +372,7 @@ fn r6_w1d_ddgi_volumetric_fog_coupling_monotonic_and_vvl_clean() {
     .enumerate()
     {
         let (gm, inst) =
-            upload_mesh_and_register(&harness, &mut pool, &mut bvh, idx as u32, &mesh_data, mat);
+            upload_mesh_and_register(&ctx, &mut pool, &mut bvh, idx as u32, &mesh_data, mat);
         gpu_meshes.push(gm);
         instances.push(inst);
     }
@@ -661,9 +382,9 @@ fn r6_w1d_ddgi_volumetric_fog_coupling_monotonic_and_vvl_clean() {
 
     let ddgi_cfg = DdgiCascadeConfig::lavapipe_ci_preset();
     ddgi_cfg.validate().expect("valid DDGI cascade config");
-    let mut cascade = DdgiCascadeResources::new(&harness.ctx, &mut pool, ddgi_cfg, 0)
+    let mut cascade = DdgiCascadeResources::new(&ctx, &mut pool, ddgi_cfg, 0)
         .expect("create DDGI cascade resources");
-    let ddgi_pipelines = DdgiComputePipelines::new(&harness.ctx, pool.descriptor_set_layout())
+    let ddgi_pipelines = DdgiComputePipelines::new(&ctx, pool.descriptor_set_layout())
         .expect("create DDGI compute pipelines");
 
     let shade_params = GpuDdgiShadeParams {
@@ -678,9 +399,9 @@ fn r6_w1d_ddgi_volumetric_fog_coupling_monotonic_and_vvl_clean() {
     };
 
     for frame in 0..3_u32 {
-        submit_one_time(&harness.ctx, harness.command_pool, |cmd| {
+        submit_one_time(&ctx, command_pool, |cmd| {
             DdgiPart::record_cascade_update(
-                &harness.ctx,
+                &ctx,
                 &ddgi_pipelines,
                 pool.descriptor_set(),
                 cmd,
@@ -715,13 +436,13 @@ fn r6_w1d_ddgi_volumetric_fog_coupling_monotonic_and_vvl_clean() {
     let tier = VolumetricFogTier::LavapipeCi;
     let dims = tier.grid_dims();
     let (inject_mod, inject_layout, inject_pipe) = create_compute_pipeline(
-        &harness.ctx.device,
+        &ctx.device,
         pool.descriptor_set_layout(),
         VolumetricFogPart::inject_shader_spirv(),
         size_of::<VolumetricFogInjectPushConstants>() as u32,
     );
     let (integrate_mod, integrate_layout, integrate_pipe) = create_compute_pipeline(
-        &harness.ctx.device,
+        &ctx.device,
         pool.descriptor_set_layout(),
         VolumetricFogPart::integrate_shader_spirv(),
         size_of::<VolumetricFogIntegratePushConstants>() as u32,
@@ -731,7 +452,7 @@ fn r6_w1d_ddgi_volumetric_fog_coupling_monotonic_and_vvl_clean() {
         | vk::ImageUsageFlags::SAMPLED
         | vk::ImageUsageFlags::TRANSFER_SRC;
     let mut history_vol = GpuImage::new_3d(
-        &harness.ctx,
+        &ctx,
         dims[0],
         dims[1],
         dims[2],
@@ -741,7 +462,7 @@ fn r6_w1d_ddgi_volumetric_fog_coupling_monotonic_and_vvl_clean() {
     )
     .expect("create history 3d volume");
     let mut scatter_vol = GpuImage::new_3d(
-        &harness.ctx,
+        &ctx,
         dims[0],
         dims[1],
         dims[2],
@@ -757,10 +478,10 @@ fn r6_w1d_ddgi_volumetric_fog_coupling_monotonic_and_vvl_clean() {
         .register_external_storage_image_3d(scatter_vol.view)
         .expect("register scatter rw3d");
 
-    submit_one_time(&harness.ctx, harness.command_pool, |cmd| {
+    submit_one_time(&ctx, command_pool, |cmd| {
         for img in [history_vol.image, scatter_vol.image] {
             cmd_transition_image(
-                &harness.ctx.device,
+                &ctx.device,
                 cmd,
                 ImageBarrierDesc {
                     image: img,
@@ -792,14 +513,14 @@ fn r6_w1d_ddgi_volumetric_fog_coupling_monotonic_and_vvl_clean() {
     };
     let cam_ubo = build_camera_uniform(&camera, 256, 144);
     let mut cam_buf = GpuBuffer::new(
-        &harness.ctx,
+        &ctx,
         size_of::<CameraUniform>() as vk::DeviceSize,
         vk::BufferUsageFlags::STORAGE_BUFFER,
         vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
     )
     .expect("create camera buffer");
     cam_buf
-        .write_bytes(&harness.ctx.device, bytemuck::bytes_of(&cam_ubo))
+        .write_bytes(&ctx.device, bytemuck::bytes_of(&cam_ubo))
         .expect("upload camera buffer");
     let cam_handle = pool
         .register_external_storage_buffer(cam_buf.buffer, size_of::<CameraUniform>() as u64)
@@ -817,14 +538,14 @@ fn r6_w1d_ddgi_volumetric_fog_coupling_monotonic_and_vvl_clean() {
     };
     let hf_ubo = HeightFogUniform::from_config(&hf_cfg, [0.0, 1.0, 0.0]);
     let mut hf_buf = GpuBuffer::new(
-        &harness.ctx,
+        &ctx,
         size_of::<HeightFogUniform>() as vk::DeviceSize,
         vk::BufferUsageFlags::STORAGE_BUFFER,
         vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
     )
     .expect("create height fog buffer");
     hf_buf
-        .write_bytes(&harness.ctx.device, bytemuck::bytes_of(&hf_ubo))
+        .write_bytes(&ctx.device, bytemuck::bytes_of(&hf_ubo))
         .expect("upload height fog buffer");
     let hf_handle = pool
         .register_external_storage_buffer(hf_buf.buffer, size_of::<HeightFogUniform>() as u64)
@@ -832,21 +553,21 @@ fn r6_w1d_ddgi_volumetric_fog_coupling_monotonic_and_vvl_clean() {
 
     let zero_lights = GpuLightBuffer::empty();
     let mut light_buf = GpuBuffer::new(
-        &harness.ctx,
+        &ctx,
         size_of::<GpuLightBuffer>() as vk::DeviceSize,
         vk::BufferUsageFlags::STORAGE_BUFFER,
         vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
     )
     .expect("create light buffer");
     light_buf
-        .write_bytes(&harness.ctx.device, bytemuck::bytes_of(&zero_lights))
+        .write_bytes(&ctx.device, bytemuck::bytes_of(&zero_lights))
         .expect("upload light buffer");
     let light_handle = pool
         .register_external_storage_buffer(light_buf.buffer, size_of::<GpuLightBuffer>() as u64)
         .expect("register light buffer");
 
     let mut fog_ubo_buf = GpuBuffer::new(
-        &harness.ctx,
+        &ctx,
         64,
         vk::BufferUsageFlags::STORAGE_BUFFER,
         vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
@@ -857,7 +578,7 @@ fn r6_w1d_ddgi_volumetric_fog_coupling_monotonic_and_vvl_clean() {
         .expect("register fog ubo buffer");
 
     let mut ddgi_coupling_buf = GpuBuffer::new(
-        &harness.ctx,
+        &ctx,
         size_of::<VolumetricFogDdgiCouplingUniform>() as vk::DeviceSize,
         vk::BufferUsageFlags::STORAGE_BUFFER,
         vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
@@ -895,14 +616,14 @@ fn r6_w1d_ddgi_volumetric_fog_coupling_monotonic_and_vvl_clean() {
             VOLUMETRIC_FOG_INVALID_HANDLE,
         );
         fog_ubo_buf
-            .write_bytes(&harness.ctx.device, bytemuck::bytes_of(&fog_ubo))
+            .write_bytes(&ctx.device, bytemuck::bytes_of(&fog_ubo))
             .expect("upload fog ubo");
 
         let coupling_ubo =
             VolumetricFogDdgiCouplingUniform::from_ddgi_binding(&ddgi_binding, weight)
                 .expect("build ddgi coupling uniform");
         ddgi_coupling_buf
-            .write_bytes(&harness.ctx.device, bytemuck::bytes_of(&coupling_ubo))
+            .write_bytes(&ctx.device, bytemuck::bytes_of(&coupling_ubo))
             .expect("upload ddgi coupling uniform");
 
         let inject_pc = VolumetricFogInjectPushConstants {
@@ -946,8 +667,8 @@ fn r6_w1d_ddgi_volumetric_fog_coupling_monotonic_and_vvl_clean() {
 
         let inject_groups = tier.inject_dispatch_groups();
         let integrate_groups = tier.integrate_dispatch_groups();
-        submit_one_time(&harness.ctx, harness.command_pool, |cmd| {
-            let device = &harness.ctx.device;
+        submit_one_time(&ctx, command_pool, |cmd| {
+            let device = &ctx.device;
             // SAFETY: pipelines, descriptor set, and push constants are valid.
             unsafe {
                 device.cmd_bind_descriptor_sets(
@@ -1003,7 +724,7 @@ fn r6_w1d_ddgi_volumetric_fog_coupling_monotonic_and_vvl_clean() {
         })
         .expect("dispatch volumetric fog inject + integrate");
 
-        let voxels = readback_volume_3d(&harness.ctx, harness.command_pool, &scatter_vol, dims);
+        let voxels = readback_volume_3d(&ctx, command_pool, &scatter_vol, dims);
         let mut sum_rgb = 0.0_f64;
         let mut valid_count = 0usize;
         for v in &voxels {
@@ -1046,44 +767,30 @@ fn r6_w1d_ddgi_volumetric_fog_coupling_monotonic_and_vvl_clean() {
         mean_energies[2]
     );
 
-    let vvl_errors = harness.take_vvl_errors();
-    assert!(
-        vvl_errors.is_empty(),
-        "expected zero VVL/Sync2 errors, got:\n{}",
-        vvl_errors.join("\n")
-    );
+    harness.assert_zero_vvl_errors("r6_w1d_ddgi_volumetric_fog_coupling_monotonic_and_vvl_clean");
 
     // SAFETY: Wait idle before destroying GPU resources.
     unsafe {
-        let _ = harness.ctx.device.device_wait_idle();
-        harness.ctx.device.destroy_pipeline(inject_pipe, None);
-        harness
-            .ctx
-            .device
-            .destroy_pipeline_layout(inject_layout, None);
-        harness.ctx.device.destroy_shader_module(inject_mod, None);
-        harness.ctx.device.destroy_pipeline(integrate_pipe, None);
-        harness
-            .ctx
-            .device
-            .destroy_pipeline_layout(integrate_layout, None);
-        harness
-            .ctx
-            .device
-            .destroy_shader_module(integrate_mod, None);
+        let _ = ctx.device.device_wait_idle();
+        ctx.device.destroy_pipeline(inject_pipe, None);
+        ctx.device.destroy_pipeline_layout(inject_layout, None);
+        ctx.device.destroy_shader_module(inject_mod, None);
+        ctx.device.destroy_pipeline(integrate_pipe, None);
+        ctx.device.destroy_pipeline_layout(integrate_layout, None);
+        ctx.device.destroy_shader_module(integrate_mod, None);
     }
-    ddgi_coupling_buf.destroy(&harness.ctx.device);
-    fog_ubo_buf.destroy(&harness.ctx.device);
-    light_buf.destroy(&harness.ctx.device);
-    hf_buf.destroy(&harness.ctx.device);
-    cam_buf.destroy(&harness.ctx.device);
-    scatter_vol.destroy(&harness.ctx.device);
-    history_vol.destroy(&harness.ctx.device);
-    ddgi_pipelines.destroy(&harness.ctx);
-    cascade.destroy(&harness.ctx);
+    ddgi_coupling_buf.destroy(&ctx.device);
+    fog_ubo_buf.destroy(&ctx.device);
+    light_buf.destroy(&ctx.device);
+    hf_buf.destroy(&ctx.device);
+    cam_buf.destroy(&ctx.device);
+    scatter_vol.destroy(&ctx.device);
+    history_vol.destroy(&ctx.device);
+    ddgi_pipelines.destroy(&ctx);
+    cascade.destroy(&ctx);
     for mut gm in gpu_meshes {
-        gm.destroy(&harness.ctx.device);
+        gm.destroy(&ctx.device);
     }
     pool.destroy();
-    harness.destroy();
+    let _ = harness.destroy_device_and_assert_clean();
 }
