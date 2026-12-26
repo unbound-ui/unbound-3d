@@ -24,6 +24,7 @@ pub mod math;
 pub mod mesh_gpu;
 pub mod offscreen_qa;
 pub mod render_graph;
+pub mod sh9;
 pub mod shader_pipeline;
 pub mod shader_toolchain;
 pub mod skinning;
