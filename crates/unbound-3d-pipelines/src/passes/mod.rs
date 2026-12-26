@@ -21,6 +21,7 @@ pub mod depth_normal_prepass;
 pub mod gtao;
 pub mod height_fog;
 pub mod motion_vectors;
+pub mod reflection_probe;
 pub mod scene_snapshot;
 mod shaders_spv;
 pub mod sky_atmosphere;
