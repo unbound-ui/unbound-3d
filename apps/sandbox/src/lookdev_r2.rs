@@ -328,16 +328,15 @@ pub fn build_lookdev_r2_scene(settings: LookDevR2Settings) -> LookDevR2Scene {
 
     let sun_dir = normalize3([0.38, 0.72, -0.58]);
     let mut lighting = LightingConfig::default();
-    lighting.direction = [-sun_dir[0], -sun_dir[1], -sun_dir[2]];
-    lighting.intensity = 3.2;
-    lighting.ambient_intensity = 0.35;
+    lighting.key_light_direction = [-sun_dir[0], -sun_dir[1], -sun_dir[2]];
+    lighting.key_light_intensity = 3.2;
 
     let mut sky = SkyAtmosphereConfig::noon();
     sky.sun_direction = sun_dir;
 
     let bloom = BloomTonemapConfig::with_bloom(1.05, 0.22, 1.0);
 
-    let mut csm = CsmShadowConfig::standard(lighting.direction, RenderLayerMask::ALL);
+    let mut csm = CsmShadowConfig::standard(lighting.key_light_direction, RenderLayerMask::ALL);
     csm.atlas_layout = true;
 
     let transparent_material = TransparentRefractionMaterialParams {
@@ -431,7 +430,7 @@ fn append_box(
                     center[2] + corner[2],
                 ],
                 normal,
-                uv: *uv,
+                uv0: *uv,
                 tangent: [1.0, 0.0, 0.0, 1.0],
                 color,
                 pad: 0.0,
@@ -493,7 +492,7 @@ fn append_uv_sphere(
                     center[2] + nz * radius,
                 ],
                 normal: [nx, ny, nz],
-                uv: [u_frac, v_frac],
+                uv0: [u_frac, v_frac],
                 tangent: [1.0, 0.0, 0.0, 1.0],
                 color,
                 pad: 0.0,
