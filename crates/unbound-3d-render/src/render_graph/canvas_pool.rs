@@ -7,7 +7,10 @@ use crate::contract::pass_desc::{
     HistoryResetReason,
 };
 use crate::error::{RenderError, RenderResult};
-use crate::render_graph::ResourceState;
+use crate::render_graph::aliasing::{
+    MemoryAliasingInput, MemoryAliasingPlan, TransientResourceKind, plan_transient_memory_aliasing,
+};
+use crate::render_graph::{ResourceId, ResourceState};
 use crate::vk_helpers::{DeviceContext, ImageBarrierDesc, cmd_transition_image};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +78,15 @@ pub struct TransientSlotKey {
     pub mip_levels: u32,
     pub array_layers: u32,
     pub msaa_samples: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransientSlotAllocationRequest {
+    pub slot_id: u32,
+    pub key: TransientSlotKey,
+    pub usage: vk::ImageUsageFlags,
+    pub first_pass: u32,
+    pub last_pass: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,6 +172,7 @@ pub const fn canvas_msaa_to_vk(samples: u8) -> vk::SampleCountFlags {
 struct AllocatedCanvasImage {
     image: vk::Image,
     memory: vk::DeviceMemory,
+    owns_memory: bool,
     view: vk::ImageView,
     depth_sampled_view: Option<vk::ImageView>,
     per_mip_views: Vec<vk::ImageView>,
@@ -169,95 +182,97 @@ struct AllocatedCanvasImage {
     vram_bytes: u64,
 }
 
+fn create_unbound_canvas_image(
+    ctx: &DeviceContext,
+    key: TransientSlotKey,
+    usage: vk::ImageUsageFlags,
+    aliasable: bool,
+) -> RenderResult<(
+    vk::Image,
+    vk::MemoryRequirements,
+    vk::ImageViewType,
+    vk::ImageAspectFlags,
+)> {
+    let vk_format = canvas_format_to_vk(key.format);
+    let aspect = canvas_format_aspect(key.format);
+    let samples = canvas_msaa_to_vk(key.msaa_samples);
+
+    let (image_type, view_type, mut flags) = match key.dimension {
+        CanvasDimension::D2 => (
+            vk::ImageType::TYPE_2D,
+            vk::ImageViewType::TYPE_2D,
+            vk::ImageCreateFlags::empty(),
+        ),
+        CanvasDimension::D2Array { .. } => (
+            vk::ImageType::TYPE_2D,
+            vk::ImageViewType::TYPE_2D_ARRAY,
+            vk::ImageCreateFlags::empty(),
+        ),
+        CanvasDimension::D3 { .. } => (
+            vk::ImageType::TYPE_3D,
+            vk::ImageViewType::TYPE_3D,
+            vk::ImageCreateFlags::empty(),
+        ),
+        CanvasDimension::Cube => (
+            vk::ImageType::TYPE_2D,
+            vk::ImageViewType::CUBE,
+            vk::ImageCreateFlags::CUBE_COMPATIBLE,
+        ),
+        CanvasDimension::CubeArray { .. } => (
+            vk::ImageType::TYPE_2D,
+            vk::ImageViewType::CUBE_ARRAY,
+            vk::ImageCreateFlags::CUBE_COMPATIBLE,
+        ),
+    };
+    if aliasable {
+        flags |= vk::ImageCreateFlags::ALIAS;
+    }
+
+    let extent = vk::Extent3D {
+        width: key.extent.0.max(1),
+        height: key.extent.1.max(1),
+        depth: key.extent.2.max(1),
+    };
+    let mip_levels = key.mip_levels.max(1);
+    let array_layers = key.array_layers.max(1);
+
+    let image_info = vk::ImageCreateInfo::default()
+        .flags(flags)
+        .image_type(image_type)
+        .format(vk_format)
+        .extent(extent)
+        .mip_levels(mip_levels)
+        .array_layers(array_layers)
+        .samples(samples)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(usage)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED);
+
+    let image = unsafe { ctx.device.create_image(&image_info, None)? };
+    let req = unsafe { ctx.device.get_image_memory_requirements(image) };
+    Ok((image, req, view_type, aspect))
+}
+
 impl AllocatedCanvasImage {
-    fn create(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper creates views for both owned and heap-aliased Vulkan images"
+    )]
+    fn finalize_bound(
         ctx: &DeviceContext,
+        image: vk::Image,
+        memory: vk::DeviceMemory,
+        owns_memory: bool,
+        vram_bytes: u64,
         key: TransientSlotKey,
         usage: vk::ImageUsageFlags,
+        aspect: vk::ImageAspectFlags,
+        view_type: vk::ImageViewType,
     ) -> RenderResult<Self> {
         let vk_format = canvas_format_to_vk(key.format);
-        let aspect = canvas_format_aspect(key.format);
-        let samples = canvas_msaa_to_vk(key.msaa_samples);
-
-        let (image_type, view_type, flags) = match key.dimension {
-            CanvasDimension::D2 => (
-                vk::ImageType::TYPE_2D,
-                vk::ImageViewType::TYPE_2D,
-                vk::ImageCreateFlags::empty(),
-            ),
-            CanvasDimension::D2Array { .. } => (
-                vk::ImageType::TYPE_2D,
-                vk::ImageViewType::TYPE_2D_ARRAY,
-                vk::ImageCreateFlags::empty(),
-            ),
-            CanvasDimension::D3 { .. } => (
-                vk::ImageType::TYPE_3D,
-                vk::ImageViewType::TYPE_3D,
-                vk::ImageCreateFlags::empty(),
-            ),
-            CanvasDimension::Cube => (
-                vk::ImageType::TYPE_2D,
-                vk::ImageViewType::CUBE,
-                vk::ImageCreateFlags::CUBE_COMPATIBLE,
-            ),
-            CanvasDimension::CubeArray { .. } => (
-                vk::ImageType::TYPE_2D,
-                vk::ImageViewType::CUBE_ARRAY,
-                vk::ImageCreateFlags::CUBE_COMPATIBLE,
-            ),
-        };
-
-        let extent = vk::Extent3D {
-            width: key.extent.0.max(1),
-            height: key.extent.1.max(1),
-            depth: key.extent.2.max(1),
-        };
         let mip_levels = key.mip_levels.max(1);
         let array_layers = key.array_layers.max(1);
-
-        let image_info = vk::ImageCreateInfo::default()
-            .flags(flags)
-            .image_type(image_type)
-            .format(vk_format)
-            .extent(extent)
-            .mip_levels(mip_levels)
-            .array_layers(array_layers)
-            .samples(samples)
-            .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(usage)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .initial_layout(vk::ImageLayout::UNDEFINED);
-
-        let image = unsafe { ctx.device.create_image(&image_info, None)? };
-        let req = unsafe { ctx.device.get_image_memory_requirements(image) };
-        let mem_type = match ctx
-            .find_memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
-        {
-            Ok(idx) => idx,
-            Err(err) => {
-                unsafe { ctx.device.destroy_image(image, None) };
-                return Err(err);
-            }
-        };
-
-        let alloc_info = vk::MemoryAllocateInfo::default()
-            .allocation_size(req.size)
-            .memory_type_index(mem_type);
-        let memory = match unsafe { ctx.device.allocate_memory(&alloc_info, None) } {
-            Ok(mem) => mem,
-            Err(err) => {
-                unsafe { ctx.device.destroy_image(image, None) };
-                return Err(err.into());
-            }
-        };
-
-        if let Err(err) = unsafe { ctx.device.bind_image_memory(image, memory, 0) } {
-            unsafe {
-                ctx.device.free_memory(memory, None);
-                ctx.device.destroy_image(image, None);
-            }
-            return Err(err.into());
-        }
 
         let view_aspect = if key.format.has_depth() && key.format.has_stencil() {
             vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
@@ -281,7 +296,9 @@ impl AllocatedCanvasImage {
             Ok(v) => v,
             Err(err) => {
                 unsafe {
-                    ctx.device.free_memory(memory, None);
+                    if owns_memory && memory != vk::DeviceMemory::null() {
+                        ctx.device.free_memory(memory, None);
+                    }
                     ctx.device.destroy_image(image, None);
                 }
                 return Err(err.into());
@@ -305,7 +322,9 @@ impl AllocatedCanvasImage {
                 Err(err) => {
                     unsafe {
                         ctx.device.destroy_image_view(view, None);
-                        ctx.device.free_memory(memory, None);
+                        if owns_memory && memory != vk::DeviceMemory::null() {
+                            ctx.device.free_memory(memory, None);
+                        }
                         ctx.device.destroy_image(image, None);
                     }
                     return Err(err.into());
@@ -346,7 +365,9 @@ impl AllocatedCanvasImage {
                                 ctx.device.destroy_image_view(sampled, None);
                             }
                             ctx.device.destroy_image_view(view, None);
-                            ctx.device.free_memory(memory, None);
+                            if owns_memory && memory != vk::DeviceMemory::null() {
+                                ctx.device.free_memory(memory, None);
+                            }
                             ctx.device.destroy_image(image, None);
                         }
                         return Err(err.into());
@@ -358,14 +379,55 @@ impl AllocatedCanvasImage {
         Ok(Self {
             image,
             memory,
+            owns_memory,
             view,
             depth_sampled_view,
             per_mip_views,
             key,
             usage,
             aspect,
-            vram_bytes: req.size,
+            vram_bytes,
         })
+    }
+
+    fn create(
+        ctx: &DeviceContext,
+        key: TransientSlotKey,
+        usage: vk::ImageUsageFlags,
+    ) -> RenderResult<Self> {
+        let (image, req, view_type, aspect) = create_unbound_canvas_image(ctx, key, usage, false)?;
+        let mem_type = match ctx
+            .find_memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        {
+            Ok(idx) => idx,
+            Err(err) => {
+                unsafe { ctx.device.destroy_image(image, None) };
+                return Err(err);
+            }
+        };
+
+        let alloc_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(mem_type);
+        let memory = match unsafe { ctx.device.allocate_memory(&alloc_info, None) } {
+            Ok(mem) => mem,
+            Err(err) => {
+                unsafe { ctx.device.destroy_image(image, None) };
+                return Err(err.into());
+            }
+        };
+
+        if let Err(err) = unsafe { ctx.device.bind_image_memory(image, memory, 0) } {
+            unsafe {
+                ctx.device.free_memory(memory, None);
+                ctx.device.destroy_image(image, None);
+            }
+            return Err(err.into());
+        }
+
+        Self::finalize_bound(
+            ctx, image, memory, true, req.size, key, usage, aspect, view_type,
+        )
     }
 
     #[must_use]
@@ -411,12 +473,31 @@ impl AllocatedCanvasImage {
                 device.destroy_image(self.image, None);
                 self.image = vk::Image::null();
             }
-            if self.memory != vk::DeviceMemory::null() {
+            if self.owns_memory && self.memory != vk::DeviceMemory::null() {
                 device.free_memory(self.memory, None);
+                self.memory = vk::DeviceMemory::null();
+            } else {
                 self.memory = vk::DeviceMemory::null();
             }
         }
         self.vram_bytes = 0;
+    }
+}
+
+struct TransientMemoryHeap {
+    memory: vk::DeviceMemory,
+    size_bytes: u64,
+}
+
+impl TransientMemoryHeap {
+    fn destroy(&mut self, device: &ash::Device) {
+        if self.memory != vk::DeviceMemory::null() {
+            unsafe {
+                device.free_memory(self.memory, None);
+            }
+            self.memory = vk::DeviceMemory::null();
+        }
+        self.size_bytes = 0;
     }
 }
 
@@ -494,6 +575,10 @@ impl HistoryPair {
 
 pub struct CanvasPool {
     transient_slots: BTreeMap<u32, AllocatedCanvasImage>,
+    transient_heaps: Vec<TransientMemoryHeap>,
+    last_transient_requests: Vec<TransientSlotAllocationRequest>,
+    transient_aliasing_plan: MemoryAliasingPlan,
+    unaliased_transient_vram_bytes: u64,
     history_pairs: BTreeMap<String, HistoryPair>,
     last_viewport: Option<(u32, u32)>,
     history_valid: bool,
@@ -511,6 +596,10 @@ impl CanvasPool {
     pub fn new() -> Self {
         Self {
             transient_slots: BTreeMap::new(),
+            transient_heaps: Vec::new(),
+            last_transient_requests: Vec::new(),
+            transient_aliasing_plan: MemoryAliasingPlan::default(),
+            unaliased_transient_vram_bytes: 0,
             history_pairs: BTreeMap::new(),
             last_viewport: None,
             history_valid: false,
@@ -561,18 +650,42 @@ impl CanvasPool {
     }
 
     #[must_use]
+    pub const fn transient_aliasing_plan(&self) -> &MemoryAliasingPlan {
+        &self.transient_aliasing_plan
+    }
+
+    #[must_use]
+    pub const fn unaliased_transient_vram_bytes(&self) -> u64 {
+        self.unaliased_transient_vram_bytes
+    }
+
+    #[must_use]
+    pub fn transient_heap_count(&self) -> usize {
+        self.transient_heaps.len()
+    }
+
+    #[must_use]
+    pub fn transient_slot_vram_bytes(&self, slot_id: u32) -> Option<u64> {
+        self.transient_slots.get(&slot_id).map(|img| img.vram_bytes)
+    }
+
+    #[must_use]
     pub fn vram_bytes(&self) -> u64 {
-        let transient: u64 = self
+        let owned_transient: u64 = self
             .transient_slots
             .values()
+            .filter(|img| img.owns_memory)
             .map(|img| img.vram_bytes)
             .sum();
+        let aliased_heaps: u64 = self.transient_heaps.iter().map(|h| h.size_bytes).sum();
         let history: u64 = self
             .history_pairs
             .values()
             .map(HistoryPair::vram_bytes)
             .sum();
-        transient.saturating_add(history)
+        owned_transient
+            .saturating_add(aliased_heaps)
+            .saturating_add(history)
     }
 
     #[must_use]
@@ -614,6 +727,206 @@ impl CanvasPool {
         true
     }
 
+    pub fn sync_aliased_transient_slots(
+        &mut self,
+        ctx: &DeviceContext,
+        requests: &[TransientSlotAllocationRequest],
+    ) -> RenderResult<BTreeMap<u32, ResolvedCanvas>> {
+        let mut sorted_requests = requests.to_vec();
+        sorted_requests.sort_by_key(|r| r.slot_id);
+
+        if self.last_transient_requests == sorted_requests
+            && sorted_requests
+                .iter()
+                .all(|req| self.transient_slots.contains_key(&req.slot_id))
+        {
+            let mut resolved = BTreeMap::new();
+            for req in &sorted_requests {
+                if let Some(img) = self.transient_slots.get(&req.slot_id) {
+                    resolved.insert(req.slot_id, img.as_resolved());
+                }
+            }
+            return Ok(resolved);
+        }
+
+        if sorted_requests.is_empty() {
+            for mut img in std::mem::take(&mut self.transient_slots).into_values() {
+                img.destroy(&ctx.device);
+            }
+            for mut heap in std::mem::take(&mut self.transient_heaps) {
+                heap.destroy(&ctx.device);
+            }
+            self.last_transient_requests.clear();
+            self.transient_aliasing_plan = MemoryAliasingPlan::default();
+            self.unaliased_transient_vram_bytes = 0;
+            return Ok(BTreeMap::new());
+        }
+
+        struct PendingSlotImage {
+            req: TransientSlotAllocationRequest,
+            image: vk::Image,
+            mem_req: vk::MemoryRequirements,
+            mem_type: u32,
+            view_type: vk::ImageViewType,
+            aspect: vk::ImageAspectFlags,
+        }
+
+        let mut pending: Vec<PendingSlotImage> = Vec::with_capacity(sorted_requests.len());
+        let mut aliasing_inputs: Vec<MemoryAliasingInput> =
+            Vec::with_capacity(sorted_requests.len());
+
+        for req in &sorted_requests {
+            let (image, mem_req, view_type, aspect) =
+                match create_unbound_canvas_image(ctx, req.key, req.usage, true) {
+                    Ok(created) => created,
+                    Err(err) => {
+                        for p in pending {
+                            unsafe { ctx.device.destroy_image(p.image, None) };
+                        }
+                        return Err(err);
+                    }
+                };
+            let mem_type = match ctx.find_memory_type(
+                mem_req.memory_type_bits,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            ) {
+                Ok(idx) => idx,
+                Err(err) => {
+                    unsafe { ctx.device.destroy_image(image, None) };
+                    for p in pending {
+                        unsafe { ctx.device.destroy_image(p.image, None) };
+                    }
+                    return Err(err);
+                }
+            };
+            aliasing_inputs.push(MemoryAliasingInput {
+                resource: ResourceId(req.slot_id),
+                name: format!("transient_slot_{}", req.slot_id),
+                kind: TransientResourceKind::Image,
+                first_pass: req.first_pass,
+                last_pass: req.last_pass,
+                size_bytes: mem_req.size,
+                alignment_bytes: mem_req.alignment.max(1),
+                memory_type_bits: mem_req.memory_type_bits,
+                memory_pool_key: mem_type,
+            });
+            pending.push(PendingSlotImage {
+                req: req.clone(),
+                image,
+                mem_req,
+                mem_type,
+                view_type,
+                aspect,
+            });
+        }
+
+        let plan = plan_transient_memory_aliasing(&aliasing_inputs);
+        let mut new_heaps: Vec<TransientMemoryHeap> = Vec::with_capacity(plan.heaps.len());
+        for heap_plan in &plan.heaps {
+            let alloc_info = vk::MemoryAllocateInfo::default()
+                .allocation_size(heap_plan.total_size_bytes.max(1))
+                .memory_type_index(heap_plan.memory_pool_key);
+            let memory = match unsafe { ctx.device.allocate_memory(&alloc_info, None) } {
+                Ok(mem) => mem,
+                Err(err) => {
+                    for p in pending {
+                        unsafe { ctx.device.destroy_image(p.image, None) };
+                    }
+                    for mut h in new_heaps {
+                        h.destroy(&ctx.device);
+                    }
+                    return Err(err.into());
+                }
+            };
+            new_heaps.push(TransientMemoryHeap {
+                memory,
+                size_bytes: heap_plan.total_size_bytes,
+            });
+        }
+
+        let mut new_slots: BTreeMap<u32, AllocatedCanvasImage> = BTreeMap::new();
+        let mut resolved_map: BTreeMap<u32, ResolvedCanvas> = BTreeMap::new();
+        let mut iter = pending.into_iter();
+        while let Some(item) = iter.next() {
+            let Some(alloc) = plan.allocation_of(ResourceId(item.req.slot_id)) else {
+                unsafe { ctx.device.destroy_image(item.image, None) };
+                for rest in iter {
+                    unsafe { ctx.device.destroy_image(rest.image, None) };
+                }
+                for mut created in new_slots.into_values() {
+                    created.destroy(&ctx.device);
+                }
+                for mut h in new_heaps {
+                    h.destroy(&ctx.device);
+                }
+                return Err(RenderError::InvalidInput(format!(
+                    "aliasing plan missing allocation for transient slot {}",
+                    item.req.slot_id
+                )));
+            };
+            let heap_mem = new_heaps[alloc.heap_id as usize].memory;
+            if let Err(err) = unsafe {
+                ctx.device
+                    .bind_image_memory(item.image, heap_mem, alloc.offset_bytes)
+            } {
+                unsafe { ctx.device.destroy_image(item.image, None) };
+                for rest in iter {
+                    unsafe { ctx.device.destroy_image(rest.image, None) };
+                }
+                for mut created in new_slots.into_values() {
+                    created.destroy(&ctx.device);
+                }
+                for mut h in new_heaps {
+                    h.destroy(&ctx.device);
+                }
+                return Err(err.into());
+            }
+            let _ = item.mem_type;
+            let allocated = match AllocatedCanvasImage::finalize_bound(
+                ctx,
+                item.image,
+                heap_mem,
+                false,
+                item.mem_req.size,
+                item.req.key,
+                item.req.usage,
+                item.aspect,
+                item.view_type,
+            ) {
+                Ok(img) => img,
+                Err(err) => {
+                    for rest in iter {
+                        unsafe { ctx.device.destroy_image(rest.image, None) };
+                    }
+                    for mut created in new_slots.into_values() {
+                        created.destroy(&ctx.device);
+                    }
+                    for mut h in new_heaps {
+                        h.destroy(&ctx.device);
+                    }
+                    return Err(err);
+                }
+            };
+            resolved_map.insert(item.req.slot_id, allocated.as_resolved());
+            new_slots.insert(item.req.slot_id, allocated);
+        }
+
+        for mut old_img in std::mem::take(&mut self.transient_slots).into_values() {
+            old_img.destroy(&ctx.device);
+        }
+        for mut old_heap in std::mem::take(&mut self.transient_heaps) {
+            old_heap.destroy(&ctx.device);
+        }
+
+        self.unaliased_transient_vram_bytes = plan.stats.unaliased_total_bytes;
+        self.transient_aliasing_plan = plan;
+        self.transient_slots = new_slots;
+        self.transient_heaps = new_heaps;
+        self.last_transient_requests = sorted_requests;
+
+        Ok(resolved_map)
+    }
+
     pub fn ensure_transient_slot(
         &mut self,
         ctx: &DeviceContext,
@@ -630,6 +943,7 @@ impl CanvasPool {
             if let Some(mut old) = self.transient_slots.insert(slot_id, new_img) {
                 old.destroy(&ctx.device);
             }
+            self.last_transient_requests.clear();
         }
         let img = self.transient_slots.get(&slot_id).ok_or_else(|| {
             RenderError::InvalidInput(format!(
@@ -650,6 +964,14 @@ impl CanvasPool {
             if let Some(mut img) = self.transient_slots.remove(&id) {
                 img.destroy(device);
             }
+        }
+        if self.transient_slots.is_empty() && !self.transient_heaps.is_empty() {
+            for mut heap in std::mem::take(&mut self.transient_heaps) {
+                heap.destroy(device);
+            }
+            self.last_transient_requests.clear();
+            self.transient_aliasing_plan = MemoryAliasingPlan::default();
+            self.unaliased_transient_vram_bytes = 0;
         }
     }
 
@@ -801,6 +1123,12 @@ impl CanvasPool {
         for mut img in std::mem::take(&mut self.transient_slots).into_values() {
             img.destroy(device);
         }
+        for mut heap in std::mem::take(&mut self.transient_heaps) {
+            heap.destroy(device);
+        }
+        self.last_transient_requests.clear();
+        self.transient_aliasing_plan = MemoryAliasingPlan::default();
+        self.unaliased_transient_vram_bytes = 0;
         for mut pair in std::mem::take(&mut self.history_pairs).into_values() {
             pair.destroy(device);
         }
