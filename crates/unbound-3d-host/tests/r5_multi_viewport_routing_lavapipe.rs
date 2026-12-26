@@ -352,26 +352,27 @@ fn primary_and_secondary_share_external_bindings_and_skip_recompute_pass_zero_vv
     let empty_overrides = BTreeMap::new();
 
     let mut primary_diag = None;
-    harness.submit_one_time(|cmd| {
-        let (diag, _) = runner_primary.execute_plan(
-            cmd,
-            &primary_plan,
-            extent,
-            &resource_table,
-            &[],
-            &empty_overrides,
-            1,
-            0,
-            Some(StrategyExecutionRouting::primary(
-                vp_primary,
-                scene_domain_id,
-                Some(&world_state),
-            )),
-        )?;
-        primary_diag = Some(diag);
-        Ok(())
-    })
-    .expect("primary submit");
+    harness
+        .submit_one_time(|cmd| {
+            let (diag, _) = runner_primary.execute_plan(
+                cmd,
+                &primary_plan,
+                extent,
+                &resource_table,
+                &[],
+                &empty_overrides,
+                1,
+                0,
+                Some(StrategyExecutionRouting::primary(
+                    vp_primary,
+                    scene_domain_id,
+                    Some(&world_state),
+                )),
+            )?;
+            primary_diag = Some(diag);
+            Ok(())
+        })
+        .expect("primary submit");
     let primary_diag = primary_diag.expect("primary diagnostics");
 
     assert_eq!(primary_diag.passes.len(), 2);
@@ -388,42 +389,43 @@ fn primary_and_secondary_share_external_bindings_and_skip_recompute_pass_zero_vv
         PassCaptureTarget::pass_canvas("compose_secondary", "output_color"),
     )];
     let mut secondary_diag = None;
-    harness.submit_one_time(|cmd| {
-        cmd_transition_image(
-            &harness.device_context().device,
-            cmd,
-            ImageBarrierDesc {
-                image: published_ddgi_image,
-                aspect: vk::ImageAspectFlags::COLOR,
-                old_layout: vk::ImageLayout::GENERAL,
-                new_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                src_access: vk::AccessFlags2::SHADER_STORAGE_READ,
-                dst_stage: vk::PipelineStageFlags2::ALL_COMMANDS,
-                dst_access: vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
-                mip_levels: 1,
-                array_layers: 1,
-            },
-        );
-        let (diag, _) = runner_secondary.execute_plan(
-            cmd,
-            &secondary_plan,
-            extent,
-            &resource_table,
-            &secondary_captures,
-            &empty_overrides,
-            1,
-            0,
-            Some(StrategyExecutionRouting::secondary(
-                vp_secondary,
-                scene_domain_id,
-                Some(&world_state),
-            )),
-        )?;
-        secondary_diag = Some(diag);
-        Ok(())
-    })
-    .expect("secondary submit");
+    harness
+        .submit_one_time(|cmd| {
+            cmd_transition_image(
+                &harness.device_context().device,
+                cmd,
+                ImageBarrierDesc {
+                    image: published_ddgi_image,
+                    aspect: vk::ImageAspectFlags::COLOR,
+                    old_layout: vk::ImageLayout::GENERAL,
+                    new_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    src_access: vk::AccessFlags2::SHADER_STORAGE_READ,
+                    dst_stage: vk::PipelineStageFlags2::ALL_COMMANDS,
+                    dst_access: vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                    mip_levels: 1,
+                    array_layers: 1,
+                },
+            );
+            let (diag, _) = runner_secondary.execute_plan(
+                cmd,
+                &secondary_plan,
+                extent,
+                &resource_table,
+                &secondary_captures,
+                &empty_overrides,
+                1,
+                0,
+                Some(StrategyExecutionRouting::secondary(
+                    vp_secondary,
+                    scene_domain_id,
+                    Some(&world_state),
+                )),
+            )?;
+            secondary_diag = Some(diag);
+            Ok(())
+        })
+        .expect("secondary submit");
     let secondary_diag = secondary_diag.expect("secondary diagnostics");
 
     assert_eq!(secondary_diag.passes.len(), 1);
@@ -580,68 +582,73 @@ fn three_roles_primary_secondary_preview_isolation_and_failover_zero_vvl() {
         )
         .expect("primary_b plan");
 
-    let mut runner_primary_a = CustomStrategyRunner::new(harness.device_context().clone()).expect("runner pa");
-    let mut runner_secondary_a = CustomStrategyRunner::new(harness.device_context().clone()).expect("runner sa");
-    let mut runner_preview_a = CustomStrategyRunner::new(harness.device_context().clone()).expect("runner pra");
-    let mut runner_primary_b = CustomStrategyRunner::new(harness.device_context().clone()).expect("runner pb");
+    let mut runner_primary_a =
+        CustomStrategyRunner::new(harness.device_context().clone()).expect("runner pa");
+    let mut runner_secondary_a =
+        CustomStrategyRunner::new(harness.device_context().clone()).expect("runner sa");
+    let mut runner_preview_a =
+        CustomStrategyRunner::new(harness.device_context().clone()).expect("runner pra");
+    let mut runner_primary_b =
+        CustomStrategyRunner::new(harness.device_context().clone()).expect("runner pb");
     let resource_table = SimpleDrawResourceTable::default();
     let empty_overrides = BTreeMap::new();
 
-    harness.submit_one_time(|cmd| {
-        let _ = runner_primary_a.execute_plan(
-            cmd,
-            &plan_primary_a,
-            extent,
-            &resource_table,
-            &[],
-            &empty_overrides,
-            1,
-            0,
-            Some(StrategyExecutionRouting::primary(
-                vp_primary_a,
-                domain_a,
-                Some(&world_state),
-            )),
-        )?;
-        let _ = runner_primary_b.execute_plan(
-            cmd,
-            &plan_primary_b,
-            extent,
-            &resource_table,
-            &[(
-                2u64,
-                PassCaptureTarget::pass_canvas("compose_output", "output_color"),
-            )],
-            &empty_overrides,
-            1,
-            0,
-            Some(StrategyExecutionRouting::primary(
-                vp_primary_b,
-                domain_b,
-                Some(&world_state),
-            )),
-        )?;
-        let _ = runner_preview_a.execute_plan(
-            cmd,
-            &plan_preview_a,
-            extent,
-            &resource_table,
-            &[(
-                3u64,
-                PassCaptureTarget::pass_canvas("compose_output", "output_color"),
-            )],
-            &empty_overrides,
-            1,
-            0,
-            Some(StrategyExecutionRouting::preview(
-                vp_preview_a,
-                domain_a,
-                Some(&world_state),
-            )),
-        )?;
-        Ok(())
-    })
-    .expect("initial multi-domain submit");
+    harness
+        .submit_one_time(|cmd| {
+            let _ = runner_primary_a.execute_plan(
+                cmd,
+                &plan_primary_a,
+                extent,
+                &resource_table,
+                &[],
+                &empty_overrides,
+                1,
+                0,
+                Some(StrategyExecutionRouting::primary(
+                    vp_primary_a,
+                    domain_a,
+                    Some(&world_state),
+                )),
+            )?;
+            let _ = runner_primary_b.execute_plan(
+                cmd,
+                &plan_primary_b,
+                extent,
+                &resource_table,
+                &[(
+                    2u64,
+                    PassCaptureTarget::pass_canvas("compose_output", "output_color"),
+                )],
+                &empty_overrides,
+                1,
+                0,
+                Some(StrategyExecutionRouting::primary(
+                    vp_primary_b,
+                    domain_b,
+                    Some(&world_state),
+                )),
+            )?;
+            let _ = runner_preview_a.execute_plan(
+                cmd,
+                &plan_preview_a,
+                extent,
+                &resource_table,
+                &[(
+                    3u64,
+                    PassCaptureTarget::pass_canvas("compose_output", "output_color"),
+                )],
+                &empty_overrides,
+                1,
+                0,
+                Some(StrategyExecutionRouting::preview(
+                    vp_preview_a,
+                    domain_a,
+                    Some(&world_state),
+                )),
+            )?;
+            Ok(())
+        })
+        .expect("initial multi-domain submit");
 
     let preview_cap = runner_preview_a
         .drain_all_captures_idle()
@@ -704,25 +711,26 @@ fn three_roles_primary_secondary_preview_isolation_and_failover_zero_vvl() {
                 .with_scene_domain_id(domain_a),
         )
         .expect("promoted primary plan");
-    harness.submit_one_time(|cmd| {
-        let _ = runner_secondary_a.execute_plan(
-            cmd,
-            &plan_promoted,
-            extent,
-            &resource_table,
-            &[],
-            &empty_overrides,
-            2,
-            1,
-            Some(StrategyExecutionRouting::primary(
-                vp_secondary_a,
-                domain_a,
-                Some(&world_state),
-            )),
-        )?;
-        Ok(())
-    })
-    .expect("promoted secondary-as-primary submit");
+    harness
+        .submit_one_time(|cmd| {
+            let _ = runner_secondary_a.execute_plan(
+                cmd,
+                &plan_promoted,
+                extent,
+                &resource_table,
+                &[],
+                &empty_overrides,
+                2,
+                1,
+                Some(StrategyExecutionRouting::primary(
+                    vp_secondary_a,
+                    domain_a,
+                    Some(&world_state),
+                )),
+            )?;
+            Ok(())
+        })
+        .expect("promoted secondary-as-primary submit");
 
     let republished = world_state.lookup_bindings(device_raw, domain_a);
     assert_eq!(republished.len(), 1);
@@ -751,43 +759,45 @@ fn viewport_resize_and_extent_boundary_protection_zero_vvl() {
     let plan_32 = strategy
         .build_frame_plan(&StrategyFrameInput::new(32, 32))
         .expect("32x32 plan");
-    harness.submit_one_time(|cmd| {
-        let _ = runner.execute_plan(
-            cmd,
-            &plan_32,
-            (32, 32),
-            &resource_table,
-            &[],
-            &empty_overrides,
-            1,
-            0,
-            None,
-        )?;
-        Ok(())
-    })
-    .expect("32x32 submit");
+    harness
+        .submit_one_time(|cmd| {
+            let _ = runner.execute_plan(
+                cmd,
+                &plan_32,
+                (32, 32),
+                &resource_table,
+                &[],
+                &empty_overrides,
+                1,
+                0,
+                None,
+            )?;
+            Ok(())
+        })
+        .expect("32x32 submit");
 
     let plan_64x48 = strategy
         .build_frame_plan(&StrategyFrameInput::new(64, 48))
         .expect("64x48 plan");
-    harness.submit_one_time(|cmd| {
-        let _ = runner.execute_plan(
-            cmd,
-            &plan_64x48,
-            (64, 48),
-            &resource_table,
-            &[(
-                10u64,
-                PassCaptureTarget::pass_canvas("compose_output", "output_color"),
-            )],
-            &empty_overrides,
-            2,
-            1,
-            None,
-        )?;
-        Ok(())
-    })
-    .expect("64x48 resize submit");
+    harness
+        .submit_one_time(|cmd| {
+            let _ = runner.execute_plan(
+                cmd,
+                &plan_64x48,
+                (64, 48),
+                &resource_table,
+                &[(
+                    10u64,
+                    PassCaptureTarget::pass_canvas("compose_output", "output_color"),
+                )],
+                &empty_overrides,
+                2,
+                1,
+                None,
+            )?;
+            Ok(())
+        })
+        .expect("64x48 resize submit");
 
     let resized_cap = runner
         .drain_all_captures_idle()
@@ -798,66 +808,67 @@ fn viewport_resize_and_extent_boundary_protection_zero_vvl() {
         .expect("resized readback");
     assert_eq!((resized_cap.width, resized_cap.height), (64, 48));
 
-    harness.submit_one_time(|cmd| {
-        let zero_w = runner.execute_plan(
-            cmd,
-            &plan_64x48,
-            (0, 48),
-            &resource_table,
-            &[],
-            &empty_overrides,
-            3,
-            2,
-            None,
-        );
-        assert!(zero_w.is_err(), "zero width must be rejected");
+    harness
+        .submit_one_time(|cmd| {
+            let zero_w = runner.execute_plan(
+                cmd,
+                &plan_64x48,
+                (0, 48),
+                &resource_table,
+                &[],
+                &empty_overrides,
+                3,
+                2,
+                None,
+            );
+            assert!(zero_w.is_err(), "zero width must be rejected");
 
-        let zero_h = runner.execute_plan(
-            cmd,
-            &plan_64x48,
-            (64, 0),
-            &resource_table,
-            &[],
-            &empty_overrides,
-            3,
-            2,
-            None,
-        );
-        assert!(zero_h.is_err(), "zero height must be rejected");
+            let zero_h = runner.execute_plan(
+                cmd,
+                &plan_64x48,
+                (64, 0),
+                &resource_table,
+                &[],
+                &empty_overrides,
+                3,
+                2,
+                None,
+            );
+            assert!(zero_h.is_err(), "zero height must be rejected");
 
-        let oversized = runner.execute_plan(
-            cmd,
-            &plan_64x48,
-            (MAX_HOST_VIEWPORT_DIMENSION + 1, 48),
-            &resource_table,
-            &[],
-            &empty_overrides,
-            3,
-            2,
-            None,
-        );
-        assert!(oversized.is_err(), "oversized extent must be rejected");
+            let oversized = runner.execute_plan(
+                cmd,
+                &plan_64x48,
+                (MAX_HOST_VIEWPORT_DIMENSION + 1, 48),
+                &resource_table,
+                &[],
+                &empty_overrides,
+                3,
+                2,
+                None,
+            );
+            assert!(oversized.is_err(), "oversized extent must be rejected");
 
-        let plan_48x32 = strategy
-            .build_frame_plan(&StrategyFrameInput::new(48, 32))
-            .expect("48x32 recovery plan");
-        let _ = runner.execute_plan(
-            cmd,
-            &plan_48x32,
-            (48, 32),
-            &resource_table,
-            &[(
-                11u64,
-                PassCaptureTarget::pass_canvas("compose_output", "output_color"),
-            )],
-            &empty_overrides,
-            4,
-            2,
-            None,
-        )?;
-        Ok(())
-    })
-    .expect("boundary rejection and recovery submit");
+            let plan_48x32 = strategy
+                .build_frame_plan(&StrategyFrameInput::new(48, 32))
+                .expect("48x32 recovery plan");
+            let _ = runner.execute_plan(
+                cmd,
+                &plan_48x32,
+                (48, 32),
+                &resource_table,
+                &[(
+                    11u64,
+                    PassCaptureTarget::pass_canvas("compose_output", "output_color"),
+                )],
+                &empty_overrides,
+                4,
+                2,
+                None,
+            )?;
+            Ok(())
+        })
+        .expect("boundary rejection and recovery submit");
 
     let recovery_cap = runner
         .drain_all_captures_idle()
@@ -910,28 +921,29 @@ fn pipeline_hot_reload_failure_graceful_fallback_and_recovery_zero_vvl() {
     let resource_table = SimpleDrawResourceTable::default();
     let empty_overrides = BTreeMap::new();
 
-    harness.submit_one_time(|cmd| {
-        let (_, warn) = runner.execute_plan(
-            cmd,
-            &plan,
-            extent,
-            &resource_table,
-            &[(
-                20u64,
-                PassCaptureTarget::pass_canvas("compose_output", "output_color"),
-            )],
-            &empty_overrides,
-            1,
-            0,
-            None,
-        )?;
-        assert!(
-            warn.is_none(),
-            "baseline frame must have no hot-swap warning"
-        );
-        Ok(())
-    })
-    .expect("baseline submit");
+    harness
+        .submit_one_time(|cmd| {
+            let (_, warn) = runner.execute_plan(
+                cmd,
+                &plan,
+                extent,
+                &resource_table,
+                &[(
+                    20u64,
+                    PassCaptureTarget::pass_canvas("compose_output", "output_color"),
+                )],
+                &empty_overrides,
+                1,
+                0,
+                None,
+            )?;
+            assert!(
+                warn.is_none(),
+                "baseline frame must have no hot-swap warning"
+            );
+            Ok(())
+        })
+        .expect("baseline submit");
     let baseline_cap = runner
         .drain_all_captures_idle()
         .into_iter()
@@ -953,25 +965,26 @@ fn pipeline_hot_reload_failure_graceful_fallback_and_recovery_zero_vvl() {
     );
 
     let mut warn_broken_spirv = None;
-    harness.submit_one_time(|cmd| {
-        let (_, warn) = runner.execute_plan(
-            cmd,
-            &plan,
-            extent,
-            &resource_table,
-            &[(
-                21u64,
-                PassCaptureTarget::pass_canvas("compose_output", "output_color"),
-            )],
-            &broken_spirv_overrides,
-            2,
-            1,
-            None,
-        )?;
-        warn_broken_spirv = warn;
-        Ok(())
-    })
-    .expect("broken spirv hot-reload must fall back cleanly");
+    harness
+        .submit_one_time(|cmd| {
+            let (_, warn) = runner.execute_plan(
+                cmd,
+                &plan,
+                extent,
+                &resource_table,
+                &[(
+                    21u64,
+                    PassCaptureTarget::pass_canvas("compose_output", "output_color"),
+                )],
+                &broken_spirv_overrides,
+                2,
+                1,
+                None,
+            )?;
+            warn_broken_spirv = warn;
+            Ok(())
+        })
+        .expect("broken spirv hot-reload must fall back cleanly");
     assert!(
         warn_broken_spirv.is_some(),
         "corrupted SPIR-V hot-reload must surface a hot-swap warning"
@@ -1011,25 +1024,26 @@ fn pipeline_hot_reload_failure_graceful_fallback_and_recovery_zero_vvl() {
     );
 
     let mut warn_bad_refl = None;
-    harness.submit_one_time(|cmd| {
-        let (_, warn) = runner.execute_plan(
-            cmd,
-            &plan,
-            extent,
-            &resource_table,
-            &[(
-                22u64,
-                PassCaptureTarget::pass_canvas("compose_output", "output_color"),
-            )],
-            &bad_reflection_overrides,
-            3,
-            2,
-            None,
-        )?;
-        warn_bad_refl = warn;
-        Ok(())
-    })
-    .expect("invalid set reflection hot-reload must fall back cleanly");
+    harness
+        .submit_one_time(|cmd| {
+            let (_, warn) = runner.execute_plan(
+                cmd,
+                &plan,
+                extent,
+                &resource_table,
+                &[(
+                    22u64,
+                    PassCaptureTarget::pass_canvas("compose_output", "output_color"),
+                )],
+                &bad_reflection_overrides,
+                3,
+                2,
+                None,
+            )?;
+            warn_bad_refl = warn;
+            Ok(())
+        })
+        .expect("invalid set reflection hot-reload must fall back cleanly");
     assert!(
         warn_bad_refl.is_some(),
         "invalid reflection hot-reload must surface a warning"
@@ -1052,22 +1066,23 @@ fn pipeline_hot_reload_failure_graceful_fallback_and_recovery_zero_vvl() {
         load_prebuilt_shader("stylized_fullscreen.vert", ShaderStage::Vertex),
     );
     let mut warn_stage = None;
-    harness.submit_one_time(|cmd| {
-        let (_, warn) = runner.execute_plan(
-            cmd,
-            &plan,
-            extent,
-            &resource_table,
-            &[],
-            &stage_mismatch_overrides,
-            4,
-            3,
-            None,
-        )?;
-        warn_stage = warn;
-        Ok(())
-    })
-    .expect("stage mismatch override must fall back cleanly");
+    harness
+        .submit_one_time(|cmd| {
+            let (_, warn) = runner.execute_plan(
+                cmd,
+                &plan,
+                extent,
+                &resource_table,
+                &[],
+                &stage_mismatch_overrides,
+                4,
+                3,
+                None,
+            )?;
+            warn_stage = warn;
+            Ok(())
+        })
+        .expect("stage mismatch override must fall back cleanly");
     assert!(
         warn_stage
             .as_deref()
@@ -1075,47 +1090,50 @@ fn pipeline_hot_reload_failure_graceful_fallback_and_recovery_zero_vvl() {
         "stage mismatch override must report stage mismatch warning, got {warn_stage:?}"
     );
 
-    harness.submit_one_time(|cmd| {
-        let (_, warn) = runner.execute_plan(
-            cmd,
-            &plan,
-            extent,
-            &resource_table,
-            &[],
-            &empty_overrides,
-            5,
-            4,
-            None,
-        )?;
-        assert!(
-            warn.is_none(),
-            "recovery frame must clear hot-swap warnings"
-        );
-        Ok(())
-    })
-    .expect("recovery submit");
+    harness
+        .submit_one_time(|cmd| {
+            let (_, warn) = runner.execute_plan(
+                cmd,
+                &plan,
+                extent,
+                &resource_table,
+                &[],
+                &empty_overrides,
+                5,
+                4,
+                None,
+            )?;
+            assert!(
+                warn.is_none(),
+                "recovery frame must clear hot-swap warnings"
+            );
+            Ok(())
+        })
+        .expect("recovery submit");
 
-    let mut cold_runner = CustomStrategyRunner::new(harness.device_context().clone()).expect("cold runner");
+    let mut cold_runner =
+        CustomStrategyRunner::new(harness.device_context().clone()).expect("cold runner");
     let mut warn_cold = None;
-    harness.submit_one_time(|cmd| {
-        let (_, warn) = cold_runner.execute_plan(
-            cmd,
-            &plan,
-            extent,
-            &resource_table,
-            &[(
-                23u64,
-                PassCaptureTarget::pass_canvas("compose_output", "output_color"),
-            )],
-            &broken_spirv_overrides,
-            1,
-            0,
-            None,
-        )?;
-        warn_cold = warn;
-        Ok(())
-    })
-    .expect("cold-start broken override must fall back to base PSO");
+    harness
+        .submit_one_time(|cmd| {
+            let (_, warn) = cold_runner.execute_plan(
+                cmd,
+                &plan,
+                extent,
+                &resource_table,
+                &[(
+                    23u64,
+                    PassCaptureTarget::pass_canvas("compose_output", "output_color"),
+                )],
+                &broken_spirv_overrides,
+                1,
+                0,
+                None,
+            )?;
+            warn_cold = warn;
+            Ok(())
+        })
+        .expect("cold-start broken override must fall back to base PSO");
     assert!(
         warn_cold.is_some(),
         "cold-start broken override must emit fallback warning"

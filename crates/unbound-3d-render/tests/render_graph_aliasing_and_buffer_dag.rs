@@ -166,8 +166,7 @@ fn render_graph_builder_transient_buffer_aliasing_and_war_barriers() {
 
 #[test]
 fn lavapipe_vvl_same_format_transient_aliasing_saves_vram_with_zero_vvl_errors() {
-    let Some(vdev) =
-        VvlLavapipeHarness::try_new(VvlHarnessConfig::new("unbound-3d-aliasing-vvl"))
+    let Some(vdev) = VvlLavapipeHarness::try_new(VvlHarnessConfig::new("unbound-3d-aliasing-vvl"))
     else {
         return;
     };
@@ -451,8 +450,7 @@ fn lavapipe_vvl_same_format_transient_aliasing_saves_vram_with_zero_vvl_errors()
 
 #[test]
 fn lavapipe_vvl_cross_format_heap_aliasing_and_buffer_dag_zero_vvl_errors() {
-    let Some(vdev) =
-        VvlLavapipeHarness::try_new(VvlHarnessConfig::new("unbound-3d-aliasing-vvl"))
+    let Some(vdev) = VvlLavapipeHarness::try_new(VvlHarnessConfig::new("unbound-3d-aliasing-vvl"))
     else {
         return;
     };

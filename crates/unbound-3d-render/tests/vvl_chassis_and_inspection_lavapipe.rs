@@ -319,8 +319,7 @@ fn default_push_constant_stages_and_inspection_contract() {
 
 #[test]
 fn vertex_only_pipeline_push_constants_and_draw_parameters_zero_vvl() {
-    let Some(dev) =
-        VvlLavapipeHarness::try_new(VvlHarnessConfig::new("unbound-3d-vvl-chassis"))
+    let Some(dev) = VvlLavapipeHarness::try_new(VvlHarnessConfig::new("unbound-3d-vvl-chassis"))
     else {
         return;
     };
@@ -421,11 +420,8 @@ fn vertex_only_pipeline_push_constants_and_draw_parameters_zero_vvl() {
                 .cmd_set_viewport(cmd, 0, std::slice::from_ref(&viewport));
             ctx.device
                 .cmd_set_scissor(cmd, 0, std::slice::from_ref(&render_area));
-            ctx.device.cmd_bind_pipeline(
-                cmd,
-                vk::PipelineBindPoint::GRAPHICS,
-                compiled.pipeline,
-            );
+            ctx.device
+                .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, compiled.pipeline);
             ctx.device.cmd_push_constants(
                 cmd,
                 layout,
@@ -482,8 +478,7 @@ fn headless_device_enables_shader_draw_parameters() {
 
 #[test]
 fn multi_mip_r32float_inspection_mip0_and_mip2_zero_vvl() {
-    let Some(dev) =
-        VvlLavapipeHarness::try_new(VvlHarnessConfig::new("unbound-3d-vvl-chassis"))
+    let Some(dev) = VvlLavapipeHarness::try_new(VvlHarnessConfig::new("unbound-3d-vvl-chassis"))
     else {
         return;
     };
@@ -669,8 +664,7 @@ fn multi_mip_r32float_inspection_mip0_and_mip2_zero_vvl() {
 
 #[test]
 fn octahedral_normal_mode7_decoding_accuracy_and_zero_vvl() {
-    let Some(dev) =
-        VvlLavapipeHarness::try_new(VvlHarnessConfig::new("unbound-3d-vvl-chassis"))
+    let Some(dev) = VvlLavapipeHarness::try_new(VvlHarnessConfig::new("unbound-3d-vvl-chassis"))
     else {
         return;
     };

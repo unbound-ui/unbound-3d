@@ -372,8 +372,7 @@ fn r5_gpu_mesh_storage_buffer_byte_exact_readback() {
                 0,
                 bytemuck::bytes_of(&pc),
             );
-            ctx.device
-                .cmd_dispatch(cmd, vbo_words.max(ibo_words), 1, 1);
+            ctx.device.cmd_dispatch(cmd, vbo_words.max(ibo_words), 1, 1);
         }
         Ok(())
     })
@@ -485,11 +484,8 @@ fn r5_render_graph_buffer_barriers_and_indirect_count_and_dispatch() {
     );
 
     let gfx_layout_info = vk::PipelineLayoutCreateInfo::default();
-    let gfx_layout = unsafe {
-        ctx.device
-            .create_pipeline_layout(&gfx_layout_info, None)
-    }
-    .expect("gfx layout");
+    let gfx_layout =
+        unsafe { ctx.device.create_pipeline_layout(&gfx_layout_info, None) }.expect("gfx layout");
     let vert_mod = create_shader_module(&ctx.device, SHADER_INDIRECT_VERT).expect("vert mod");
     let frag_mod = create_shader_module(&ctx.device, SHADER_INDIRECT_FRAG).expect("frag mod");
     let stages = [

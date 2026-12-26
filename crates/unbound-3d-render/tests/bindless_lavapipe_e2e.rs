@@ -150,8 +150,8 @@ impl BindlessValidationHarness {
             .command_pool(command_pool)
             .level(vk::CommandBufferLevel::PRIMARY)
             .command_buffer_count(1);
-        let cmd = unsafe { ctx.device.allocate_command_buffers(&alloc_info) }
-            .expect("allocate cmd")[0];
+        let cmd =
+            unsafe { ctx.device.allocate_command_buffers(&alloc_info) }.expect("allocate cmd")[0];
         let begin_info = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         unsafe {
@@ -418,10 +418,16 @@ fn bindless_e2e_multi_texture_material_and_custom_ssbo_with_validation_layer() {
         let frame_gen = pool.current_generation();
         let val = ((round * 11) % 255) as u8;
         let t0 = pool
-            .upload_texture_rgba8(harness.command_pool(), &solid_rgba8(val, 255 - val, 128, 255))
+            .upload_texture_rgba8(
+                harness.command_pool(),
+                &solid_rgba8(val, 255 - val, 128, 255),
+            )
             .expect("round upload t0");
         let t1 = pool
-            .upload_texture_rgba8(harness.command_pool(), &solid_rgba8(255 - val, val, 64, 255))
+            .upload_texture_rgba8(
+                harness.command_pool(),
+                &solid_rgba8(255 - val, val, 64, 255),
+            )
             .expect("round upload t1");
         let s = pool
             .create_sampler(BindlessSamplerDesc::nearest_clamp())
