@@ -5,8 +5,9 @@
 //! 外部 HDRI/Cubemap 注入接口可通过 [`ProceduralIblResources`] 同构替换，为 `EnvironmentSource::ExternalCubemap` 预留无缝扩展路径。
 
 use ash::vk;
+use serde::{Deserialize, Serialize};
 
-use unbound_3d_render::error::RenderResult;
+use unbound_3d_render::error::{RenderError, RenderResult};
 use unbound_3d_render::math::{cross3, dot3, normalize3};
 use unbound_3d_render::vk_helpers::{
     DeviceContext, GpuBuffer, GpuImage, ImageBarrierDesc, ImageDesc, cmd_transition_image,
@@ -19,6 +20,196 @@ const BRDF_LUT_SIZE: u32 = 64;
 const PREFILTER_BASE_SIZE: u32 = 32;
 /// 预滤波棚拍环境 Cubemap Mip 级数（对应着色器 `MAX_PREFILTER_LOD = 4.0`）。
 const PREFILTER_MIP_LEVELS: u32 = 5;
+
+/// 与程序化天空盒联动的 IBL 环境参数（驱动预滤波环境 Cubemap 的天空基色与太阳主方向辐射）。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SkyIblParams {
+    /// 指向太阳的世界空间方向向量（调用方传入后经校验并归一化，不得为零向量或非有限值）。
+    pub sun_direction: [f32; 3],
+    /// 太阳辐射强度缩放（必须有限且 `>= 0.0`）。
+    pub sun_intensity: f32,
+    /// 天顶线性 HDR 基色（必须有限且各通道 `>= 0.0`）。
+    pub zenith_color: [f32; 3],
+    /// 地平线线性 HDR 散射基色（必须有限且各通道 `>= 0.0`）。
+    pub horizon_color: [f32; 3],
+    /// 地面反射线性 HDR 基色（必须有限且各通道 `>= 0.0`）。
+    pub ground_color: [f32; 3],
+    /// 太阳主方向高光瓣线性 HDR 颜色（必须有限且各通道 `>= 0.0`）。
+    pub sun_color: [f32; 3],
+    /// 整体环境光倍率（必须有限且 `>= 0.0`）。
+    pub ambient_scale: f32,
+}
+
+impl SkyIblParams {
+    /// 根据太阳方向与主光强度推导物理近似的天空 IBL 参数（高太阳冷蓝天，低太阳暖色黄昏，地平线下夜空）。
+    #[must_use]
+    pub fn from_sun_direction(sun_direction: [f32; 3], sun_intensity: f32) -> Self {
+        let dir = normalize3(sun_direction, [0.0, 1.0, 0.0]);
+        let sun_elev = dir[1];
+        let day_factor = smoothstep(-0.12, 0.32, sun_elev);
+        let twilight_factor =
+            smoothstep(-0.22, 0.05, sun_elev) * (1.0 - smoothstep(0.08, 0.50, sun_elev));
+        let sun_above = smoothstep(-0.04, 0.04, sun_elev);
+
+        // 与天空盒着色器一致的 Rayleigh 路径消光近似，保证色温联动一致。
+        let air_mass = 1.0 / (sun_elev.max(0.0) + 0.14);
+        let transmittance = [
+            (-0.058 * air_mass * 0.55).exp(),
+            (-0.135 * air_mass * 0.55).exp(),
+            (-0.331 * air_mass * 0.55).exp(),
+        ];
+
+        let lerp3 = |a: [f32; 3], b: [f32; 3], t: f32| -> [f32; 3] {
+            [
+                a[0] + (b[0] - a[0]) * t,
+                a[1] + (b[1] - a[1]) * t,
+                a[2] + (b[2] - a[2]) * t,
+            ]
+        };
+
+        let base_zenith = lerp3([0.015, 0.022, 0.055], [0.16, 0.42, 0.96], day_factor);
+        let zenith_color = [
+            base_zenith[0] + 0.08 * twilight_factor,
+            base_zenith[1] + 0.12 * twilight_factor,
+            base_zenith[2] + 0.24 * twilight_factor,
+        ];
+
+        let base_horizon = lerp3([0.030, 0.038, 0.070], [0.58, 0.74, 0.92], day_factor);
+        let horizon_color = [
+            base_horizon[0] + 1.35 * twilight_factor,
+            base_horizon[1] + 0.52 * twilight_factor,
+            base_horizon[2] + 0.18 * twilight_factor,
+        ];
+
+        let ground_scale = 0.14 + 0.86 * day_factor;
+        let ground_color = [
+            0.16 * ground_scale * (0.45 + 0.55 * transmittance[0]),
+            0.15 * ground_scale * (0.45 + 0.55 * transmittance[1]),
+            0.14 * ground_scale * (0.45 + 0.55 * transmittance[2]),
+        ];
+
+        let sun_color = [
+            transmittance[0] * 3.8 * sun_above,
+            transmittance[1] * 3.8 * sun_above,
+            transmittance[2] * 3.8 * sun_above,
+        ];
+
+        Self {
+            sun_direction,
+            sun_intensity,
+            zenith_color,
+            horizon_color,
+            ground_color,
+            sun_color,
+            ambient_scale: 1.0,
+        }
+    }
+
+    /// 校验天空 IBL 参数合法性（Fail-Fast 拦截非有限值、零方向向量或负辐射值）。
+    pub fn validate(&self) -> RenderResult<()> {
+        if !self.sun_direction.iter().all(|v| v.is_finite()) {
+            return Err(RenderError::InvalidInput(
+                "sky IBL sun_direction must contain only finite values".to_owned(),
+            ));
+        }
+        let len_sq = dot3(self.sun_direction, self.sun_direction);
+        if !len_sq.is_finite() || len_sq <= 1e-12 {
+            return Err(RenderError::InvalidInput(
+                "sky IBL sun_direction must be non-zero".to_owned(),
+            ));
+        }
+        if !self.sun_intensity.is_finite() || self.sun_intensity < 0.0 {
+            return Err(RenderError::InvalidInput(format!(
+                "sky IBL sun_intensity ({}) must be finite and >= 0.0",
+                self.sun_intensity
+            )));
+        }
+        if !self.ambient_scale.is_finite() || self.ambient_scale < 0.0 {
+            return Err(RenderError::InvalidInput(format!(
+                "sky IBL ambient_scale ({}) must be finite and >= 0.0",
+                self.ambient_scale
+            )));
+        }
+        for (label, color) in [
+            ("zenith_color", self.zenith_color),
+            ("horizon_color", self.horizon_color),
+            ("ground_color", self.ground_color),
+            ("sun_color", self.sun_color),
+        ] {
+            if !color.iter().all(|c| c.is_finite() && *c >= 0.0) {
+                return Err(RenderError::InvalidInput(format!(
+                    "sky IBL {label} ({color:?}) must be finite and >= 0.0"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 天空 IBL 方向辐射摘要（供单元测试与外层诊断观测环境色温与主方向联动）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SkyIblSummary {
+    /// 天顶方向（`+Y`）线性 HDR 辐射度。
+    pub zenith_radiance: [f32; 3],
+    /// 地平线方向（太阳方位角水平投影）线性 HDR 辐射度。
+    pub horizon_radiance: [f32; 3],
+    /// 太阳主方向线性 HDR 辐射度。
+    pub sun_dir_radiance: [f32; 3],
+    /// 地面方向（`-Y`）线性 HDR 辐射度。
+    pub ground_radiance: [f32; 3],
+}
+
+/// 评估给定天空 IBL 参数在世界方向 `dir` 上的线性 HDR 环境辐射度（保证有限且非负）。
+#[must_use]
+pub fn evaluate_sky_ibl_radiance(params: &SkyIblParams, dir: [f32; 3]) -> [f32; 3] {
+    let d = normalize3(dir, [0.0, 1.0, 0.0]);
+    let sun_dir = normalize3(params.sun_direction, [0.0, 1.0, 0.0]);
+    let cos_sun = dot3(d, sun_dir).clamp(-1.0, 1.0);
+    let sun_lobe = cos_sun.max(0.0).powi(12) * 0.85 + cos_sun.max(0.0).powi(4) * 0.15;
+
+    let up_t = d[1].clamp(0.0, 1.0);
+    let horizon_t = (1.0 - up_t).powf(2.4);
+    let upper = [
+        params.zenith_color[0] + (params.horizon_color[0] - params.zenith_color[0]) * horizon_t,
+        params.zenith_color[1] + (params.horizon_color[1] - params.zenith_color[1]) * horizon_t,
+        params.zenith_color[2] + (params.horizon_color[2] - params.zenith_color[2]) * horizon_t,
+    ];
+
+    let ground_t = smoothstep(0.0, 0.45, (-d[1]).max(0.0));
+    let lower = [
+        params.horizon_color[0] + (params.ground_color[0] - params.horizon_color[0]) * ground_t,
+        params.horizon_color[1] + (params.ground_color[1] - params.horizon_color[1]) * ground_t,
+        params.horizon_color[2] + (params.ground_color[2] - params.horizon_color[2]) * ground_t,
+    ];
+
+    let hemi = smoothstep(-0.04, 0.04, d[1]);
+    let base = [
+        lower[0] + (upper[0] - lower[0]) * hemi,
+        lower[1] + (upper[1] - lower[1]) * hemi,
+        lower[2] + (upper[2] - lower[2]) * hemi,
+    ];
+
+    let scale = params.sun_intensity.max(0.0) * params.ambient_scale.max(0.0);
+    let sun_weight = sun_lobe * hemi;
+    [
+        ((base[0] + params.sun_color[0] * sun_weight) * scale).max(0.0),
+        ((base[1] + params.sun_color[1] * sun_weight) * scale).max(0.0),
+        ((base[2] + params.sun_color[2] * sun_weight) * scale).max(0.0),
+    ]
+}
+
+/// 采样当前天空 IBL 的天顶、地平线、太阳方向与地面辐射摘要。
+#[must_use]
+pub fn sample_sky_ibl_summary(params: &SkyIblParams) -> SkyIblSummary {
+    let sun_dir = normalize3(params.sun_direction, [0.0, 1.0, 0.0]);
+    let horiz_dir = normalize3([sun_dir[0], 0.0, sun_dir[2]], [0.0, 0.0, -1.0]);
+    SkyIblSummary {
+        zenith_radiance: evaluate_sky_ibl_radiance(params, [0.0, 1.0, 0.0]),
+        horizon_radiance: evaluate_sky_ibl_radiance(params, horiz_dir),
+        sun_dir_radiance: evaluate_sky_ibl_radiance(params, sun_dir),
+        ground_radiance: evaluate_sky_ibl_radiance(params, [0.0, -1.0, 0.0]),
+    }
+}
 
 /// 程序化棚拍 IBL GPU 资源包。
 pub struct ProceduralIblResources {
@@ -48,6 +239,148 @@ impl ProceduralIblResources {
     where
         F: FnMut(&mut dyn FnMut(vk::CommandBuffer)) -> RenderResult<()>,
     {
+        let (cube_data, cube_regions) = generate_prefilter_cubemap_f16(
+            PREFILTER_BASE_SIZE,
+            PREFILTER_MIP_LEVELS,
+            eval_studio_radiance,
+        );
+        Self::create_with_cubemap_data(ctx, submit, &cube_data, &cube_regions)
+    }
+
+    /// 根据程序化天空大气参数生成并上传 BRDF LUT 与天空联动预滤波环境 Cubemap。
+    pub fn create_from_sky(
+        ctx: &DeviceContext,
+        command_pool: vk::CommandPool,
+        params: &SkyIblParams,
+    ) -> RenderResult<Self> {
+        Self::create_from_sky_with_submit(
+            ctx,
+            &mut |record| {
+                submit_one_time(ctx, command_pool, |cmd| {
+                    record(cmd);
+                    Ok(())
+                })
+            },
+            params,
+        )
+    }
+
+    /// 通过外部加锁一次性命令提交器，根据程序化天空参数生成并上传 IBL 资源。
+    pub fn create_from_sky_with_submit<F>(
+        ctx: &DeviceContext,
+        submit: &mut F,
+        params: &SkyIblParams,
+    ) -> RenderResult<Self>
+    where
+        F: FnMut(&mut dyn FnMut(vk::CommandBuffer)) -> RenderResult<()>,
+    {
+        params.validate()?;
+        let (cube_data, cube_regions) =
+            generate_prefilter_cubemap_f16(PREFILTER_BASE_SIZE, PREFILTER_MIP_LEVELS, |dir| {
+                evaluate_sky_ibl_radiance(params, dir)
+            });
+        Self::create_with_cubemap_data(ctx, submit, &cube_data, &cube_regions)
+    }
+
+    /// 根据更新后的太阳方向/大气参数原地刷新预滤波环境 Cubemap（保持现有 `vk::Image` 与采样器句柄不变）。
+    pub fn update_prefilter_from_sky(
+        &self,
+        ctx: &DeviceContext,
+        command_pool: vk::CommandPool,
+        params: &SkyIblParams,
+    ) -> RenderResult<()> {
+        self.update_prefilter_from_sky_with_submit(
+            ctx,
+            &mut |record| {
+                submit_one_time(ctx, command_pool, |cmd| {
+                    record(cmd);
+                    Ok(())
+                })
+            },
+            params,
+        )
+    }
+
+    /// 通过外部加锁一次性命令提交器，根据太阳方向/大气参数原地刷新预滤波环境 Cubemap。
+    pub fn update_prefilter_from_sky_with_submit<F>(
+        &self,
+        ctx: &DeviceContext,
+        submit: &mut F,
+        params: &SkyIblParams,
+    ) -> RenderResult<()>
+    where
+        F: FnMut(&mut dyn FnMut(vk::CommandBuffer)) -> RenderResult<()>,
+    {
+        params.validate()?;
+        let (cube_data, cube_regions) =
+            generate_prefilter_cubemap_f16(PREFILTER_BASE_SIZE, PREFILTER_MIP_LEVELS, |dir| {
+                evaluate_sky_ibl_radiance(params, dir)
+            });
+        let cube_bytes: &[u8] = bytemuck::cast_slice(&cube_data);
+        let mut cube_staging = GpuBuffer::new(
+            ctx,
+            cube_bytes.len() as vk::DeviceSize,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )?;
+        cube_staging.write_bytes(&ctx.device, cube_bytes)?;
+
+        let upload_res = submit(&mut |cmd| {
+            cmd_transition_image(
+                &ctx.device,
+                cmd,
+                ImageBarrierDesc {
+                    image: self.prefilter_env.image,
+                    aspect: vk::ImageAspectFlags::COLOR,
+                    src_stage: vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    src_access: vk::AccessFlags2::SHADER_SAMPLED_READ,
+                    dst_stage: vk::PipelineStageFlags2::COPY,
+                    dst_access: vk::AccessFlags2::TRANSFER_WRITE,
+                    old_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    new_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    mip_levels: PREFILTER_MIP_LEVELS,
+                    array_layers: 6,
+                },
+            );
+            unsafe {
+                ctx.device.cmd_copy_buffer_to_image(
+                    cmd,
+                    cube_staging.buffer,
+                    self.prefilter_env.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &cube_regions,
+                );
+            }
+            cmd_transition_image(
+                &ctx.device,
+                cmd,
+                ImageBarrierDesc {
+                    image: self.prefilter_env.image,
+                    aspect: vk::ImageAspectFlags::COLOR,
+                    src_stage: vk::PipelineStageFlags2::COPY,
+                    src_access: vk::AccessFlags2::TRANSFER_WRITE,
+                    dst_stage: vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    dst_access: vk::AccessFlags2::SHADER_SAMPLED_READ,
+                    old_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    mip_levels: PREFILTER_MIP_LEVELS,
+                    array_layers: 6,
+                },
+            );
+        });
+        cube_staging.destroy(&ctx.device);
+        upload_res
+    }
+
+    fn create_with_cubemap_data<F>(
+        ctx: &DeviceContext,
+        submit: &mut F,
+        cube_data: &[u16],
+        cube_regions: &[vk::BufferImageCopy],
+    ) -> RenderResult<Self>
+    where
+        F: FnMut(&mut dyn FnMut(vk::CommandBuffer)) -> RenderResult<()>,
+    {
         let brdf_data = generate_brdf_lut_f16(BRDF_LUT_SIZE);
         let brdf_bytes: &[u8] = bytemuck::cast_slice(&brdf_data);
 
@@ -67,9 +400,7 @@ impl ProceduralIblResources {
             },
         )?;
 
-        let (cube_data, cube_regions) =
-            generate_studio_prefilter_cubemap_f16(PREFILTER_BASE_SIZE, PREFILTER_MIP_LEVELS);
-        let cube_bytes: &[u8] = bytemuck::cast_slice(&cube_data);
+        let cube_bytes: &[u8] = bytemuck::cast_slice(cube_data);
 
         let prefilter_env = GpuImage::new(
             ctx,
@@ -181,7 +512,7 @@ impl ProceduralIblResources {
                     cube_staging.buffer,
                     prefilter_env.image,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &cube_regions,
+                    cube_regions,
                 );
             }
             cmd_transition_image(
@@ -431,11 +762,24 @@ fn cubemap_face_dir(face: u32, u: f32, v: f32) -> [f32; 3] {
     normalize3(dir, [0.0, 1.0, 0.0])
 }
 
-/// 生成程序化棚拍预滤波环境 Cubemap（各 Mip 按粗糙度 GGX 重要性采样卷积）。
-fn generate_studio_prefilter_cubemap_f16(
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let denom = edge1 - edge0;
+    if denom.abs() <= 1e-12 {
+        return if x >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t = ((x - edge0) / denom).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// 生成程序化预滤波环境 Cubemap（各 Mip 按粗糙度 GGX 重要性采样卷积）。
+fn generate_prefilter_cubemap_f16<F>(
     base_size: u32,
     mip_levels: u32,
-) -> (Vec<u16>, Vec<vk::BufferImageCopy>) {
+    eval_radiance: F,
+) -> (Vec<u16>, Vec<vk::BufferImageCopy>)
+where
+    F: Fn([f32; 3]) -> [f32; 3],
+{
     let mut data: Vec<u16> = Vec::new();
     let mut regions: Vec<vk::BufferImageCopy> = Vec::new();
 
@@ -473,7 +817,7 @@ fn generate_studio_prefilter_cubemap_f16(
                     let n = cubemap_face_dir(face, u, v);
 
                     let color = if samples == 1 {
-                        eval_studio_radiance(n)
+                        eval_radiance(n)
                     } else {
                         let mut acc = [0.0_f32; 3];
                         let mut weight_sum = 0.0_f32;
@@ -491,7 +835,7 @@ fn generate_studio_prefilter_cubemap_f16(
                             );
                             let w = dot3(n, l).max(0.0);
                             if w > 0.0 {
-                                let rad = eval_studio_radiance(l);
+                                let rad = eval_radiance(l);
                                 acc[0] += rad[0] * w;
                                 acc[1] += rad[1] * w;
                                 acc[2] += rad[2] * w;
@@ -505,7 +849,7 @@ fn generate_studio_prefilter_cubemap_f16(
                                 acc[2] / weight_sum,
                             ]
                         } else {
-                            eval_studio_radiance(n)
+                            eval_radiance(n)
                         }
                     };
 
@@ -519,4 +863,70 @@ fn generate_studio_prefilter_cubemap_f16(
     }
 
     (data, regions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SkyIblParams, evaluate_sky_ibl_radiance, sample_sky_ibl_summary};
+
+    #[test]
+    fn sky_ibl_params_validate_rejects_invalid_inputs() {
+        assert!(
+            SkyIblParams::from_sun_direction([0.0, 0.0, 0.0], 1.0)
+                .validate()
+                .is_err()
+        );
+        assert!(
+            SkyIblParams::from_sun_direction([f32::NAN, 1.0, 0.0], 1.0)
+                .validate()
+                .is_err()
+        );
+        assert!(
+            SkyIblParams::from_sun_direction([0.0, 1.0, 0.0], -0.5)
+                .validate()
+                .is_err()
+        );
+        assert!(
+            SkyIblParams::from_sun_direction([0.2, 0.9, -0.3], 1.0)
+                .validate()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn sky_ibl_tracks_sun_elevation_and_azimuth_without_nan() {
+        let noon = SkyIblParams::from_sun_direction([0.1, 0.95, -0.3], 1.0);
+        let sunset = SkyIblParams::from_sun_direction([0.1, 0.08, -0.99], 1.0);
+        let noon_sum = sample_sky_ibl_summary(&noon);
+        let sunset_sum = sample_sky_ibl_summary(&sunset);
+
+        for sample in [
+            noon_sum.zenith_radiance,
+            noon_sum.horizon_radiance,
+            noon_sum.sun_dir_radiance,
+            noon_sum.ground_radiance,
+            sunset_sum.zenith_radiance,
+            sunset_sum.horizon_radiance,
+            sunset_sum.sun_dir_radiance,
+            sunset_sum.ground_radiance,
+        ] {
+            assert!(sample.iter().all(|c| c.is_finite() && *c >= 0.0));
+        }
+
+        // 正午天顶偏蓝，黄昏地平线偏暖红。
+        assert!(noon_sum.zenith_radiance[2] > noon_sum.zenith_radiance[0]);
+        assert!(sunset_sum.horizon_radiance[0] > sunset_sum.horizon_radiance[2]);
+        let noon_rb = noon_sum.horizon_radiance[0] / noon_sum.horizon_radiance[2].max(1e-4);
+        let sunset_rb = sunset_sum.horizon_radiance[0] / sunset_sum.horizon_radiance[2].max(1e-4);
+        assert!(sunset_rb > noon_rb);
+
+        // 太阳方位角转向 +X 与 -X 时，主辐射方向随之同步偏移。
+        let east_sun = SkyIblParams::from_sun_direction([0.85, 0.45, -0.25], 1.0);
+        let west_sun = SkyIblParams::from_sun_direction([-0.85, 0.45, -0.25], 1.0);
+        let east_at_pos_x = evaluate_sky_ibl_radiance(&east_sun, [0.85, 0.45, -0.25]);
+        let east_at_neg_x = evaluate_sky_ibl_radiance(&east_sun, [-0.85, 0.45, -0.25]);
+        let west_at_neg_x = evaluate_sky_ibl_radiance(&west_sun, [-0.85, 0.45, -0.25]);
+        assert!(east_at_pos_x[0] > east_at_neg_x[0]);
+        assert!(west_at_neg_x[0] > east_at_neg_x[0]);
+    }
 }
