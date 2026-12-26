@@ -1,33 +1,20 @@
-//! Slang 编译工具链、纯 SPIR-V 加载与反射导出的统一错误及诊断数据结构。
-
 use std::fmt;
 use std::path::PathBuf;
 
-/// Slang 编译器诊断严重级别。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DiagnosticSeverity {
-    /// 编译错误。
     Error,
-    /// 编译警告。
     Warning,
-    /// 补充提示信息。
     Note,
 }
 
-/// 单条结构化 Slang 源码诊断信息（保留精确文件路径、行号与列号）。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ShaderDiagnostic {
-    /// 触发诊断的源码路径（若编译器未输出则为 `None`）。
     pub file: Option<String>,
-    /// 1-based 源码行号。
     pub line: Option<u32>,
-    /// 1-based 源码列号。
     pub column: Option<u32>,
-    /// 编译器错误码（如 `"E30015"`）。
     pub code: Option<String>,
-    /// 诊断严重级别。
     pub severity: DiagnosticSeverity,
-    /// 诊断摘要消息。
     pub message: String,
 }
 
@@ -56,44 +43,27 @@ impl fmt::Display for ShaderDiagnostic {
     }
 }
 
-/// Slang 工具链、SPIR-V 运行时加载与热重载错误枚举。
 #[derive(Debug)]
 pub enum ShaderToolchainError {
-    /// 找不到外部工具（如 `slangc` 或 `spirv-val`）。
     ToolNotFound {
-        /// 工具名称。
         tool: String,
-        /// 查找提示与失败说明。
         detail: String,
     },
-    /// 编译或加载请求参数非法。
     InvalidRequest(String),
-    /// 文件读写或进程启动发生 I/O 错误。
     Io {
-        /// 出错时的操作上下文描述。
         context: String,
-        /// 底层标准库 I/O 错误。
         source: std::io::Error,
     },
-    /// `slangc` 编译失败，携带解析后的源码行号诊断与原始输出。
     CompileFailed {
-        /// 编译失败的源文件路径。
         source_path: PathBuf,
-        /// 结构化诊断列表（含文件、行号、列号与消息）。
         diagnostics: Vec<ShaderDiagnostic>,
-        /// 编译器原始输出文本。
         raw_output: String,
     },
-    /// `spirv-val` 字节码合法性校验失败。
     ValidationFailed {
-        /// 校验失败的 SPIR-V 路径或标签。
         target: String,
-        /// `spirv-val` 输出的错误信息。
         detail: String,
     },
-    /// 运行时纯 SPIR-V 字节码格式或头部魔数非法。
     InvalidSpirv(String),
-    /// 反射 JSON 解析或语义校验失败。
     ReflectionParse(String),
 }
 
@@ -144,11 +114,6 @@ impl std::error::Error for ShaderToolchainError {
     }
 }
 
-/// 从 `slangc` 标准错误/输出中提取带源码路径与行号的结构化诊断信息。
-///
-/// 同时兼容两种官方输出格式：
-/// 1. 现代多行格式：`error[E30015]: undefined identifier` 后紧跟 `--> path/to/file.slang:12:5`；
-/// 2. 经典单行格式：`path/to/file.slang(12): error 30015: ...` 或 `path/to/file.slang:12:5: error: ...`。
 #[must_use]
 pub fn parse_slangc_diagnostics(raw_output: &str) -> Vec<ShaderDiagnostic> {
     let mut diagnostics = Vec::new();
@@ -158,7 +123,6 @@ pub fn parse_slangc_diagnostics(raw_output: &str) -> Vec<ShaderDiagnostic> {
     while idx < lines.len() {
         let trimmed = lines[idx].trim();
 
-        // 格式 1：现代 `error[E30015]: message` + 下一行 `--> file:line:col`。
         if let Some((severity, code, message)) = parse_modern_header(trimmed) {
             let mut file = None;
             let mut line_num = None;
@@ -193,7 +157,6 @@ pub fn parse_slangc_diagnostics(raw_output: &str) -> Vec<ShaderDiagnostic> {
             continue;
         }
 
-        // 格式 2：经典单行 `file(line): error ...` 或 `file:line:col: error: ...`。
         if let Some(diag) = parse_classic_line(trimmed) {
             diagnostics.push(diag);
         }
@@ -246,7 +209,6 @@ fn parse_colon_file_line_col(loc: &str) -> Option<(String, u32, Option<u32>)> {
 }
 
 fn parse_classic_line(line: &str) -> Option<ShaderDiagnostic> {
-    // 形式 A：`file.slang(42): error 30015: undefined identifier`
     if let Some((before_paren, after_paren)) = line.split_once("): ")
         && let Some((file, line_str)) = before_paren.rsplit_once('(')
         && let Ok(line_num) = line_str.trim().parse::<u32>()
@@ -262,7 +224,6 @@ fn parse_classic_line(line: &str) -> Option<ShaderDiagnostic> {
         });
     }
 
-    // 形式 B：`file.slang:42:7: error: ...` 或 `file.slang:42:7: error[E30015]: ...`
     for marker in [": error", ": warning", ": note"] {
         if let Some((loc_part, rest_with_marker)) = line.split_once(marker)
             && let Some((file, line_num, col_num)) = parse_colon_file_line_col(loc_part)

@@ -1,21 +1,3 @@
-//! Mesa Lavapipe + Vulkan Validation Layers (VVL) regression suite for
-//! Reflection Probes (`unbound-ui/unbound-3d#217`, Phase A core).
-//!
-//! Covers all 4 acceptance tests from the blueprint:
-//! 1. `reflection_probe_layout_and_obb_cpu_gpu_parity`: 96-byte ABI layout,
-//!    Fail-Fast validation, and CPU vs Lavapipe GPU parity for rotated OBB,
-//!    parallel rays (`|d_L.axis| < 1e-6`), out-of-box fallback (`t_far <= 0`),
-//!    degenerate half-extents, and `PROBE_FLAG_INFINITE`.
-//! 2. `reflection_probe_single_indoor_vs_sky_energy_conservation`: pure red
-//!    indoor probe vs pure blue sky IBL plus strict energy conservation (`< 1e-3`)
-//!    across the entire fade band when probe and sky share uniform radiance.
-//! 3. `reflection_probe_top2_priority_blend_smoothness`: low/high priority
-//!    overlapping probes with smooth high-priority override, zero over-exposure
-//!    when `w0 + w1 > 1`, and zero seam dark bands or `NaN/Inf`.
-//! 4. `reflection_probe_hot_swap_and_deferred_reclaim`: runtime hot-swap from
-//!    red to blue with `replace_cubemap`, fresh SSBO allocation, multi-frame
-//!    `advance_generation` + `reclaim`, old handle invalidation, and zero leaks.
-
 use std::mem::{align_of, offset_of, size_of};
 
 use glam::{Quat, Vec3};
@@ -44,7 +26,6 @@ fn fast_bake_config() -> ReflectionProbeBakeConfig {
 
 #[test]
 fn reflection_probe_layout_and_obb_cpu_gpu_parity() {
-    // 1. Strict 96-byte std430 ABI layout assertions.
     assert_eq!(size_of::<GpuReflectionProbe>(), 96);
     assert_eq!(align_of::<GpuReflectionProbe>(), 16);
     assert_eq!(offset_of!(GpuReflectionProbe, inv_row0), 0x00);
@@ -57,7 +38,6 @@ fn reflection_probe_layout_and_obb_cpu_gpu_parity() {
     assert_eq!(offset_of!(GpuReflectionProbe, priority), 0x58);
     assert_eq!(offset_of!(GpuReflectionProbe, flags), 0x5C);
 
-    // 2. Fail-Fast descriptor validation checks.
     let bad_extents = ReflectionProbeDesc {
         half_extents: [0.0, 2.0, 2.0],
         ..ReflectionProbeDesc::default()
@@ -82,7 +62,6 @@ fn reflection_probe_layout_and_obb_cpu_gpu_parity() {
     };
     assert!(bad_nan.validate().is_err());
 
-    // 3. Lavapipe GPU setup & budget check.
     let device = HeadlessDevice::new().expect("init headless Vulkan 1.3 Lavapipe device");
     let ctx = device.device_context().clone();
     let mut bindless = VulkanBindlessPool::new(ctx.clone(), BindlessPoolConfig::standard())
@@ -103,7 +82,6 @@ fn reflection_probe_layout_and_obb_cpu_gpu_parity() {
     let faces = ProbeCaptureFaces::uniform(bake_cfg.capture_face_size, [0.5, 0.5, 0.5])
         .expect("uniform faces");
 
-    // Probe 0: rotated OBB (45 deg around Y, 20 deg around X), off-origin position.
     let rot_q = (Quat::from_rotation_y(45.0_f32.to_radians())
         * Quat::from_rotation_x(20.0_f32.to_radians()))
     .normalize();
@@ -127,7 +105,6 @@ fn reflection_probe_layout_and_obb_cpu_gpu_parity() {
         .attach_cubemap(&ctx, &mut bindless, id_rot, img_rot, lod_rot)
         .expect("attach rotated probe cubemap");
 
-    // Probe 1: axis-aligned OBB for exact parallel-ray zero-division guard check.
     let aligned_desc = ReflectionProbeDesc {
         position: [0.0, 0.0, 0.0],
         rotation: [0.0, 0.0, 0.0, 1.0],
@@ -150,7 +127,6 @@ fn reflection_probe_layout_and_obb_cpu_gpu_parity() {
         .attach_cubemap(&ctx, &mut bindless, id_aligned, img_aligned, lod_aligned)
         .expect("attach aligned probe cubemap");
 
-    // Probe 2: infinite probe (PROBE_FLAG_INFINITE, weight = 1.0 everywhere, no box projection).
     let inf_desc = ReflectionProbeDesc {
         position: [100.0, 0.0, 0.0],
         rotation: [0.0, 0.0, 0.0, 1.0],
@@ -176,23 +152,16 @@ fn reflection_probe_layout_and_obb_cpu_gpu_parity() {
         .expect("sync probe SSBO");
     let gpu_probes = probe_pool.active_gpu_probes().to_vec();
     assert_eq!(gpu_probes.len(), 3);
-    // Probes are sorted by priority DESC: [0]=rot (10), [1]=aligned (5), [2]=inf (1).
     assert_eq!(gpu_probes[0].priority, 10);
     assert_eq!(gpu_probes[1].priority, 5);
     assert_eq!(gpu_probes[2].priority, 1);
 
     let queries = vec![
-        // 0: Rotated OBB, interior off-center point, angled ray.
         ProbeEvalQueryGpu::new_single_obb([3.2, 1.4, -2.1], [0.4, 0.7, -0.58], 0),
-        // 1: Rotated OBB, point inside fade zone.
         ProbeEvalQueryGpu::new_single_obb([4.3, 1.0, -3.0], [-0.8, 0.2, 0.5], 0),
-        // 2: Axis-aligned OBB, strictly parallel ray along +X (|d_L.y| = |d_L.z| = 0 < 1e-6).
         ProbeEvalQueryGpu::new_single_obb([1.0, -0.5, 0.25], [1.0, 0.0, 0.0], 1),
-        // 3: Axis-aligned OBB, strictly parallel ray along -Z with tiny epsilon noise.
         ProbeEvalQueryGpu::new_single_obb([-1.2, 0.8, 0.0], [1e-8, -1e-8, -1.0], 1),
-        // 4: Out-of-box backward ray (t_far <= 0) -> must fall back cleanly to normalized world_R.
         ProbeEvalQueryGpu::new_single_obb([10.0, 0.0, 0.0], [1.0, 0.2, 0.0], 1),
-        // 5: Infinite probe far away -> weight == 1.0 and unprojected direction.
         ProbeEvalQueryGpu::new_single_obb([-500.0, 42.0, 19.0], [0.3, -0.6, 0.7], 2),
     ];
 
@@ -245,7 +214,6 @@ fn reflection_probe_layout_and_obb_cpu_gpu_parity() {
         );
     }
 
-    // Verify out-of-box backward ray (query 4) fell back to normalized world_R.
     let q4_r = Vec3::new(1.0, 0.2, 0.0).normalize();
     let gpu_q4_dir = Vec3::new(
         gpu_out[4].projected_dir_pad[0],
@@ -255,7 +223,6 @@ fn reflection_probe_layout_and_obb_cpu_gpu_parity() {
     assert!((gpu_q4_dir - q4_r).length() < 1e-4);
     assert_eq!(gpu_out[4].probe_ibl_weight[3], 0.0);
 
-    // Verify infinite probe (query 5) has weight == 1.0 and unprojected direction.
     let q5_r = Vec3::new(0.3, -0.6, 0.7).normalize();
     let gpu_q5_dir = Vec3::new(
         gpu_out[5].projected_dir_pad[0],
@@ -265,7 +232,6 @@ fn reflection_probe_layout_and_obb_cpu_gpu_parity() {
     assert!((gpu_out[5].probe_ibl_weight[3] - 1.0).abs() < 1e-5);
     assert!((gpu_q5_dir - q5_r).length() < 1e-4);
 
-    // Verify degenerate zero half-extents CPU guard returns weight 0 and normalized world_R.
     let degenerate_probe = GpuReflectionProbe {
         inv_row0: [1.0, 0.0, 0.0, 0.0],
         inv_row1: [0.0, 1.0, 0.0, 0.0],
@@ -282,7 +248,6 @@ fn reflection_probe_layout_and_obb_cpu_gpu_parity() {
         project_reflection_dir_obb_cpu(&degenerate_probe, Vec3::ZERO, Vec3::new(2.0, 0.0, 0.0));
     assert!((deg_dir - Vec3::X).length() < 1e-6);
 
-    // Verify PROBE_FLAG_INFINITE CPU guard explicitly.
     let inf_raw = GpuReflectionProbe {
         flags: PROBE_FLAG_ENABLED | PROBE_FLAG_INFINITE,
         ..degenerate_probe
@@ -330,7 +295,6 @@ fn reflection_probe_single_indoor_vs_sky_energy_conservation() {
     };
     let probe_id = probe_pool.insert(probe_desc).expect("insert indoor probe");
 
-    // Part A: pure red indoor probe vs pure blue Sky IBL.
     let red_faces =
         ProbeCaptureFaces::uniform(bake_cfg.capture_face_size, [1.0, 0.0, 0.0]).expect("red faces");
     let (red_img, red_lod) = backend
@@ -345,11 +309,8 @@ fn reflection_probe_single_indoor_vs_sky_energy_conservation() {
 
     let sky_blue = [0.0_f32, 0.0, 1.0];
     let queries_a = vec![
-        // Inside core (d_edge = 4.0 >= 1.0 -> w_probe = 1.0).
         ProbeEvalQueryGpu::new_full([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.35, sky_blue),
-        // Mid fade zone (x = 3.5 -> d_edge = 0.5 -> smoothstep(0.5) = 0.5).
         ProbeEvalQueryGpu::new_full([3.5, 0.0, 0.0], [0.0, 0.0, 1.0], 0.35, sky_blue),
-        // Outside box (x = 5.0 -> d_edge = -1.0 -> w_probe = 0.0 -> pure sky blue).
         ProbeEvalQueryGpu::new_full([5.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.35, sky_blue),
     ];
 
@@ -363,22 +324,18 @@ fn reflection_probe_single_indoor_vs_sky_energy_conservation() {
         )
         .expect("evaluate red indoor vs blue sky");
 
-    // Inside core: red dominant.
     assert!(out_a[0].final_ibl_w_probe[0] > 0.95);
     assert!(out_a[0].final_ibl_w_probe[2] < 0.05);
     assert!((out_a[0].final_ibl_w_probe[3] - 1.0).abs() < 1e-4);
 
-    // Mid fade zone: balanced red/blue (~0.5 each).
     assert!((out_a[1].final_ibl_w_probe[0] - 0.5).abs() < 0.02);
     assert!((out_a[1].final_ibl_w_probe[2] - 0.5).abs() < 0.02);
     assert!((out_a[1].final_ibl_w_probe[3] - 0.5).abs() < 1e-3);
 
-    // Outside box: pure sky blue fallback.
     assert!(out_a[2].final_ibl_w_probe[0] < 1e-4);
     assert!((out_a[2].final_ibl_w_probe[2] - 1.0).abs() < 1e-4);
     assert_eq!(out_a[2].final_ibl_w_probe[3], 0.0);
 
-    // Part B: Energy conservation scan when indoor probe and sky are BOTH pure blue [0, 0, 1].
     let blue_faces = ProbeCaptureFaces::uniform(bake_cfg.capture_face_size, [0.0, 0.0, 1.0])
         .expect("blue faces");
     let (blue_img, blue_lod) = backend
@@ -393,7 +350,6 @@ fn reflection_probe_single_indoor_vs_sky_energy_conservation() {
 
     let mut scan_queries = Vec::with_capacity(21);
     for step in 0..=20 {
-        // Scan x from 2.5 (core) through 3.0..4.0 (fade band) to 4.5 (outside).
         let x = 2.5 + (step as f32) * 0.1;
         scan_queries.push(ProbeEvalQueryGpu::new_full(
             [x, 0.0, 0.0],
@@ -450,7 +406,6 @@ fn reflection_probe_top2_priority_blend_smoothness() {
         .expect("create ReflectionProbeEvaluatorPass");
     let bake_cfg = fast_bake_config();
 
-    // Wide low-priority probe (priority 0, green [0, 1, 0]): x in [-6, 6], blend 1.0.
     let low_id = probe_pool
         .insert(ReflectionProbeDesc {
             position: [0.0, 0.0, 0.0],
@@ -469,7 +424,6 @@ fn reflection_probe_top2_priority_blend_smoothness() {
         .attach_cubemap(&ctx, &mut bindless, low_id, green_img, green_lod)
         .expect("attach green cubemap");
 
-    // Inner high-priority probe (priority 10, red [1, 0, 0]): x in [-2, 2], blend 1.0.
     let high_id = probe_pool
         .insert(ReflectionProbeDesc {
             position: [0.0, 0.0, 0.0],
@@ -488,7 +442,6 @@ fn reflection_probe_top2_priority_blend_smoothness() {
         .attach_cubemap(&ctx, &mut bindless, high_id, red_img, red_lod)
         .expect("attach red cubemap");
 
-    // Third lower-priority probe (priority -5, blue [0, 0, 1]) covering everything to verify Top-2 cutoff.
     let third_id = probe_pool
         .insert(ReflectionProbeDesc {
             position: [0.0, 0.0, 0.0],
@@ -512,8 +465,6 @@ fn reflection_probe_top2_priority_blend_smoothness() {
         .expect("sync 3-probe SSBO");
     let gpu_probes = probe_pool.active_gpu_probes().to_vec();
 
-    // Scan x from 0.0 (high-priority core) through 1.0..2.0 (overlap fade where w0 + w1 > 1)
-    // to 3.0 (low-priority core).
     let sky_black = [0.0_f32, 0.0, 0.0];
     let mut queries = Vec::with_capacity(31);
     for step in 0..=30 {
@@ -547,8 +498,6 @@ fn reflection_probe_top2_priority_blend_smoothness() {
             r.is_finite() && g.is_finite() && b.is_finite() && w_probe.is_finite(),
             "sample {idx} non-finite: {res:?}"
         );
-        // Zero over-exposure and zero seam dark band: since both top-2 probes are at full
-        // luminance (R=1 or G=1) and overlap fully inside the wide probe, R + G must equal 1.0!
         assert!(
             w_probe <= 1.0 + 1e-5,
             "sample {idx} w_probe exceeded 1.0: {w_probe}"
@@ -558,19 +507,16 @@ fn reflection_probe_top2_priority_blend_smoothness() {
             "sample {idx} seam dark band or over-exposure: R={r:.4}, G={g:.4}, sum={:.4}",
             r + g
         );
-        // Third probe (priority -5, blue) must not bleed into Top-2 overlap where two higher probes exist.
         assert!(
             b < 0.01,
             "sample {idx} third probe leaked into Top-2 blend: B={b:.4}"
         );
-        // Monotonic decrease of red as we move out of the high-priority probe.
         assert!(
             r <= prev_red + 1e-4,
             "sample {idx} non-monotonic red transition: prev={prev_red:.4}, curr={r:.4}"
         );
         prev_red = r;
 
-        // Cross-check CPU reference Top-2 selection & blending parity.
         let pos = Vec3::new(
             q.world_pos_roughness[0],
             q.world_pos_roughness[1],
@@ -597,10 +543,8 @@ fn reflection_probe_top2_priority_blend_smoothness() {
         );
     }
 
-    // Core of high-priority probe (x = 0.0): pure red override.
     assert!(gpu_out[0].final_ibl_w_probe[0] > 0.98);
     assert!(gpu_out[0].final_ibl_w_probe[1] < 0.02);
-    // Outside high-priority probe, inside low-priority probe (x = 3.0): pure green.
     assert!(gpu_out[30].final_ibl_w_probe[0] < 0.02);
     assert!(gpu_out[30].final_ibl_w_probe[1] > 0.98);
 
@@ -642,7 +586,6 @@ fn reflection_probe_hot_swap_and_deferred_reclaim() {
         Some(ProbeState::PendingBake)
     );
 
-    // 1. Initial bake: red cubemap.
     let red_faces =
         ProbeCaptureFaces::uniform(bake_cfg.capture_face_size, [1.0, 0.0, 0.0]).expect("red faces");
     let (red_img, red_lod) = backend
@@ -680,7 +623,6 @@ fn reflection_probe_hot_swap_and_deferred_reclaim() {
         res_red[0].final_ibl_w_probe
     );
 
-    // 2. Begin rebake -> hot-swap to blue cubemap -> allocate brand-new SSBO.
     probe_pool.begin_rebake(probe_id).expect("begin rebake");
     assert_eq!(probe_pool.probe_state(probe_id), Some(ProbeState::Rebaking));
 
@@ -716,7 +658,6 @@ fn reflection_probe_hot_swap_and_deferred_reclaim() {
     assert!(bindless.is_buffer_valid(ssbo_v2));
     assert_eq!(probe_pool.pending_retired_ssbo_count(), 1);
 
-    // 3. Evaluate on Lavapipe -> verify color switched cleanly to blue.
     let res_blue = evaluator
         .evaluate_probes(
             &ctx,
@@ -732,7 +673,6 @@ fn reflection_probe_hot_swap_and_deferred_reclaim() {
         res_blue[0].final_ibl_w_probe
     );
 
-    // 4. Advance multiple FrameGenerations and reclaim retired resources.
     let gen1 = bindless.advance_generation();
     let gen2 = bindless.advance_generation();
     let reclaimed = bindless.reclaim(gen2).expect("reclaim retired resources");
@@ -758,7 +698,6 @@ fn reflection_probe_hot_swap_and_deferred_reclaim() {
         "expected 0 pending retired slots: {stats:?}"
     );
 
-    // 5. Clean teardown and final reclaim.
     evaluator.destroy(&ctx.device);
     backend.destroy(&ctx.device);
     probe_pool

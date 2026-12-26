@@ -1,9 +1,3 @@
-//! 通用可插拔程序化大气天空盒零件（[`SkyAtmospherePart`]）。
-//!
-//! 画风中立的线性 HDR 天空盒 Pass，基于物理近似 Rayleigh/Mie 大气散射与太阳盘渲染无接缝背景，
-//! 支持 Reverse-Z / Standard-Z 远平面深度测试（仅绘制背景像素，绝不遮挡前景几何体），
-//! 并通过 [`SkyAtmosphereConfig::to_ibl_params`] 与 [`ProceduralIblResources`](crate::ibl::ProceduralIblResources) 保持太阳方向与色温联动。
-
 use bytemuck::{Pod, Zeroable};
 use serde::{Deserialize, Serialize};
 use unbound_3d_core::{CameraProjection, CameraState, CullMode, FrontFace};
@@ -18,71 +12,42 @@ use unbound_3d_render::{
 
 use crate::ibl::SkyIblParams;
 
-/// 程序化天空盒 Push Constants（严格 128 字节，位于 Vulkan 1.3 最小保证上限内）。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 struct SkyAtmospherePushConstants {
-    /// `xyz = camera_right * tan(fov_x / 2)`，`w = far_plane_ndc_z`（Reverse-Z 为 `0.0`，Standard-Z 为 `1.0`）。
     camera_right_far_z: [f32; 4],
-    /// `xyz = camera_up * tan(fov_y / 2)`，`w = cos(sun_angular_radius_rad)`。
     camera_up_sun_cos: [f32; 4],
-    /// `xyz = camera_forward`（单位向量），`w = sun_intensity`。
     camera_forward_sun_intensity: [f32; 4],
-    /// `xyz = sun_direction`（指向太阳的单位向量），`w = rayleigh_strength`。
     sun_dir_rayleigh: [f32; 4],
-    /// `xyz = zenith_tint`（线性 RGB），`w = mie_strength`。
     zenith_tint_mie: [f32; 4],
-    /// `xyz = horizon_tint`（线性 RGB），`w = mie_anisotropy`。
     horizon_tint_mie_g: [f32; 4],
-    /// `xyz = ground_color`（线性 RGB），`w = sun_disc_intensity`。
     ground_color_disc_intensity: [f32; 4],
-    /// `x = exposure`，`y = horizon_falloff`，`z = sky_luminance_scale`，`w = 保留位`。
     atmosphere_params: [f32; 4],
 }
 
-/// [`SkyAtmospherePart`] 的显式配置参数。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SkyAtmosphereConfig {
-    /// Pass 唯一名称（如 `"sky_atmosphere"`）。
     pub pass_name: String,
-    /// 指向太阳的世界空间方向向量（不得为零向量或非有限值）。
     pub sun_direction: [f32; 3],
-    /// 太阳总辐射强度缩放（必须有限且 `>= 0.0`）。
     pub sun_intensity: f32,
-    /// 太阳盘视张角半径（弧度，必须有限且位于 `(0.0, PI / 4]`）。
     pub sun_angular_radius_rad: f32,
-    /// 太阳盘 HDR 亮度倍率（必须有限且 `>= 0.0`）。
     pub sun_disc_intensity: f32,
-    /// Rayleigh 散射强度系数（必须有限且 `>= 0.0`）。
     pub rayleigh_strength: f32,
-    /// Mie 前向散射强度系数（必须有限且 `>= 0.0`）。
     pub mie_strength: f32,
-    /// Henyey-Greenstein Mie 相位各向异性参数 `g`（必须有限且位于 `(-0.99, 0.99)`）。
     pub mie_anisotropy: f32,
-    /// 天顶散射色偏（线性 RGB，必须有限且各通道 `>= 0.0`）。
     pub zenith_tint: [f32; 3],
-    /// 地平线散射色偏（线性 RGB，必须有限且各通道 `>= 0.0`）。
     pub horizon_tint: [f32; 3],
-    /// 下半球地面反射基色（线性 RGB，必须有限且各通道 `>= 0.0`）。
     pub ground_color: [f32; 3],
-    /// 地平线梯度衰减幂次（必须有限且 `> 0.0`）。
     pub horizon_falloff: f32,
-    /// 天空盒输出曝光倍率（必须有限且 `> 0.0`）。
     pub exposure: f32,
-    /// 整体天空亮度缩放系数（必须有限且 `>= 0.0`）。
     pub sky_luminance_scale: f32,
-    /// 是否使用 Reverse-Z 深度约定（`true` 时输出远平面 `0.0` 并使用 `GreaterOrEqual`，`false` 时输出 `1.0` 并使用 `LessOrEqual`）。
     pub reverse_z: bool,
-    /// 是否保留 HDR 颜色画布已有前景像素（`true` 使用 `LoadOp::Load`，`false` 使用 `LoadOp::Clear`）。
     pub load_existing_color: bool,
-    /// 是否允许该 Pass 在未被下游消费时仍保持存活。
     pub side_effect: bool,
-    /// 是否允许离屏抓帧导出。
     pub capture_output: bool,
 }
 
 impl SkyAtmosphereConfig {
-    /// 根据显式太阳方向构造标准物理近似程序化大气配置（Reverse-Z，保留已有前景像素）。
     #[must_use]
     pub fn from_sun_direction(sun_direction: [f32; 3]) -> Self {
         Self {
@@ -107,25 +72,21 @@ impl SkyAtmosphereConfig {
         }
     }
 
-    /// 构造高太阳高度角的正午晴空预设配置。
     #[must_use]
     pub fn noon() -> Self {
         Self::from_sun_direction([0.15, 0.92, -0.36])
     }
 
-    /// 构造低太阳高度角的暖色黄昏预设配置。
     #[must_use]
     pub fn sunset() -> Self {
         Self::from_sun_direction([0.10, 0.08, -0.99])
     }
 
-    /// 返回归一化太阳方向向量（指向太阳）。
     #[must_use]
     pub fn normalized_sun_direction(&self) -> [f32; 3] {
         normalize3(self.sun_direction, [0.0, 1.0, 0.0])
     }
 
-    /// 将当前大气配置同步映射为 [`SkyIblParams`]，用于更新 [`ProceduralIblResources`](crate::ibl::ProceduralIblResources)。
     #[must_use]
     pub fn to_ibl_params(&self) -> SkyIblParams {
         let sun_dir = self.normalized_sun_direction();
@@ -150,7 +111,6 @@ impl SkyAtmosphereConfig {
         params
     }
 
-    /// 校验配置合法性（Fail-Fast 拦截空名称、零太阳方向、非法角度、越界参数与非有限颜色）。
     pub fn validate(&self) -> RenderResult<()> {
         if self.pass_name.is_empty() {
             return Err(RenderError::InvalidInput(
@@ -243,39 +203,30 @@ impl SkyAtmosphereConfig {
     }
 }
 
-/// [`SkyAtmospherePart::attach`] 挂载后向调用方策略返回的输出句柄集合。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkyAtmosphereOutputs {
-    /// 注入的天空盒 Pass 名称。
     pub pass_name: String,
-    /// 目标 HDR 颜色画布句柄。
     pub hdr_canvas: CanvasId,
-    /// 绑定的只读深度画布句柄（若独立纯天空渲染则为 `None`）。
     pub depth_canvas: Option<CanvasId>,
-    /// 注册的天空盒 Graphics PSO 句柄。
     pub pipeline: ShaderPipelineHandle,
 }
 
-/// 可插拔程序化大气天空盒 Pass 零件（画风中立，零 `unbound-engine` 依赖）。
 #[derive(Debug, Clone)]
 pub struct SkyAtmospherePart {
     config: SkyAtmosphereConfig,
 }
 
 impl SkyAtmospherePart {
-    /// 校验配置并创建程序化天空盒零件实例。
     pub fn new(config: SkyAtmosphereConfig) -> RenderResult<Self> {
         config.validate()?;
         Ok(Self { config })
     }
 
-    /// 返回当前配置只读引用。
     #[must_use]
     pub const fn config(&self) -> &SkyAtmosphereConfig {
         &self.config
     }
 
-    /// 显式更新太阳方向并执行 Fail-Fast 校验（同时供上游调用 [`SkyAtmosphereConfig::to_ibl_params`] 联动 IBL）。
     pub fn set_sun_direction(&mut self, sun_direction: [f32; 3]) -> RenderResult<()> {
         let mut next = self.config.clone();
         next.sun_direction = sun_direction;
@@ -284,12 +235,6 @@ impl SkyAtmospherePart {
         Ok(())
     }
 
-    /// 向调用方的 [`StrategyFramePlan`] 注入程序化天空盒全屏 Pass。
-    ///
-    /// - `hdr_canvas`：目标 HDR 颜色画布（须为颜色格式且包含 `CanvasUsage::COLOR_ATTACHMENT`）；
-    /// - `depth_canvas`：可选前景深度画布（提供时以只读模式绑定远平面深度测试，仅填充背景像素而不遮挡前景几何体）；
-    /// - `camera`：当前视口相机状态，用于重建无接缝世界空间射线；
-    /// - `viewport_width` / `viewport_height`：当前视口像素尺寸。
     pub fn attach(
         &self,
         plan: &mut StrategyFramePlan,
@@ -446,7 +391,6 @@ impl SkyAtmospherePart {
     }
 }
 
-/// CPU 端与着色器同构的程序化大气辐射度评估函数（用于单元测试、IBL 一致性验证与离线采样）。
 #[must_use]
 pub fn evaluate_sky_radiance(config: &SkyAtmosphereConfig, view_dir: [f32; 3]) -> [f32; 3] {
     let dir = normalize3(view_dir, [0.0, 0.0, -1.0]);
@@ -642,7 +586,6 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-// 预编译 SPIR-V 1.6 指令字（由 `slangc -target spirv -profile spirv_1_6 -O3` 编译并经 `spirv-val --target-env vulkan1.3` 校验）。
 const SKY_ATMOSPHERE_VERT_SPV: &[u32] = &[
     0x07230203, 0x00010600, 0x00280000, 0x00000029, 0x00000000, 0x00020011, 0x0000114b, 0x00020011,
     0x00000001, 0x0003000e, 0x00000000, 0x00000001, 0x000a000f, 0x00000000, 0x00000001, 0x6e69616d,

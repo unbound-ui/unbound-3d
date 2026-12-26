@@ -1,12 +1,3 @@
-//! `unbound-3d-pipelines` 平权契约、`DefaultPbrStrategy` 与 `PbrMaterialHandle` 回归测试。
-//!
-//! 验证覆盖：
-//! 1. `DefaultPbrStrategy` 仅依赖 `unbound-3d-render` 公开契约实现 `RenderStrategy`，
-//!    覆盖 `Preview` / `Studio` / `Ultra` 三档画质、12 种 `DebugShadingMode` 与 `SrgbEncodedUnorm8` 出口契约；
-//! 2. `PbrMaterial` 通过 `PbrMaterialHandle` 作为通用 `MaterialHandle` 之上的强类型封装在
-//!    `VulkanBindlessPool` 中完成上传、原地更新与按帧代数延迟销毁；
-//! 3. 迁移后的 `HeadlessPbrRenderer` 在 Mesa Lavapipe 下三档画质与全部 12 种调试着色模式均正常出图。
-
 use unbound_3d_core::{
     AlphaMode, CameraProjection, CameraState, DebugShadingMode, LightingConfig, MaterialHandle,
     MeshData, PbrMaterial, PbrVertex, RenderQualityTier, Submesh,
@@ -34,7 +25,6 @@ fn default_pbr_strategy_plans_all_quality_tiers_and_debug_modes() {
 
     let input = StrategyFrameInput::new(1280, 720);
 
-    // Preview 档关闭 CSM 阴影与 Bloom，输出 main_hdr_pbr -> sky_atmosphere -> post_tonemap。
     strategy.set_quality_tier(RenderQualityTier::Preview);
     let preview_plan = strategy
         .build_frame_plan(&input)
@@ -51,7 +41,6 @@ fn default_pbr_strategy_plans_all_quality_tiers_and_debug_modes() {
     assert_eq!(strategy.effective_csm_cascade_count(), 0);
     assert!(!strategy.effective_bloom_enabled());
 
-    // Studio 档启用 3 级联 1024^2 CSM -> main_hdr_pbr -> sky_atmosphere -> HDR Bloom + Tonemap。
     strategy.set_quality_tier(RenderQualityTier::Studio);
     let studio_plan = strategy
         .build_frame_plan(&input)
@@ -81,7 +70,6 @@ fn default_pbr_strategy_plans_all_quality_tiers_and_debug_modes() {
         }
     );
 
-    // Ultra 档启用 4 级联 2048^2 CSM -> main_hdr_pbr -> sky_atmosphere -> 5+ 级 HDR Bloom + Tonemap。
     strategy.set_quality_tier(RenderQualityTier::Ultra);
     let ultra_plan = strategy
         .build_frame_plan(&input)
@@ -98,7 +86,6 @@ fn default_pbr_strategy_plans_all_quality_tiers_and_debug_modes() {
         }
     );
 
-    // 全套 12 种 DebugShadingMode 均可稳定构图并通过校验。
     assert_eq!(DebugShadingMode::ALL.len(), 12);
     for mode in DebugShadingMode::ALL {
         strategy.set_debug_mode(mode);
@@ -108,7 +95,6 @@ fn default_pbr_strategy_plans_all_quality_tiers_and_debug_modes() {
         assert!(plan.validate().is_ok());
     }
 
-    // 显式关闭阴影后（回到 SolidLit 模式）应跳过所有 CSM Pass。
     strategy.set_debug_mode(DebugShadingMode::SolidLit);
     strategy.set_shadows_enabled(false);
     let no_shadow_plan = strategy
@@ -152,14 +138,12 @@ fn pbr_material_handle_runs_as_typed_wrapper_over_generic_bindless_material_hand
     assert!(pbr_handle.is_alive_in(&pool));
     assert!(pool.is_material_valid(raw_handle));
 
-    // 原地更新材质载荷并确认槽位保持存活。
     let updated = pbr_mat.with_roughness(0.8);
     pbr_handle
         .update(&mut pool, &updated, flags)
         .expect("update PbrMaterial in generic Bindless SSBO");
     assert!(pbr_handle.is_alive_in(&pool));
 
-    // 延迟销毁并在帧代数推进后自动回收。
     let _retired_gen = pool.advance_generation();
     pbr_handle
         .destroy(&mut pool)

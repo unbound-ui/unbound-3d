@@ -1,61 +1,36 @@
-//! 几何预处理算法：缺失切线正交化生成、退化三角形判定与手性计算。
-
 use core::fmt;
 
 use crate::vertex::PbrVertex;
 
-/// 几何数据校验与更新错误。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GeometryError {
-    /// 输入属性数组长度与顶点数量不一致。
     VertexCountMismatch {
-        /// 期望顶点数。
         expected: usize,
-        /// 实际传入长度。
         actual: usize,
     },
-    /// 网格顶点数组为空。
     EmptyVertices,
-    /// 网格索引数组为空。
     EmptyIndices,
-    /// 索引数量不是三角形图元步长（3）的整数倍。
     InvalidIndexCount {
-        /// 实际索引数量。
         count: usize,
     },
-    /// 顶点索引越界，超出顶点数组有效范围。
     IndexOutOfBounds {
-        /// 索引在索引数组中的位置。
         index_position: usize,
-        /// 越界的顶点索引值。
         index: u32,
-        /// 当前顶点总数。
         vertex_count: usize,
     },
-    /// 顶点包含非有限浮点分量（`NaN` 或 `±Inf`）。
     NonFiniteVertex {
-        /// 异常顶点的索引位置。
         vertex_index: usize,
     },
-    /// 三角形退化（存在重复顶点索引或面积为零）。
     DegenerateTriangle {
-        /// 退化三角形序号（`index_offset / 3`）。
         triangle_index: usize,
     },
-    /// 子网格索引区间溢出或超出索引缓冲长度。
     SubmeshRangeOutOfBounds {
-        /// 异常子网格序号。
         submesh_index: usize,
-        /// 子网格起始索引偏移。
         offset: u32,
-        /// 子网格索引数量。
         count: u32,
-        /// 索引缓冲总长度。
         index_len: usize,
     },
-    /// 材质参数包含非有限值或超出物理合法区间。
     InvalidMaterial {
-        /// 异常材质序号。
         material_index: usize,
     },
 }
@@ -150,7 +125,6 @@ fn scale3(v: [f32; 3], s: f32) -> [f32; 3] {
     [v[0] * s, v[1] * s, v[2] * s]
 }
 
-/// 缩放防溢出三维向量归一化；遇到非有限或零长度向量时返回 `None`。
 #[inline]
 pub(crate) fn normalize3(v: [f32; 3]) -> Option<[f32; 3]> {
     if !v[0].is_finite() || !v[1].is_finite() || !v[2].is_finite() {
@@ -176,9 +150,6 @@ pub(crate) fn normalize3(v: [f32; 3]) -> Option<[f32; 3]> {
     out.iter().all(|c| c.is_finite()).then_some(out)
 }
 
-/// 判断给定三顶点构成的三角形是否退化（包含非有限坐标、重合顶点或零面积/共线）。
-///
-/// 采用半差与最大边长缩放策略，避免大尺度有限坐标相减或叉乘平方溢出为 `Inf`。
 #[must_use]
 pub fn is_degenerate_triangle(p0: [f32; 3], p1: [f32; 3], p2: [f32; 3]) -> bool {
     if !p0.iter().all(|c| c.is_finite())
@@ -216,7 +187,6 @@ pub fn is_degenerate_triangle(p0: [f32; 3], p1: [f32; 3], p2: [f32; 3]) -> bool 
     !area_sq.is_finite() || area_sq <= 1e-12
 }
 
-/// 为任意法线构造确定性的单位正交回落切线（`w = +1.0`），用于退化或缺失 UV 场景。
 #[must_use]
 pub fn fallback_tangent_for_normal(normal: [f32; 3]) -> [f32; 4] {
     let n = normalize3(normal).unwrap_or([0.0, 1.0, 0.0]);
@@ -229,7 +199,6 @@ pub fn fallback_tangent_for_normal(normal: [f32; 3]) -> [f32; 4] {
     [t[0], t[1], t[2], 1.0]
 }
 
-/// 对外部传入的切线执行非有限值消毒、Gram-Schmidt 正交化与手性 `w ∈ {-1.0, +1.0}` 规范化。
 #[must_use]
 pub(crate) fn sanitize_tangent_for_normal(tangent: [f32; 4], normal: [f32; 3]) -> [f32; 4] {
     let n = normalize3(normal).unwrap_or([0.0, 1.0, 0.0]);
@@ -248,13 +217,6 @@ pub(crate) fn sanitize_tangent_for_normal(tangent: [f32; 4], normal: [f32; 3]) -
     [fb[0], fb[1], fb[2], handedness]
 }
 
-/// 基于三角形 UV 梯度为网格顶点生成正交化切线与副切线手性 `w`。
-///
-/// 算法步骤：
-/// 1. 遍历 `indices` 中每个有效非退化三角形，依据边向量与 UV 差分求解局部切线 `T` 与副切线 `B` 并累加至三个顶点；
-/// 2. 对每个顶点执行 Gram-Schmidt 正交化 `normalize(T - N * dot(N, T))`；
-/// 3. 按 `dot(cross(N, T), B) < 0` 编码副切线手性 `w = -1.0`（否则 `+1.0`）；
-/// 4. 若 UV 退化或切线累加向量近零，自动回落至 [`fallback_tangent_for_normal`]，确保切线始终为单位正交向量。
 pub fn generate_tangents(vertices: &mut [PbrVertex], indices: &[u32]) {
     let count = vertices.len();
     if count == 0 {
@@ -308,7 +270,6 @@ pub fn generate_tangents(vertices: &mut [PbrVertex], indices: &[u32]) {
         let sdir = scale3(sub3(scale3(e1, dv2), scale3(e2, dv1)), inv_det);
         let tdir = scale3(sub3(scale3(e2, du1), scale3(e1, du2)), inv_det);
 
-        // 跳过产生非有限切线/副切线的退化或极端三角形，避免污染共享顶点的累加器。
         if !sdir.iter().all(|v| v.is_finite()) || !tdir.iter().all(|v| v.is_finite()) {
             continue;
         }
@@ -341,7 +302,6 @@ pub fn generate_tangents(vertices: &mut [PbrVertex], indices: &[u32]) {
     }
 }
 
-/// 将三维向量安全归一化；零向量或非有限值时返回 `fallback`。
 #[must_use]
 pub fn safe_normalize(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
     let len_sq = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
@@ -352,7 +312,6 @@ pub fn safe_normalize(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
     [v[0] * inv, v[1] * inv, v[2] * inv]
 }
 
-/// 基于面法线计算与之正交的单位切线 `[tx, ty, tz, 1.0]`。
 #[must_use]
 pub fn compute_tangent(normal: [f32; 3]) -> [f32; 4] {
     let n = safe_normalize(normal, [0.0, 1.0, 0.0]);
@@ -366,7 +325,6 @@ pub fn compute_tangent(normal: [f32; 3]) -> [f32; 4] {
     [t[0], t[1], t[2], 1.0]
 }
 
-/// 追加一个经绕 Y 轴 `yaw_rad` 旋转的硬法线立方体（24 顶点 / 36 索引）。
 pub fn append_oriented_box(
     vertices: &mut Vec<PbrVertex>,
     indices: &mut Vec<u32>,
@@ -441,7 +399,6 @@ pub fn append_oriented_box(
     }
 }
 
-/// 追加一个沿任意方向向量 `direction` 对齐的四角棱柱。
 pub fn append_aligned_prism(
     vertices: &mut Vec<PbrVertex>,
     indices: &mut Vec<u32>,
@@ -539,7 +496,6 @@ pub fn append_aligned_prism(
     );
 }
 
-/// 追加一个悬浮晶体八面体。
 pub fn append_octahedron(
     vertices: &mut Vec<PbrVertex>,
     indices: &mut Vec<u32>,
@@ -574,7 +530,6 @@ pub fn append_octahedron(
     }
 }
 
-/// 追加一个底面朝下的四棱锥。
 pub fn append_pyramid(
     vertices: &mut Vec<PbrVertex>,
     indices: &mut Vec<u32>,
@@ -618,7 +573,6 @@ pub fn append_pyramid(
     );
 }
 
-/// 追加一个竖直低面数圆柱体（含顶底盖，最少 6 段）。
 pub fn append_cylinder(
     vertices: &mut Vec<PbrVertex>,
     indices: &mut Vec<u32>,
@@ -650,13 +604,11 @@ pub fn append_cylinder(
         let side_n = safe_normalize([cm, 0.0, sm], [1.0, 0.0, 0.0]);
         push_face(vertices, indices, [p00, p01, p11, p10], side_n, color);
 
-        // 顶盖与底盖三角扇。
         push_tri(vertices, indices, [cx, top_y, cz], p11, p01, color);
         push_tri(vertices, indices, [cx, cy, cz], p00, p10, color);
     }
 }
 
-/// 追加一个水平面（XZ 平面）圆环带，法线严格朝向 `+Y`。
 pub fn append_ring(
     vertices: &mut Vec<PbrVertex>,
     indices: &mut Vec<u32>,
@@ -704,7 +656,6 @@ pub fn append_ring(
     }
 }
 
-/// 追加一个水平面（XZ 平面）轴对齐矩形面片，法线朝向 `+Y`。
 pub fn append_ground_quad(
     vertices: &mut Vec<PbrVertex>,
     indices: &mut Vec<u32>,
@@ -841,7 +792,6 @@ mod tests {
             PbrVertex::new([f32::NAN, 0.0, 0.0], [0.0, 0.0, 1.0]).with_uv0([0.5, 0.5]),
             PbrVertex::new([1e38, 0.0, 0.0], [0.0, 0.0, 1.0]).with_uv0([1e-6, 0.0]),
         ];
-        // 三角形 0 有效；三角形 1 含 NaN 顶点并与顶点 0/1 共享；三角形 2 会触发 inv_det 溢出。
         let indices = [0, 1, 2, 0, 1, 3, 0, 2, 4];
 
         generate_tangents(&mut vertices, &indices);
@@ -867,31 +817,26 @@ mod tests {
 
     #[test]
     fn is_degenerate_triangle_detects_zero_area_collinear_and_non_finite() {
-        // 合法单位直角三角形。
         assert!(!is_degenerate_triangle(
             [0.0, 0.0, 0.0],
             [1.0, 0.0, 0.0],
             [0.0, 1.0, 0.0],
         ));
-        // 大尺度合法三角形（防溢出缩放验证）。
         assert!(!is_degenerate_triangle(
             [-1.0e20, 0.0, 0.0],
             [1.0e20, 0.0, 0.0],
             [0.0, 1.0e20, 0.0],
         ));
-        // 重合顶点。
         assert!(is_degenerate_triangle(
             [1.0, 2.0, 3.0],
             [1.0, 2.0, 3.0],
             [4.0, 5.0, 6.0],
         ));
-        // 共线零面积三角形。
         assert!(is_degenerate_triangle(
             [0.0, 0.0, 0.0],
             [1.0, 0.0, 0.0],
             [2.0, 0.0, 0.0],
         ));
-        // 含 NaN 与 ±Inf 顶点位置。
         assert!(is_degenerate_triangle(
             [f32::NAN, 0.0, 0.0],
             [1.0, 0.0, 0.0],
@@ -923,7 +868,6 @@ mod tests {
                 PbrVertex::new([2.0, 0.0, 0.0], [0.0, 0.0, 0.0]).with_uv0([0.0, 1.0]),
             ]
         };
-        // 包含共线零面积三角形、重复索引三角形、越界索引三角形与尾部残余索引。
         let indices = [0, 1, 2, 0, 0, 1, 0, 1, 99, 1, 2];
 
         let mut run_a = build_input();
@@ -951,7 +895,6 @@ mod tests {
         );
         assert_eq!(t_nan, fallback_tangent_for_normal([0.0, 1.0, 0.0]));
 
-        // 与法线共线的切线必须回退至正交切线，并保留负手性符号。
         let t_collinear = sanitize_tangent_for_normal([0.0, 5.0, 0.0, -0.25], [0.0, 1.0, 0.0]);
         assert!(t_collinear.iter().all(|c| c.is_finite()));
         assert_eq!(t_collinear[3], -1.0);

@@ -1,12 +1,3 @@
-//! Wave-5 渲染层纯 CPU 无头确定性与内存布局集成测试。
-//!
-//! 覆盖：
-//! 1. 全部公开 GPU Uniform / Push-Constant / 实例 / 顶点结构体的 std140/std430 对齐、偏移与零隐式填充校验；
-//! 2. 浮点 `-0.0` 规范化与极端非有限（`NaN`/`±Inf`）、极大/极小数值下的零 panic 清洗与有限值输出；
-//! 3. 零尺寸视口、非有限缩放系数、剪裁矩形与 MSAA 采样回退的确定性状态构造；
-//! 4. 渲染批次/管线/透明子网格/辅助线框排序键与 Render Graph 在正序/反序/乱序输入下的逐比特一致；
-//! 5. 完整纯 CPU 帧准备管线的双跑逐比特确定性校验（零 `HashMap`/`HashSet`/`Instant::now`/`SystemTime`，零 GPU 依赖）。
-
 use std::collections::BTreeMap;
 use std::mem::{align_of, offset_of, size_of};
 
@@ -65,7 +56,6 @@ fn assert_mat4_finite_and_no_neg_zero(m: [[f32; 4]; 4], label: &str) {
 
 #[test]
 fn gpu_uniform_push_constant_and_vertex_layout_invariants() {
-    // FrameUniform: 320 字节，16 字节 std140 倍数，无隐式填充。
     assert_eq!(size_of::<FrameUniform>(), 320);
     assert_eq!(size_of::<FrameUniform>() % 16, 0);
     assert_eq!(align_of::<FrameUniform>(), 4);
@@ -81,7 +71,6 @@ fn gpu_uniform_push_constant_and_vertex_layout_invariants() {
     assert_eq!(offset_of!(FrameUniform, wireframe_color_opacity), 288);
     assert_eq!(offset_of!(FrameUniform, material_override_params), 304);
 
-    // MaterialUniform: 80 字节，16 字节 std140 倍数，无隐式填充。
     assert_eq!(size_of::<MaterialUniform>(), 80);
     assert_eq!(size_of::<MaterialUniform>() % 16, 0);
     assert_eq!(align_of::<MaterialUniform>(), 4);
@@ -91,7 +80,6 @@ fn gpu_uniform_push_constant_and_vertex_layout_invariants() {
     assert_eq!(offset_of!(MaterialUniform, alpha_flags), 48);
     assert_eq!(offset_of!(MaterialUniform, extra_flags), 64);
 
-    // GpuInstanceData: 96 字节，16 字节 std430 倍数，无隐式填充。
     assert_eq!(size_of::<GpuInstanceData>(), 96);
     assert_eq!(size_of::<GpuInstanceData>() % 16, 0);
     assert_eq!(align_of::<GpuInstanceData>(), 4);
@@ -102,7 +90,6 @@ fn gpu_uniform_push_constant_and_vertex_layout_invariants() {
     assert_eq!(offset_of!(GpuInstanceData, color_tint), 64);
     assert_eq!(offset_of!(GpuInstanceData, material_params), 80);
 
-    // Push constants: 4 字节紧凑布局。
     assert_eq!(size_of::<PbrPushConstants>(), 4);
     assert_eq!(align_of::<PbrPushConstants>(), 4);
     assert_eq!(offset_of!(PbrPushConstants, debug_mode), 0);
@@ -110,7 +97,6 @@ fn gpu_uniform_push_constant_and_vertex_layout_invariants() {
     assert_eq!(align_of::<TonemapPushConstants>(), 4);
     assert_eq!(offset_of!(TonemapPushConstants, exposure), 0);
 
-    // 顶点与蒙皮矩阵缓冲结构布局。
     assert_eq!(size_of::<LineVertex>(), 28);
     assert_eq!(align_of::<LineVertex>(), 4);
     assert_eq!(offset_of!(LineVertex, position), 0);
@@ -132,7 +118,6 @@ fn gpu_uniform_push_constant_and_vertex_layout_invariants() {
     assert_eq!(offset_of!(Mat3x4, row1), 16);
     assert_eq!(offset_of!(Mat3x4, row2), 32);
 
-    // Vulkan 顶点输入描述符步长与偏移校验。
     let (mesh_binding, mesh_attrs) = GpuMesh::vertex_input_descriptions();
     assert_eq!(mesh_binding.binding, 0);
     assert_eq!(mesh_binding.stride, size_of::<PbrVertex>() as u32);
@@ -171,7 +156,6 @@ fn gpu_uniform_push_constant_and_vertex_layout_invariants() {
     assert_eq!(skin_attrs[0].offset, offset_of!(SkinVertex, joints) as u32);
     assert_eq!(skin_attrs[1].offset, offset_of!(SkinVertex, weights) as u32);
 
-    // Zeroed Pod 字节确定性校验。
     let zero_frame: FrameUniform = bytemuck::Zeroable::zeroed();
     assert!(bytemuck::bytes_of(&zero_frame).iter().all(|&b| b == 0));
     let zero_mat: MaterialUniform = bytemuck::Zeroable::zeroed();
@@ -182,7 +166,6 @@ fn gpu_uniform_push_constant_and_vertex_layout_invariants() {
 
 #[test]
 fn non_finite_and_negative_zero_sanitization_never_panics() {
-    // 1. FrameUniform：-0.0 与 +0.0 等价输入必须生成逐比特一致的字节流。
     let mut pos_input = RenderPassInput::new(640, 360);
     pos_input.camera.position = [0.0, 0.0, 3.0];
     pos_input.lighting.exposure = 0.0;
@@ -239,7 +222,6 @@ fn non_finite_and_negative_zero_sanitization_never_panics() {
     assert_eq!(bytemuck::bytes_of(&u_pos), bytemuck::bytes_of(&u_neg));
     assert_all_f32_finite_and_no_neg_zero(bytemuck::bytes_of(&u_pos), "FrameUniform(pos)");
 
-    // 2. FrameUniform：极端 NaN / ±Inf / 负值 / 无效 AABB 清洗后全有限且无 -0.0。
     let mut extreme_input = RenderPassInput::new(0, 0);
     extreme_input.camera = CameraState {
         position: [f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
@@ -284,7 +266,6 @@ fn non_finite_and_negative_zero_sanitization_never_panics() {
     assert_eq!(u_extreme.view_proj, Mat4::IDENTITY.to_cols_array_2d());
     assert_eq!(u_extreme.light_view_proj, Mat4::IDENTITY.to_cols_array_2d());
 
-    // 3. MaterialUniform：非有限与 -0.0 清洗。
     let mat_a = PbrMaterial {
         base_color: [-0.0, f32::NAN, f32::NEG_INFINITY, f32::INFINITY],
         emissive: [f32::NAN, -1.0, -0.0],
@@ -308,7 +289,6 @@ fn non_finite_and_negative_zero_sanitization_never_panics() {
     assert_all_f32_finite_and_no_neg_zero(bytemuck::bytes_of(&mu_b), "MaterialUniform(nan_cutoff)");
     assert_eq!(mu_b.alpha_flags[0], 0.5);
 
-    // 4. Push constants 清洗。
     assert_eq!(
         TonemapPushConstants::from_exposure(-0.0).exposure.to_bits(),
         0.0_f32.to_bits()
@@ -324,7 +304,6 @@ fn non_finite_and_negative_zero_sanitization_never_panics() {
     );
     assert_eq!(PbrPushConstants::new(7).debug_mode, 7);
 
-    // 5. GpuInstanceData 清洗与蒙皮偏移位重解释保真。
     let mut raw_cols = Mat4::IDENTITY.to_cols_array_2d();
     raw_cols[0][1] = -0.0;
     raw_cols[1][0] = f32::NAN;
@@ -368,7 +347,6 @@ fn non_finite_and_negative_zero_sanitization_never_panics() {
         0_u32
     );
 
-    // 6. LineVertex / 地面网格 / AABB 框线清洗。
     let dirty_v = LineVertex::new([-0.0, f32::NAN, f32::INFINITY], [f32::NAN, -0.0, 2.0, -1.0]);
     let clean_v = dirty_v.sanitized();
     assert_all_f32_finite_and_no_neg_zero(bytemuck::bytes_of(&clean_v), "LineVertex.sanitized");
@@ -397,7 +375,6 @@ fn non_finite_and_negative_zero_sanitization_never_panics() {
     assert_eq!(aabb_verts.len(), 24);
     assert_all_f32_finite_and_no_neg_zero(bytemuck::cast_slice(&aabb_verts), "aabb_wireframe");
 
-    // 7. f32_to_f16：-0.0 规范化、NaN 载荷无关与边界舍入进位。
     assert_eq!(f32_to_f16(0.0), 0x0000);
     assert_eq!(f32_to_f16(-0.0), 0x0000);
     assert_eq!(f32_to_f16(f32::INFINITY), 0x7c00);
@@ -410,7 +387,6 @@ fn non_finite_and_negative_zero_sanitization_never_panics() {
     assert_eq!(f32_to_f16(65504.0), 0x7bff);
     assert_eq!(f32_to_f16(65520.0), 0x7c00);
 
-    // 8. 阴影、清屏色与数学投影函数清洗。
     let clear = sanitize_clear_color([-0.0, f32::NAN, f32::NEG_INFINITY, f32::INFINITY]);
     assert_all_f32_finite_and_no_neg_zero(bytemuck::bytes_of(&clear), "sanitize_clear_color");
 
@@ -455,12 +431,10 @@ fn non_finite_and_negative_zero_sanitization_never_panics() {
 
 #[test]
 fn zero_viewport_render_scale_and_msaa_state_invariants() {
-    // 零尺寸输出必须安全返回 None，绝不 panic。
     assert_eq!(resolve_hdr_extent(0, 0, 1.0, 4096), None);
     assert_eq!(resolve_hdr_extent(0, 720, 1.0, 4096), None);
     assert_eq!(resolve_hdr_extent(1280, 0, 1.0, 4096), None);
 
-    // 非有限与越界 render_scale 清洗并钳制在有效范围。
     assert_eq!(
         resolve_hdr_extent(1000, 500, f32::NAN, 4096),
         Some((1000, 500))
@@ -477,7 +451,6 @@ fn zero_viewport_render_scale_and_msaa_state_invariants() {
     assert_eq!(resolve_hdr_extent(1000, 500, 8.0, 1024), Some((1024, 1000)));
     assert_eq!(resolve_hdr_extent(64, 64, 1.0, 0), Some((1, 1)));
 
-    // 零尺寸视口与剪裁矩形安全钳制至 1x1。
     for (w, h) in [(0, 0), (0, 1080), (1920, 0), (1280, 720)] {
         let expected_w = w.max(1);
         let expected_h = h.max(1);
@@ -508,7 +481,6 @@ fn zero_viewport_render_scale_and_msaa_state_invariants() {
         assert_eq!(std_sc.extent, main_sc.extent);
     }
 
-    // 纵横比对零/负/非有限尺寸安全回退 1.0。
     assert_eq!(viewport_aspect(0.0, 0.0), 1.0);
     assert_eq!(viewport_aspect(-0.0, 100.0), 1.0);
     assert_eq!(viewport_aspect(100.0, -0.0), 1.0);
@@ -516,7 +488,6 @@ fn zero_viewport_render_scale_and_msaa_state_invariants() {
     assert_eq!(viewport_aspect(100.0, f32::INFINITY), 1.0);
     assert_eq!(viewport_aspect(1920.0, 1080.0), 1920.0 / 1080.0);
 
-    // MSAA 采样回退确定性。
     let only_1x = vk::SampleCountFlags::TYPE_1;
     let has_1x_4x = vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_4;
     assert_eq!(
@@ -547,7 +518,6 @@ fn zero_viewport_render_scale_and_msaa_state_invariants() {
 
 #[test]
 fn batch_pipeline_submesh_helper_and_render_graph_order_determinism() {
-    // 1. 实例 BVH 与裁剪合批：正序、反序、乱序输入必须产出逐比特一致的批次与 GPU 实例字节流。
     let mut mesh_bounds = BTreeMap::new();
     mesh_bounds.insert(
         MeshId::new(1),
@@ -631,13 +601,11 @@ fn batch_pipeline_submesh_helper_and_render_graph_order_determinism() {
         assert!(res_fwd.1 > 0);
     }
 
-    // InstanceSortKey 全序单调校验。
     let k1 = InstanceSortKey::from_instance(&base_instances[2]);
     let k2 = InstanceSortKey::from_instance(&base_instances[3]);
     let k3 = InstanceSortKey::from_instance(&base_instances[0]);
     assert!(k1 < k2 && k2 < k3);
 
-    // 2. 透明子网格排序：大坐标（f32 平方会溢出至 Inf）下 f64 距离排序仍确定。
     let verts = vec![
         PbrVertex::new([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
         PbrVertex::new([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
@@ -678,7 +646,6 @@ fn batch_pipeline_submesh_helper_and_render_graph_order_determinism() {
     let draw_order = compute_submesh_draw_order(&mesh, [0.0, 0.0, 0.0]);
     assert_eq!(draw_order, vec![1, 2, 0]);
 
-    // 3. HelperLinesKey：-0.0、NaN 高程、无效 AABB 均规范化。
     let mut h_in_a = RenderPassInput::new(320, 240);
     h_in_a.show_ground_grid = true;
     h_in_a.show_aabb_bounds = true;
@@ -699,7 +666,6 @@ fn batch_pipeline_submesh_helper_and_render_graph_order_determinism() {
     let key_none = HelperLinesKey::from_input(&h_in_a, None);
     assert_eq!(key_invalid, key_none);
 
-    // 4. PbrPipelineKey 正序/反序排序完全一致。
     let mut keys_fwd = Vec::new();
     for skinned in [false, true] {
         for mode in [
@@ -757,7 +723,6 @@ fn batch_pipeline_submesh_helper_and_render_graph_order_determinism() {
         }
     );
 
-    // 5. Render Graph：前向与反序 Pass 声明必须编译出一致拓扑。
     let build_graph = |reverse_passes: bool| {
         let mut builder = RenderGraphBuilder::new();
         let shadow = builder.create_transient_image("shadow_map", vk::ImageAspectFlags::DEPTH);

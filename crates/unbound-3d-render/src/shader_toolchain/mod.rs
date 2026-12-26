@@ -1,11 +1,3 @@
-//! Slang 工具链离线编译、反射导出、开发期热重载与纯 SPIR-V 运行时加载模块（ADR-0003）。
-//!
-//! 设计红线：
-//! - 运行时仅消费纯 SPIR-V 字节码字序列与 [`crate::contract::ShaderReflectionDesc`]，零 C++ `libslang` FFI 依赖；
-//! - 构建期离线编译与开发期热重载统一通过外部 `slangc` CLI 完成；
-//! - 提供可选复用的 `unbound.*` Slang 公共模块（`camera`、`lighting`、`skinning`、`bindless`），
-//!   同时允许着色器作者不导入任何内置模块、从零编写完整的 Vertex / Fragment / Compute 着色器。
-
 pub mod compiler;
 pub mod error;
 pub mod hot_reload;

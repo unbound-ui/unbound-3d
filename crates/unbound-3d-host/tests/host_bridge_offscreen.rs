@@ -1,13 +1,3 @@
-//! `unbound-3d-host` L3 Lavapipe 离屏宿主桥接与 `DeviceLost` 恢复集成测试（#6）。
-//!
-//! 覆盖验收项：
-//! 1. `on_attach` / `on_detach` 生命周期、`vram_bytes() > 0` 上传后增长、销毁后归零；
-//! 2. `pre_render` + `record_pass`（`HostManaged` + `SrgbEncodedUnorm8`）真实像素回读；
-//! 3. `OrbitCamera` 单一事实源相机/上轴同步；
-//! 4. `OffscreenTestHarness::simulate_device_lost_recovery()` 触发设备丢失恢复后，
-//!    由工厂重建 Pass 并从 CPU 影子状态完整重放网格、纹理与最新动画顶点，像素输出一致；
-//! 5. 3 档阴影与调试着色模式切换产生可区分像素与阴影分辨率。
-
 use std::f32::consts::PI;
 
 use unbound_3d_core::{
@@ -177,7 +167,6 @@ fn host_bridge_attaches_renders_pbr_pixels_and_reports_vram() {
         "expected positive VRAM usage right after on_attach"
     );
 
-    // 上传网格与贴图后再次渲染，验证显存增长与真实 PBR 像素回读。
     let tex = build_checker_rgba8(32);
     controller.upload_texture(1, tex);
     controller.set_mesh(build_uv_sphere(1.0, 16, 24, Some(1)));
@@ -223,7 +212,6 @@ fn host_bridge_attaches_renders_pbr_pixels_and_reports_vram() {
         "expected VRAM to grow after uploading mesh, texture, HDR targets, and shadow map"
     );
 
-    // 销毁 harness 触发确定性 on_detach 并清零 VRAM。
     drop(harness);
     let diag_after_drop = controller.diagnostics();
     assert_eq!(diag_after_drop.detach_count, 1);
@@ -293,7 +281,6 @@ fn host_bridge_device_lost_recovery_replays_shadow_scene_and_animated_vertices()
     };
     assert!(count_non_dark_pixels(&before_rgba) > 250);
 
-    // 触发 DeviceLost 恢复：必须先 detach 旧资源，再重放工厂 attach 并重建全部影子场景。
     harness
         .simulate_device_lost_recovery()
         .expect("simulate DeviceLost recovery");
@@ -358,7 +345,6 @@ fn host_bridge_debug_modes_and_shadow_tiers_render_distinct_outputs() {
         .register_boxed_viewport_pass_factories(factories)
         .expect("register factories");
 
-    // Frame 1: Preview 档位（阴影关闭 -> 0） + SolidLit。
     controller.set_quality_tier(RenderQualityTier::Preview);
     controller.set_debug_mode(DebugShadingMode::SolidLit);
     let solid_rgba = {
@@ -375,7 +361,6 @@ fn host_bridge_debug_modes_and_shadow_tiers_render_distinct_outputs() {
     };
     assert_eq!(controller.diagnostics().last_shadow_resolution, 0);
 
-    // Frame 2: Studio 档位（阴影 1024） + Normals 调试着色模式。
     controller.set_quality_tier(RenderQualityTier::Studio);
     controller.set_debug_mode(DebugShadingMode::Normals);
     let normals_rgba = {
@@ -429,7 +414,6 @@ fn host_bridge_single_source_render_scale_avoids_double_downsampling() {
         .register_boxed_viewport_pass_factories(factories)
         .expect("register factories");
 
-    // 1. 未设置显式覆盖时默认使用 1.0，即使宿主描述符携带 0.5 也不回退读取。
     controller.set_render_scale(None);
     {
         let (_, renderer) = harness.runtime_and_renderer_mut();
@@ -454,7 +438,6 @@ fn host_bridge_single_source_render_scale_avoids_double_downsampling() {
         "host bridge without explicit override must default to 1.0 instead of reading host desc.render_scale"
     );
 
-    // 2. 宿主 1.0x 原生尺寸传入 + render_scale = 0.75：内部 HDR 仅单次缩放到 96x72。
     controller.set_render_scale(Some(0.75));
     {
         let (_, renderer) = harness.runtime_and_renderer_mut();
@@ -475,7 +458,6 @@ fn host_bridge_single_source_render_scale_avoids_double_downsampling() {
         "internal HDR extent must scale once by 0.75 without double downsampling"
     );
 
-    // 3. 宿主 1.0x 原生尺寸传入 + render_scale = 0.5：内部 HDR 仅单次缩放到 64x48（绝非 32x24）。
     controller.set_render_scale(Some(0.5));
     {
         let (_, renderer) = harness.runtime_and_renderer_mut();
@@ -547,10 +529,8 @@ fn host_bridge_syncs_material_and_wireframe_overrides_and_clear() {
             .rgba8
     };
 
-    // 1. 原生材质基线。
     let native_img = render_frame(1);
 
-    // 2. 粗糙度覆盖与清除回退。
     controller.set_roughness_override(Some(0.95));
     let rough_img = render_frame(2);
     assert!(
@@ -564,7 +544,6 @@ fn host_bridge_syncs_material_and_wireframe_overrides_and_clear() {
         "clearing roughness override must restore native pixels"
     );
 
-    // 3. 金属度覆盖与清除回退。
     controller.set_metallic_override(Some(1.0));
     let metal_img = render_frame(4);
     assert!(
@@ -578,7 +557,6 @@ fn host_bridge_syncs_material_and_wireframe_overrides_and_clear() {
         "clearing metallic override must restore native pixels"
     );
 
-    // 4. 线框颜色与不透明度同步。
     controller.set_debug_mode(DebugShadingMode::Wireframe);
     controller.set_wireframe_color([1.0, 0.15, 0.1, 1.0]);
     controller.set_wireframe_opacity(1.0);
@@ -675,7 +653,6 @@ fn host_bridge_renders_multi_mesh_instancing_and_reports_culling_diagnostics() {
     controller.set_pool_mesh(mesh_b, build_uv_sphere(0.35, 8, 12, None));
 
     let mut instances = Vec::new();
-    // 2 个视锥内可见实例（分属 2 个不同网格）+ 6 个远端视锥外实例。
     instances.push(
         SceneInstance::new(1, mesh_a, Mat4::from_translation(Vec3::new(-0.7, 0.0, 0.0)))
             .with_color_tint([1.0, 0.3, 0.2, 1.0]),
@@ -871,7 +848,6 @@ fn host_bridge_multi_viewport_shares_global_gpu_assets_and_isolates_strategies()
     let vp_custom = Viewport3DHostController::with_shared_assets(vp_custom_id, shared_pool.clone())
         .with_debug_label("multi-vp-custom");
 
-    // 共享全局资产池：相同网格、贴图、材质与骨骼矩阵只写入一份。
     let shared_mesh_id = MeshId::new(1);
     shared_pool.upload_texture(11, build_checker_rgba8(32));
     shared_pool.set_pool_mesh(shared_mesh_id, build_uv_sphere(0.9, 12, 18, Some(11)));
@@ -923,7 +899,6 @@ fn host_bridge_multi_viewport_shares_global_gpu_assets_and_isolates_strategies()
         .register_boxed_viewport_pass_factories(factories)
         .expect("register multi-viewport factories");
 
-    // 核验同进程双视口共享同一 GPU 设备显存池，且模型与贴图仅上传一份。
     let shared_diag = shared_pool.diagnostics();
     assert_eq!(shared_diag.device_attach_count, 1);
     assert_eq!(shared_diag.attached_viewport_count, 2);
@@ -968,7 +943,6 @@ fn host_bridge_multi_viewport_shares_global_gpu_assets_and_isolates_strategies()
         count_non_dark_pixels(&pbr_rgba) > 200,
         "DefaultPbrStrategy viewport must render lit sphere"
     );
-    // 自定义策略输出应严格遵循 SrgbEncodedUnorm8（绿色通道远高于红/蓝通道）。
     let center_px = &custom_green_rgba[0..4];
     assert!(
         center_px[1] > 180 && center_px[1] > center_px[0] + 100 && center_px[1] > center_px[2] + 50,
@@ -980,7 +954,6 @@ fn host_bridge_multi_viewport_shares_global_gpu_assets_and_isolates_strategies()
     assert!(vp_custom.last_strategy_plan().is_some());
     assert!(vp_pbr.last_strategy_plan().is_some());
 
-    // 运行期动态热切换 vp_custom 策略为蓝色策略，验证旧策略 on_detach 与 vp_pbr 零干扰。
     let detach_blue = Arc::new(AtomicU64::new(0));
     let resize_blue = Arc::new(AtomicU64::new(0));
     vp_custom.set_render_strategy(CustomColorStrategy {
@@ -1018,7 +991,6 @@ fn host_bridge_multi_viewport_shares_global_gpu_assets_and_isolates_strategies()
     );
     assert_eq!(resize_blue.load(Ordering::Relaxed), 1);
 
-    // DeviceLost 恢复：双视口与共享全局资产池均自动重建，且各自保留挂载策略与正确像素。
     harness
         .simulate_device_lost_recovery()
         .expect("simulate DeviceLost for multi-viewport");
@@ -1067,7 +1039,6 @@ fn host_bridge_multi_viewport_shares_global_gpu_assets_and_isolates_strategies()
         "custom strategy viewport must preserve strategy and match pre-DeviceLost output"
     );
 
-    // 销毁 harness 后全部视口卸载，共享 GPU 显存池归零且无残留。
     drop(harness);
     let final_diag = shared_pool.diagnostics();
     assert_eq!(final_diag.attached_viewport_count, 0);

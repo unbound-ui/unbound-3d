@@ -1,7 +1,3 @@
-//! `slangc -reflection-json` 反射元数据解析器与标准化 `.refl.json` 读写工具。
-//!
-//! 将 `slangc` 导出的官方 JSON 反射格式收敛为平台中立、确定性排序的 [`ShaderReflectionDesc`]。
-
 use std::fs;
 use std::path::Path;
 
@@ -10,9 +6,6 @@ use serde_json::Value;
 use crate::contract::{ShaderBindingDesc, ShaderBindingKind, ShaderReflectionDesc, ShaderStage};
 use crate::shader_toolchain::error::ShaderToolchainError;
 
-/// 返回单个着色器阶段在 [`ShaderBindingDesc::stage_mask`] 中对应的位掩码。
-///
-/// 约定：bit 0 = Vertex，bit 1 = Fragment，bit 2 = Compute。
 #[inline]
 #[must_use]
 pub const fn stage_mask_for(stage: ShaderStage) -> u32 {
@@ -23,10 +16,6 @@ pub const fn stage_mask_for(stage: ShaderStage) -> u32 {
     }
 }
 
-/// 将 `slangc -reflection-json` 生成的原始 JSON 文本解析为 [`ShaderReflectionDesc`]。
-///
-/// 校验入口函数名与阶段一致性，提取 Push Constant 字节大小、Compute 局部工作组尺寸与
-/// 按 `(set, binding)` 确定性排序的 Descriptor 绑定表（含 `count == 0` 的未定长 Bindless 数组）。
 pub fn parse_slang_reflection_json(
     raw_json: &str,
     expected_stage: ShaderStage,
@@ -134,7 +123,6 @@ pub fn parse_slang_reflection_json(
         }
     }
 
-    // `BTreeMap` 按 `(set, binding)` 确定性去重排序，避免不同版本 `slangc` 参数顺序差异引起 PSO 缓存键漂移。
     let bindings = bindings_map.into_values().collect();
 
     Ok(ShaderReflectionDesc {
@@ -144,7 +132,6 @@ pub fn parse_slang_reflection_json(
     })
 }
 
-/// 从标准化 `.refl.json` 文件反序列化 [`ShaderReflectionDesc`]。
 pub fn load_reflection_desc_from_file(
     path: &Path,
 ) -> Result<ShaderReflectionDesc, ShaderToolchainError> {
@@ -160,7 +147,6 @@ pub fn load_reflection_desc_from_file(
     })
 }
 
-/// 将 [`ShaderReflectionDesc`] 以格式化 JSON 写入磁盘（供离线构建与运行时只读加载复用）。
 pub fn save_reflection_desc_to_file(
     path: &Path,
     reflection: &ShaderReflectionDesc,
@@ -184,7 +170,6 @@ pub fn save_reflection_desc_to_file(
     })
 }
 
-/// 返回阶段对应的 `slangc -stage` CLI 名称。
 #[inline]
 #[must_use]
 pub const fn stage_to_slang_name(stage: ShaderStage) -> &'static str {
@@ -240,7 +225,6 @@ fn extract_push_constant_size(param: &Value) -> Result<u32, ShaderToolchainError
         ShaderToolchainError::ReflectionParse("push constant parameter missing `type`".to_owned())
     })?;
 
-    // 路径 1：`type.elementVarLayout.binding.size`（Slang 1.1 标准输出）。
     if let Some(size) = type_node
         .pointer("/elementVarLayout/binding/size")
         .and_then(Value::as_u64)
@@ -252,7 +236,6 @@ fn extract_push_constant_size(param: &Value) -> Result<u32, ShaderToolchainError
         });
     }
 
-    // 路径 2：`type.elementType.sizes` 中 `kind == "uniform"` 的 `value`。
     if let Some(sizes) = type_node
         .pointer("/elementType/sizes")
         .and_then(Value::as_array)

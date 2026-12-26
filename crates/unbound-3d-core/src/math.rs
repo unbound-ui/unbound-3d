@@ -1,9 +1,3 @@
-//! `glam` 数学类型零拷贝桥接与核心几何/相机/顶点构造接口。
-//!
-//! 统一重导出工作区锁定的 `glam`（开启 `bytemuck` + `serde` 特性），
-//! 并为既有 `[f32; 3]` / `[f32; 4]` / `[[f32; 4]; 4]` 纯数组接口提供零拷贝互转与便捷构造方法，
-//! 保持 `unbound-3d-ui` 与 `apps/sandbox` 100% 向后兼容。
-
 pub use glam::{Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
 
 use crate::camera::OrbitCamera;
@@ -11,42 +5,36 @@ use crate::config::{CameraProjection, CameraState, LightingConfig};
 use crate::mesh::Aabb;
 use crate::vertex::PbrVertex;
 
-/// 将 `[f32; 3]` 零开销转换为 [`Vec3`]。
 #[inline]
 #[must_use]
 pub const fn vec3_from_array(v: [f32; 3]) -> Vec3 {
     Vec3::from_array(v)
 }
 
-/// 将 [`Vec3`] 零开销转换为 `[f32; 3]`。
 #[inline]
 #[must_use]
 pub const fn vec3_to_array(v: Vec3) -> [f32; 3] {
     v.to_array()
 }
 
-/// 将 `[f32; 4]` 零开销转换为 [`Vec4`]。
 #[inline]
 #[must_use]
 pub const fn vec4_from_array(v: [f32; 4]) -> Vec4 {
     Vec4::from_array(v)
 }
 
-/// 将 [`Vec4`] 零开销转换为 `[f32; 4]`。
 #[inline]
 #[must_use]
 pub const fn vec4_to_array(v: Vec4) -> [f32; 4] {
     v.to_array()
 }
 
-/// 将列主序 `[[f32; 4]; 4]` 零开销转换为 [`Mat4`]。
 #[inline]
 #[must_use]
 pub const fn mat4_from_cols_array_2d(m: [[f32; 4]; 4]) -> Mat4 {
     Mat4::from_cols_array_2d(&m)
 }
 
-/// 将 [`Mat4`] 零开销转换为列主序 `[[f32; 4]; 4]`。
 #[inline]
 #[must_use]
 pub const fn mat4_to_cols_array_2d(m: Mat4) -> [[f32; 4]; 4] {
@@ -93,7 +81,6 @@ fn sanitize_quat(rotation: Quat) -> Quat {
     if out.is_finite() { out } else { Quat::IDENTITY }
 }
 
-/// 通过平移、旋转四元数与缩放组合模型变换矩阵（自动消毒非有限平移/缩放与退化/非有限四元数）。
 #[inline]
 #[must_use]
 pub fn compose_trs(translation: Vec3, rotation: Quat, scale: Vec3) -> Mat4 {
@@ -104,9 +91,6 @@ pub fn compose_trs(translation: Vec3, rotation: Quat, scale: Vec3) -> Mat4 {
     if mat.is_finite() { mat } else { Mat4::IDENTITY }
 }
 
-/// 将局部空间 [`Aabb`] 按给定的 [`Mat4`] 变换为世界空间紧密包围盒（Arvo 轴投影算法）。
-///
-/// 当输入包围盒无效、变换矩阵包含 `NaN`/`±Inf` 或变换结果溢出为非有限值时，安全返回原包围盒。
 #[must_use]
 pub fn transform_aabb(aabb: Aabb, model: Mat4) -> Aabb {
     if !aabb.is_valid() || !model.is_finite() {
@@ -128,42 +112,36 @@ pub fn transform_aabb(aabb: Aabb, model: Mat4) -> Aabb {
 }
 
 impl Aabb {
-    /// 使用 [`Vec3`] 最小/最大角点构造包围盒。
     #[inline]
     #[must_use]
     pub const fn from_vec3(min: Vec3, max: Vec3) -> Self {
         Self::new(min.to_array(), max.to_array())
     }
 
-    /// 返回最小角点的 [`Vec3`] 视图。
     #[inline]
     #[must_use]
     pub const fn min_vec3(&self) -> Vec3 {
         Vec3::from_array(self.min)
     }
 
-    /// 返回最大角点的 [`Vec3`] 视图。
     #[inline]
     #[must_use]
     pub const fn max_vec3(&self) -> Vec3 {
         Vec3::from_array(self.max)
     }
 
-    /// 返回包围盒中心点的 [`Vec3`]。
     #[inline]
     #[must_use]
     pub fn center_vec3(&self) -> Vec3 {
         Vec3::from_array(self.center())
     }
 
-    /// 返回包围盒各轴全长的 [`Vec3`]。
     #[inline]
     #[must_use]
     pub fn extents_vec3(&self) -> Vec3 {
         Vec3::from_array(self.extents())
     }
 
-    /// 使用 [`Mat4`] 变换包围盒并返回世界空间轴对齐包围盒。
     #[inline]
     #[must_use]
     pub fn transformed(&self, model: Mat4) -> Self {
@@ -172,7 +150,6 @@ impl Aabb {
 }
 
 impl CameraState {
-    /// 使用 [`Vec3`] 位置、目标点与上轴方向构造相机状态快照。
     #[inline]
     #[must_use]
     pub const fn from_glam(
@@ -193,28 +170,24 @@ impl CameraState {
         }
     }
 
-    /// 返回相机世界空间位置的 [`Vec3`]。
     #[inline]
     #[must_use]
     pub const fn position_vec3(&self) -> Vec3 {
         Vec3::from_array(self.position)
     }
 
-    /// 返回相机注视目标点的 [`Vec3`]。
     #[inline]
     #[must_use]
     pub const fn target_vec3(&self) -> Vec3 {
         Vec3::from_array(self.target)
     }
 
-    /// 返回世界上轴方向的 [`Vec3`]。
     #[inline]
     #[must_use]
     pub const fn up_vec3(&self) -> Vec3 {
         Vec3::from_array(self.up)
     }
 
-    /// 返回从相机位置指向目标点的单位前向 [`Vec3`]。
     #[inline]
     #[must_use]
     pub fn forward_vec3(&self) -> Vec3 {
@@ -223,21 +196,18 @@ impl CameraState {
 }
 
 impl OrbitCamera {
-    /// 返回轨道观察目标点的 [`Vec3`]。
     #[inline]
     #[must_use]
     pub const fn target_vec3(&self) -> Vec3 {
         Vec3::from_array(self.target)
     }
 
-    /// 返回当前相机世界空间眼点位置的 [`Vec3`]。
     #[inline]
     #[must_use]
     pub fn eye_position_vec3(&self) -> Vec3 {
         Vec3::from_array(self.eye_position())
     }
 
-    /// 返回当前轨道相机的右手坐标系视图矩阵（[`Mat4`]）。
     #[inline]
     #[must_use]
     pub fn view_mat4(&self) -> Mat4 {
@@ -246,14 +216,12 @@ impl OrbitCamera {
 }
 
 impl LightingConfig {
-    /// 返回主方向光指向光源的世界空间方向 [`Vec3`]。
     #[inline]
     #[must_use]
     pub const fn key_light_direction_vec3(&self) -> Vec3 {
         Vec3::from_array(self.key_light_direction)
     }
 
-    /// 使用 [`Vec3`] 设置主方向光方向。
     #[inline]
     #[must_use]
     pub const fn with_key_light_direction_vec3(mut self, dir: Vec3) -> Self {
@@ -263,28 +231,24 @@ impl LightingConfig {
 }
 
 impl PbrVertex {
-    /// 使用 [`Vec3`] 位置与法线构造默认 PBR 顶点。
     #[inline]
     #[must_use]
     pub const fn from_glam(position: Vec3, normal: Vec3) -> Self {
         Self::new(position.to_array(), normal.to_array())
     }
 
-    /// 返回顶点位置的 [`Vec3`]。
     #[inline]
     #[must_use]
     pub const fn position_vec3(&self) -> Vec3 {
         Vec3::from_array(self.position)
     }
 
-    /// 返回顶点法线的 [`Vec3`]。
     #[inline]
     #[must_use]
     pub const fn normal_vec3(&self) -> Vec3 {
         Vec3::from_array(self.normal)
     }
 
-    /// 返回顶点切线与手性的 [`Vec4`]。
     #[inline]
     #[must_use]
     pub const fn tangent_vec4(&self) -> Vec4 {
@@ -292,7 +256,6 @@ impl PbrVertex {
     }
 }
 
-/// 将 `f32` 规范化为确定性比特表示：`-0.0` 归约为 `+0.0`，所有 `NaN` 归约为固定静默 NaN（`0x7fc0_0000`）。
 #[inline]
 #[must_use]
 pub fn canonical_f32_bits(value: f32) -> u32 {
@@ -351,7 +314,6 @@ mod tests {
         assert_eq!(aabb.center_vec3(), Vec3::ZERO);
         assert_eq!(aabb.extents_vec3(), Vec3::new(2.0, 4.0, 1.0));
 
-        // 绕 Y 轴旋转 90 度并平移 (10, 0, -5) 后，X 与 Z 半长互换。
         let model = compose_trs(
             Vec3::new(10.0, 0.0, -5.0),
             Quat::from_rotation_y(FRAC_PI_2),
@@ -398,7 +360,6 @@ mod tests {
         assert!(dirty_trs.is_finite());
         assert_eq!(dirty_trs.w_axis, Vec4::new(0.0, 0.0, -2.0, 1.0));
 
-        // 极大有限四元数分量平方会溢出为 Inf，缩放归一化后仍应恢复单位旋转。
         let huge_quat = compose_trs(
             Vec3::ZERO,
             Quat::from_xyzw(0.0, 1.0e20, 0.0, 1.0e20),

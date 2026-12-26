@@ -1,9 +1,3 @@
-//! 通用可插拔 Depth/Normal Prepass 零件（[`DepthNormalPrepassPart`]）。
-//!
-//! 画风中立的深度与世界空间法线预通道，可独立插入任意自定义 `RenderStrategy`
-//! （如二次元描边、延迟光照、SSAO 或混合前向管线），无需接入完整 PBR 管线。
-//! 法线附件以 `n * 0.5 + 0.5` 编码输出，既便于下游着色器直接采样解码，也支持离屏抓图直观观测。
-
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4};
 use serde::{Deserialize, Serialize};
@@ -20,7 +14,6 @@ use unbound_3d_render::{
 use crate::passes::shaders_spv::{PREPASS_DEPTH_NORMAL_FRAG_SPV, PREPASS_DEPTH_NORMAL_VERT_SPV};
 use crate::passes::standard_pbr_vertex_layout;
 
-/// Depth/Normal Prepass 顶点着色器 Push Constants（128 字节，位于 Vulkan 1.3 最小保证上限内）。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 struct PrepassPushConstants {
@@ -28,7 +21,6 @@ struct PrepassPushConstants {
     model: [[f32; 4]; 4],
 }
 
-/// 112-byte push constants for the frozen R4/R5 octahedral normal + roughness + flags prepass.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 struct OctPrepassPushConstants {
@@ -38,18 +30,13 @@ struct OctPrepassPushConstants {
     normal_col2_pad: [f32; 4],
 }
 
-/// Encoding layout written into `prepass_normal` (`Rgba16Float`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum DepthNormalEncoding {
-    /// Legacy RGB world normal `n * 0.5 + 0.5` with `A = 1.0`.
     #[default]
     LegacyRgb,
-    /// Frozen R4/R5 contract: `RG` octahedral world normal in `[0, 1]`, `B` roughness,
-    /// and `A` packed `SurfaceShadingFlags` bitmask (exact integer in FP16).
     OctahedralRoughnessFlags,
 }
 
-/// Octahedral fold helper for the negative Z hemisphere.
 #[inline]
 fn oct_wrap(v: [f32; 2]) -> [f32; 2] {
     let sx = if v[0] >= 0.0 { 1.0 } else { -1.0 };
@@ -57,7 +44,6 @@ fn oct_wrap(v: [f32; 2]) -> [f32; 2] {
     [(1.0 - v[1].abs()) * sx, (1.0 - v[0].abs()) * sy]
 }
 
-/// Encode a world-space normal into a `[0, 1]` octahedral 2-channel pair.
 #[must_use]
 pub fn encode_octahedral_normal(world_normal: [f32; 3]) -> [f32; 2] {
     let len_sq = world_normal[0] * world_normal[0]
@@ -90,7 +76,6 @@ pub fn encode_octahedral_normal(world_normal: [f32; 3]) -> [f32; 2] {
     ]
 }
 
-/// Decode a `[0, 1]` octahedral 2-channel normal back to a unit world-space normal.
 #[must_use]
 pub fn decode_octahedral_normal(encoded_oct: [f32; 2]) -> [f32; 3] {
     let fx = encoded_oct[0] * 2.0 - 1.0;
@@ -109,14 +94,12 @@ pub fn decode_octahedral_normal(encoded_oct: [f32; 2]) -> [f32; 3] {
     [nx * inv, ny * inv, nz * inv]
 }
 
-/// Pack lower 10 bits of [`SurfaceShadingFlags`] into an exact FP16-representable float.
 #[inline]
 #[must_use]
 pub const fn pack_surface_shading_flags(flags: SurfaceShadingFlags) -> f32 {
     (flags.bits() & 0x3FF) as f32
 }
 
-/// Unpack [`SurfaceShadingFlags`] from the G-Buffer alpha channel.
 #[inline]
 #[must_use]
 pub fn unpack_surface_shading_flags(packed: f32) -> SurfaceShadingFlags {
@@ -134,44 +117,28 @@ const fn default_prepass_surface_flags() -> SurfaceShadingFlags {
     SurfaceShadingFlags::DEFAULT_PBR
 }
 
-/// [`DepthNormalPrepassPart`] 的显式配置参数。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DepthNormalPrepassConfig {
-    /// Pass 唯一名称（如 `"depth_normal_prepass"`）。
     pub pass_name: String,
-    /// 输出深度画布名称（如 `"prepass_depth"`）。
     pub depth_canvas_name: String,
-    /// 输出编码法线画布名称（如 `"prepass_normal"`）。
     pub normal_canvas_name: String,
-    /// 深度画布像素格式（必须为深度或深度模板格式，推荐 `D32Float` 或 `D32FloatS8Uint`）。
     pub depth_format: CanvasFormat,
-    /// 法线画布像素格式（必须为颜色格式，推荐 `Rgba16Float` 或 `Rgba8Unorm`）。
     pub normal_format: CanvasFormat,
-    /// 按 64 位 [`RenderLayerMask`] 筛选参与预通道绘制的场景实例。
     pub layer_mask: RenderLayerMask,
-    /// 面剔除模式。
     pub cull_mode: CullMode,
-    /// 正面绕序约定。
     pub front_face: FrontFace,
-    /// 是否使用 Reverse-Z 深度约定（`true` 时清屏 `0.0` 并使用 `GreaterOrEqual`，`false` 时清屏 `1.0` 并使用 `LessOrEqual`）。
     pub reverse_z: bool,
-    /// 是否允许该 Pass 在未被下游消费时仍保持存活（例如仅用于独立抓图调试时设为 `true`）。
     pub side_effect: bool,
-    /// 是否标记允许离屏抓帧导出。
     pub capture_output: bool,
-    /// Normal target encoding layout (`LegacyRgb` default for compatibility; `OctahedralRoughnessFlags` for R4 SSR).
     #[serde(default)]
     pub encoding: DepthNormalEncoding,
-    /// Default perceptual roughness written into channel B when `OctahedralRoughnessFlags` is active.
     #[serde(default = "default_prepass_roughness")]
     pub default_roughness: f32,
-    /// Default `SurfaceShadingFlags` packed into channel A when `OctahedralRoughnessFlags` is active.
     #[serde(default = "default_prepass_surface_flags")]
     pub default_surface_flags: SurfaceShadingFlags,
 }
 
 impl DepthNormalPrepassConfig {
-    /// 构造标准配置（Reverse-Z `D32Float` 深度 + `Rgba16Float` 编码法线 + `RenderLayerMask::DEFAULT`）。
     #[must_use]
     pub fn standard(layer_mask: RenderLayerMask) -> Self {
         Self {
@@ -192,7 +159,6 @@ impl DepthNormalPrepassConfig {
         }
     }
 
-    /// Construct the frozen R4/R5 octahedral G-Buffer configuration (`RG` octahedral normal + `B` roughness + `A` flags).
     #[must_use]
     pub fn octahedral(
         layer_mask: RenderLayerMask,
@@ -206,7 +172,6 @@ impl DepthNormalPrepassConfig {
         cfg
     }
 
-    /// 校验配置合法性（Fail-Fast 拦截空名称或错误画布格式类别）。
     pub fn validate(&self) -> RenderResult<()> {
         if self.pass_name.is_empty() {
             return Err(RenderError::InvalidInput(
@@ -239,42 +204,30 @@ impl DepthNormalPrepassConfig {
     }
 }
 
-/// [`DepthNormalPrepassPart::attach`] 挂载后向调用方策略返回的输出句柄集合。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DepthNormalPrepassOutputs {
-    /// 注入的 Pass 名称。
     pub pass_name: String,
-    /// 输出深度画布句柄（可供下游主 Pass 复用或只读采样）。
     pub depth_canvas: CanvasId,
-    /// 输出编码法线画布句柄（可供下游描边/SSAO/延迟着色采样）。
     pub normal_canvas: CanvasId,
-    /// 注册的预通道 Graphics PSO 句柄。
     pub pipeline: ShaderPipelineHandle,
 }
 
-/// 可插拔 Depth/Normal Prepass 零件。
 #[derive(Debug, Clone)]
 pub struct DepthNormalPrepassPart {
     config: DepthNormalPrepassConfig,
 }
 
 impl DepthNormalPrepassPart {
-    /// 校验配置并创建 Depth/Normal Prepass 零件实例。
     pub fn new(config: DepthNormalPrepassConfig) -> RenderResult<Self> {
         config.validate()?;
         Ok(Self { config })
     }
 
-    /// 返回当前零件配置只读引用。
     #[must_use]
     pub const fn config(&self) -> &DepthNormalPrepassConfig {
         &self.config
     }
 
-    /// 向调用方的 [`StrategyFramePlan`] 注入 Depth + Normal 瞬态画布、PSO 与预通道 Pass。
-    ///
-    /// - `view_proj`：相机视图投影矩阵（列主序）；
-    /// - `model`：实例基础模型矩阵（列主序）。
     pub fn attach(
         &self,
         plan: &mut StrategyFramePlan,
@@ -290,8 +243,6 @@ impl DepthNormalPrepassPart {
         )
     }
 
-    /// Attach the Depth + Normal prepass with explicit surface roughness and [`SurfaceShadingFlags`]
-    /// (consumed when [`DepthNormalEncoding::OctahedralRoughnessFlags`] is enabled).
     pub fn attach_with_surface(
         &self,
         plan: &mut StrategyFramePlan,
@@ -477,7 +428,6 @@ impl DepthNormalPrepassPart {
     }
 }
 
-/// Precompiled Vulkan 1.3 vertex SPIR-V for the octahedral prepass encoding.
 #[rustfmt::skip]
 const PREPASS_OCT_VERT_SPV: &[u32] = &[
     0x07230203, 0x00010600, 0x0008000b, 0x00000047, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
@@ -548,7 +498,6 @@ const PREPASS_OCT_VERT_SPV: &[u32] = &[
     0x0003003e, 0x00000042, 0x00000046, 0x000100fd, 0x00010038,
 ];
 
-/// Precompiled Vulkan 1.3 fragment SPIR-V for the octahedral normal + roughness + flags encoding.
 #[rustfmt::skip]
 const PREPASS_OCT_FRAG_SPV: &[u32] = &[
     0x07230203, 0x00010600, 0x0008000b, 0x0000009d, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,

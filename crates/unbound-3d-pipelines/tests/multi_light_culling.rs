@@ -1,5 +1,3 @@
-//! 多光源数据契约、确定性裁剪、GPU 缓冲布局对齐、能量守恒/零光退化及 `unbound.lighting` Slang 模块校验。
-
 use core::f32::consts::{FRAC_PI_2, FRAC_PI_4};
 use core::mem::{align_of, offset_of, size_of};
 use std::fs;
@@ -69,7 +67,6 @@ fn point_and_spot_desc_validation_and_deterministic_sanitization() {
     let (cos_in, cos_out) = clean_spot.cone_cosines();
     assert!(cos_in >= cos_out);
 
-    // 内外锥角反转：validate 显式报错，sanitized 确定性钳制 inner <= outer。
     let inverted_spot = SpotLightDesc::new(
         [0.0, 4.0, 0.0],
         [0.0, -1.0, 0.0],
@@ -95,7 +92,6 @@ fn point_and_spot_desc_validation_and_deterministic_sanitization() {
     assert!(gpu_spot.cone_params.iter().all(|v| v.is_finite()));
     assert!(gpu_spot.dir_inner_cos[3] >= gpu_spot.cone_params[0] - 1e-6);
 
-    // 零长度方向向量与非有限锥角必须拒绝。
     let zero_dir_spot = SpotLightDesc::new(
         [0.0, 4.0, 0.0],
         [0.0, 0.0, 0.0],
@@ -254,7 +250,6 @@ fn culling_pipeline_filters_frustum_distance_budget_and_packs_deterministically(
     assert_eq!(gpu_a.point_lights().len(), 1);
     assert_eq!(gpu_a.spot_lights().len(), 1);
 
-    // 反转候选光源顺序，结果哈希与 GPU 缓冲字节必须严格一致。
     let mut reversed = candidates.clone();
     reversed.reverse();
     let mut pipe_b = LightCullingPipeline::new(config);
@@ -265,7 +260,6 @@ fn culling_pipeline_filters_frustum_distance_budget_and_packs_deterministically(
     assert_eq!(pipe_a.state_hash(), pipe_b.state_hash());
     assert_eq!(gpu_a.as_bytes(), gpu_b.as_bytes());
 
-    // 验证 GPU 固定容量上限保护（超过 MAX_GPU_POINT_LIGHTS 时统计截断，不 panic）。
     let many_points: Vec<LightInput> = (0..(MAX_GPU_POINT_LIGHTS + 10) as u32)
         .map(|idx| {
             LightInput::from_point_desc(
@@ -288,12 +282,10 @@ fn culling_pipeline_filters_frustum_distance_budget_and_packs_deterministically(
 
 #[test]
 fn attenuation_energy_conservation_and_zero_light_degradation() {
-    // 1. 零光源退化：空缓冲全零且贡献零辐射率。
     let empty = GpuLightBuffer::empty();
     assert_eq!(empty.total_active_lights(), 0);
     assert!(empty.as_bytes().iter().all(|&b| b == 0));
 
-    // 2. 点光源平滑窗函数衰减：单调递减、半径外严格归零、重合点有限无 NaN。
     let point = PointLightDesc::new([0.0, 2.0, 0.0], [1.0, 0.5, 0.25], 4.0, 10.0)
         .to_gpu()
         .expect("valid point light");
@@ -311,7 +303,6 @@ fn attenuation_energy_conservation_and_zero_light_degradation() {
     assert_eq!(smooth_distance_attenuation(1.0, 0.0), 0.0);
     assert_eq!(smooth_distance_attenuation(f32::NAN, 10.0), 0.0);
 
-    // 3. 聚光灯圆锥衰减与能量上界：内锥内 == 1.0，过渡带单调，外锥外 == 0.0，且永不超过同参数点光。
     let spot = SpotLightDesc::new(
         [0.0, 2.0, 0.0],
         [0.0, -1.0, 0.0],
@@ -344,7 +335,6 @@ fn attenuation_energy_conservation_and_zero_light_degradation() {
         );
     }
 
-    // 4. 多光源线性叠加能量守恒：N 盏相同点光累加辐射率严格等于单盏的 N 倍。
     let probe = [1.5, 0.0, 2.0];
     let mut multi_buf = GpuLightBuffer::empty();
     for _ in 0..4 {
@@ -367,7 +357,6 @@ fn lighting_slang_module_is_style_neutral_compute_friendly_and_compiles() {
     let lighting_path = modules_root.join("unbound").join("lighting.slang");
     let source = fs::read_to_string(&lighting_path).expect("read unbound/lighting.slang");
 
-    // 硬守卫：严禁使用隐式屏幕导数（确保 Compute 友好，供 R5 体积雾/动态 GI 复用）。
     for forbidden in [
         "ddx(",
         "ddy(",
@@ -383,7 +372,6 @@ fn lighting_slang_module_is_style_neutral_compute_friendly_and_compiles() {
         );
     }
 
-    // 画风中立守卫：不得硬编码 PBR 专有项。
     for pbr_only in [
         "distribution_ggx",
         "geometry_smith",
@@ -396,7 +384,6 @@ fn lighting_slang_module_is_style_neutral_compute_friendly_and_compiles() {
         );
     }
 
-    // 必要接口存在性校验。
     for required in [
         "public struct SpotLight",
         "public struct LightBufferHeader",
@@ -417,7 +404,6 @@ fn lighting_slang_module_is_style_neutral_compute_friendly_and_compiles() {
         );
     }
 
-    // 若环境安装了 `slangc`，同时验证 Fragment（Toon/PBR）与 Compute（体积雾/GI）真实编译与 SPIR-V 校验。
     let Ok(toolchain) = SlangcToolchain::discover() else {
         return;
     };

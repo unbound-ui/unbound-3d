@@ -1,5 +1,3 @@
-//! `shader_toolchain` 端到端与纯 CPU 单元测试套件。
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -140,7 +138,6 @@ fn roundtrips_spirv_and_reflection_files_deterministically() {
 #[test]
 fn end_to_end_compiles_scratch_and_unbound_module_shaders_when_slangc_available() {
     let Ok(toolchain) = SlangcToolchain::discover() else {
-        // 未安装 `slangc` 的离线 CI 节点仅跳过真实编译器调用，纯 SPIR-V 与垫片测试仍全量运行。
         return;
     };
 
@@ -166,7 +163,6 @@ fn end_to_end_compiles_scratch_and_unbound_module_shaders_when_slangc_available(
             .is_file()
     );
 
-    // 1. 从零编写的独立 Vertex + Fragment + Compute 着色器（不导入任何 `unbound.*` 模块）。
     let scratch_vert = dir.path().join("scratch.vert.slang");
     fs::write(
         &scratch_vert,
@@ -302,7 +298,6 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     });
     assert!(scratch_cmp.validate().is_ok());
 
-    // 2. 按需导入全部 `unbound.*` 公共模块（camera / lighting / skinning / bindless）。
     let modular_vert = dir.path().join("modular_skinned.vert.slang");
     fs::write(
         &modular_vert,
@@ -437,7 +432,6 @@ float4 fs_main(
         b.set == 1 && b.binding == 1 && b.kind == ShaderBindingKind::Sampler && b.count == 0
     }));
 
-    // 验证离线导出文件可直接由纯 SPIR-V 运行时加载器还原。
     let reloaded = load_spirv_module_from_files(
         ShaderStage::Fragment,
         "fs_main",
@@ -496,7 +490,6 @@ float4 fs_main() : SV_Target0 {
     assert_eq!(reloader.current_version("live_toon.frag"), Some(1));
     assert!(reloader.poll_changes().is_empty());
 
-    // 引入第 6 行编译错误，热重载不得崩溃，必须返回准确行号并保留 v1 SPIR-V。
     let broken_v2 = "\
 import palette;
 
@@ -534,10 +527,8 @@ float4 fs_main() : SV_Target0 {
     assert_eq!(reloader.current_module("live_toon.frag"), Some(&initial));
     assert_eq!(reloader.current_version("live_toon.frag"), Some(1));
 
-    // 未再编辑时轮询不得重复触发编译报错。
     assert!(reloader.poll_changes().is_empty());
 
-    // 修复源码后恢复热重载并递增版本。
     let valid_v2 = "\
 import palette;
 
@@ -556,7 +547,6 @@ float4 fs_main() : SV_Target0 {
     ));
     assert_eq!(reloader.current_version("live_toon.frag"), Some(2));
 
-    // 修改被导入的公共模块也应触发依赖着色器自动热重载。
     fs::write(
         &helper_path,
         "module palette;\npublic float3 accent_color() { return float3(1.0, 0.3, 0.2); }\n",
@@ -627,7 +617,6 @@ JSON
             validate_spirv: false,
         },
     };
-    // 多线程并行单测下 Linux fork 与写完脚本瞬时并发偶发 ETXTBSY，做有界退避重试。
     let mut last_err = None;
     for _ in 0..5 {
         match reloader.register_and_compile(spec.clone()) {

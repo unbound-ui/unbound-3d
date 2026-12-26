@@ -1,45 +1,23 @@
-//! 轻量级列主序 4x4 矩阵与右手坐标系相机投影数学工具（兼容原始数组与 `glam` 接口）。
-//!
-//! 主渲染通道采用 Vulkan Reverse-Z（`D32_SFLOAT`：近平面映射至 `1.0`，远平面映射至 `0.0`），
-//! 定向光阴影贴图维持标准正交 `[0, 1]`（近平面 `0.0`，远平面 `1.0`）。
-
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4 as GlamMat4, Vec3 as GlamVec3};
 use unbound_3d_core::{CameraProjection, CameraState};
 
-/// `CameraUniform.history_flags` 第 0 位：历史缓冲与上一帧相机矩阵有效标志（与 `unbound.camera` 一致）。
 pub const CAMERA_HISTORY_VALID: u32 = 1 << 0;
 
-/// 标准相机帧数据 Uniform 布局（`#[repr(C)]`，std140/std430 16 字节对齐，总长 384 字节）。
-///
-/// 字段顺序与对齐与 `shaders/modules/unbound/camera.slang` 中的 `CameraUniform` 逐字节一致，
-/// 保持与 R2 `#209` 冻结的 `mv = curr_uv - prev_uv` 运动矢量契约 100% 兼容。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct CameraUniform {
-    /// 世界空间到裁剪空间的视图投影矩阵（可包含当前帧 TAA 亚像素抖动）。
     pub view_proj: Mat4Array,
-    /// 世界空间到观察空间的视图矩阵。
     pub view: Mat4Array,
-    /// 裁剪空间到世界空间的逆视图投影矩阵。
     pub inv_view_proj: Mat4Array,
-    /// `xyz` 为世界空间相机位置，`w` 为线性曝光系数。
     pub camera_pos_exposure: [f32; 4],
-    /// `x` 为近裁剪面距离，`y` 为远裁剪面距离，`z` 为视口宽度，`w` 为视口高度。
     pub clip_and_viewport: [f32; 4],
-    /// 当前帧未抖动（unjittered）视图投影矩阵，用于重投影与运动矢量计算。
     pub unjittered_view_proj: Mat4Array,
-    /// 上一帧未抖动（unjittered）视图投影矩阵，用于 TAA/时序滤波重投影。
     pub prev_view_proj: Mat4Array,
-    /// 当前帧亚像素抖动偏移。
     pub jitter_offset: [f32; 2],
-    /// 上一帧亚像素抖动偏移。
     pub prev_jitter_offset: [f32; 2],
-    /// 单调递增帧序号（用于时序相位与随机序列）。
     pub frame_index: u32,
-    /// 时序历史状态位标志（bit0 = [`CAMERA_HISTORY_VALID`]）。
     pub history_flags: u32,
-    /// 16 字节对齐保留填充。
     pub _pad_history: [u32; 2],
 }
 
@@ -64,14 +42,12 @@ impl Default for CameraUniform {
 }
 
 impl CameraUniform {
-    /// 判断当前帧的相机历史与上一帧重投影矩阵是否有效。
     #[inline]
     #[must_use]
     pub const fn is_history_valid(&self) -> bool {
         (self.history_flags & CAMERA_HISTORY_VALID) != 0
     }
 
-    /// 设置或清除 [`CAMERA_HISTORY_VALID`] 位标志。
     #[inline]
     pub fn set_history_valid(&mut self, valid: bool) {
         if valid {
@@ -81,9 +57,6 @@ impl CameraUniform {
         }
     }
 
-    /// 按当前与上一帧未抖动矩阵计算屏幕 UV 运动矢量（`mv = curr_uv - prev_uv`）。
-    ///
-    /// 当历史标志无效时安全返回 `[0.0, 0.0]`。
     #[inline]
     #[must_use]
     pub fn motion_vector_for_world_pos(
@@ -103,35 +76,27 @@ impl CameraUniform {
     }
 }
 
-/// 4x4 列主序原始浮点数组矩阵（与 GLSL `mat4` 内存布局一致，避免与 `unbound_3d_core::Mat4` 即 `glam::Mat4` 同名冲突）。
 pub type Mat4Array = [[f32; 4]; 4];
 
-/// 旧版 4x4 列主序数组矩阵别名；请迁移至 [`Mat4Array`] 或 `unbound_3d_core::Mat4`（`glam::Mat4`）。
 #[deprecated(
     note = "use `Mat4Array` for raw `[[f32; 4]; 4]` arrays or `unbound_3d_core::Mat4` (`glam::Mat4`) instead"
 )]
 pub type Mat4 = Mat4Array;
 
-/// 投影与裁剪面尺度安全下限，覆盖微米级到公里级全尺度资产。
 pub const MIN_CLIP_SCALE: f32 = 1e-6;
 
-/// 近裁剪面安全上限，避免 `near * 1.001` 推导远裁剪面时溢出为 `+Inf`。
 const MAX_CLIP_NEAR: f32 = 1.0e35;
 
-/// 远裁剪面与正交半高安全上限。
 const MAX_CLIP_FAR: f32 = 1.0e37;
 
-/// 视口宽高比安全上限（与 `MIN_CLIP_SCALE` 互为倒数）。
 const MAX_ASPECT_RATIO: f32 = 1.0e6;
 
-/// 将 `-0.0` 规范化为 `+0.0`，确保等价浮点零拥有唯一 IEEE 754 位表示。
 #[inline]
 #[must_use]
 pub fn canonicalize_zero(v: f32) -> f32 {
     if v == 0.0 { 0.0 } else { v }
 }
 
-/// 将 4x4 矩阵中的所有 `-0.0` 元素规范化为 `+0.0`。
 #[inline]
 #[must_use]
 pub fn canonicalize_mat4(mut m: Mat4Array) -> Mat4Array {
@@ -174,7 +139,6 @@ fn safe_dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
     }
 }
 
-/// 根据视口物理或逻辑宽高安全计算宽高比；零宽、零高、负值或非有限尺寸统一回退至 `1.0`。
 #[inline]
 #[must_use]
 pub fn viewport_aspect(width: f32, height: f32) -> f32 {
@@ -216,13 +180,11 @@ fn sanitize_half_height(half_height: f32) -> f32 {
     }
 }
 
-/// 三维向量点积。
 #[must_use]
 pub fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-/// 三维向量叉积。
 #[must_use]
 pub fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [
@@ -232,13 +194,11 @@ pub fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     ]
 }
 
-/// 三维向量减法。
 #[must_use]
 pub fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
-/// 三维向量安全归一化（零长度或非有限输入时回落 `fallback`，支持极大有限向量缩放防溢出）。
 #[must_use]
 pub fn normalize3(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
     if !v[0].is_finite() || !v[1].is_finite() || !v[2].is_finite() {
@@ -256,7 +216,6 @@ pub fn normalize3(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
             canonicalize_zero(v[2] * inv),
         ];
     }
-    // 极大有限分量平方溢出时，按最大绝对值分量缩放后再归一化。
     let max_c = v[0].abs().max(v[1].abs()).max(v[2].abs());
     if !max_c.is_finite() || max_c <= 0.0 {
         return fallback;
@@ -274,7 +233,6 @@ pub fn normalize3(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
     ]
 }
 
-/// 列主序 4x4 矩阵乘法（`a * b`）。
 #[must_use]
 pub fn mul_mat4(a: Mat4Array, b: Mat4Array) -> Mat4Array {
     let mut out = [[0.0_f32; 4]; 4];
@@ -291,7 +249,6 @@ pub fn mul_mat4(a: Mat4Array, b: Mat4Array) -> Mat4Array {
     out
 }
 
-/// 消毒近/远裁剪面范围，确保满足 `safe_near >= 1e-6`、`safe_far > safe_near` 且全程有限。
 #[must_use]
 pub fn sanitize_clip_range(near: f32, far: f32) -> (f32, f32) {
     let safe_near = if near.is_finite() {
@@ -308,7 +265,6 @@ pub fn sanitize_clip_range(near: f32, far: f32) -> (f32, f32) {
     (safe_near, safe_far)
 }
 
-/// 构建右手坐标系 LookAt 视图矩阵（自动消毒非有限输入、共线奇异点与大坐标溢出）。
 #[must_use]
 pub fn look_at_rh(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> Mat4Array {
     let safe_eye = sanitize_vec3(eye, [0.0, 0.0, 3.0]);
@@ -317,7 +273,6 @@ pub fn look_at_rh(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> Mat4Array {
     let f = if raw_diff.iter().all(|v| v.is_finite()) {
         normalize3(raw_diff, [0.0, 0.0, -1.0])
     } else {
-        // 极大有限坐标相减溢出时在 f64 下归一化方向向量。
         let dx = f64::from(safe_target[0]) - f64::from(safe_eye[0]);
         let dy = f64::from(safe_target[1]) - f64::from(safe_eye[1]);
         let dz = f64::from(safe_target[2]) - f64::from(safe_eye[2]);
@@ -333,7 +288,6 @@ pub fn look_at_rh(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> Mat4Array {
     let s = if dot3(raw_s, raw_s) > 1e-12 {
         normalize3(raw_s, [1.0, 0.0, 0.0])
     } else {
-        // 当观察方向与上轴共线时选取与 `f` 正交的辅助轴，避免视图矩阵退化奇异。
         let helper_up = if f[1].abs() < 0.999 {
             [0.0, 1.0, 0.0]
         } else {
@@ -356,10 +310,6 @@ pub fn look_at_rh(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> Mat4Array {
     ])
 }
 
-/// 构建右手坐标系、标准深度范围 `[0, 1]`（`near -> 0.0, far -> 1.0`）的透视投影矩阵。
-///
-/// 底座固定采用正高度 Vulkan 视口（`x = 0, y = 0, width = +w, height = +h`），
-/// 屏幕 UV 与 NDC 平面坐标一一对应（`ndc_to_uv(ndc) = ndc * 0.5 + 0.5`，无额外 Y 翻转）。
 #[must_use]
 pub fn perspective_rh_zo(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Mat4Array {
     let safe_aspect = sanitize_aspect(aspect);
@@ -375,10 +325,6 @@ pub fn perspective_rh_zo(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Ma
     ])
 }
 
-/// 构建右手坐标系、Reverse-Z 深度范围 `[1, 0]`（`near -> 1.0, far -> 0.0`）的透视投影矩阵。
-///
-/// 主渲染通道使用此矩阵配合 `D32_SFLOAT`、`GREATER_OR_EQUAL` 与清屏深度 `0.0`，
-/// 消除微尺度近裁剪面与高纵深比下的远处深度精度坍塌。
 #[must_use]
 pub fn perspective_rh_zo_reverse_z(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Mat4Array {
     let safe_aspect = sanitize_aspect(aspect);
@@ -395,9 +341,6 @@ pub fn perspective_rh_zo_reverse_z(fov_y_rad: f32, aspect: f32, near: f32, far: 
     ])
 }
 
-/// 构建右手坐标系、标准深度范围 `[0, 1]`（`near -> 0.0, far -> 1.0`）的正交投影矩阵。
-///
-/// 定向光阴影贴图因正交深度天然线性，维持标准 `[0, 1]` 约定使用此函数。
 #[must_use]
 pub fn orthographic_rh_zo(half_height: f32, aspect: f32, near: f32, far: f32) -> Mat4Array {
     let h = sanitize_half_height(half_height);
@@ -418,7 +361,6 @@ pub fn orthographic_rh_zo(half_height: f32, aspect: f32, near: f32, far: f32) ->
     ])
 }
 
-/// 构建右手坐标系、Reverse-Z 深度范围 `[1, 0]`（`near -> 1.0, far -> 0.0`）的正交投影矩阵。
 #[must_use]
 pub fn orthographic_rh_zo_reverse_z(
     half_height: f32,
@@ -444,9 +386,6 @@ pub fn orthographic_rh_zo_reverse_z(
     ])
 }
 
-/// 将透视 Reverse-Z NDC 深度（`d ∈ [0, 1]`）线性反演为视空间正距离（`[near, far]`）。
-///
-/// 与 Reverse-Z 深度调试着色器的反演公式严格同构。
 #[must_use]
 pub fn linearize_reverse_z_depth(ndc_z: f32, near: f32, far: f32) -> f32 {
     let d = if ndc_z.is_finite() {
@@ -465,7 +404,6 @@ pub fn linearize_reverse_z_depth(ndc_z: f32, near: f32, far: f32) -> f32 {
     canonicalize_zero(out)
 }
 
-/// 单次构建主渲染通道的 `(view, proj * view)`，避免热路径重复调用 [`look_at_rh`]。
 #[must_use]
 pub fn camera_view_and_proj(camera: &CameraState, aspect: f32) -> (Mat4Array, Mat4Array) {
     let view = look_at_rh(camera.position, camera.target, camera.up);
@@ -480,13 +418,11 @@ pub fn camera_view_and_proj(camera: &CameraState, aspect: f32) -> (Mat4Array, Ma
     (view, mul_mat4(proj, view))
 }
 
-/// 根据相机状态与视口宽高比计算主渲染通道的 Reverse-Z `proj * view` 矩阵。
 #[must_use]
 pub fn camera_view_proj(camera: &CameraState, aspect: f32) -> Mat4Array {
     camera_view_and_proj(camera, aspect).1
 }
 
-/// 使用 `glam::Vec3` 构建右手坐标系 LookAt 视图矩阵（[`glam::Mat4`]，零拷贝布局等价于 [`look_at_rh`]）。
 #[must_use]
 pub fn look_at_rh_glam(eye: GlamVec3, target: GlamVec3, up: GlamVec3) -> GlamMat4 {
     GlamMat4::from_cols_array_2d(&look_at_rh(
@@ -496,13 +432,11 @@ pub fn look_at_rh_glam(eye: GlamVec3, target: GlamVec3, up: GlamVec3) -> GlamMat
     ))
 }
 
-/// 构建右手坐标系、标准深度范围 `[0, 1]` 的透视投影 [`glam::Mat4`]。
 #[must_use]
 pub fn perspective_rh_zo_glam(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> GlamMat4 {
     GlamMat4::from_cols_array_2d(&perspective_rh_zo(fov_y_rad, aspect, near, far))
 }
 
-/// 构建右手坐标系、Reverse-Z 深度范围 `[1, 0]` 的透视投影 [`glam::Mat4`]。
 #[must_use]
 pub fn perspective_rh_zo_reverse_z_glam(
     fov_y_rad: f32,
@@ -513,13 +447,11 @@ pub fn perspective_rh_zo_reverse_z_glam(
     GlamMat4::from_cols_array_2d(&perspective_rh_zo_reverse_z(fov_y_rad, aspect, near, far))
 }
 
-/// 构建右手坐标系、标准深度范围 `[0, 1]` 的正交投影 [`glam::Mat4`]。
 #[must_use]
 pub fn orthographic_rh_zo_glam(half_height: f32, aspect: f32, near: f32, far: f32) -> GlamMat4 {
     GlamMat4::from_cols_array_2d(&orthographic_rh_zo(half_height, aspect, near, far))
 }
 
-/// 构建右手坐标系、Reverse-Z 深度范围 `[1, 0]` 的正交投影 [`glam::Mat4`]。
 #[must_use]
 pub fn orthographic_rh_zo_reverse_z_glam(
     half_height: f32,
@@ -535,7 +467,6 @@ pub fn orthographic_rh_zo_reverse_z_glam(
     ))
 }
 
-/// 单次构建主渲染通道的 `glam` `(view, proj * view)` 矩阵对。
 #[must_use]
 pub fn camera_view_and_proj_glam(camera: &CameraState, aspect: f32) -> (GlamMat4, GlamMat4) {
     let (view, view_proj) = camera_view_and_proj(camera, aspect);
@@ -545,13 +476,11 @@ pub fn camera_view_and_proj_glam(camera: &CameraState, aspect: f32) -> (GlamMat4
     )
 }
 
-/// 根据相机状态与视口宽高比计算主渲染通道的 Reverse-Z `proj * view` [`glam::Mat4`]。
 #[must_use]
 pub fn camera_view_proj_glam(camera: &CameraState, aspect: f32) -> GlamMat4 {
     camera_view_and_proj_glam(camera, aspect).1
 }
 
-/// 将列主序 4x4 矩阵与四维列向量相乘（`m * v`）。
 #[inline]
 #[must_use]
 fn mul_mat4_vec4(m: Mat4Array, v: [f32; 4]) -> [f32; 4] {
@@ -563,9 +492,6 @@ fn mul_mat4_vec4(m: Mat4Array, v: [f32; 4]) -> [f32; 4] {
     ]
 }
 
-/// 将 NDC 平面坐标（`[-1, 1]`）映射至屏幕 UV（`[0, 1]`）。
-///
-/// 与 `unbound.camera::ndc_to_uv` 严格同构：基于正高度 Vulkan 视口（`height = +h`），不执行 Y 翻转。
 #[inline]
 #[must_use]
 pub fn ndc_to_uv(ndc_xy: [f32; 2]) -> [f32; 2] {
@@ -575,9 +501,6 @@ pub fn ndc_to_uv(ndc_xy: [f32; 2]) -> [f32; 2] {
     ]
 }
 
-/// 将屏幕 UV（`[0, 1]`）反映射至 NDC 平面坐标（`[-1, 1]`）。
-///
-/// 与 `unbound.camera::uv_to_ndc` 严格同构：基于正高度 Vulkan 视口（`height = +h`），不执行 Y 翻转。
 #[inline]
 #[must_use]
 pub fn uv_to_ndc(uv: [f32; 2]) -> [f32; 2] {
@@ -587,9 +510,6 @@ pub fn uv_to_ndc(uv: [f32; 2]) -> [f32; 2] {
     ]
 }
 
-/// 根据屏幕 UV（`[0, 1]`）与 Reverse-Z NDC 深度（近平面 `1.0`、远平面 `0.0`）重建世界空间坐标。
-///
-/// 与 `unbound.camera::reconstruct_world_pos` 严格同构。
 #[must_use]
 pub fn reconstruct_world_pos(inv_view_proj: Mat4Array, uv: [f32; 2], ndc_depth: f32) -> [f32; 3] {
     let ndc_xy = uv_to_ndc(uv);
@@ -603,9 +523,6 @@ pub fn reconstruct_world_pos(inv_view_proj: Mat4Array, uv: [f32; 2], ndc_depth: 
     ]
 }
 
-/// 根据屏幕 UV（`[0, 1]`）与 Reverse-Z NDC 深度（近平面 `1.0`、远平面 `0.0`）重建观察空间坐标。
-///
-/// 与 `unbound.camera::reconstruct_view_pos` 严格同构。
 #[must_use]
 pub fn reconstruct_view_pos(
     view: Mat4Array,
@@ -618,9 +535,6 @@ pub fn reconstruct_view_pos(
     [view_pos[0], view_pos[1], view_pos[2]]
 }
 
-/// 将世界空间法线变换至观察空间并安全归一化（`view` 为刚体正交视图矩阵）。
-///
-/// 与 `unbound.camera::world_to_view_normal` 严格同构。
 #[must_use]
 pub fn world_to_view_normal(view: Mat4Array, world_normal: [f32; 3]) -> [f32; 3] {
     let vx =
@@ -632,10 +546,6 @@ pub fn world_to_view_normal(view: Mat4Array, world_normal: [f32; 3]) -> [f32; 3]
     normalize3([vx, vy, vz], [0.0, 0.0, 1.0])
 }
 
-/// 由未抖动（unjittered）当前帧与上一帧裁剪空间坐标计算屏幕 UV 运动矢量。
-///
-/// 跨阶段统一符号契约：`mv = curr_uv - prev_uv`（即 `prev_uv = curr_uv - mv`），与 R4 TAA 100% 对齐；
-/// 与 `unbound.camera::compute_motion_vector_from_clip` 严格同构。
 #[must_use]
 pub fn compute_motion_vector_from_clip(
     curr_unjittered_clip: [f32; 4],
@@ -665,12 +575,6 @@ pub fn compute_motion_vector_from_clip(
     }
 }
 
-/// 由未抖动当前/历史视图投影矩阵与世界空间位置计算屏幕 UV 运动矢量。
-///
-/// 跨阶段统一符号契约：`mv = curr_uv - prev_uv`（即 `prev_uv = curr_uv - mv`），
-/// 均基于未抖动 `unjittered_curr_vp` 与 `unjittered_prev_vp`。
-/// - 首帧或无相机历史（`unjittered_prev_vp == None`）安全回退为零速度 `[0.0, 0.0]`；
-/// - 静态物体无历史位置（`prev_world_pos == None`）自动复用 `curr_world_pos`。
 #[must_use]
 pub fn compute_motion_vector(
     unjittered_curr_vp: Mat4Array,
@@ -697,7 +601,6 @@ mod tests {
         perspective_rh_zo_reverse_z,
     };
 
-    /// 将视空间坐标 `(0, 0, z_view, 1)` 经投影矩阵变换并执行齐次除法返回 `ndc_z`。
     fn project_z_ndc(proj: Mat4Array, z_view: f32) -> f32 {
         let clip_z = proj[2][2] * z_view + proj[3][2];
         let clip_w = proj[2][3] * z_view + proj[3][3];
@@ -868,7 +771,6 @@ mod tests {
 
     #[test]
     fn degenerate_viewports_tiny_near_planes_and_collinear_look_at_stay_finite_and_orthonormal() {
-        // 零宽、零高、负尺寸与非有限视口均确定性回退至 1.0 宽高比。
         for (w, h) in [
             (0.0_f32, 0.0_f32),
             (0.0, 720.0),
@@ -881,7 +783,6 @@ mod tests {
             assert_eq!(super::viewport_aspect(w, h), 1.0);
         }
 
-        // 零/负宽高比、极小近平面与极大近平面均保持有限且有效投影。
         for aspect in [0.0_f32, -1.5, f32::MIN_POSITIVE, f32::NAN, f32::INFINITY] {
             for (near, far) in [
                 (0.0_f32, 0.0_f32),
@@ -906,11 +807,9 @@ mod tests {
             }
         }
 
-        // 极大尺度 Reverse-Z 深度反演不得溢出为 Inf。
         let huge_depth = linearize_reverse_z_depth(0.5, 1e20, 1e21);
         assert!(huge_depth.is_finite() && (1e20..=1e21).contains(&huge_depth));
 
-        // 观察方向与上轴沿 X/Y/Z 共线时，look_at_rh 必须保持满秩正交基。
         let collinear_cases = [
             ([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
             ([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0]),
@@ -932,7 +831,6 @@ mod tests {
             assert!(super::dot3(r1, r2).abs() < 1e-5);
         }
 
-        // 极大有限向量归一化防溢出。
         let big_n = super::normalize3([1e25, 0.0, 0.0], [0.0, 1.0, 0.0]);
         assert!((big_n[0] - 1.0).abs() < 1e-6 && big_n[1].abs() < 1e-6 && big_n[2].abs() < 1e-6);
     }
@@ -960,7 +858,6 @@ mod tests {
 
     #[test]
     fn positive_viewport_reverse_z_reconstruction_normals_and_motion_vector_contract() {
-        // 正高度 Vulkan 视口下 ndc_to_uv / uv_to_ndc 不做 Y 翻转且严格可逆。
         for ndc in [
             [-1.0_f32, -1.0],
             [0.0, 0.0],
@@ -976,7 +873,6 @@ mod tests {
         assert_eq!(super::ndc_to_uv([-1.0, -1.0]), [0.0, 0.0]);
         assert_eq!(super::ndc_to_uv([1.0, 1.0]), [1.0, 1.0]);
 
-        // Reverse-Z 世界/观察空间重建往返（透视 + 正交）。
         let eye = glam::Vec3::new(1.5, 2.5, 6.0);
         let target = glam::Vec3::new(0.0, 0.5, 0.0);
         let view_glam = super::look_at_rh_glam(eye, target, glam::Vec3::Y);
@@ -1022,7 +918,6 @@ mod tests {
             );
         }
 
-        // 世界法线 -> 观察空间法线保持单位长度与正交变换一致性。
         let world_n = super::normalize3([0.3, 0.8, -0.5], [0.0, 1.0, 0.0]);
         let view_n = super::world_to_view_normal(view_arr, world_n);
         let len = (super::dot3(view_n, view_n)).sqrt();
@@ -1032,14 +927,11 @@ mod tests {
             [0.0, 0.0, 1.0]
         );
 
-        // Motion Vector 符号契约：mv = curr_uv - prev_uv（即 prev_uv = curr_uv - mv）。
-        // 1) 首帧无历史矩阵 -> 零速度。
         assert_eq!(
             super::compute_motion_vector(vp_arr, None, sample_world.to_array(), None),
             [0.0, 0.0]
         );
 
-        // 2) 静态相机、物体沿世界 +X 移动 -> curr_uv.x > prev_uv.x => mv.x > 0 且 curr_uv - mv == prev_uv。
         let prev_world = glam::Vec3::new(-0.5, 0.5, 0.0);
         let curr_world = glam::Vec3::new(0.5, 0.5, 0.0);
         let prev_clip = vp_glam * prev_world.extend(1.0);
@@ -1059,7 +951,6 @@ mod tests {
         assert!(((curr_uv[0] - mv_obj[0]) - prev_uv[0]).abs() < 1e-6);
         assert!(((curr_uv[1] - mv_obj[1]) - prev_uv[1]).abs() < 1e-6);
 
-        // 3) 静态物体、相机向右平移（+X）-> 物体在屏幕上向左移动 => curr_uv.x < prev_uv.x => mv.x < 0。
         let curr_view = super::look_at_rh_glam(
             eye + glam::Vec3::new(1.0, 0.0, 0.0),
             target + glam::Vec3::new(1.0, 0.0, 0.0),
@@ -1077,7 +968,6 @@ mod tests {
             "expected mv.x < 0 when camera pans right, got {mv_cam:?}"
         );
 
-        // 4) 退化裁剪坐标 w == 0 安全回退零速度。
         assert_eq!(
             super::compute_motion_vector_from_clip([0.5, 0.5, 0.5, 0.0], [0.5, 0.5, 0.5, 1.0]),
             [0.0, 0.0]
@@ -1144,12 +1034,10 @@ mod tests {
         let curr_vp = super::mul_mat4(vp, view);
         cam.unjittered_view_proj = curr_vp;
         cam.prev_view_proj = curr_vp;
-        // 历史无效时（如首帧）必须回退零速度。
         assert_eq!(
             cam.motion_vector_for_world_pos([0.5, 0.0, 0.0], Some([-0.5, 0.0, 0.0])),
             [0.0, 0.0]
         );
-        // 置位有效后与 R2 compute_motion_vector 严格等价。
         cam.set_history_valid(true);
         assert!(cam.is_history_valid());
         assert_eq!(
@@ -1161,7 +1049,6 @@ mod tests {
                 Some([-0.5, 0.0, 0.0])
             )
         );
-        // Pod 零拷贝往返。
         let bytes = bytemuck::bytes_of(&cam);
         assert_eq!(bytes.len(), 384);
         let roundtrip: &super::CameraUniform = bytemuck::from_bytes(bytes);

@@ -1,5 +1,3 @@
-//! `unbound-3d-host` 控制器级中间 Pass 检视、抓图排队、`RenderLayerMask` 过滤与 Slang 异步热重载集成测试。
-
 use std::fs;
 use std::path::PathBuf;
 use std::thread;
@@ -19,7 +17,6 @@ use unbound_3d_render::{
 };
 use unbound_gpu::ViewportId;
 
-/// 使用完全自定义命名（零 PBR 硬编码名称）的多 Pass 策略，用于验证自动枚举。
 struct MultiBufferCustomStrategy;
 
 impl RenderStrategy for MultiBufferCustomStrategy {
@@ -340,7 +337,6 @@ fn pass_inspection_and_capture_request_validation_and_state_transitions() {
         Some(valid_target.clone())
     );
 
-    // 非法检视目标必须 Fail-Fast 并保持原有生效状态不被污染。
     let invalid_empty =
         PassInspectionTarget::pass_canvas("", "scene_depth_z", PassChannelRemap::Rgb);
     assert!(host.set_pass_inspection(Some(invalid_empty)).is_err());
@@ -355,12 +351,10 @@ fn pass_inspection_and_capture_request_validation_and_state_transitions() {
     assert!(host.set_pass_inspection(Some(invalid_depth)).is_err());
     assert_eq!(host.active_pass_inspection(), Some(valid_target));
 
-    // 切回 None 恢复正常 Beauty 输出。
     host.set_pass_inspection(None)
         .expect("clearing pass inspection must succeed");
     assert_eq!(host.active_pass_inspection(), None);
 
-    // 抓图请求排队与参数 Fail-Fast 校验。
     assert!(
         host.capture_pass_snapshot(PassCaptureTarget::primary_output("   "))
             .is_err()
@@ -447,7 +441,6 @@ fn shader_hot_reload_without_attached_reloader_is_host_neutral_and_non_panicking
 #[test]
 fn shader_hot_reload_async_dependency_graph_and_error_retention_via_host_controller() {
     let Ok(toolchain) = SlangcToolchain::discover() else {
-        // 若当前测试环境未安装 `slangc` CLI，跳过真实编译器执行路径。
         return;
     };
 
@@ -495,13 +488,11 @@ fn shader_hot_reload_async_dependency_graph_and_error_retention_via_host_control
     assert_eq!(initial_ver, 1);
     assert_eq!(host.shader_reload_status().watched_count, 1);
 
-    // 推送无关路径不应触发重编译。
     assert!(
         host.notify_shader_paths_changed(&[unrelated_path])
             .is_empty()
     );
 
-    // 修改共享依赖模块并显式推送路径，触发增量异步重编译成功。
     fs::write(
         &shared_path,
         "module shared_tint;\nexport float4 tintColor() { return float4(0.9, 0.3, 0.2, 1.0); }\n",
@@ -529,7 +520,6 @@ fn shader_hot_reload_async_dependency_graph_and_error_retention_via_host_control
     assert_eq!(status_ok.total_reloads_succeeded, 1);
     assert!(status_ok.last_error.is_none());
 
-    // 注入语法错误并推送路径，必须保留 v2 有效版本并回传结构化错误诊断。
     fs::write(
         &shared_path,
         "module shared_tint;\nexport float4 tintColor() { return INVALID_TOKEN_SYNTAX_ERROR }\n",
@@ -562,7 +552,6 @@ fn shader_hot_reload_async_dependency_graph_and_error_retention_via_host_control
     assert_eq!(status_err.total_reloads_failed, 1);
     assert!(status_err.last_error.is_some());
 
-    // 清理临时目录。
     host.detach_shader_hot_reloader();
     let _ = fs::remove_dir_all(&tmp_dir);
 }

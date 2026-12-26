@@ -1,10 +1,3 @@
-//! 通用可插拔场景不透明背景快照零件（[`SceneSnapshotPart`]）。
-//!
-//! 在不透明几何体与 AlphaTest 绘制完毕、半透明折射 Pass 之前，将主 HDR 颜色画布拷贝至
-//! `scene_color_opaque_copy`（支持 `FULL_VIEWPORT` 与 `HALF_VIEWPORT`），并按需提供
-//! `R32Float` 只读深度快照（当下游不具备独立 Prepass 深度视图时供屏幕空间折射做前景深度防渗色对比）。
-//! 场景中不存在半透明实例时，可通过 [`SceneSnapshotPart::attach_if_needed`] 零开销跳过。
-
 use serde::{Deserialize, Serialize};
 use unbound_3d_core::{CullMode, FrontFace};
 use unbound_3d_render::{
@@ -20,28 +13,17 @@ use crate::passes::transparent_shaders_spv::{
     SCENE_SNAPSHOT_COLOR_FRAG_SPV, SCENE_SNAPSHOT_DEPTH_FRAG_SPV, SCENE_SNAPSHOT_VERT_SPV,
 };
 
-/// [`SceneSnapshotPart`] 的显式配置参数。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SceneSnapshotConfig {
-    /// 颜色快照 Pass 唯一名称（默认 `"scene_color_snapshot"`）。
     pub color_pass_name: String,
-    /// 输出不透明 HDR 颜色快照画布名称（默认 `"scene_color_opaque_copy"`）。
     pub color_canvas_name: String,
-    /// 颜色快照画布像素格式（默认 [`CanvasFormat::Rgba16Float`]，禁止深度格式）。
     pub color_format: CanvasFormat,
-    /// 颜色快照分辨率尺寸（默认 [`CanvasExtent::FULL_VIEWPORT`]，可选 [`CanvasExtent::HALF_VIEWPORT`]）。
     pub color_extent: CanvasExtent,
-    /// 是否同时生成 `R32Float` 不透明深度快照（无独立 Prepass 深度视图时启用）。
     pub depth_snapshot_enabled: bool,
-    /// 深度快照 Pass 唯一名称（默认 `"scene_depth_snapshot"`）。
     pub depth_pass_name: String,
-    /// 输出不透明深度快照画布名称（默认 `"scene_depth_opaque_copy"`）。
     pub depth_canvas_name: String,
-    /// 深度快照分辨率尺寸（默认 [`CanvasExtent::FULL_VIEWPORT`]）。
     pub depth_extent: CanvasExtent,
-    /// 是否允许快照 Pass 在未被下游消费时仍保持存活（例如独立抓图调试时设为 `true`）。
     pub side_effect: bool,
-    /// 是否标记允许离屏抓帧导出。
     pub capture_output: bool,
 }
 
@@ -52,7 +34,6 @@ impl Default for SceneSnapshotConfig {
 }
 
 impl SceneSnapshotConfig {
-    /// 构造全分辨率 HDR 颜色快照默认配置（`Rgba16Float` + `FULL_VIEWPORT`，默认复用外部只读深度视图）。
     #[must_use]
     pub fn full_resolution() -> Self {
         Self {
@@ -69,7 +50,6 @@ impl SceneSnapshotConfig {
         }
     }
 
-    /// 构造半分辨率 HDR 颜色快照配置（`Rgba16Float` + `HALF_VIEWPORT`，降低移动/集成显卡带宽）。
     #[must_use]
     pub fn half_resolution() -> Self {
         Self {
@@ -78,14 +58,12 @@ impl SceneSnapshotConfig {
         }
     }
 
-    /// 链式开关可选 `R32Float` 深度快照。
     #[must_use]
     pub const fn with_depth_snapshot(mut self, enabled: bool) -> Self {
         self.depth_snapshot_enabled = enabled;
         self
     }
 
-    /// 校验配置合法性（Fail-Fast 拦截空名称、重名画布或非法颜色格式）。
     pub fn validate(&self) -> RenderResult<()> {
         if self.color_pass_name.is_empty() {
             return Err(RenderError::InvalidInput(
@@ -133,43 +111,32 @@ impl SceneSnapshotConfig {
     }
 }
 
-/// [`SceneSnapshotPart::attach`] 挂载后返回的输出句柄集合。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SceneSnapshotOutputs {
-    /// 注入的颜色快照 Pass 名称。
     pub color_pass_name: String,
-    /// 输出的不透明 HDR 颜色快照画布句柄（`scene_color_opaque_copy`）。
     pub color_canvas: CanvasId,
-    /// 注册的颜色快照全屏拷贝 PSO 句柄。
     pub color_pipeline: ShaderPipelineHandle,
-    /// 可选深度快照 Pass 名称（仅当启用深度快照时为 `Some`）。
     pub depth_pass_name: Option<String>,
-    /// 可选 `R32Float` 不透明深度快照画布句柄（仅当启用深度快照时为 `Some`）。
     pub depth_canvas: Option<CanvasId>,
-    /// 可选深度快照全屏拷贝 PSO 句柄。
     pub depth_pipeline: Option<ShaderPipelineHandle>,
 }
 
-/// 可插拔场景不透明背景快照零件。
 #[derive(Debug, Clone)]
 pub struct SceneSnapshotPart {
     config: SceneSnapshotConfig,
 }
 
 impl SceneSnapshotPart {
-    /// 校验配置并创建场景快照零件实例。
     pub fn new(config: SceneSnapshotConfig) -> RenderResult<Self> {
         config.validate()?;
         Ok(Self { config })
     }
 
-    /// 返回当前零件配置只读引用。
     #[must_use]
     pub const fn config(&self) -> &SceneSnapshotConfig {
         &self.config
     }
 
-    /// 当场景存在半透明实例时才挂载快照 Pass；无半透明实例时直接跳过（返回 `Ok(None)`，零带宽开销）。
     pub fn attach_if_needed(
         &self,
         plan: &mut StrategyFramePlan,
@@ -183,7 +150,6 @@ impl SceneSnapshotPart {
         self.attach(plan, source_color, source_depth).map(Some)
     }
 
-    /// 向 [`StrategyFramePlan`] 注入不透明 HDR 颜色快照画布与 Pass（及可选 `R32Float` 深度快照）。
     pub fn attach(
         &self,
         plan: &mut StrategyFramePlan,
@@ -324,7 +290,6 @@ impl SceneSnapshotPart {
     }
 }
 
-/// 构造全屏单纹理双线性采样拷贝 Graphics PSO 描述符。
 fn build_fullscreen_snapshot_pipeline(
     frag_spv: &[u32],
     frag_label: &str,
@@ -450,7 +415,6 @@ mod tests {
         .expect("valid snapshot config");
         let (mut plan, hdr, _depth) = sample_plan();
 
-        // 缺少 source_depth 时 Fail-Fast。
         assert!(part.attach(&mut plan, hdr, None).is_err());
 
         let (mut plan2, hdr2, depth2) = sample_plan();

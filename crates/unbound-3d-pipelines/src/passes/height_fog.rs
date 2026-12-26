@@ -1,16 +1,3 @@
-//! 画风中立的距离与指数高度雾可插拔 Pass 零件（[`HeightFogPart`]）。
-//!
-//! 仅依赖 `unbound-3d-core` 与 `unbound-3d-render` 公开契约，在 HDR 空间消费上游不透明/天空颜色画布与
-//! Reverse-Z 深度画布（`D32Float`），输出叠雾后的 HDR 颜色画布：
-//! - 几何片元（`depth > HEIGHT_FOG_SKY_DEPTH_THRESHOLD`）：重建世界坐标并执行解析指数高度雾积分 + 太阳方向前向散射；
-//! - 天空背景片元（`depth <= HEIGHT_FOG_SKY_DEPTH_THRESHOLD`）：按视线仰角 `abs(ray_dir.y)` 与 `sky_horizon_blend`
-//!   做地平线柔化，完整保留高空大气散射与太阳盘；
-//! - 运行时开关（`fog.enabled == false`）：自动切换零偏移直通管线，逐纹素无损拷贝输入 HDR 与 Alpha。
-//!
-//! 共享 Slang 模块位于 `crates/unbound-3d-render/shaders/modules/unbound/height_fog.slang`，
-//! 与本模块的 GPU 着色器及 CPU 参考实现 [`eval_height_fog_cpu`] / [`eval_sky_horizon_fog_cpu`] 数学完全同构，
-//! 可供半透明前向 Pass 与自定义风格化着色器直接 `import unbound.height_fog;` 复用。
-
 use bytemuck::{Pod, Zeroable};
 use serde::{Deserialize, Serialize};
 use unbound_3d_core::{CameraProjection, CameraState, CullMode, FrontFace, HeightFogConfig, Vec3};
@@ -25,25 +12,18 @@ use unbound_3d_render::{
 
 use crate::passes::shaders_spv::FULLSCREEN_UV_VERT_SPV;
 
-/// Reverse-Z 深度下判定天空背景像素的阈值（`depth <= 1e-6` 视为远平面天空）。
 pub const HEIGHT_FOG_SKY_DEPTH_THRESHOLD: f32 = 1e-6;
 
-/// 与 `unbound/height_fog.slang` 中 `HeightFogParams` 逐字节对齐的 64 字节共享 Uniform 数据块。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct HeightFogUniform {
-    /// `xyz` = 雾效基础线性 RGB 颜色，`w` = 基础雾密度系数 `density`。
     pub fog_color_and_density: [f32; 4],
-    /// `xyz` = 太阳前向散射线性 RGB 颜色，`w` = 方向散射锐度指数 `inscattering_exponent`。
     pub inscattering_color_and_exponent: [f32; 4],
-    /// `x` = `height_falloff`，`y` = `base_height`，`z` = `start_distance`，`w` = `max_opacity`。
     pub height_and_distance: [f32; 4],
-    /// `xyz` = 归一化指向主光源（太阳）的世界空间方向，`w` = `sky_horizon_blend`。
     pub sun_dir_and_horizon: [f32; 4],
 }
 
 impl HeightFogUniform {
-    /// 从 [`HeightFogConfig`] 与主光源方向构造消毒后的 64 字节 GPU 参数块。
     #[must_use]
     pub fn from_config(config: &HeightFogConfig, sun_dir: [f32; 3]) -> Self {
         let cfg = config.sanitized();
@@ -72,24 +52,17 @@ impl HeightFogUniform {
     }
 }
 
-/// 高度雾全屏 Pass 的 128 字节 Push Constants（满足 Vulkan 1.3 最小保证上限）。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 struct HeightFogPushConstants {
-    /// `xyz` = 相机世界位置，`w` = 近裁剪面距离 `near`。
     cam_pos_near: [f32; 4],
-    /// `xyz` = 缩放后相机右轴，`w` = 远裁剪面距离 `far`。
     cam_right_far: [f32; 4],
-    /// `xyz` = 缩放后相机上轴，`w` = 投影模式标志（`1.0` 正交，`0.0` 透视）。
     cam_up_ortho: [f32; 4],
-    /// `xyz` = 相机单位前向向量，`w` = 保留对齐槽。
     cam_forward_pad: [f32; 4],
-    /// 64 字节共享高度雾参数块。
     fog: HeightFogUniform,
 }
 
 impl HeightFogPushConstants {
-    /// 根据相机状态、视口尺寸、高度雾配置与太阳方向打包 128 字节 Push Constants。
     fn build(
         camera: &CameraState,
         viewport_width: u32,
@@ -115,16 +88,12 @@ impl HeightFogPushConstants {
     }
 }
 
-/// CPU 侧高度雾求值结果（与 `unbound/height_fog.slang::HeightFogEval` 严格同构）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HeightFogEvalCpu {
-    /// 雾效不透明度因子（`[0.0, max_opacity]`）。
     pub fog_factor: f32,
-    /// 融合基础雾色与太阳前向散射后的线性 RGB 雾色。
     pub fog_color: [f32; 3],
 }
 
-/// CPU 侧太阳方向前向散射雾色参考实现（与 `unbound/height_fog.slang::eval_fog_inscattering_color` 同构）。
 #[must_use]
 pub fn eval_fog_inscattering_color_cpu(
     ray_dir: [f32; 3],
@@ -153,7 +122,6 @@ pub fn eval_fog_inscattering_color_cpu(
     out
 }
 
-/// CPU 侧解析指数高度雾积分参考实现（与 `unbound/height_fog.slang::eval_height_fog` 同构）。
 #[must_use]
 pub fn eval_height_fog_cpu(
     world_pos: [f32; 3],
@@ -208,7 +176,6 @@ pub fn eval_height_fog_cpu(
     }
 }
 
-/// CPU 侧天空地平线仰角柔化参考实现（与 `unbound/height_fog.slang::eval_sky_horizon_fog` 同构）。
 #[must_use]
 pub fn eval_sky_horizon_fog_cpu(
     ray_dir: [f32; 3],
@@ -247,7 +214,6 @@ pub fn eval_sky_horizon_fog_cpu(
     }
 }
 
-/// CPU 侧线性 HDR 叠雾参考实现（与 `unbound/height_fog.slang::apply_height_fog` 同构）。
 #[must_use]
 pub fn apply_height_fog_cpu(scene_hdr: [f32; 3], fog: HeightFogEvalCpu) -> [f32; 3] {
     let f = if fog.fog_factor.is_finite() {
@@ -264,23 +230,16 @@ pub fn apply_height_fog_cpu(scene_hdr: [f32; 3], fog: HeightFogEvalCpu) -> [f32;
     out
 }
 
-/// [`HeightFogPart`] 的显式 Pass 级配置。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HeightFogPassConfig {
-    /// 归属 `unbound-3d-core` 的距离与指数高度雾物理/视觉参数。
     pub fog: HeightFogConfig,
-    /// 注入 RenderGraph 的 Pass 唯一名称（默认 `"post_height_fog"`）。
     pub pass_name: String,
-    /// 使用 [`HeightFogPart::attach_transient`] 时创建的瞬态 HDR 输出画布名称（默认 `"hdr_height_fog"`）。
     pub output_canvas_name: String,
-    /// 是否标记该 Pass 具备外部副作用（防止未被消费时被死 Pass 剔除）。
     pub side_effect: bool,
-    /// 是否允许离屏抓帧导出该 Pass 输出。
     pub capture_output: bool,
 }
 
 impl HeightFogPassConfig {
-    /// 基于显式 [`HeightFogConfig`] 构造标准 Pass 配置。
     #[must_use]
     pub fn new(fog: HeightFogConfig) -> Self {
         Self {
@@ -292,7 +251,6 @@ impl HeightFogPassConfig {
         }
     }
 
-    /// 校验 Pass 配置与底层 [`HeightFogConfig`] 合法性（Fail-Fast）。
     pub fn validate(&self) -> RenderResult<()> {
         if self.pass_name.is_empty() {
             return Err(RenderError::InvalidInput(
@@ -313,57 +271,45 @@ impl HeightFogPassConfig {
     }
 }
 
-/// [`HeightFogPart::attach`] 挂载后向调用方策略返回的输出句柄集合。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeightFogOutputs {
-    /// 注入的 Pass 名称。
     pub pass_name: String,
-    /// 输出 HDR 颜色画布句柄。
     pub output_canvas: CanvasId,
-    /// 本帧实际挂载的 Graphics PSO 句柄（启用态为高度雾着色器，关闭态为零偏移直通着色器）。
     pub pipeline: ShaderPipelineHandle,
-    /// 本帧是否启用了高度雾计算（`false` 表示零偏移直通）。
     pub fog_enabled: bool,
 }
 
-/// 画风中立的可插拔距离与指数高度雾 Pass 零件。
 #[derive(Debug, Clone)]
 pub struct HeightFogPart {
     config: HeightFogPassConfig,
 }
 
 impl HeightFogPart {
-    /// 校验配置并创建高度雾 Pass 零件实例。
     pub fn new(config: HeightFogPassConfig) -> RenderResult<Self> {
         config.validate()?;
         Ok(Self { config })
     }
 
-    /// 直接从 [`HeightFogConfig`] 构造标准高度雾 Pass 零件。
     pub fn from_fog(fog: HeightFogConfig) -> RenderResult<Self> {
         Self::new(HeightFogPassConfig::new(fog))
     }
 
-    /// 返回当前完整 Pass 配置只读引用。
     #[must_use]
     pub const fn config(&self) -> &HeightFogPassConfig {
         &self.config
     }
 
-    /// 返回当前 [`HeightFogConfig`] 只读引用。
     #[must_use]
     pub const fn fog_config(&self) -> &HeightFogConfig {
         &self.config.fog
     }
 
-    /// 运行时动态更新完整 Pass 配置（支持零重建切换 `enabled` 与全部雾效参数）。
     pub fn set_config(&mut self, config: HeightFogPassConfig) -> RenderResult<()> {
         config.validate()?;
         self.config = config;
         Ok(())
     }
 
-    /// 运行时动态更新高度雾参数配置。
     pub fn set_fog_config(&mut self, fog: HeightFogConfig) -> RenderResult<()> {
         if !fog.is_valid() {
             return Err(RenderError::InvalidInput(
@@ -374,7 +320,6 @@ impl HeightFogPart {
         Ok(())
     }
 
-    /// 创建一份 `Rgba16Float` 全屏瞬态输出画布并将高度雾 Pass 挂载至 [`StrategyFramePlan`]。
     #[allow(clippy::too_many_arguments)]
     pub fn attach_transient(
         &self,
@@ -408,13 +353,6 @@ impl HeightFogPart {
         )
     }
 
-    /// 将距离与指数高度雾 Pass 挂载至调用方指定的 `output_canvas`。
-    ///
-    /// - `hdr_input_canvas`：上游 HDR 颜色画布句柄（需包含 `CanvasUsage::SAMPLED`）；
-    /// - `depth_canvas`：上游 Reverse-Z 深度画布句柄（需为深度格式并包含 `CanvasUsage::SAMPLED`）；
-    /// - `output_canvas`：目标 HDR 颜色输出画布句柄（需为非深度颜色格式且与 `hdr_input_canvas` 不同）；
-    /// - `camera`：当前帧相机快照（用于重建世界空间坐标与视线仰角）；
-    /// - `sun_dir`：指向主光源（太阳）的世界空间方向（用于前向散射着色）。
     #[allow(clippy::too_many_arguments)]
     pub fn attach(
         &self,
@@ -579,9 +517,6 @@ impl HeightFogPart {
     }
 }
 
-/// 从 [`CameraState`] 与视口宽高比提取与 `camera_view_proj` 严格等价的正交基与裁剪面参数。
-///
-/// 返回 `(cam_pos, right_scaled, up_scaled, forward, near, far, is_ortho)`。
 fn extract_camera_basis(
     camera: &CameraState,
     aspect: f32,
@@ -1352,7 +1287,6 @@ mod tests {
         let cam_pos = [0.0, 2.0, 0.0];
         let sun_dir = [0.0, 0.3, -1.0];
 
-        // 1. 起始距离内无雾，随距离单调递增。
         let f_within = eval_height_fog_cpu([0.0, 2.0, -1.5], cam_pos, sun_dir, &cfg);
         let f_near = eval_height_fog_cpu([0.0, 2.0, -8.0], cam_pos, sun_dir, &cfg);
         let f_mid = eval_height_fog_cpu([0.0, 2.0, -25.0], cam_pos, sun_dir, &cfg);
@@ -1363,24 +1297,20 @@ mod tests {
         assert!(f_far.fog_factor > f_mid.fog_factor);
         assert!(f_far.fog_factor <= cfg.max_opacity + 1e-6);
 
-        // 2. 低海拔雾浓显著高于高海拔。
         let f_low = eval_height_fog_cpu([0.0, -2.0, -30.0], [0.0, -2.0, 0.0], sun_dir, &cfg);
         let f_high = eval_height_fog_cpu([0.0, 14.0, -30.0], [0.0, 14.0, 0.0], sun_dir, &cfg);
         assert!(f_low.fog_factor > f_high.fog_factor * 2.0);
 
-        // 3. 朝向太阳的前向散射偏暖红，背向太阳保持基础冷雾色。
         let toward_sun = eval_height_fog_cpu([0.0, 11.0, -30.0], cam_pos, sun_dir, &cfg);
         let away_sun = eval_height_fog_cpu([0.0, 2.0, 30.0], cam_pos, sun_dir, &cfg);
         assert!(toward_sun.fog_color[0] > away_sun.fog_color[0] + 0.1);
 
-        // 4. 天空地平线柔化随仰角单调衰减，高空接近零。
         let sky_horizon = eval_sky_horizon_fog_cpu([0.0, 0.01, -1.0], cam_pos, sun_dir, &cfg);
         let sky_mid = eval_sky_horizon_fog_cpu([0.0, 0.20, -1.0], cam_pos, sun_dir, &cfg);
         let sky_zenith = eval_sky_horizon_fog_cpu([0.0, 0.95, -0.3], cam_pos, sun_dir, &cfg);
         assert!(sky_horizon.fog_factor > sky_mid.fog_factor * 2.0);
         assert!(sky_zenith.fog_factor < 0.01);
 
-        // 5. NaN/Inf 输入清洗保证有限输出。
         let clean = apply_height_fog_cpu([f32::NAN, f32::INFINITY, -5.0], f_mid);
         assert!(clean.iter().all(|c| c.is_finite() && *c >= 0.0));
     }
@@ -1440,7 +1370,6 @@ mod tests {
         assert_eq!(out.pass_name, "post_height_fog");
         plan.validate().expect("enabled fog plan must validate");
 
-        // 关闭态零偏移直通。
         let mut disabled_plan = StrategyFramePlan::new(CanvasDesc {
             name: "output_color".to_owned(),
             format: CanvasFormat::Rgba16Float,

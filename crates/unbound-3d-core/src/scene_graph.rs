@@ -1,11 +1,3 @@
-//! 纯 CPU、100% 确定性场景图层级变换（Transform Hierarchy）模块。
-//!
-//! 特性：
-//! - 严禁递归：所有脏标记传播、环路检测与世界矩阵求值均采用显式迭代栈，支持 10,000+ 深层级链无栈溢出；
-//! - 父子环路防护：`set_parent` 在修改拓扑前沿祖先链迭代检环，拒绝自挂接与任意深度环路且保持原图不变；
-//! - 非有限局部变换清洗：自动消毒 `NaN`/`Inf` 平移、退化/零长度旋转四元数、非有限缩放与极端溢出世界矩阵；
-//! - 增量 O(D) 脏标记传播：按子数脏不变量仅重算实际受影响节点，并与 [`Bvh`] / [`Frustum`] 视锥剔除无缝衔接。
-
 use core::fmt;
 
 use glam::{Mat4, Quat, Vec3};
@@ -16,21 +8,18 @@ use crate::culling::Frustum;
 use crate::math::transform_aabb;
 use crate::mesh::Aabb;
 
-/// 场景图节点稳定逻辑标识。
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
 )]
 pub struct NodeId(pub u32);
 
 impl NodeId {
-    /// 构造指定原始编号的节点标识。
     #[inline]
     #[must_use]
     pub const fn new(raw: u32) -> Self {
         Self(raw)
     }
 
-    /// 返回底层 `u32` 编号。
     #[inline]
     #[must_use]
     pub const fn raw(self) -> u32 {
@@ -38,14 +27,10 @@ impl NodeId {
     }
 }
 
-/// 节点局部 TRS 变换（平移、四元数旋转与三轴缩放）。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct LocalTransform {
-    /// 局部空间平移向量。
     pub translation: Vec3,
-    /// 局部空间旋转四元数。
     pub rotation: Quat,
-    /// 局部空间三轴缩放因子。
     pub scale: Vec3,
 }
 
@@ -56,14 +41,12 @@ impl Default for LocalTransform {
 }
 
 impl LocalTransform {
-    /// 单位局部变换（零平移、单位旋转、单位缩放）。
     pub const IDENTITY: Self = Self {
         translation: Vec3::ZERO,
         rotation: Quat::IDENTITY,
         scale: Vec3::ONE,
     };
 
-    /// 以显式平移、旋转与缩放构造局部变换。
     #[inline]
     #[must_use]
     pub const fn new(translation: Vec3, rotation: Quat, scale: Vec3) -> Self {
@@ -74,7 +57,6 @@ impl LocalTransform {
         }
     }
 
-    /// 构造纯平移局部变换。
     #[inline]
     #[must_use]
     pub const fn from_translation(translation: Vec3) -> Self {
@@ -85,7 +67,6 @@ impl LocalTransform {
         }
     }
 
-    /// 构造纯旋转局部变换。
     #[inline]
     #[must_use]
     pub const fn from_rotation(rotation: Quat) -> Self {
@@ -96,7 +77,6 @@ impl LocalTransform {
         }
     }
 
-    /// 构造纯缩放局部变换。
     #[inline]
     #[must_use]
     pub const fn from_scale(scale: Vec3) -> Self {
@@ -107,7 +87,6 @@ impl LocalTransform {
         }
     }
 
-    /// 校验平移、旋转与缩放是否全部有限且旋转四元数未退化为零向量。
     #[inline]
     #[must_use]
     pub fn is_finite(&self) -> bool {
@@ -117,10 +96,6 @@ impl LocalTransform {
             && self.scale.is_finite()
     }
 
-    /// 清洗非有限与退化分量：
-    /// - 非有限平移分量回退为 `0.0`；
-    /// - 非有限或零长度旋转四元数回退为 [`Quat::IDENTITY`]，其余执行归一化；
-    /// - 非有限缩放分量回退为 `1.0`。
     #[inline]
     #[must_use]
     pub fn sanitized(self) -> Self {
@@ -170,7 +145,6 @@ impl LocalTransform {
         }
     }
 
-    /// 清洗后组合为有限 4x4 局部模型矩阵；若极端数值组合触发非有限溢出则安全回退至 [`Mat4::IDENTITY`]。
     #[inline]
     #[must_use]
     pub fn to_mat4(self) -> Mat4 {
@@ -180,20 +154,11 @@ impl LocalTransform {
     }
 }
 
-/// 场景图拓扑与节点操作错误。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SceneGraphError {
-    /// 目标节点不存在或已被移除。
     NodeNotFound(NodeId),
-    /// 禁止将节点设为自身的父节点。
     SelfParenting(NodeId),
-    /// 父子挂接将引入有向环路（`parent` 位于 `child` 的子树中）。
-    CycleDetected {
-        /// 待重设父节点的子节点。
-        child: NodeId,
-        /// 将形成环路的目标父节点。
-        parent: NodeId,
-    },
+    CycleDetected { child: NodeId, parent: NodeId },
 }
 
 impl fmt::Display for SceneGraphError {
@@ -226,7 +191,6 @@ struct SceneNode {
     dirty: bool,
 }
 
-/// 确定性层级场景图（Transform Hierarchy），管理父子拓扑、增量脏传播与世界空间包围盒。
 #[derive(Debug, Clone, Default)]
 pub struct SceneGraph {
     nodes: Vec<Option<SceneNode>>,
@@ -236,13 +200,11 @@ pub struct SceneGraph {
 }
 
 impl SceneGraph {
-    /// 创建空场景图。
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 创建预分配指定节点容量的空场景图。
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
@@ -253,35 +215,30 @@ impl SceneGraph {
         }
     }
 
-    /// 返回当前存活节点数量。
     #[inline]
     #[must_use]
     pub const fn len(&self) -> usize {
         self.live_count
     }
 
-    /// 若场景图中无任何存活节点则返回 `true`。
     #[inline]
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.live_count == 0
     }
 
-    /// 返回当前等待重算世界变换的脏节点数量。
     #[inline]
     #[must_use]
     pub const fn dirty_count(&self) -> usize {
         self.dirty_count
     }
 
-    /// 检查指定节点是否存活于当前场景图中。
     #[inline]
     #[must_use]
     pub fn contains(&self, id: NodeId) -> bool {
         self.node(id).is_some()
     }
 
-    /// 清空全部节点与脏队列。
     pub fn clear(&mut self) {
         self.nodes.clear();
         self.live_count = 0;
@@ -289,12 +246,10 @@ impl SceneGraph {
         self.dirty_queue.clear();
     }
 
-    /// 新建根节点（自动清洗局部变换并标记为脏）。
     pub fn create_node(&mut self, local: LocalTransform) -> NodeId {
         self.create_node_with_bounds(local, None)
     }
 
-    /// 新建携带可选局部包围盒的根节点（无效局部包围盒将被忽略为 `None`）。
     pub fn create_node_with_bounds(
         &mut self,
         local: LocalTransform,
@@ -319,7 +274,6 @@ impl SceneGraph {
         id
     }
 
-    /// 移除指定节点：将其直接子节点安全提升为根节点并标记子树为脏，避免遗留悬空父指针。
     pub fn remove_node(&mut self, id: NodeId) -> bool {
         let Some(node) = self.nodes.get_mut(id.0 as usize).and_then(Option::take) else {
             return false;
@@ -344,7 +298,6 @@ impl SceneGraph {
         true
     }
 
-    /// 设置或解除节点的父子关系（内置迭代祖先链环路检测，拒绝自挂接与任意深度环路）。
     pub fn set_parent(
         &mut self,
         child: NodeId,
@@ -365,7 +318,6 @@ impl SceneGraph {
             if old_parent == Some(parent_id) {
                 return Ok(());
             }
-            // 沿目标父节点的祖先链迭代向上回溯，若命中 child 则会形成环路。
             let mut cursor = Some(parent_id);
             let mut steps = 0_usize;
             let max_steps = self.live_count.saturating_add(1);
@@ -408,7 +360,6 @@ impl SceneGraph {
         Ok(())
     }
 
-    /// 更新节点局部变换（立即清洗非有限分量并迭代向整棵子树传播脏标记）。
     pub fn set_local_transform(
         &mut self,
         id: NodeId,
@@ -424,7 +375,6 @@ impl SceneGraph {
         Ok(())
     }
 
-    /// 更新节点局部包围盒（无效包围盒自动清洗为 `None`；干净节点原地同步更新世界包围盒）。
     pub fn set_local_bounds(
         &mut self,
         id: NodeId,
@@ -442,7 +392,6 @@ impl SceneGraph {
         Ok(())
     }
 
-    /// 迭代按父先于子的拓扑顺序重算全部脏节点的世界变换与世界包围盒，返回实际更新的节点数。
     pub fn update_world_transforms(&mut self) -> usize {
         if self.dirty_queue.is_empty() {
             return 0;
@@ -508,49 +457,42 @@ impl SceneGraph {
         updated
     }
 
-    /// 查询节点当前父节点。
     #[inline]
     #[must_use]
     pub fn parent(&self, id: NodeId) -> Option<NodeId> {
         self.node(id).and_then(|n| n.parent)
     }
 
-    /// 查询节点直接子节点列表（保持确定性添加顺序）。
     #[inline]
     #[must_use]
     pub fn children(&self, id: NodeId) -> &[NodeId] {
         self.node(id).map_or(&[], |n| n.children.as_slice())
     }
 
-    /// 查询节点当前的局部变换。
     #[inline]
     #[must_use]
     pub fn local_transform(&self, id: NodeId) -> Option<LocalTransform> {
         self.node(id).map(|n| n.local)
     }
 
-    /// 查询节点当前已缓存的世界变换矩阵（调用前请确保已执行 [`Self::update_world_transforms`]）。
     #[inline]
     #[must_use]
     pub fn world_transform(&self, id: NodeId) -> Option<Mat4> {
         self.node(id).map(|n| n.world)
     }
 
-    /// 查询节点当前已缓存的世界空间包围盒。
     #[inline]
     #[must_use]
     pub fn world_bounds(&self, id: NodeId) -> Option<Aabb> {
         self.node(id).and_then(|n| n.world_bounds)
     }
 
-    /// 查询节点当前是否处于脏状态。
     #[inline]
     #[must_use]
     pub fn is_dirty(&self, id: NodeId) -> Option<bool> {
         self.node(id).map(|n| n.dirty)
     }
 
-    /// 收集全部具备有效世界空间包围盒的节点条目（按 `NodeId` 升序，100% 确定性）。
     #[must_use]
     pub fn collect_bvh_items(&self) -> Vec<BvhItem> {
         let mut items = Vec::with_capacity(self.live_count);
@@ -564,14 +506,12 @@ impl SceneGraph {
         items
     }
 
-    /// 基于当前所有存活节点的有效世界包围盒构建确定性 SAH [`Bvh`]。
     #[must_use]
     pub fn build_bvh(&self) -> Bvh {
         let items = self.collect_bvh_items();
         Bvh::build(&items)
     }
 
-    /// 直接对当前场景图执行视锥剔除并将可见 [`NodeId`] 按稳定顺序追加至 `out`。
     pub fn query_frustum(&self, frustum: &Frustum, out: &mut Vec<NodeId>) {
         for node in self.nodes.iter().flatten() {
             if let Some(bounds) = node.world_bounds
@@ -592,7 +532,6 @@ impl SceneGraph {
         self.nodes.get_mut(id.0 as usize).and_then(Option::as_mut)
     }
 
-    /// 迭代式子树脏标记传播（利用“父脏则所有后代必脏”的不变量跳过已脏子树）。
     fn mark_subtree_dirty(&mut self, root: NodeId) {
         let mut stack = vec![root];
         while let Some(id) = stack.pop() {
@@ -621,7 +560,6 @@ mod tests {
     use crate::culling::Frustum;
     use crate::mesh::Aabb;
 
-    /// 确定性 XorShift64* 伪随机数生成器（纯 CPU、无全局状态）。
     struct TestRng(u64);
 
     impl TestRng {
@@ -660,19 +598,16 @@ mod tests {
         let c = graph.create_node(LocalTransform::from_translation(Vec3::new(3.0, 0.0, 0.0)));
         let d = graph.create_node(LocalTransform::from_translation(Vec3::new(4.0, 0.0, 0.0)));
 
-        // 自挂接必须拒绝。
         assert_eq!(
             graph.set_parent(a, Some(a)),
             Err(SceneGraphError::SelfParenting(a))
         );
         assert_eq!(graph.parent(a), None);
 
-        // 建立链 a -> b -> c -> d。
         graph.set_parent(b, Some(a)).expect("b -> a");
         graph.set_parent(c, Some(b)).expect("c -> b");
         graph.set_parent(d, Some(c)).expect("d -> c");
 
-        // 尝试闭合 2 节点环与 4 节点深环均必须拒绝且保持原父子关系不变。
         assert_eq!(
             graph.set_parent(a, Some(b)),
             Err(SceneGraphError::CycleDetected {
@@ -729,7 +664,6 @@ mod tests {
             ids.push(id);
         }
 
-        // 深链尾部尝试设为根的父节点必须触发环检测且不栈溢出。
         assert_eq!(
             graph.set_parent(ids[0], Some(ids[DEPTH - 1])),
             Err(SceneGraphError::CycleDetected {
@@ -741,7 +675,6 @@ mod tests {
         assert_eq!(graph.dirty_count(), DEPTH);
         assert_eq!(graph.update_world_transforms(), DEPTH);
         assert_eq!(graph.dirty_count(), 0);
-        // 幂等二次更新应 O(1) 跳过。
         assert_eq!(graph.update_world_transforms(), 0);
 
         let leaf_pos = graph
@@ -751,7 +684,6 @@ mod tests {
             .truncate();
         assert!((leaf_pos.x - DEPTH as f32).abs() < 1e-3);
 
-        // 仅修改中段节点（索引 2500），只有后半段 2500 个节点变脏并被重算。
         let mid = DEPTH / 2;
         graph
             .set_local_transform(
@@ -795,7 +727,6 @@ mod tests {
         );
         graph.set_parent(child, Some(bad_root)).expect("link");
 
-        // 局部变换在写入时已清洗为有限值。
         let stored = graph.local_transform(bad_root).expect("stored local");
         assert!(stored.is_finite());
         assert_eq!(stored.translation, Vec3::new(0.0, 5.0, 0.0));
@@ -807,12 +738,10 @@ mod tests {
         let w_child = graph.world_transform(child).expect("world child");
         assert!(w_root.is_finite());
         assert!(w_child.is_finite());
-        // 子节点平移 (0, 1, 0) 经父节点 scale.y = 2 与 translation.y = 5 后落于 y = 7。
         assert!((w_child.w_axis.truncate() - Vec3::new(0.0, 7.0, 0.0)).length() < 1e-5);
         assert!(graph.world_bounds(bad_root).is_some_and(|b| b.is_valid()));
         assert!(graph.world_bounds(child).is_some_and(|b| b.is_valid()));
 
-        // 极端放大导致父子矩阵相乘溢出为 Inf 时，世界矩阵仍应回退为有限单位矩阵。
         let huge_a = graph.create_node(LocalTransform::from_scale(Vec3::splat(1.0e25)));
         let huge_b = graph.create_node(LocalTransform::from_scale(Vec3::splat(1.0e25)));
         graph.set_parent(huge_b, Some(huge_a)).expect("huge link");
@@ -835,14 +764,12 @@ mod tests {
             let unit_box = Aabb::new([-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]);
             let mut ids = Vec::with_capacity(NODE_COUNT);
 
-            // 前 1000 个节点构成深链，其余 9000 个挂接至伪随机前驱形成混合深宽场景图。
             for i in 0..NODE_COUNT {
                 let tx = rng.range_f32(-3.0, 3.0);
                 let ty = rng.range_f32(-1.5, 1.5);
                 let tz = rng.range_f32(-3.0, 3.0);
                 let yaw = rng.range_f32(-core::f32::consts::PI, core::f32::consts::PI);
                 let local = if i % 1024 == 777 {
-                    // 周期性注入非有限脏输入，验证清洗路径在大规模图中仍完全确定。
                     LocalTransform::new(
                         Vec3::new(f32::NAN, ty, tz),
                         Quat::from_xyzw(0.0, 0.0, 0.0, 0.0),
@@ -873,7 +800,6 @@ mod tests {
             assert_eq!(updated_first, NODE_COUNT);
             assert_eq!(graph.dirty_count(), 0);
 
-            // 模拟帧中局部增量扰动 250 个节点并验证二次增量更新。
             for k in 0..250 {
                 let target = ids[(k * 37) % NODE_COUNT];
                 let dx = rng.range_f32(-2.0, 2.0);
@@ -928,7 +854,6 @@ mod tests {
             (world_mats, bvh_hits, brute_hits)
         }
 
-        // 双跑确定性校验：两次独立运行的 10,000 节点世界矩阵与剔除输出顺序必须逐 bit 完全一致。
         let (mats_a, bvh_a, brute_a) = run_pipeline(0x5CE4_E60A_F001_2026);
         let (mats_b, bvh_b, brute_b) = run_pipeline(0x5CE4_E60A_F001_2026);
 

@@ -1,5 +1,3 @@
-//! 轴对齐包围盒（AABB）、多子网格描述、透明排序、网格校验清洗与 `SimpleMeshUpload` 单网格快路径。
-
 use core::cmp::Ordering;
 
 use serde::{Deserialize, Serialize};
@@ -9,23 +7,18 @@ use crate::material::{AlphaMode, PbrMaterial};
 use crate::skinning::SkinVertex;
 use crate::vertex::PbrVertex;
 
-/// 三维轴对齐包围盒（Axis-Aligned Bounding Box）。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Aabb {
-    /// 最小角点 `[min_x, min_y, min_z]`。
     pub min: [f32; 3],
-    /// 最大角点 `[max_x, max_y, max_z]`。
     pub max: [f32; 3],
 }
 
 impl Aabb {
-    /// 以显式最小/最大角点构造包围盒。
     #[must_use]
     pub const fn new(min: [f32; 3], max: [f32; 3]) -> Self {
         Self { min, max }
     }
 
-    /// 从三维位置切片计算紧密包围盒；空切片或无有限坐标时返回 `None`。
     #[must_use]
     pub fn from_positions(positions: &[[f32; 3]]) -> Option<Self> {
         let mut min = [f32::INFINITY; 3];
@@ -58,7 +51,6 @@ impl Aabb {
         })
     }
 
-    /// 从 [`PbrVertex`] 切片计算紧密包围盒；空切片或无有限顶点时返回 `None`。
     #[must_use]
     pub fn from_vertices(vertices: &[PbrVertex]) -> Option<Self> {
         let mut min = [f32::INFINITY; 3];
@@ -92,7 +84,6 @@ impl Aabb {
         })
     }
 
-    /// 仅针对 `indices` 引用的有效顶点计算紧密包围盒，自动跳过越界索引与非有限坐标。
     #[must_use]
     pub fn from_indexed_vertices(vertices: &[PbrVertex], indices: &[u32]) -> Option<Self> {
         let mut min = [f32::INFINITY; 3];
@@ -129,7 +120,6 @@ impl Aabb {
         })
     }
 
-    /// 返回包围盒中心点（采用防溢出中点公式，避免极大有限坐标相加溢出为 `Inf`）。
     #[must_use]
     pub fn center(&self) -> [f32; 3] {
         let mid = |lo: f32, hi: f32| {
@@ -146,7 +136,6 @@ impl Aabb {
         ]
     }
 
-    /// 返回包围盒各轴全长 `[size_x, size_y, size_z]`（非有限角点分量回退为 `0.0`）。
     #[must_use]
     pub fn extents(&self) -> [f32; 3] {
         let span = |lo: f32, hi: f32| {
@@ -168,7 +157,6 @@ impl Aabb {
         ]
     }
 
-    /// 返回包围盒外接球半径（采用缩放防溢出欧氏范数，避免大尺度坐标平方溢出为 `Inf`）。
     #[must_use]
     pub fn radius(&self) -> f32 {
         let half_span = |lo: f32, hi: f32| {
@@ -191,7 +179,6 @@ impl Aabb {
         canonicalize_f32(max_c * (sx * sx + sy * sy + sz * sz).sqrt())
     }
 
-    /// 合并两个包围盒并返回新的并集包围盒（单侧无效时忽略无效侧，防止非有限值污染）。
     #[must_use]
     pub fn union(&self, other: Self) -> Self {
         let self_valid = self.is_valid();
@@ -216,7 +203,6 @@ impl Aabb {
         }
     }
 
-    /// 校验包围盒角点是否全部有限且满足 `min <= max`。
     #[must_use]
     pub fn is_valid(&self) -> bool {
         (0..3).all(|axis| {
@@ -227,38 +213,25 @@ impl Aabb {
     }
 }
 
-/// 网格确定性清洗报告，记录被修复或剔除的异常图元与属性计数。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct MeshSanitizeReport {
-    /// 被消毒（非有限值回落或法线/切线重正交化）的顶点数量。
     pub sanitized_vertices: usize,
-    /// 因顶点索引越界而被剔除的三角形数量。
     pub removed_oob_triangles: usize,
-    /// 因重复顶点索引或零面积而被剔除的退化三角形数量。
     pub removed_degenerate_triangles: usize,
-    /// 因索引数量非 3 的倍数而被丢弃的尾部残余索引数。
     pub dropped_trailing_indices: usize,
-    /// 参数被钳制或消毒的材质数量。
     pub sanitized_materials: usize,
-    /// 索引区间或材质索引被修正的子网格数量。
     pub clamped_submeshes: usize,
 }
 
-/// 多子网格中的单个绘制切片描述符。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Submesh {
-    /// 索引缓冲区中的起始索引偏移（`first_index`）。
     pub index_offset: u32,
-    /// 本子网格绘制的索引数量（`index_count`）。
     pub index_count: u32,
-    /// 指向 [`MeshData::materials`] 的材质索引。
     pub material_index: usize,
-    /// 可选的子网格局部包围盒（用于透明子网格按相机距离排序）。
     pub bounds: Option<Aabb>,
 }
 
 impl Submesh {
-    /// 构造指定索引区间与材质索引的子网格描述符。
     #[must_use]
     pub const fn new(index_offset: u32, index_count: u32, material_index: usize) -> Self {
         Self {
@@ -269,7 +242,6 @@ impl Submesh {
         }
     }
 
-    /// 为子网格绑定局部包围盒。
     #[must_use]
     pub const fn with_bounds(mut self, bounds: Option<Aabb>) -> Self {
         self.bounds = bounds;
@@ -277,25 +249,17 @@ impl Submesh {
     }
 }
 
-/// 标准化后的多子网格 CPU 渲染数据。
 #[derive(Debug, Clone, PartialEq)]
 pub struct MeshData {
-    /// 64 字节对齐的 PBR 顶点数组。
     pub vertices: Vec<PbrVertex>,
-    /// 三角形索引数组。
     pub indices: Vec<u32>,
-    /// 子网格切片列表。
     pub submeshes: Vec<Submesh>,
-    /// 材质列表（由 [`Submesh::material_index`] 引用）。
     pub materials: Vec<PbrMaterial>,
-    /// 整体网格包围盒。
     pub bounds: Option<Aabb>,
-    /// 可选分离式蒙皮附加顶点流（Binding 1；未蒙皮静态网格保持 `None`，零额外显存分配）。
     pub skin_vertices: Option<Vec<SkinVertex>>,
 }
 
 impl MeshData {
-    /// 由顶点、索引、子网格与材质构造标准化网格，并自动计算整体包围盒。
     #[must_use]
     pub fn new(
         vertices: Vec<PbrVertex>,
@@ -314,20 +278,17 @@ impl MeshData {
         }
     }
 
-    /// 附加分离式蒙皮顶点流（长度须与 `vertices` 严格一致），启用 GPU 蒙皮渲染路径。
     #[must_use]
     pub fn with_skin_vertices(mut self, skin_vertices: Vec<SkinVertex>) -> Self {
         self.skin_vertices = Some(skin_vertices);
         self
     }
 
-    /// 返回当前网格是否携带有效的分离式蒙皮顶点流。
     #[must_use]
     pub fn is_skinned(&self) -> bool {
         self.skin_vertices.as_ref().is_some_and(|v| !v.is_empty())
     }
 
-    /// 零 panic 严格校验网格数据完整性：空顶点/索引、非有限顶点属性、越界索引、退化三角形、子网格越界与非法材质参数。
     pub fn validate(&self) -> Result<(), GeometryError> {
         if self.vertices.is_empty() {
             return Err(GeometryError::EmptyVertices);
@@ -405,7 +366,6 @@ impl MeshData {
         Ok(())
     }
 
-    /// 原地确定性清洗网格：消毒非有限顶点与材质、剔除越界及零面积三角形、修正子网格区间并重算包围盒。
     pub fn sanitize_in_place(&mut self) -> MeshSanitizeReport {
         let mut report = MeshSanitizeReport::default();
 
@@ -487,14 +447,12 @@ impl MeshData {
         report
     }
 
-    /// 消费自身并返回确定性清洗后的 [`MeshData`] 与 [`MeshSanitizeReport`]。
     #[must_use]
     pub fn sanitized(mut self) -> (Self, MeshSanitizeReport) {
         let report = self.sanitize_in_place();
         (self, report)
     }
 
-    /// 返回是否存在任意 `AlphaMode::Blend` 透明子网格。
     #[must_use]
     pub fn has_blend_submeshes(&self) -> bool {
         self.submeshes.iter().any(|sub| {
@@ -507,7 +465,6 @@ impl MeshData {
         })
     }
 
-    /// 将子网格绘制顺序写入可复用的 `out` 缓冲，避免逐帧堆分配：`Opaque` → `Mask` → `Blend`（`Blend` 按距相机从远到近排序）。
     pub fn sort_submesh_indices_into(&self, camera_position: [f32; 3], out: &mut Vec<usize>) {
         out.clear();
         out.extend(0..self.submeshes.len());
@@ -555,7 +512,6 @@ impl MeshData {
                 let center_b = sub_b.bounds.map_or(fallback_center, |bb| bb.center());
                 let dist_a = dist_sq(safe_cam, center_a);
                 let dist_b = dist_sq(safe_cam, center_b);
-                // 透明物体按从远到近（降序）排序，保证混合层级正确。
                 return dist_b.total_cmp(&dist_a).then_with(|| a.cmp(&b));
             }
 
@@ -563,7 +519,6 @@ impl MeshData {
         });
     }
 
-    /// 计算子网格的绘制顺序索引列表：`Opaque` → `Mask` → `Blend`（`Blend` 按距相机从远到近排序）。
     #[must_use]
     pub fn sorted_submesh_indices(&self, camera_position: [f32; 3]) -> Vec<usize> {
         let mut order = Vec::with_capacity(self.submeshes.len());
@@ -614,27 +569,18 @@ fn dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
     dx * dx + dy * dy + dz * dz
 }
 
-/// 单网格零材质快速上传路径（缺少切线与材质时自动补齐默认正交切线与默认 PBR 材质）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct SimpleMeshUpload {
-    /// 顶点位置数组。
     pub positions: Vec<[f32; 3]>,
-    /// 顶点法线数组（长度需与 `positions` 一致）。
     pub normals: Vec<[f32; 3]>,
-    /// 三角形索引数组。
     pub indices: Vec<u32>,
-    /// 可选的主 UV 数组。
     pub uvs: Option<Vec<[f32; 2]>>,
-    /// 可选的顶点 RGB 颜色数组。
     pub colors: Option<Vec<[f32; 3]>>,
-    /// 可选的外部切线数组；留空时由引擎自动生成单位正交切线。
     pub tangents: Option<Vec<[f32; 4]>>,
-    /// 可选的材质覆盖；留空时使用 [`PbrMaterial::default`]。
     pub material: Option<PbrMaterial>,
 }
 
 impl SimpleMeshUpload {
-    /// 以必填的位置、法线与索引创建单网格快路径载荷。
     #[must_use]
     pub const fn new(positions: Vec<[f32; 3]>, normals: Vec<[f32; 3]>, indices: Vec<u32>) -> Self {
         Self {
@@ -648,35 +594,30 @@ impl SimpleMeshUpload {
         }
     }
 
-    /// 附加可选 UV 坐标数组。
     #[must_use]
     pub fn with_uvs(mut self, uvs: Vec<[f32; 2]>) -> Self {
         self.uvs = Some(uvs);
         self
     }
 
-    /// 附加可选顶点 RGB 颜色数组。
     #[must_use]
     pub fn with_colors(mut self, colors: Vec<[f32; 3]>) -> Self {
         self.colors = Some(colors);
         self
     }
 
-    /// 附加可选预计算切线数组。
     #[must_use]
     pub fn with_tangents(mut self, tangents: Vec<[f32; 4]>) -> Self {
         self.tangents = Some(tangents);
         self
     }
 
-    /// 覆盖默认 PBR 材质。
     #[must_use]
     pub const fn with_material(mut self, material: PbrMaterial) -> Self {
         self.material = Some(material);
         self
     }
 
-    /// 校验属性长度、确定性清洗退化三角形与非有限属性、自动补齐缺失切线与默认材质，转换为 [`MeshData`]。
     pub fn into_mesh_data(self) -> Result<MeshData, GeometryError> {
         let count = self.positions.len();
         if self.normals.len() != count {
@@ -889,7 +830,6 @@ mod tests {
                 PbrVertex::new([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
                 PbrVertex::new([2.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
                 PbrVertex::new([0.0, 2.0, 0.0], [0.0, 0.0, 1.0]),
-                // 含 NaN / ±Inf 的脏顶点。
                 PbrVertex {
                     position: [f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
                     normal: [0.0, 0.0, 0.0],
@@ -898,10 +838,8 @@ mod tests {
                     color: [-1.0, f32::NAN, 2.0],
                     pad: f32::NAN,
                 },
-                // 共线点（与 0, 1 共线形成零面积三角形）。
                 PbrVertex::new([4.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
             ];
-            // 三角形 0 有效；三角形 1 越界；三角形 2 零面积共线；三角形 3 重复索引；尾部残余 2 个索引。
             let indices = vec![0, 1, 2, 0, 1, 99, 0, 1, 4, 0, 0, 1, 1, 2];
             let submeshes = vec![Submesh::new(0, 100, 5)];
             let materials = vec![
@@ -937,7 +875,6 @@ mod tests {
             Some(Aabb::new([0.0, 0.0, 0.0], [2.0, 2.0, 0.0]))
         );
 
-        // 双跑逐比特确定性断言。
         assert_eq!(
             bytemuck::cast_slice::<PbrVertex, u8>(&mesh_a.vertices),
             bytemuck::cast_slice::<PbrVertex, u8>(&mesh_b.vertices)
@@ -949,7 +886,6 @@ mod tests {
 
     #[test]
     fn simple_mesh_upload_handles_empty_degenerate_and_non_finite_inputs_deterministically() {
-        // 空顶点零 panic。
         let empty = SimpleMeshUpload::new(Vec::new(), Vec::new(), vec![0, 1, 2])
             .into_mesh_data()
             .expect("empty upload must not panic");

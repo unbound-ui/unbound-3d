@@ -1,8 +1,3 @@
-//! `unbound-3d-showcase` 官方 3D Showcase 窗口化可执行入口。
-//!
-//! 完整接入 `unbound-ui` 桌面窗口体系（无边框自定义标题栏、Mica 后景、预乘透明表面、
-//! 崩溃钩子、`ctl` 自动化入口）、统一声明式设置中心持久化以及 `unbound-updater` 自更新闭环。
-
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::path::PathBuf;
@@ -14,7 +9,6 @@ use unbound_app::prelude::{
 };
 use unbound_ui::crash::{CrashPreset, CrashRuntime};
 
-/// 从环境变量解析非空绝对路径，防止空字符串或相对路径污染当前工作目录。
 fn env_non_empty_abs_path(var: &str) -> Option<PathBuf> {
     std::env::var_os(var)
         .filter(|value| !value.is_empty())
@@ -22,7 +16,6 @@ fn env_non_empty_abs_path(var: &str) -> Option<PathBuf> {
         .filter(|path| path.is_absolute())
 }
 
-/// 解析跨平台默认崩溃日志目录（Windows：`%LOCALAPPDATA%`/`%APPDATA%`，Linux：`$XDG_STATE_HOME`/`~/.local/state`）。
 fn default_crash_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     let base = env_non_empty_abs_path("LOCALAPPDATA")
@@ -66,7 +59,6 @@ fn main() {
     if let Err(err) = run_windowed_with_host(HostProfile::DesktopApp, app, config) {
         eprintln!("unbound-3d-showcase exited with error: {err}");
     }
-    // 窗口正常退出临界区：若存在已暂存待应用更新且开启退出应用，则拉起伴生外部更新器。
     if let Err(err) = updater.on_exit() {
         eprintln!("unbound-3d-showcase updater exit handoff failed: {err}");
     }

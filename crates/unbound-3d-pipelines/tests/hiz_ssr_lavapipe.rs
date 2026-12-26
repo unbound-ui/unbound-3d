@@ -1,16 +1,3 @@
-//! Headless Mesa Lavapipe + Vulkan Validation Layers (VVL) acceptance tests for
-//! `#221` Hi-Z conservative min-depth pyramid & Screen-Space Reflections (SSR).
-//!
-//! Covers:
-//! 1. 320x180 full 9-level Hi-Z pyramid CPU readback verification (exact conservative min-depth
-//!    lower bound across all even and odd-dimension 3-tap mip levels, plus `is_history = true`);
-//! 2. Mirror-floor SSR reflection in both `SsrTraceMode::HiZ` and `SsrTraceMode::LinearBinary`,
-//!    verifying bright target reflection in floor ROI, zero NaN/Inf, and Split-Specular-IBL
-//!    energy conservation (no additive double-counting);
-//! 3. `HISTORY_VALID == 0` guard preventing black flash on first frame / camera cut;
-//! 4. Toon `SurfaceShadingFlags::DEFAULT_TOON` (`RECEIVE_IBL == 0`) exemption and high-roughness
-//!    (`roughness > 0.60`) smooth fallback to IBL.
-
 use bytemuck::{Pod, Zeroable};
 use glam::Mat4;
 use unbound_3d_core::{
@@ -244,7 +231,6 @@ fn hiz_pyramid_320x180_nine_levels_satisfy_conservative_lower_bound() {
     let mut inspector =
         IntermediateCaptureInspector::new().expect("Mesa Lavapipe headless inspector");
 
-    // Multi-depth scene spanning odd and even edges so all 9 levels including 80x45, 20x11, 10x5, 5x2 are tested.
     let mut verts = Vec::new();
     let mut indices = Vec::new();
     let mut push = |quad: (Vec<PbrVertex>, Vec<u32>)| {
@@ -252,7 +238,6 @@ fn hiz_pyramid_320x180_nine_levels_satisfy_conservative_lower_bound() {
         verts.extend(quad.0);
         indices.extend(quad.1.into_iter().map(|i| i + base));
     };
-    // Back wall covering entire viewport at z = -3.0.
     push(build_quad(
         [-5.0, -3.0, -3.0],
         [5.0, -3.0, -3.0],
@@ -260,7 +245,6 @@ fn hiz_pyramid_320x180_nine_levels_satisfy_conservative_lower_bound() {
         [-5.0, 3.0, -3.0],
         [0.0, 0.0, 1.0],
     ));
-    // Closer pillar on the left at z = -0.6.
     push(build_quad(
         [-1.2, -0.8, -0.6],
         [-0.2, -0.8, -0.6],
@@ -268,7 +252,6 @@ fn hiz_pyramid_320x180_nine_levels_satisfy_conservative_lower_bound() {
         [-1.2, 0.8, -0.6],
         [0.0, 0.0, 1.0],
     ));
-    // Mid-depth right block at z = -1.6.
     push(build_quad(
         [0.4, -0.6, -1.6],
         [1.6, -0.6, -1.6],
@@ -293,7 +276,7 @@ fn hiz_pyramid_320x180_nine_levels_satisfy_conservative_lower_bound() {
     let mut pre_cfg = DepthNormalPrepassConfig::standard(RenderLayerMask::DEFAULT);
     pre_cfg.cull_mode = CullMode::None;
     let mut hiz_cfg = HiZPyramidConfig::standard();
-    hiz_cfg.is_history = true; // Also validates History lifetime (R5 #248 reuse) across 2 frames.
+    hiz_cfg.is_history = true;
 
     let mut strategy = HiZReadbackStrategy {
         prepass: DepthNormalPrepassPart::new(pre_cfg).expect("prepass"),
@@ -308,7 +291,6 @@ fn hiz_pyramid_320x180_nine_levels_satisfy_conservative_lower_bound() {
         requests = requests.with_canvas(format!("extract_hiz_mip_{mip}"), format!("hiz_mip_{mip}"));
     }
 
-    // Run two frames so History ping-pong transitions are also exercised under VVL.
     let _frame0 = inspector
         .capture_strategy(&mut strategy, &input, &requests)
         .expect("execute frame 0");
@@ -374,7 +356,6 @@ fn hiz_pyramid_320x180_nine_levels_satisfy_conservative_lower_bound() {
         prev_h = ch;
     }
 
-    // Top 1x1 mip must equal the exact global minimum Reverse-Z depth of mip 0.
     assert!(
         (cpu_prev[0] - global_min).abs() < 1e-6,
         "1x1 top mip ({}) must equal global min ({global_min})",
@@ -419,7 +400,6 @@ impl RenderStrategy for SsrMirrorSceneStrategy {
         let vp =
             (Mat4::from_cols_array_2d(&proj) * Mat4::from_cols_array_2d(&view)).to_cols_array_2d();
 
-        // 1. Octahedral Depth/Normal Prepass (floor + bright block).
         let mut pre_cfg = DepthNormalPrepassConfig::octahedral(
             LAYER_FLOOR | LAYER_BLOCK,
             self.floor_roughness,
@@ -429,7 +409,6 @@ impl RenderStrategy for SsrMirrorSceneStrategy {
         let prepass = DepthNormalPrepassPart::new(pre_cfg)?;
         let pre = prepass.attach(&mut plan, vp, Mat4::IDENTITY.to_cols_array_2d())?;
 
-        // 2. Hi-Z Min-Depth Pyramid.
         let hiz_part = HiZPyramidPart::new(HiZPyramidConfig::standard())?;
         let hiz = hiz_part
             .attach(
@@ -440,7 +419,6 @@ impl RenderStrategy for SsrMirrorSceneStrategy {
             )?
             .expect("hiz enabled");
 
-        // 3. Synthetic HDR scene_hdr, spec_ibl_after_probe, prev_taa_hdr, and zero motion_vectors.
         let scene_hdr = plan.add_canvas(CanvasDesc {
             name: "scene_hdr".to_owned(),
             format: CanvasFormat::Rgba16Float,
@@ -520,8 +498,6 @@ impl RenderStrategy for SsrMirrorSceneStrategy {
             push_constant_size: solid_push_size,
         }));
 
-        // Floor scene_hdr = base(0.20, 0.20, 0.20) + spec_ibl(0.10, 0.20, 0.40) = (0.30, 0.40, 0.60).
-        // Bright block = (8.0, 1.2, 0.4).
         let floor_scene_push = SolidPush {
             mvp: vp,
             color: [0.30, 0.40, 0.60, 1.0],
@@ -709,7 +685,6 @@ impl RenderStrategy for SsrMirrorSceneStrategy {
             commands: Vec::new(),
         });
 
-        // 4. SSR Trace + Energy-Conserving Composite.
         let mut ssr_cfg = SsrConfig::standard();
         ssr_cfg.trace_mode = self.trace_mode;
         ssr_cfg.resolution_scale = 1.0;
@@ -753,7 +728,6 @@ fn setup_mirror_floor_inspector() -> IntermediateCaptureInspector {
     let mut inspector =
         IntermediateCaptureInspector::new().expect("Mesa Lavapipe headless inspector");
 
-    // Horizontal mirror floor at y = -0.5, spanning x in [-3, 3], z in [-3.5, 2.0].
     let (floor_v, floor_i) = build_quad(
         [-3.0, -0.5, 2.0],
         [3.0, -0.5, 2.0],
@@ -761,7 +735,6 @@ fn setup_mirror_floor_inspector() -> IntermediateCaptureInspector {
         [-3.0, -0.5, -3.5],
         [0.0, 1.0, 0.0],
     );
-    // Tall bright red-orange wall standing on the floor at z = -1.2.
     let (block_v, block_i) = build_quad(
         [-0.9, -0.5, -1.2],
         [0.9, -0.5, -1.2],
@@ -858,7 +831,6 @@ fn ssr_mirror_floor_hiz_and_linear_binary_reflect_bright_block_with_energy_conse
                 let sr = ssr[idx];
                 let o = out[idx];
 
-                // Verify strict Split-Specular-IBL energy conservation on every floor pixel.
                 let expected = composite_ssr_energy_conserving_cpu(
                     [s[0], s[1], s[2]],
                     [sp[0], sp[1], sp[2]],
@@ -874,7 +846,6 @@ fn ssr_mirror_floor_hiz_and_linear_binary_reflect_bright_block_with_energy_conse
                     );
                 }
 
-                // Bright red-orange block reflection in mirror floor ROI.
                 if sp[2] > 0.3 && sr[3] > 0.35 && sr[0] > 2.5 && o[0] > 2.0 && o[0] > o[2] * 2.0 {
                     reflected_floor_pixels += 1;
                 }

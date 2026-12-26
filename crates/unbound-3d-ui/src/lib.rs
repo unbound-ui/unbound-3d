@@ -1,16 +1,3 @@
-//! `unbound-3d-ui`：零直接 Vulkan 依赖的 3D UI 控件套件、状态机与通用事件控制器。
-//!
-//! 完整承接 7 个 3D UI 控件并直接绑定 `unbound-3d-core` 单一事实源：
-//! - [`Viewport3DDesc`] / [`emit_viewport_3d`]（含 [`Viewport3DPointerTracker`]、[`Viewport3DEvent`]、[`Viewport3DNavigationPreset`]）；
-//! - [`OrientationGizmo3DDesc`] / [`emit_orientation_gizmo_3d`]（支持脱离主视口独立组合复用）；
-//! - [`Viewport3DToolbarDesc`] / [`emit_viewport_3d_toolbar`]（完整支持 12 种 [`DebugShadingMode`]）；
-//! - [`Viewport3DCameraInspectorDesc`] / [`emit_viewport_3d_camera_inspector`]；
-//! - [`Viewport3DStatsOverlayDesc`] / [`emit_viewport_3d_stats_overlay`]；
-//! - [`Viewport3DScaleBarDesc`] / [`emit_viewport_3d_scale_bar`]；
-//! - [`LightDirectionPad3DDesc`] / [`emit_light_direction_pad_3d`]（支持主光方向、曝光与 IBL 旋转/强度）；
-//! - [`Viewport3DState`]、[`Viewport3DDisplaySettings`] 与 [`Viewport3DController`]；
-//! - 启用可选特性 `host-bridge` 时导出 [`host_bridge`] 模块一键同步至 `Viewport3DHostController`。
-
 pub mod controller;
 #[cfg(feature = "host-bridge")]
 pub mod host_bridge;
@@ -297,7 +284,6 @@ mod tests {
         let pad_rect = Rect::new(0.0, 0.0, 280.0, pad_desc.preferred_height());
         let layout = compute_light_pad_layout(pad_rect, &pad_desc);
 
-        // 拖拽 Exposure 滑条至中点。
         let exp_mid = Vec2::new(
             layout.exposure_track.origin.x + layout.exposure_track.size.x * 0.5,
             layout.exposure_track.origin.y + 4.0,
@@ -313,7 +299,6 @@ mod tests {
         let expected_exp = (LIGHT_PAD_MIN_EXPOSURE + LIGHT_PAD_MAX_EXPOSURE) * 0.5;
         assert!((vp_state.lighting.exposure - expected_exp).abs() < 1e-4);
 
-        // 拖拽 IBL Rotation 滑条至 1/4（90 度）。
         let rot_q = Vec2::new(
             layout.env_rotation_track.origin.x + layout.env_rotation_track.size.x * 0.25,
             layout.env_rotation_track.origin.y + 4.0,
@@ -336,7 +321,6 @@ mod tests {
         assert!((rotation_rad - core::f32::consts::FRAC_PI_2).abs() < 1e-4);
         assert!((intensity - 1.0).abs() < 1e-4);
 
-        // 拖拽 IBL Intensity 滑条至满格（3.0）。
         let int_max = Vec2::new(
             layout.env_intensity_track.origin.x + layout.env_intensity_track.size.x,
             layout.env_intensity_track.origin.y + 4.0,
@@ -358,7 +342,6 @@ mod tests {
 
     #[test]
     fn standalone_gizmo_pointer_tracker_and_orbit_camera_compose_without_viewport_container() {
-        // 脱离 Viewport3D 容器独立组合 OrbitCamera + OrientationGizmo3D + Viewport3DPointerTracker + NavigationPreset。
         let mut camera = OrbitCamera::default().with_up_axis(UpAxis::ZUp);
         let nav =
             Viewport3DNavigationConfig::default().with_preset(Viewport3DNavigationPreset::Blender);
@@ -408,10 +391,8 @@ mod tests {
             Viewport3DState::new(vp_id).with_bounds([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0]);
         let mut controller = Viewport3DController::new(vp_id, node);
         let mut ctx = AppContext::new(Vec2::new(800.0, 600.0));
-        // 显式关闭减弱动效，避免 Windows Server CI 默认系统动效开关影响动画过渡确定性断言。
         ctx.set_reduced_motion(false);
 
-        // 1. 滚轮缩放。
         let before_dist = state.camera.distance;
         assert!(controller.handle_app_event(
             &AppEvent::Wheel {
@@ -424,7 +405,6 @@ mod tests {
         ));
         assert!(state.camera.distance < before_dist);
 
-        // 2. 工具栏点击循环着色模式。
         let tb_hit = Viewport3DToolbarAction::CycleShading.hit_node(node);
         assert!(controller.handle_app_event(
             &AppEvent::Click {
@@ -437,7 +417,6 @@ mod tests {
         ));
         assert_eq!(state.shading_mode, DebugShadingMode::SolidWithWireframe);
 
-        // 3. 方向球点击触发视角过渡，并由 Tick 驱动收敛。
         let gizmo_hit = GizmoAxis::PosX.hit_node(node);
         assert!(controller.handle_app_event(
             &AppEvent::Click {
@@ -451,7 +430,6 @@ mod tests {
         assert!(state.is_animating());
         assert!(controller.handle_app_event(&AppEvent::Tick { dt: 0.05 }, &mut state, &mut ctx,));
 
-        // 4. 统计叠层折叠按钮点击。
         let stats_toggle = node.wrapping_add(VIEWPORT_3D_STATS_TOGGLE_SUB_OFFSET);
         assert!(!state.stats_collapsed);
         assert!(controller.handle_app_event(
@@ -465,7 +443,6 @@ mod tests {
         ));
         assert!(state.stats_collapsed);
 
-        // 5. 快捷键翻译检查。
         assert_eq!(
             translate_viewport_shortcut(AppKey::Character('5'), Modifiers::default()),
             Some(Viewport3DEvent::ToggleProjection)
@@ -508,11 +485,9 @@ mod tests {
         let mut controller = Viewport3DController::new(vp_id, node);
         let mut ctx = AppContext::new(Vec2::new(800.0, 600.0));
 
-        // 默认折叠相机检视器且裁剪模式为 Auto。
         assert!(!state.camera_inspector_open);
         assert_eq!(state.camera.clip_mode, ClipPlaneMode::Auto);
 
-        // set_bounds 在未手动设置 scene_radius 时自动记录包围球半径。
         state.set_bounds(Some(([-0.01, -0.01, -0.01], [0.01, 0.01, 0.01])));
         let auto_radius = state
             .camera
@@ -520,16 +495,13 @@ mod tests {
             .expect("set_bounds must record scene_radius when unset");
         assert!((auto_radius - (0.0003_f32).sqrt()).abs() < 1e-6);
 
-        // 若已手动设置 scene_radius，则 set_bounds 不覆写。
         state.camera.scene_radius = Some(42.0);
         state.set_bounds(Some(([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0])));
         assert_eq!(state.camera.scene_radius, Some(42.0));
 
-        // FocusBounds 调用 OrbitCamera::focus_bounds 刷新 scene_radius 与 constraints。
         assert!(state.apply_event(&Viewport3DEvent::FocusBounds));
         assert!((state.camera.scene_radius.expect("focused radius") - 3.0_f32.sqrt()).abs() < 1e-4);
 
-        // 工具栏第 8 项映射与点击切换。
         assert_eq!(Viewport3DToolbarAction::ALL.len(), 8);
         assert_eq!(
             Viewport3DToolbarAction::ToggleCameraInspector.sub_id_offset(),
@@ -562,7 +534,6 @@ mod tests {
         assert!(state.apply_event(&Viewport3DEvent::ToggleCameraInspector));
         assert!(!state.camera_inspector_open);
 
-        // SetClipMode 变更检测与去重。
         let manual = ClipPlaneMode::Manual {
             near: 5e-5,
             far: 2.5,
@@ -589,7 +560,6 @@ mod tests {
         let layout = compute_camera_inspector_layout(rect);
         let base = 4000_u64;
 
-        // 校验默认文案与 40 个交互子命中区（含 ResetCamera 偏移 40）。
         let labels = Viewport3DCameraInspectorLabels::default();
         assert_eq!(labels.clip_mode, "Clip");
         assert_eq!(labels.clip_auto, "Auto");
@@ -607,7 +577,6 @@ mod tests {
 
         let (eff_near, eff_far) = cam.effective_clip_planes();
 
-        // 点击 Manual 按钮以当前生效值切入 Manual。
         let manual_click = camera_inspector_event_for_hit(
             base,
             CameraInspectorPart::ClipModeManual.hit_node(base),
@@ -623,7 +592,6 @@ mod tests {
             }))
         );
 
-        // Auto 模式下将 Near 滑条拖至最右端：平滑切入 Manual 且防 near >= far 倒置。
         let near_track = layout.rect_for_part(CameraInspectorPart::ClipNearTrack);
         let near_max_pos = Vec2::new(
             near_track.origin.x + near_track.size.x,
@@ -643,7 +611,6 @@ mod tests {
         assert!(near <= far / 1.01 + 1e-6);
         assert!((far - eff_far).abs() < 1e-5);
 
-        // Auto 模式下将 Far 滑条拖至最左端：平滑切入 Manual 且防 far <= near 倒置。
         let far_track = layout.rect_for_part(CameraInspectorPart::ClipFarTrack);
         let far_min_pos = Vec2::new(far_track.origin.x, far_track.origin.y + 4.0);
         let far_ev =
@@ -659,7 +626,6 @@ mod tests {
         assert!((far_drag_near - eff_near).abs() < 1e-6);
         assert!(far_drag_far >= far_drag_near * 1.01 + 1e-6 - 1e-7);
 
-        // 点击 Auto 按钮切回 Auto。
         let auto_click = camera_inspector_event_for_hit(
             base,
             CameraInspectorPart::ClipModeAuto.hit_node(base),
@@ -687,14 +653,12 @@ mod tests {
         assert_eq!(format_camera_metric(2.5e6), "2.5e6");
         assert_eq!(format_camera_metric(f32::NAN), "--");
 
-        // 微米级模型动态范围下限 1e-6、上限至少 1e6。
         let mut micro_cam = OrbitCamera::default();
         micro_cam.focus_bounds([-1e-4, -1e-4, -1e-4], [1e-4, 1e-4, 1e-4]);
         let (micro_min, micro_max) = clip_plane_slider_bounds(&micro_cam);
         assert!((micro_min - 1e-6).abs() < 1e-9);
         assert!((micro_max - 1e6).abs() < 1.0);
 
-        // 验证 distance_bounds 地板已降至 1e-6（拖动 Distance 滑条至最左端可小于 1e-3）。
         let rect = Rect::new(
             0.0,
             0.0,
@@ -715,7 +679,6 @@ mod tests {
         };
         assert!((1e-6..1e-4).contains(&distance));
 
-        // 超大场景动态上限扩展至 auto_far * 20.0。
         let mut huge_cam = OrbitCamera::default();
         huge_cam.focus_bounds([-1e5, -1e5, -1e5], [1e5, 1e5, 1e5]);
         let (_, auto_far) = huge_cam.effective_clip_planes();
@@ -741,7 +704,6 @@ mod tests {
     fn viewport_state_respects_four_category_motion_policy() {
         use crate::{CategoryMotionPolicy, MotionCategory, MotionPolicy};
 
-        // 1. Movement 分类控制预设视角过渡：关闭时立即瞬切，2.0x 速率加速收敛。
         let mut state = Viewport3DState::new(ViewportId::new(801));
         let no_movement = MotionPolicy::normal().with_category(
             MotionCategory::Movement,
@@ -767,7 +729,6 @@ mod tests {
             "2.0x Movement speed must advance preset transition faster"
         );
 
-        // 2. Scrolling 分类控制轨道拖拽惯性阻尼：关闭时清零角速度并停止保活。
         let mut scroll_state = Viewport3DState::new(ViewportId::new(804));
         assert!(scroll_state.apply_event(&Viewport3DEvent::DragStart {
             mode: Viewport3DDragMode::Orbit,
@@ -785,7 +746,6 @@ mod tests {
         assert_eq!(scroll_state.angular_velocity, [0.0, 0.0]);
         assert!(!scroll_state.is_animating());
 
-        // 3. Decorative 分类控制自动转台：关闭时停止旋转与连续保活，2.0x 速率倍增角位移。
         let mut spin_state = Viewport3DState::new(ViewportId::new(805));
         assert!(spin_state.apply_event(&Viewport3DEvent::SetTurntable(true)));
         let no_decorative = MotionPolicy::normal().with_category(
@@ -826,7 +786,6 @@ mod tests {
         assert!(state.apply_event(&Viewport3DEvent::ClearMetallicOverride));
         assert_eq!(state.display.metallic_override, None);
 
-        // 重置全部材质覆盖与光照默认。
         assert!(state.apply_event(&Viewport3DEvent::SetRoughness(0.5)));
         assert!(state.apply_event(&Viewport3DEvent::SetMetallic(0.6)));
         assert!(state.apply_event(&Viewport3DEvent::SetExposure(2.5)));
@@ -838,7 +797,6 @@ mod tests {
         assert!(state.apply_event(&Viewport3DEvent::ResetLighting));
         assert!((state.lighting.exposure - default_exposure).abs() < 1e-6);
 
-        // 相机检视器 ResetCamera 命中路由。
         let cam = OrbitCamera::default();
         let rect = Rect::new(
             0.0,
@@ -864,7 +822,6 @@ mod tests {
         assert!(!state.can_undo());
         assert!(!state.can_redo());
 
-        // 连续 3 次离散修改应受 limit=2 约束。
         assert!(state.apply_event(&Viewport3DEvent::SetExposure(1.5)));
         assert!(state.apply_event(&Viewport3DEvent::SetExposure(2.0)));
         assert!(state.apply_event(&Viewport3DEvent::SetExposure(2.5)));
@@ -878,7 +835,6 @@ mod tests {
         assert!(state.apply_event(&Viewport3DEvent::Redo));
         assert!((state.lighting.exposure - 2.5).abs() < 1e-6);
 
-        // 连续编辑中途按 Esc：回滚到编辑前且不污染 Undo 栈。
         let undo_before = state.undo_len();
         state.begin_edit_gesture();
         assert!(state.is_editing());
@@ -891,7 +847,6 @@ mod tests {
         assert!((state.lighting.exposure - 2.5).abs() < 1e-6);
         assert_eq!(state.undo_len(), undo_before);
 
-        // 无活动编辑时按 Esc：优先关闭顶层浮层，其次 NoOp。
         assert_eq!(
             state.handle_escape(true),
             crate::EscapeOutcome::DismissOverlay
@@ -913,7 +868,6 @@ mod tests {
         let selected_count = options.iter().filter(|(_, _, sel)| *sel).count();
         assert_eq!(selected_count, 1);
 
-        // 非 SolidLit 模式下未展开选择器时，主按钮不应误显示为高亮选中态。
         assert!(!desc.action_selected(Viewport3DToolbarAction::CycleShading));
         let open_desc = desc.with_shading_picker_open(true);
         assert!(open_desc.action_selected(Viewport3DToolbarAction::CycleShading));
@@ -1023,7 +977,6 @@ mod tests {
         assert!(desc.roughness_overridden);
         assert!(!desc.metallic_overridden);
 
-        // 保留 1..=13 偏移并校验新增 14..=25 偏移双向映射。
         let base = 6000_u64;
         assert_eq!(LightDirectionPadPart::HemispherePad.sub_id_offset(), 1);
         assert_eq!(
@@ -1047,7 +1000,6 @@ mod tests {
             );
         }
 
-        // Azimuth/Elevation 双滑块降级往返。
         let dir = crate::azimuth_elevation_deg_to_light_dir(45.0, 60.0);
         let (az, el) = crate::light_dir_to_azimuth_elevation_deg(dir);
         assert!((az - 45.0).abs() < 1e-3);
@@ -1067,7 +1019,6 @@ mod tests {
             .is_some()
         );
 
-        // sub_a11y 必须覆盖半球板、滑条、色板与按钮。
         let out = emit_light_direction_pad_3d(base, rect, &desc, ControlState::default());
         assert!(out.sub_a11y.len() >= 20);
         assert!(
@@ -1076,7 +1027,6 @@ mod tests {
                 .any(|(id, _)| *id == LightDirectionPadPart::HemispherePad.hit_node(base))
         );
 
-        // 本地化标签结构体与导航偏好保留。
         let nav_default = Viewport3DNavigationConfig::default();
         let nav_custom = Viewport3DNavigationConfig {
             invert_y: true,
@@ -1100,7 +1050,6 @@ mod tests {
         assert_eq!(state.state_revision(), 0);
         assert!(state.dirty_mask().is_empty());
 
-        // 1. 首次有效设置应返回 true、累加对应脏域并入 Undo 栈。
         assert!(state.apply_event(&Viewport3DEvent::SetKeyLightIntensity(4.5)));
         let rev_after_intensity = state.state_revision();
         assert_eq!(rev_after_intensity, 1);
@@ -1110,14 +1059,12 @@ mod tests {
         );
         assert_eq!(state.undo_len(), 1);
 
-        // 相同值或容差内微抖动必须被去重抑制，不触发重绘也不污染 Undo 栈。
         assert!(!state.apply_event(&Viewport3DEvent::SetKeyLightIntensity(4.5)));
         assert!(!state.apply_event(&Viewport3DEvent::SetKeyLightIntensity(4.5 + 1e-7)));
         assert_eq!(state.state_revision(), rev_after_intensity);
         assert!(state.dirty_mask().is_empty());
         assert_eq!(state.undo_len(), 1);
 
-        // 夹紧边界重复拖曳：首次越界生效，后续继续越界拖曳必须返回 false。
         assert!(state.apply_event(&Viewport3DEvent::SetExposure(99.0)));
         assert_eq!(
             state.take_dirty_mask(),
@@ -1129,13 +1076,11 @@ mod tests {
         assert_eq!(state.state_revision(), rev_clamped);
         assert!(state.dirty_mask().is_empty());
 
-        // 光照方向归一化后相同应去重。
         assert!(state.apply_event(&Viewport3DEvent::SetKeyLightDir([0.0, 3.0, 4.0])));
         let rev_dir = state.state_revision();
         assert!(!state.apply_event(&Viewport3DEvent::SetKeyLightDir([0.0, 6.0, 8.0])));
         assert_eq!(state.state_revision(), rev_dir);
 
-        // 环境光强度/旋转、颜色、材质覆盖与线框不透明度均满足无变化去重。
         assert!(state.apply_event(&Viewport3DEvent::SetKeyLightColor([1.0, 0.8, 0.6])));
         assert!(!state.apply_event(&Viewport3DEvent::SetKeyLightColor([1.5, 0.8, 0.6])));
 
@@ -1164,7 +1109,6 @@ mod tests {
         assert!(!state.apply_event(&Viewport3DEvent::SetWireframeOpacity(0.5)));
         assert_eq!(state.take_dirty_mask(), crate::Viewport3DDirtyMask::DISPLAY);
 
-        // 相机姿态与导航配置重复应用去重。
         let pose = Viewport3DEvent::SetCameraPose {
             yaw: 0.75,
             pitch: 0.25,
@@ -1191,16 +1135,13 @@ mod tests {
             crate::Viewport3DDirtyMask::NAVIGATION
         );
 
-        // ResetCamera 重复调用在已处于默认姿态时应返回 false。
         assert!(state.apply_event(&Viewport3DEvent::ResetCamera));
         assert_eq!(state.take_dirty_mask(), crate::Viewport3DDirtyMask::CAMERA);
         assert!(!state.apply_event(&Viewport3DEvent::ResetCamera));
 
-        // 相机检视器开关标记 HUD 域脏。
         assert!(state.apply_event(&Viewport3DEvent::ToggleCameraInspector));
         assert_eq!(state.take_dirty_mask(), crate::Viewport3DDirtyMask::HUD);
 
-        // Undo 正确恢复并标记全量脏域。
         assert!(state.undo());
         assert_eq!(state.take_dirty_mask(), crate::Viewport3DDirtyMask::ALL);
     }
@@ -1215,7 +1156,6 @@ mod tests {
         let mut ctx_a = AppContext::new(Vec2::new(1280.0, 720.0));
         let mut ctx_b = AppContext::new(Vec2::new(1280.0, 720.0));
 
-        // 验证 dispatch_app_event 与 translate_app_event 在拖拽序列上逐事件完全一致。
         let sequence = [
             AppEvent::PointerDown {
                 pos: Vec2::new(100.0, 100.0),
@@ -1247,7 +1187,6 @@ mod tests {
             assert_eq!(via_vec, via_dispatch);
         }
 
-        // 验证 handle_app_event 在点击统计叠层折叠按钮时正确标记 HUD 脏域。
         let _ = state.take_dirty_mask();
         let mut ctrl = Viewport3DController::new(vp_id, base_node);
         let mut ctx = AppContext::new(Vec2::new(1280.0, 720.0));
@@ -1270,7 +1209,6 @@ mod tests {
         let host_rect = Rect::new(0.0, 0.0, 1280.0, 720.0);
         let camera = OrbitCamera::default();
 
-        // 1. Scale bar: 复用 metrics 推导外框矩形与直接调用 scale_bar_rect 完全一致。
         let scale_desc = Viewport3DScaleBarDesc::new(camera);
         let metrics = scale_desc.metrics(host_rect);
         assert_eq!(
@@ -1278,7 +1216,6 @@ mod tests {
             scale_desc.scale_bar_rect(host_rect)
         );
 
-        // 2. Toolbar: 复用 pill_rect 推导按钮矩形与 button_rects 完全一致。
         let tb_desc = Viewport3DToolbarDesc::new();
         let pill = tb_desc.toolbar_rect(host_rect);
         assert_eq!(
@@ -1286,7 +1223,6 @@ mod tests {
             tb_desc.button_rects(host_rect)
         );
 
-        // 3. Stats overlay: 复用展开态与外框矩形与原接口完全一致，且单缓冲格式化文本完整无缺。
         let mut stats = Viewport3DStatsData::new();
         stats.vertex_count = 12_345;
         stats.triangle_count = 4_567;
@@ -1316,7 +1252,6 @@ mod tests {
         assert_eq!(shaped_texts[0], format!("{} -", stats_desc.labels.badge));
         assert_eq!(&shaped_texts[1..], expected_lines.as_slice());
 
-        // 4. Camera inspector: 复用预计算布局映射拖曳事件与完整重算完全一致。
         let insp_rect = Rect::new(20.0, 20.0, CAMERA_INSPECTOR_DEFAULT_WIDTH, 420.0);
         let insp_layout = compute_camera_inspector_layout(insp_rect);
         let yaw_rect = insp_layout.rect_for_part(CameraInspectorPart::YawTrack);
@@ -1340,7 +1275,6 @@ mod tests {
             )
         );
 
-        // 5. Light direction pad: 复用预计算布局映射拖曳事件与完整重算完全一致。
         let lighting = LightingConfig::default();
         let display = Viewport3DDisplaySettings::default();
         let light_desc = LightDirectionPad3DDesc::from_lighting(&lighting, &display);
@@ -1400,7 +1334,6 @@ mod tests {
         assert_eq!(out.surfaces.len(), 1);
         assert!(panel.reload_badge.diagnostic_line().is_some());
 
-        // 展开下拉菜单并选中 Depth 缓冲。
         let open_act = panel.handle_hit(
             base_id,
             crate::DebugInspectorPart::DropdownTrigger.hit_node(base_id),
@@ -1422,7 +1355,6 @@ mod tests {
         assert!(!panel.dropdown_open);
         assert_eq!(panel.selected_buffer_index, 1);
 
-        // 切换 Layer 0 开关后再点击 All 恢复全显。
         let toggle_act = panel.handle_hit(
             base_id,
             crate::DebugInspectorPart::LayerToggle(0).hit_node(base_id),
@@ -1446,7 +1378,6 @@ mod tests {
             unbound_3d_core::RenderLayerMask::ALL
         );
 
-        // 触发抓图与热重载按钮。
         assert_eq!(
             panel.handle_hit(
                 base_id,
@@ -1469,12 +1400,10 @@ mod tests {
         let host = unbound_3d_host::Viewport3DHostController::new(ViewportId::new(21499));
         let mut panel = crate::Viewport3DDebugInspectorPanel::new();
         panel.sync_from_host(&host);
-        // 默认策略下至少包含 Beauty 与自动枚举的缓冲条目。
         assert!(!panel.buffer_options.is_empty());
         assert!(panel.buffer_options[0].is_beauty());
 
         let base_id = 12_000_u64;
-        // 切换第 0 层可见性并验证同步写回宿主控制器。
         let _ = panel.handle_hit_with_host(
             base_id,
             crate::DebugInspectorPart::LayerToggle(0).hit_node(base_id),
@@ -1489,7 +1418,6 @@ mod tests {
             unbound_3d_core::RenderLayerMask::ALL
         );
 
-        // 点击 All 恢复全显。
         let _ = panel.handle_hit_with_host(
             base_id,
             crate::DebugInspectorPart::LayerAllButton.hit_node(base_id),
@@ -1500,7 +1428,6 @@ mod tests {
             unbound_3d_core::RenderLayerMask::ALL
         );
 
-        // 验证热重载错误诊断状态映射。
         let fake_err_status = unbound_3d_host::ShaderHotReloadStatus {
             watched_count: 2,
             pending_compilations: 0,

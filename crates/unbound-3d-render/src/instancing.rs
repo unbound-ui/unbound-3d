@@ -1,5 +1,3 @@
-//! 多物体 GPU Instancing 实例数据布局、Vulkan 顶点流描述与按网格合批构建器。
-
 use std::collections::BTreeMap;
 
 use ash::vk;
@@ -13,21 +11,18 @@ use unbound_3d_core::{
 use crate::batching::RenderPassBucket;
 use crate::math::{canonicalize_mat4, canonicalize_zero};
 
-/// 多网格资源池中的稳定网格逻辑标识。
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
 )]
 pub struct MeshId(pub u32);
 
 impl MeshId {
-    /// 构造指定原始编号的网格标识。
     #[inline]
     #[must_use]
     pub const fn new(raw: u32) -> Self {
         Self(raw)
     }
 
-    /// 返回底层 `u32` 编号。
     #[inline]
     #[must_use]
     pub const fn raw(self) -> u32 {
@@ -35,49 +30,33 @@ impl MeshId {
     }
 }
 
-/// CPU 侧场景实例提交描述符（关联网格池条目、世界变换矩阵与每实例颜色/材质调制）。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SceneInstance {
-    /// 稳定实例标识（用于 BVH 增量同步与确定性合批排序）。
     pub instance_id: u32,
-    /// 引用的网格资源池标识。
     pub mesh_id: MeshId,
-    /// 列主序 4x4 世界模型变换矩阵。
     pub model_matrix: [[f32; 4]; 4],
-    /// 每实例线性空间颜色/透明度乘子（默认 `[1.0, 1.0, 1.0, 1.0]` 保持原材质不变）。
     pub base_color_tint: [f32; 4],
-    /// 每实例材质调制参数：`[roughness_scale, metallic_offset, emissive_scale, reserved]`。
     pub material_params: [f32; 4],
-    /// 是否参与方向光阴影深度 Pass 投射。
     pub cast_shadow: bool,
-    /// 粗粒度显隐开关（`false` 时不计入本帧渲染提交）。
     pub visible: bool,
-    /// 可选全局 SSBO 骨骼矩阵池起始偏移索引（`Some(offset)` 时在蒙皮着色器中按 `offset + joint_idx` 采样）。
     pub skin_palette_offset: Option<u32>,
-    /// 实例包围盒剔除模式（默认 `BoundsMode::ConservativeStatic { padding: 0.0 }`）。
     pub bounds_mode: BoundsMode,
-    /// 64 位 CPU/场景级渲染层掩码（默认 [`RenderLayerMask::DEFAULT`]，与硬件 Stencil 无关）。
     #[serde(default)]
     pub layer_mask: RenderLayerMask,
-    /// 可选通用材质句柄（默认 [`MaterialHandle::INVALID`]，供自定义策略与 Bindless 材质池索引）。
     #[serde(default)]
     pub material_handle: MaterialHandle,
-    /// 上一帧世界模型变换矩阵（`None` 表示首帧或静止回退，避免跳变伪影）。
     #[serde(default)]
     pub prev_model_matrix: Option<[[f32; 4]; 4]>,
-    /// 实例所属三队列渲染排序桶（默认 [`RenderPassBucket::Opaque`]）。
     #[serde(default)]
     pub pass_bucket: RenderPassBucket,
 }
 
 impl SceneInstance {
-    /// 使用 `glam::Mat4` 构造默认可见且投射阴影的场景实例。
     #[must_use]
     pub fn new(instance_id: u32, mesh_id: MeshId, model_matrix: Mat4) -> Self {
         Self::from_cols_array_2d(instance_id, mesh_id, model_matrix.to_cols_array_2d())
     }
 
-    /// 使用列主序二维数组构造默认场景实例。
     #[must_use]
     pub const fn from_cols_array_2d(
         instance_id: u32,
@@ -101,14 +80,12 @@ impl SceneInstance {
         }
     }
 
-    /// 设置每实例线性空间颜色/透明度乘子。
     #[must_use]
     pub const fn with_color_tint(mut self, tint: [f32; 4]) -> Self {
         self.base_color_tint = tint;
         self
     }
 
-    /// 设置每实例材质调制参数（粗糙度倍率、金属度偏移、自发光倍率）。
     #[must_use]
     pub const fn with_material_params(
         mut self,
@@ -120,49 +97,42 @@ impl SceneInstance {
         self
     }
 
-    /// 设置是否向阴影贴图投射阴影。
     #[must_use]
     pub const fn with_cast_shadow(mut self, cast_shadow: bool) -> Self {
         self.cast_shadow = cast_shadow;
         self
     }
 
-    /// 设置实例可见性开关。
     #[must_use]
     pub const fn with_visible(mut self, visible: bool) -> Self {
         self.visible = visible;
         self
     }
 
-    /// 设置实例在全局 SSBO 骨骼矩阵池中的起始矩阵偏移索引（多实例可共享同一偏移实现大群共享动画池）。
     #[must_use]
     pub const fn with_skin_palette_offset(mut self, offset: Option<u32>) -> Self {
         self.skin_palette_offset = offset;
         self
     }
 
-    /// 设置实例的包围盒剔除模式（[`BoundsMode::ConservativeStatic`] / [`BoundsMode::PerJointUnion`] / [`BoundsMode::Disabled`]）。
     #[must_use]
     pub const fn with_bounds_mode(mut self, bounds_mode: BoundsMode) -> Self {
         self.bounds_mode = bounds_mode;
         self
     }
 
-    /// 设置实例所属的 64 位 [`RenderLayerMask`] 渲染层掩码。
     #[must_use]
     pub const fn with_layer_mask(mut self, layer_mask: RenderLayerMask) -> Self {
         self.layer_mask = layer_mask;
         self
     }
 
-    /// 设置实例关联的通用 [`MaterialHandle`] 材质句柄。
     #[must_use]
     pub const fn with_material_handle(mut self, material_handle: MaterialHandle) -> Self {
         self.material_handle = material_handle;
         self
     }
 
-    /// 设置上一帧世界模型变换矩阵（原始列主序数组，`None` 表示无历史回退）。
     #[must_use]
     pub const fn with_prev_model_matrix(
         mut self,
@@ -172,28 +142,24 @@ impl SceneInstance {
         self
     }
 
-    /// 使用 `glam::Mat4` 设置上一帧世界模型变换矩阵。
     #[must_use]
     pub fn with_prev_model_mat4(mut self, prev_model_matrix: Mat4) -> Self {
         self.prev_model_matrix = Some(prev_model_matrix.to_cols_array_2d());
         self
     }
 
-    /// 设置实例所属三队列渲染排序桶（[`RenderPassBucket`]）。
     #[must_use]
     pub const fn with_pass_bucket(mut self, pass_bucket: RenderPassBucket) -> Self {
         self.pass_bucket = pass_bucket;
         self
     }
 
-    /// 以 `glam::Mat4` 读取模型变换矩阵。
     #[inline]
     #[must_use]
     pub fn model_mat4(&self) -> Mat4 {
         Mat4::from_cols_array_2d(&self.model_matrix)
     }
 
-    /// 以 `glam::Mat4` 读取上一帧模型变换矩阵（若未设置或含非有限值则返回 `None`）。
     #[inline]
     #[must_use]
     pub fn prev_model_mat4(&self) -> Option<Mat4> {
@@ -205,14 +171,12 @@ impl SceneInstance {
         }
     }
 
-    /// 返回生效的上一帧模型变换矩阵；无历史或含非有限值时安全回退至当前帧 `model_mat4()`（零速度）。
     #[inline]
     #[must_use]
     pub fn effective_prev_model_mat4(&self) -> Mat4 {
         self.prev_model_mat4().unwrap_or_else(|| self.model_mat4())
     }
 
-    /// 转换为严格 96 字节对齐的 GPU 实例缓冲记录（自动消毒非有限浮点值）。
     #[must_use]
     pub fn to_gpu_instance(&self) -> GpuInstanceData {
         let m = self.model_matrix;
@@ -265,21 +229,14 @@ impl SceneInstance {
     }
 }
 
-/// GPU 实例顶点流结构体（严格 96 字节、`#[repr(C)]`、`Pod`），绑定至 Vulkan Binding 1。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct GpuInstanceData {
-    /// 世界模型矩阵第 0 列（location 5）。
     pub model_col0: [f32; 4],
-    /// 世界模型矩阵第 1 列（location 6）。
     pub model_col1: [f32; 4],
-    /// 世界模型矩阵第 2 列（location 7）。
     pub model_col2: [f32; 4],
-    /// 世界模型矩阵第 3 列（location 8）。
     pub model_col3: [f32; 4],
-    /// 每实例线性颜色与透明度乘子（location 9）。
     pub color_tint: [f32; 4],
-    /// 每实例材质调制参数（location 10）。
     pub material_params: [f32; 4],
 }
 
@@ -296,7 +253,6 @@ const _: () = {
 };
 
 impl GpuInstanceData {
-    /// 构造单位变换、无色彩/材质偏移的默认实例数据（供单物体向后兼容路径复用）。
     #[must_use]
     pub const fn identity() -> Self {
         Self {
@@ -309,7 +265,6 @@ impl GpuInstanceData {
         }
     }
 
-    /// 返回 PBR 主通道的 Binding 1 实例化顶点输入描述（locations 5..=10）。
     pub fn pbr_vertex_input_descriptions() -> (
         vk::VertexInputBindingDescription,
         [vk::VertexInputAttributeDescription; 6],
@@ -355,7 +310,6 @@ impl GpuInstanceData {
         (binding, attrs)
     }
 
-    /// 返回阴影深度通道的 Binding 1 实例化顶点输入描述（仅绑定模型矩阵 locations 5..=8）。
     pub fn shadow_vertex_input_descriptions() -> (
         vk::VertexInputBindingDescription,
         [vk::VertexInputAttributeDescription; 4],
@@ -391,7 +345,6 @@ impl GpuInstanceData {
         (binding, attrs)
     }
 
-    /// 返回 PBR 蒙皮通道的 Binding 2 实例化顶点输入描述（locations 5..=10 与 location 13 `u32` 骨骼池偏移）。
     pub fn pbr_skinned_vertex_input_descriptions() -> (
         vk::VertexInputBindingDescription,
         [vk::VertexInputAttributeDescription; 7],
@@ -442,7 +395,6 @@ impl GpuInstanceData {
         (binding, attrs)
     }
 
-    /// 返回阴影蒙皮通道的 Binding 2 实例化顶点输入描述（locations 5..=8 与 location 13 `u32` 骨骼池偏移）。
     pub fn shadow_skinned_vertex_input_descriptions() -> (
         vk::VertexInputBindingDescription,
         [vk::VertexInputAttributeDescription; 5],
@@ -484,28 +436,20 @@ impl GpuInstanceData {
     }
 }
 
-/// 单个同网格实例化绘制批次（对应 Instance Buffer 中一段连续区间）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InstanceBatch {
-    /// 所属网格资源池标识。
     pub mesh_id: MeshId,
-    /// 在当前 Pass 实例缓冲中的起始实例索引（传给 `cmd_draw_indexed` 的 `firstInstance`）。
     pub first_instance: u32,
-    /// 本批次合并绘制的实例数量（传给 `cmd_draw_indexed` 的 `instanceCount`）。
     pub instance_count: u32,
 }
 
-/// 确定性实例合批排序键：按 `(mesh_id, instance_id)` 全序排列。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct InstanceSortKey {
-    /// 所属网格资源池标识。
     pub mesh_id: MeshId,
-    /// 稳定实例逻辑标识。
     pub instance_id: u32,
 }
 
 impl InstanceSortKey {
-    /// 从 [`SceneInstance`] 提取确定性实例排序键。
     #[inline]
     #[must_use]
     pub const fn from_instance(instance: &SceneInstance) -> Self {
@@ -516,12 +460,9 @@ impl InstanceSortKey {
     }
 }
 
-/// 已解析世界包围盒的活动实例条目。
 #[derive(Debug, Clone, Copy)]
 pub struct ResolvedInstance {
-    /// 原始场景实例描述。
     pub instance: SceneInstance,
-    /// `None` 表示 `BoundsMode::Disabled`（免剔除直通实例）。
     pub world_bounds: Option<Aabb>,
 }
 
@@ -536,15 +477,6 @@ fn cmp_instances_canonical(a: &SceneInstance, b: &SceneInstance) -> core::cmp::O
         .then_with(|| a.cast_shadow.cmp(&b.cast_shadow))
 }
 
-/// 从原始场景实例列表与各网格局部包围盒映射构建规范化解析列表、SAH BVH 与免剔除槽位表。
-///
-/// 构建前先按 `(mesh_id, instance_id, gpu_bytes, cast_shadow)` 执行全序归约，确保同集合正序/反序/乱序输入
-/// 均生成逐比特一致的槽位表、BVH 与后续合批字节流。
-///
-/// 依据每个实例的 [`BoundsMode`] 分发：
-/// - `ConservativeStatic`：按保守 `padding` 扩展局部 AABB 后变换至世界空间入 BVH；
-/// - `PerJointUnion`：优先使用实时骨骼并集世界 AABB 入 BVH；
-/// - `Disabled`：不入 BVH，直接记入 `unbounded_slots`，在主视口与阴影视口均免剔除直通。
 pub fn build_scene_bvh(
     instances: &[SceneInstance],
     mesh_local_bounds: &BTreeMap<MeshId, Aabb>,
@@ -579,7 +511,6 @@ pub fn build_scene_bvh(
         });
     }
 
-    // 规范化全序排列，彻底消除输入切片顺序对槽位索引、BVH 拓扑与合批字节流的影响。
     resolved.sort_unstable_by(|a, b| cmp_instances_canonical(&a.instance, &b.instance));
 
     let mut bvh_items = Vec::with_capacity(resolved.len());
@@ -596,9 +527,6 @@ pub fn build_scene_bvh(
     (resolved, bvh, unbounded_slots)
 }
 
-/// 对指定视锥执行 BVH 剔除并合入 `BoundsMode::Disabled` 免剔除实例，再按 `(MeshId, instance_id)` 确定性合批。
-///
-/// 返回 `(batches, visible_count, combined_visible_bounds)`。
 pub fn cull_and_batch_view(
     resolved: &[ResolvedInstance],
     bvh: &Bvh,
@@ -620,10 +548,6 @@ pub fn cull_and_batch_view(
     )
 }
 
-/// 对指定视锥执行 BVH 剔除、64 位 [`RenderLayerMask`] 分层过滤并合入 `BoundsMode::Disabled` 免剔除实例，
-/// 再按 `(MeshId, instance_id)` 确定性合批。
-///
-/// 返回 `(batches, visible_count, combined_visible_bounds)`。
 #[allow(clippy::too_many_arguments)]
 pub fn cull_and_batch_view_with_layer_mask(
     resolved: &[ResolvedInstance],
@@ -651,7 +575,6 @@ pub fn cull_and_batch_view_with_layer_mask(
         })
     });
 
-    // 按规范化全序键排序，使同网格实例自然连续以便合并为单个 GPU Instancing 批次。
     visible_slot_scratch.sort_unstable_by(|&a, &b| {
         let ra = &resolved[a as usize].instance;
         let rb = &resolved[b as usize].instance;
@@ -723,7 +646,6 @@ mod tests {
         local_bounds.insert(MeshId(2), unit_box);
 
         let mut instances = Vec::with_capacity(1200);
-        // 1000 个 MeshId(1) 位于视野内 x/z ∈ [-8, 8]。
         for i in 0..1000_u32 {
             let gx = (i % 40) as f32 * 0.4 - 7.8;
             let gz = (i / 40) as f32 * 0.4 - 5.0;
@@ -733,7 +655,6 @@ mod tests {
                 Mat4::from_translation(Vec3::new(gx, 0.0, gz)),
             ));
         }
-        // 200 个 MeshId(2) 位于远端 z = -200（主相机与阴影相机均不可见）。
         for i in 0..200_u32 {
             instances.push(SceneInstance::new(
                 1000 + i,
@@ -768,7 +689,6 @@ mod tests {
         assert_eq!(batches[0].first_instance, 0);
         assert_eq!(batches[0].instance_count, 1000);
 
-        // 阴影视锥仅覆盖 x/z ∈ [-3, 3]，应独立剔除更多实例。
         let shadow_vp = orthographic_rh_zo_glam(3.0, 1.0, 1.0, 40.0)
             * look_at_rh_glam(Vec3::new(0.0, 20.0, 0.01), Vec3::ZERO, Vec3::Y);
         let shadow_frustum = Frustum::from_view_proj(shadow_vp);
@@ -792,7 +712,6 @@ mod tests {
         let tight_box = Aabb::new([-0.2, -0.2, -0.2], [0.2, 0.2, 0.2]);
         local_bounds.insert(MeshId(1), tight_box);
 
-        // 主视锥与阴影视锥均聚焦在原点附近 x ∈ [-1, 1]。
         let main_vp = orthographic_rh_zo_glam(1.0, 1.0, 0.1, 10.0)
             * look_at_rh_glam(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Y);
         let main_frustum = Frustum::from_view_proj(main_vp);
@@ -801,11 +720,6 @@ mod tests {
             * look_at_rh_glam(Vec3::new(0.0, 5.0, 0.01), Vec3::ZERO, Vec3::Y);
         let shadow_frustum = Frustum::from_view_proj(shadow_vp);
 
-        // 4 个实例均置于 x = 2.0（默认静止包围盒位于主视锥与阴影视锥之外）：
-        // - id 0: ConservativeStatic { padding: 0.0 } -> 应被剔除；
-        // - id 1: ConservativeStatic { padding: 1.2 } -> 扩展后进入 [-1, 1]，主/阴影均可见；
-        // - id 2: PerJointUnion（骨骼向左延伸 -1.6m 进入视锥）-> 主/阴影均可见；
-        // - id 3: Disabled（置身极远端 x = 500.0 且 cast_shadow = false）-> 主视口必可见，阴影因 cast_shadow=false 不绘制。
         let pose_mats = [
             Mat3x4::IDENTITY,
             Mat3x4::from_mat4(Mat4::from_translation(Vec3::new(-1.6, 0.0, 0.0))),
@@ -849,7 +763,6 @@ mod tests {
             &mut slots,
             &mut gpu_out,
         );
-        // 主视口：id 1、id 2、id 3 可见，id 0 被剔除。
         assert_eq!(main_vis, 3);
         assert_eq!(main_batches.len(), 1);
         assert_eq!(gpu_out[0].material_params[3].to_bits(), 4);
@@ -865,7 +778,6 @@ mod tests {
             &mut slots,
             &mut gpu_out,
         );
-        // 阴影视口：id 1、id 2 可见（id 0 被剔除，id 3 关闭了阴影投射）。
         assert_eq!(shadow_vis, 2);
     }
 
@@ -887,14 +799,12 @@ mod tests {
         assert_eq!(with_hist.effective_prev_model_mat4(), prev);
         assert_eq!(with_hist.pass_bucket, RenderPassBucket::Transparent);
 
-        // 非有限历史矩阵必须安全回退为当前帧矩阵。
         let mut nan_prev = prev.to_cols_array_2d();
         nan_prev[0][0] = f32::NAN;
         let broken = inst.with_prev_model_matrix(Some(nan_prev));
         assert_eq!(broken.prev_model_mat4(), None);
         assert_eq!(broken.effective_prev_model_mat4(), curr);
 
-        // 缺少新字段的旧版 JSON 必须向后兼容反序列化。
         let mut value = serde_json::to_value(inst).expect("serialize scene instance");
         let obj = value.as_object_mut().expect("object");
         obj.remove("prev_model_matrix");

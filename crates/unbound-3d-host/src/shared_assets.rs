@@ -1,12 +1,3 @@
-//! 跨视口共享全局资产池（CPU 影子状态 + 按 `vk::Device` 引用计数的 GPU 显存池）。
-//!
-//! 同一进程下的多个 [`crate::Viewport3DHostController`] 可共享同一个 [`SharedHostAssetPool`]：
-//! - 相同 `MeshId`、贴图逻辑 ID、通用 `MaterialHandle` 字节块与骨骼矩阵 SSBO 在同一 Vulkan 设备上
-//!   仅上传并常驻一份显存，避免多视口重复拷贝；
-//! - 多个视口并发挂载或卸载时按 `vk::Device` 句柄维护引用计数：仅当该设备上最后一个视口卸载（或发生
-//!   `DeviceLost` 重建）时才释放共享 GPU 资源，单视口关闭不影响其余存活视口；
-//! - 实现 `unbound_3d_render::BindlessResourcePool` 只读查询契约，供自定义 `RenderStrategy` 构图期校验句柄有效性。
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
@@ -24,14 +15,12 @@ use unbound_gpu::{GpuError, ViewportDeviceContext, ViewportId};
 
 use crate::{Viewport3DHostController, map_gpu_to_render_error, map_render_error};
 
-/// 共享资产池中缓存的单个纹理 CPU 影子条目。
 #[derive(Clone)]
 pub(crate) struct ShadowTextureEntry {
     pub(crate) data: Arc<TextureRgba8>,
     pub(crate) revision: u64,
 }
 
-/// 共享资产池中缓存的单个多物体网格 CPU 影子条目。
 #[derive(Clone)]
 pub(crate) struct ShadowPoolMeshEntry {
     pub(crate) mesh: MeshData,
@@ -40,39 +29,25 @@ pub(crate) struct ShadowPoolMeshEntry {
     pub(crate) vertex_revision: u64,
 }
 
-/// 共享资产池中缓存的单个通用材质字节块 CPU 影子条目。
 #[derive(Clone)]
 pub(crate) struct ShadowMaterialEntry {
     pub(crate) bytes: Arc<Vec<u8>>,
     pub(crate) revision: u64,
 }
 
-/// 共享全局资产池运行时诊断快照（用于多视口 VRAM 共享与零重复上传核验）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SharedAssetDiagnostics {
-    /// 当前挂载到共享 GPU 设备的活跃视口数量。
     pub attached_viewport_count: usize,
-    /// CPU 影子多物体网格池中的网格数量。
     pub pool_mesh_count: usize,
-    /// CPU 影子纹理池中的纹理数量。
     pub texture_count: usize,
-    /// CPU 影子通用材质 SSBO 中的材质数量。
     pub material_count: usize,
-    /// CPU 影子全局骨骼矩阵池长度。
     pub skin_matrix_count: usize,
-    /// 当前活跃 GPU 设备上共享资产显存池占用（字节；全部视口卸载后归零）。
     pub shared_vram_bytes: u64,
-    /// 全局 GPU 网格累计上传次数（同设备多视口共享时相同修订版仅上传一次）。
     pub gpu_mesh_uploads: u64,
-    /// 全局 GPU 纹理累计上传次数（同设备多视口共享时相同修订版仅上传一次）。
     pub gpu_texture_uploads: u64,
-    /// 全局 GPU 通用材质 SSBO 累计上传次数。
     pub gpu_material_uploads: u64,
-    /// 全局 GPU 骨骼矩阵 SSBO 累计上传次数。
     pub gpu_skin_uploads: u64,
-    /// 共享 GPU 设备池初始化次数（同设备多视口仅初始化一次，`DeviceLost` 恢复后递增）。
     pub device_attach_count: u64,
-    /// 共享 GPU 设备池销毁次数（最后一个视口卸载时递增）。
     pub device_detach_count: u64,
 }
 
@@ -115,7 +90,6 @@ struct SharedGpuMaterialEntry {
     revision: u64,
 }
 
-/// 绑定到单个 `vk::Device` 的共享 GPU 资产显存池。
 struct SharedGpuDeviceEntry {
     ctx: DeviceContext,
     attached_viewports: BTreeSet<ViewportId>,
@@ -271,11 +245,6 @@ impl SharedGpuRegistry {
     }
 }
 
-/// 跨视口共享的全局资产池句柄（线程安全，按 `Arc` 轻量克隆）。
-///
-/// 通过 [`Viewport3DHostController::with_shared_assets`] 或
-/// [`SharedHostAssetPool::create_viewport_controller`] 将多个视口绑定到同一池实例后，
-/// 相同网格、贴图、通用材质 SSBO 与骨骼矩阵在同一 Vulkan 设备上仅上传并常驻一份显存。
 #[derive(Clone, Default)]
 pub struct SharedHostAssetPool {
     shadow: Arc<Mutex<SharedAssetShadowState>>,
@@ -310,19 +279,16 @@ fn lock_gpu(mutex: &Mutex<SharedGpuRegistry>) -> std::sync::MutexGuard<'_, Share
 }
 
 impl SharedHostAssetPool {
-    /// 创建一个新的跨视口共享全局资产池。
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 创建并绑定到当前共享资产池的新 [`Viewport3DHostController`]。
     #[must_use]
     pub fn create_viewport_controller(&self, viewport_id: ViewportId) -> Viewport3DHostController {
         Viewport3DHostController::with_shared_assets(viewport_id, self.clone())
     }
 
-    /// 向全局共享网格池注册或替换指定 [`MeshId`] 的网格资产。
     pub fn set_pool_mesh(&self, mesh_id: MeshId, mesh: MeshData) {
         let mut shadow = lock_shadow(&self.shadow);
         shadow.pool_mesh_revision_seq = shadow.pool_mesh_revision_seq.wrapping_add(1);
@@ -338,19 +304,16 @@ impl SharedHostAssetPool {
         );
     }
 
-    /// 从全局共享网格池移除指定 [`MeshId`] 的网格资产；若存在则返回 `true`。
     pub fn remove_pool_mesh(&self, mesh_id: MeshId) -> bool {
         let mut shadow = lock_shadow(&self.shadow);
         shadow.pool_meshes.remove(&mesh_id).is_some()
     }
 
-    /// 清空全局共享网格池中的全部网格资产。
     pub fn clear_pool_meshes(&self) {
         let mut shadow = lock_shadow(&self.shadow);
         shadow.pool_meshes.clear();
     }
 
-    /// 对全局共享网格池中指定 [`MeshId`] 的网格提交帧间动画顶点热更新。
     pub fn update_pool_mesh_vertices(&self, mesh_id: MeshId, update: FrameVertexUpdate) -> bool {
         let mut shadow = lock_shadow(&self.shadow);
         let Some(entry) = shadow.pool_meshes.get_mut(&mesh_id) else {
@@ -361,7 +324,6 @@ impl SharedHostAssetPool {
         true
     }
 
-    /// 向全局共享贴图池提交或替换指定逻辑 ID 的 RGBA8 纹理，并返回对应 Bindless 贴图句柄。
     pub fn upload_texture(&self, texture_id: u32, texture: TextureRgba8) -> BindlessTextureHandle {
         let mut shadow = lock_shadow(&self.shadow);
         shadow.texture_revision_seq = shadow.texture_revision_seq.wrapping_add(1);
@@ -376,13 +338,11 @@ impl SharedHostAssetPool {
         BindlessTextureHandle::new(texture_id)
     }
 
-    /// 从全局共享贴图池移除指定逻辑 ID 的纹理影子条目；若存在则返回 `true`。
     pub fn remove_texture(&self, texture_id: u32) -> bool {
         let mut shadow = lock_shadow(&self.shadow);
         shadow.textures.remove(&texture_id).is_some()
     }
 
-    /// 向全局共享材质 SSBO 池写入或更新指定 [`MaterialHandle`] 的通用字节块载荷。
     pub fn set_material_bytes(&self, handle: MaterialHandle, bytes: Vec<u8>) {
         if !handle.is_valid() {
             return;
@@ -399,33 +359,28 @@ impl SharedHostAssetPool {
         );
     }
 
-    /// 从全局共享材质 SSBO 池移除指定 [`MaterialHandle`]；若存在则返回 `true`。
     pub fn remove_material(&self, handle: MaterialHandle) -> bool {
         let mut shadow = lock_shadow(&self.shadow);
         shadow.materials.remove(&handle).is_some()
     }
 
-    /// 清空全局共享材质 SSBO 池中的全部材质条目。
     pub fn clear_materials(&self) {
         let mut shadow = lock_shadow(&self.shadow);
         shadow.materials.clear();
     }
 
-    /// 提交全局共享 SSBO 48B [`Mat3x4`] 骨骼矩阵池。
     pub fn set_skin_matrices(&self, matrices: Vec<Mat3x4>) {
         let mut shadow = lock_shadow(&self.shadow);
         shadow.skin_matrices = Arc::new(matrices);
         shadow.skin_matrices_revision = shadow.skin_matrices_revision.wrapping_add(1);
     }
 
-    /// 清空全局共享骨骼矩阵池。
     pub fn clear_skin_matrices(&self) {
         let mut shadow = lock_shadow(&self.shadow);
         shadow.skin_matrices = Arc::new(Vec::new());
         shadow.skin_matrices_revision = shadow.skin_matrices_revision.wrapping_add(1);
     }
 
-    /// 返回当前全局共享资产池的运行时诊断快照。
     #[must_use]
     pub fn diagnostics(&self) -> SharedAssetDiagnostics {
         let shadow = lock_shadow(&self.shadow);
@@ -446,16 +401,11 @@ impl SharedHostAssetPool {
         }
     }
 
-    /// 返回当前全部已挂载设备上的共享资产显存池占用字节数。
     #[must_use]
     pub fn shared_vram_bytes(&self) -> u64 {
         lock_gpu(&self.gpu).total_vram_bytes()
     }
 
-    /// 为指定设备上的自定义 [`crate::RenderStrategy`] 构造复用共享显存池的绘制资源表。
-    ///
-    /// 直接引用同设备上已上传的 [`GpuMesh`] VBO/IBO 句柄，实现多视口零重复显存上传，
-    /// 同时保留当前视口每个 [`SceneInstance`] 的 64 位 `RenderLayerMask` 与可见性标记。
     #[must_use]
     pub(crate) fn build_draw_resource_table(
         &self,
@@ -503,12 +453,10 @@ impl SharedHostAssetPool {
         table
     }
 
-    /// 显式清空共享池中的全部 CPU 影子资产（跨视口生效；保留版本号递增以避免旧修订误判）。
     pub fn clear_all_assets(&self) {
         self.reset_shadow_assets();
     }
 
-    /// 重置共享池中的全部 CPU 影子资产（保留已有版本递增值避免旧修订误判）。
     pub(crate) fn reset_shadow_assets(&self) {
         let mut shadow = lock_shadow(&self.shadow);
         shadow.pool_meshes.clear();
@@ -518,7 +466,6 @@ impl SharedHostAssetPool {
         shadow.skin_matrices_revision = shadow.skin_matrices_revision.wrapping_add(1);
     }
 
-    /// 导出供 `HostSceneSnapshot` 与 `Unbound3DViewportPass` 使用的 CPU 影子资产摘要。
     pub(crate) fn snapshot_summary(&self) -> (usize, usize, usize, u64, Vec<u32>) {
         let shadow = lock_shadow(&self.shadow);
         (
@@ -530,7 +477,6 @@ impl SharedHostAssetPool {
         )
     }
 
-    /// 导出当前全部 CPU 影子资产快照（供 `PbrRenderer` 兼容回放路径读取）。
     #[expect(
         clippy::type_complexity,
         reason = "internal attach replay tuple avoids extra wrapper allocations"
@@ -562,7 +508,6 @@ impl SharedHostAssetPool {
         )
     }
 
-    /// 提取相对视口本地已同步修订版的增量资产变更（供默认 PBR 兼容渲染器消费）。
     #[expect(
         clippy::type_complexity,
         reason = "internal incremental sync tuple avoids extra wrapper allocations"
@@ -629,7 +574,6 @@ impl SharedHostAssetPool {
         )
     }
 
-    /// 将指定视口挂载到对应 `vk::Device` 的共享 GPU 资产池，并在首次挂载时重放影子资产。
     pub(crate) fn attach_viewport(
         &self,
         viewport_id: ViewportId,
@@ -682,7 +626,6 @@ impl SharedHostAssetPool {
             })?;
             entry.attached_viewports.insert(viewport_id);
 
-            // 仅上传尚未同步或修订版已更新的纹理，确保多视口同设备零重复上传。
             for (tex_id, tex_rev, tex_data) in textures_snap {
                 if entry.synced_texture_revisions.get(&tex_id).copied() != Some(tex_rev) {
                     entry
@@ -705,7 +648,6 @@ impl SharedHostAssetPool {
                 }
             }
 
-            // 仅上传尚未同步或修订版已更新的网格，确保多视口同设备零重复分配显存。
             for (mesh_id, shadow_entry) in meshes_snap {
                 let needs_mesh_upload = match entry.gpu_meshes.get(&mesh_id) {
                     Some(existing) => existing.mesh_revision != shadow_entry.mesh_revision,
@@ -744,7 +686,6 @@ impl SharedHostAssetPool {
                 }
             }
 
-            // 同步通用材质 SSBO 缓冲。
             for (handle, rev, bytes) in materials_snap {
                 let needs_upload = match entry.materials.get(&handle) {
                     Some(existing) => existing.revision != rev,
@@ -766,7 +707,6 @@ impl SharedHostAssetPool {
                 }
             }
 
-            // 同步共享骨骼矩阵 SSBO。
             if entry.synced_skin_revision != skin_rev {
                 if !skin_snap.is_empty() {
                     let _ = entry
@@ -800,7 +740,6 @@ impl SharedHostAssetPool {
         }
     }
 
-    /// 在 `pre_render` 阶段增量同步共享全局资产池中的脏资产（同帧多视口仅首视口执行上传）。
     pub(crate) fn sync_on_pre_render(
         &self,
         device_raw: u64,
@@ -1014,7 +953,6 @@ impl SharedHostAssetPool {
         (vram, frame_error)
     }
 
-    /// 将指定视口从共享 GPU 设备池卸载；仅当该设备上最后一个视口卸载时释放共享 GPU 资源。
     pub(crate) fn detach_viewport(&self, viewport_id: ViewportId, device_raw: u64) -> u64 {
         let mut gpu = lock_gpu(&self.gpu);
         let should_destroy = if let Some(entry) = gpu.devices.get_mut(&device_raw) {
@@ -1044,14 +982,12 @@ impl BindlessResourcePool for SharedHostAssetPool {
     }
 
     fn is_buffer_valid(&self, handle: BindlessBufferHandle) -> bool {
-        // 约定：缓冲槽 0 映射至全局骨骼矩阵 SSBO（非空时有效）。
         handle.is_valid()
             && handle.raw() == 0
             && !lock_shadow(&self.shadow).skin_matrices.is_empty()
     }
 
     fn is_sampler_valid(&self, handle: BindlessSamplerHandle) -> bool {
-        // 约定：采样器槽 0 为共享池内置默认线性采样器。
         handle.is_valid() && handle.raw() == 0
     }
 
@@ -1060,7 +996,6 @@ impl BindlessResourcePool for SharedHostAssetPool {
     }
 }
 
-/// 将任意 `#[repr(C)]` 通用材质字节块上传至主机可见 SSBO 缓冲。
 fn upload_material_ssbo_buffer(
     ctx: &DeviceContext,
     bytes: &[u8],

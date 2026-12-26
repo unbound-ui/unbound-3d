@@ -1,12 +1,3 @@
-//! `RenderGraph` 零回读中间 Pass 实时检视契约与纯 GPU `debug_inspect_blit` 渲染器。
-//!
-//! 本模块提供画风中立、零裸 Vulkan 句柄泄漏的实时中间画布检视数据结构与纯 GPU 全屏映射管线：
-//! - [`PassChannelRemap`]：定义 RGB、Alpha、线性深度、世界法线、CSM 级联切片、AO 灰度与 HDR 伪彩色映射；
-//! - [`PassInspectionTarget`]：复用 [`PassCaptureTarget`] 定位目标 Pass 与画布，并携带通道映射与深度/HDR 参数；
-//! - [`InspectablePassEntry`]：自动枚举任意 `StrategyFramePlan` 中可检视的中间画布，不硬编码任何 PBR Pass 名称；
-//! - [`DebugInspectBlitRenderer`]：基于 Vulkan 1.3 Dynamic Rendering 的纯 GPU 全屏三角形 Blit，
-//!   直接将任意中间画布可视化输出为 `OutputColorContract::SrgbEncodedUnorm8`，全程零 `vkCmdCopyImageToBuffer` CPU 回读。
-
 use std::collections::BTreeMap;
 
 use ash::vk;
@@ -24,30 +15,18 @@ use crate::vk_helpers::{
     DeviceContext, ImageBarrierDesc, cmd_transition_image, cmd_transition_images,
 };
 
-/// 中间 Pass 实时检视的纯 GPU 通道可视化重映射模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PassChannelRemap {
-    /// 直接输出 RGB 颜色（目标为 UNORM 时自动执行线性到 sRGB 编码）。
     Rgb,
-    /// 将 Alpha 通道可视化为灰度图。
     Alpha,
-    /// 线性化深度缓冲（支持 Reverse-Z 与标准 Z，输出近白远黑灰度）。
     LinearDepth,
-    /// 世界空间法线解码（将 `[-1, 1]` 归一化后映射至 `[0, 1]` 伪彩色）。
     WorldNormal,
-    /// `D2Array` 级联阴影指定层切片可视化（单通道灰度）。
-    ShadowCascade {
-        /// 目标级联数组层索引。
-        layer: u32,
-    },
-    /// 单通道 AO / 遮罩灰度可视化（取 R 通道）。
+    ShadowCascade { layer: u32 },
     AoGrayscale,
-    /// HDR 浮点亮度伪彩色热力图（基于 `hdr_max_luminance` 归一化映射）。
     HdrFalseColor,
 }
 
 impl PassChannelRemap {
-    /// 转换为 `debug_inspect_blit` 片元着色器使用的模式编号。
     #[must_use]
     pub const fn as_shader_mode(self) -> u32 {
         match self {
@@ -61,7 +40,6 @@ impl PassChannelRemap {
         }
     }
 
-    /// 若为 [`Self::ShadowCascade`]，返回其指定的级联层索引。
     #[must_use]
     pub const fn cascade_layer(self) -> Option<u32> {
         match self {
@@ -71,32 +49,21 @@ impl PassChannelRemap {
     }
 }
 
-/// 中间 Pass 实时检视目标配置（复用 [`PassCaptureTarget`] 定位逻辑 Pass 与画布）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PassInspectionTarget {
-    /// 目标 Pass、画布与数组层定位描述。
     pub capture: PassCaptureTarget,
-    /// GPU 通道可视化重映射模式。
     pub remap: PassChannelRemap,
-    /// 深度线性化近裁剪面距离（`> 0.0`）。
     pub depth_near: f32,
-    /// 深度线性化远裁剪面距离（`> depth_near`）。
     pub depth_far: f32,
-    /// 是否按 Reverse-Z（近平面 `1.0`、远平面 `0.0`）解算深度。
     pub reverse_z: bool,
-    /// HDR 伪彩色热力图满量程亮度上限（`> 0.0`）。
     pub hdr_max_luminance: f32,
 }
 
 impl PassInspectionTarget {
-    /// 默认深度线性化近裁剪面距离。
     pub const DEFAULT_DEPTH_NEAR: f32 = 0.1;
-    /// 默认深度线性化远裁剪面距离。
     pub const DEFAULT_DEPTH_FAR: f32 = 100.0;
-    /// 默认 HDR 伪彩色满量程亮度上限。
     pub const DEFAULT_HDR_MAX_LUMINANCE: f32 = 4.0;
 
-    /// 基于已有 [`PassCaptureTarget`] 与通道重映射模式构造实时检视目标。
     #[must_use]
     pub const fn new(capture: PassCaptureTarget, remap: PassChannelRemap) -> Self {
         Self {
@@ -109,7 +76,6 @@ impl PassInspectionTarget {
         }
     }
 
-    /// 显式检视指定命名 Pass 写入的指定命名画布。
     #[must_use]
     pub fn pass_canvas(
         pass_name: impl Into<String>,
@@ -122,20 +88,17 @@ impl PassInspectionTarget {
         )
     }
 
-    /// 检视指定命名 Pass 的主输出画布。
     #[must_use]
     pub fn primary_output(pass_name: impl Into<String>, remap: PassChannelRemap) -> Self {
         Self::new(PassCaptureTarget::primary_output(pass_name), remap)
     }
 
-    /// 指定目标数组层索引（`ShadowCascade` 模式优先使用其内置 `layer`）。
     #[must_use]
     pub const fn with_array_layer(mut self, array_layer: u32) -> Self {
         self.capture.array_layer = array_layer;
         self
     }
 
-    /// 配置深度线性化的近远裁剪面范围。
     #[must_use]
     pub const fn with_depth_range(mut self, near: f32, far: f32) -> Self {
         self.depth_near = near;
@@ -143,21 +106,18 @@ impl PassInspectionTarget {
         self
     }
 
-    /// 配置是否按 Reverse-Z 解算深度缓冲。
     #[must_use]
     pub const fn with_reverse_z(mut self, reverse_z: bool) -> Self {
         self.reverse_z = reverse_z;
         self
     }
 
-    /// 配置 HDR 伪彩色热力图的满量程亮度上限。
     #[must_use]
     pub const fn with_hdr_max_luminance(mut self, max_luminance: f32) -> Self {
         self.hdr_max_luminance = max_luminance;
         self
     }
 
-    /// 返回实际生效的数组切片层索引（`ShadowCascade { layer }` 优先于 `capture.array_layer`）。
     #[must_use]
     pub const fn effective_array_layer(&self) -> u32 {
         match self.remap {
@@ -166,7 +126,6 @@ impl PassInspectionTarget {
         }
     }
 
-    /// 显式校验检视参数的合法性（空名称、非法裁剪面或非正亮度上限立即失败）。
     pub fn validate(&self) -> RenderResult<()> {
         if self.capture.pass_name.trim().is_empty() {
             return Err(RenderError::InvalidInput(
@@ -200,39 +159,24 @@ impl PassInspectionTarget {
     }
 }
 
-/// 从任意 `StrategyFramePlan` 自动枚举出的单条可检视中间画布元数据。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InspectablePassEntry {
-    /// 产出该画布的 Pass 唯一名称。
     pub pass_name: String,
-    /// Pass 执行类型（Graphics 或 Compute）。
     pub pass_kind: PassKind,
-    /// 该 Pass 在拓扑执行序列中的位置索引。
     pub execution_order: u32,
-    /// 画布在 `StrategyFramePlan` 中的句柄。
     pub canvas_id: CanvasId,
-    /// 画布逻辑名称。
     pub canvas_name: String,
-    /// 画布像素格式。
     pub format: CanvasFormat,
-    /// 画布维度类型（`D2` / `D2Array` / `D3` / `Cube`）。
     pub dimension: CanvasDimension,
-    /// 数组层数（`D2` 为 `1`，`D2Array` 为层数，`Cube` 为 `6`）。
     pub array_layers: u32,
-    /// 画布生命周期类型（`Transient` / `History` / `External`）。
     pub lifetime: CanvasLifetime,
-    /// MSAA 采样数。
     pub msaa_samples: u8,
-    /// 当前 GPU `debug_inspect_blit` 是否可直接采样检视该画布。
     pub inspectable: bool,
-    /// 按格式与维度自动推荐的默认重映射模式。
     pub default_remap: PassChannelRemap,
-    /// 该画布支持的重映射模式列表。
     pub supported_remaps: Vec<PassChannelRemap>,
 }
 
 impl InspectablePassEntry {
-    /// 将该枚举项直接转换为使用默认重映射模式的 [`PassInspectionTarget`]。
     #[must_use]
     pub fn to_inspection_target(&self) -> PassInspectionTarget {
         PassInspectionTarget::pass_canvas(
@@ -243,7 +187,6 @@ impl InspectablePassEntry {
     }
 }
 
-/// 判断画布格式、维度与 MSAA 配置是否可由纯 GPU `debug_inspect_blit` 直接采样检视。
 #[must_use]
 pub const fn is_canvas_live_inspectable(
     format: CanvasFormat,
@@ -258,7 +201,6 @@ pub const fn is_canvas_live_inspectable(
         )
 }
 
-/// 根据画风中立的格式、维度与通用命名语义自动推荐默认 [`PassChannelRemap`]（严禁硬编码 PBR Pass 名称）。
 #[must_use]
 pub fn recommend_remap_for_canvas(
     format: CanvasFormat,
@@ -294,7 +236,6 @@ pub fn recommend_remap_for_canvas(
     }
 }
 
-/// 返回指定画布格式与维度支持的可视化重映射模式集合。
 #[must_use]
 pub fn supported_remaps_for_canvas(
     format: CanvasFormat,
@@ -337,7 +278,6 @@ pub fn supported_remaps_for_canvas(
     }
 }
 
-/// `debug_inspect_blit` 片元着色器 Push Constants 布局（严格 32 字节对齐）。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct DebugInspectPushConstants {
@@ -355,7 +295,6 @@ const FLAG_ENCODE_SRGB: u32 = 1 << 0;
 const FLAG_REVERSE_Z: u32 = 1 << 1;
 const FLAG_SOURCE_ALREADY_SRGB: u32 = 1 << 2;
 
-/// 自检视 `output_canvas` 自身时使用的纯 GPU 临时拷贝图像，避免同一图像读写冒险。
 struct ScratchCopyImage {
     image: vk::Image,
     memory: vk::DeviceMemory,
@@ -489,7 +428,6 @@ impl ScratchCopyImage {
     }
 }
 
-/// 纯 GPU `debug_inspect_blit` 渲染器（零 CPU staging 回读，支持 2D 与 `D2Array` 中间画布可视化）。
 pub(crate) struct DebugInspectBlitRenderer {
     vert_module: vk::ShaderModule,
     frag_2d_module: vk::ShaderModule,
@@ -505,7 +443,6 @@ pub(crate) struct DebugInspectBlitRenderer {
 }
 
 impl DebugInspectBlitRenderer {
-    /// 初始化 `debug_inspect_blit` 共享着色器模块、采样器、描述符集与管线布局。
     pub(crate) fn new(device: &ash::Device) -> RenderResult<Self> {
         let create_module = |words: &[u32]| -> RenderResult<vk::ShaderModule> {
             let info = vk::ShaderModuleCreateInfo::default().code(words);
@@ -531,7 +468,6 @@ impl DebugInspectBlitRenderer {
             }
         };
 
-        // 使用 NEAREST 采样器确保所有深度与浮点格式在全平台（含 Lavapipe）均满足采样过滤约束。
         let sampler_info = vk::SamplerCreateInfo::default()
             .mag_filter(vk::Filter::NEAREST)
             .min_filter(vk::Filter::NEAREST)
@@ -665,7 +601,6 @@ impl DebugInspectBlitRenderer {
         })
     }
 
-    /// 录制纯 GPU `debug_inspect_blit`（零 CPU 回读），返回源画布在 Blit 完成后的实际语义状态。
     #[expect(
         clippy::too_many_arguments,
         reason = "debug_inspect_blit requires explicit source/destination layout and format metadata"
@@ -866,7 +801,6 @@ impl DebugInspectBlitRenderer {
                     array_layers: destination.array_layers,
                 });
             } else {
-                // 目标画布虽已处于 COLOR_ATTACHMENT_OPTIMAL，仍需确保前序写入对 Blit 覆盖可见。
                 let (layout, stage, access) = ResourceState::ColorAttachmentWrite.to_vk_sync();
                 barriers.push(ImageBarrierDesc {
                     image: destination.image,
@@ -914,7 +848,6 @@ impl DebugInspectBlitRenderer {
             source_format,
             CanvasFormat::Rgba8Srgb | CanvasFormat::Bgra8Srgb
         ) {
-            // 硬件 sRGB 格式在采样时已由 Vulkan 自动解码为线性，不需要额外反解码。
             flags &= !FLAG_SOURCE_ALREADY_SRGB;
         }
 
@@ -983,7 +916,6 @@ impl DebugInspectBlitRenderer {
             ctx.device.cmd_end_rendering(cmd);
         }
 
-        // 若目标画布原终态并非 ColorAttachmentWrite（例如 ComputeStorageWrite / TransferDst），恢复其终态布局。
         let destination_final_state = if destination_current_state
             != ResourceState::ColorAttachmentWrite
             && destination_current_state != ResourceState::Undefined
@@ -1103,7 +1035,6 @@ impl DebugInspectBlitRenderer {
         Ok(pipeline)
     }
 
-    /// 显式销毁全部 Vulkan 管线、描述符池、采样器、着色器模块与可选自拷贝图像（可幂等调用）。
     pub(crate) fn destroy(&mut self, device: &ash::Device) {
         if self.destroyed {
             return;
@@ -1127,7 +1058,6 @@ impl DebugInspectBlitRenderer {
     }
 }
 
-/// 判断目标 Vulkan 像素格式是否为硬件自动 sRGB 编码格式。
 const fn is_vk_srgb_format(format: vk::Format) -> bool {
     matches!(
         format,
@@ -1167,7 +1097,6 @@ const DEBUG_INSPECT_VERT_SPV: &[u32] = &[
     0x00000018, 0x0000002c, 0x00050081, 0x00000007, 0x0000002f, 0x0000002d, 0x00000030, 0x0003003e,
     0x0000002a, 0x0000002f, 0x000100fd, 0x00010038,
 ];
-// DEBUG_INSPECT_VERT_SPV: 228 words
 #[rustfmt::skip]
 const DEBUG_INSPECT_FRAG_2D_SPV: &[u32] = &[
     0x07230203, 0x00010600, 0x0008000b, 0x0000035c, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
@@ -1373,7 +1302,6 @@ const DEBUG_INSPECT_FRAG_2D_SPV: &[u32] = &[
     0x0000034d, 0x00000002, 0x00070050, 0x00000015, 0x000002a9, 0x000002a6, 0x000002a7, 0x000002a8,
     0x0000001f, 0x0003003e, 0x000001ba, 0x000002a9, 0x000100fd, 0x00010038,
 ];
-// DEBUG_INSPECT_FRAG_2D_SPV: 1614 words
 #[rustfmt::skip]
 const DEBUG_INSPECT_FRAG_2D_ARRAY_SPV: &[u32] = &[
     0x07230203, 0x00010600, 0x0008000b, 0x00000363, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
@@ -1585,7 +1513,6 @@ const DEBUG_INSPECT_FRAG_2D_ARRAY_SPV: &[u32] = &[
     0x000002ad, 0x000002ae, 0x000002af, 0x0000001f, 0x0003003e, 0x000001ba, 0x000002b0, 0x000100fd,
     0x00010038,
 ];
-// DEBUG_INSPECT_FRAG_2D_ARRAY_SPV: 1657 words
 
 #[cfg(test)]
 mod tests {

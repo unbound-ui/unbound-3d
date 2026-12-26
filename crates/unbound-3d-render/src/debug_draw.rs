@@ -1,17 +1,11 @@
-//! 调试线框提交队列（纯 CPU 无头可测，直接输出 [`LineVertex`]）。
-
 use core::f32::consts::{PI, TAU};
 
 use unbound_3d_core::{Aabb, RenderLayerMask, Vec3};
 
 use crate::helpers::{GroundGridConfig, LineVertex, append_aabb_wireframe, append_ground_grid};
 
-/// 默认调试线框所属的 64 位渲染层（位 3，兼容常规业务与编辑器调试层约定）。
 pub const DEFAULT_DEBUG_LAYER: RenderLayerMask = RenderLayerMask::layer(3);
 
-/// 帧内调试线框收集队列。
-///
-/// 每条线段以成对的 [`LineVertex`] 存储，可直接提交至辅助线框渲染管线或软件参考光栅化器。
 #[derive(Debug, Clone)]
 pub struct DebugWireframeQueue {
     enabled: bool,
@@ -26,7 +20,6 @@ impl Default for DebugWireframeQueue {
 }
 
 impl DebugWireframeQueue {
-    /// 创建默认启用的空调试线框队列。
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -36,74 +29,62 @@ impl DebugWireframeQueue {
         }
     }
 
-    /// 返回当前调试线框总开关状态。
     #[inline]
     #[must_use]
     pub const fn is_enabled(&self) -> bool {
         self.enabled
     }
 
-    /// 设置调试线框总开关（关闭时忽略后续提交）。
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
     }
 
-    /// 返回当前允许提交的 64 位调试层掩码。
     #[inline]
     #[must_use]
     pub const fn enabled_layers(&self) -> RenderLayerMask {
         self.enabled_layers
     }
 
-    /// 设置允许提交的 64 位调试层掩码。
     pub fn set_enabled_layers(&mut self, layers: RenderLayerMask) {
         self.enabled_layers = layers;
     }
 
-    /// 返回已提交的线框顶点切片（每 2 个顶点构成 1 条线段）。
     #[inline]
     #[must_use]
     pub fn vertices(&self) -> &[LineVertex] {
         &self.vertices
     }
 
-    /// 返回已提交的线段数量。
     #[inline]
     #[must_use]
     pub fn line_count(&self) -> usize {
         self.vertices.len() / 2
     }
 
-    /// 判断队列是否为空。
     #[inline]
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.vertices.is_empty()
     }
 
-    /// 清空当前帧已收集的线框顶点。
     pub fn clear(&mut self) {
         self.vertices.clear();
     }
 
-    /// 取出全部已收集线框顶点并清空内部缓冲。
     pub fn take_vertices(&mut self) -> Vec<LineVertex> {
         core::mem::take(&mut self.vertices)
     }
 
-    /// 重置调试线框队列至默认初态（清空顶点并恢复总开关与全层掩码）。
     pub fn reset(&mut self) {
         self.enabled = true;
         self.enabled_layers = RenderLayerMask::ALL;
         self.vertices.clear();
     }
 
-    /// 在默认调试层（[`DEFAULT_DEBUG_LAYER`]）提交一条世界空间线段。
     pub fn line(&mut self, start: Vec3, end: Vec3, color: [f32; 4]) {
         self.line_on_layer(DEFAULT_DEBUG_LAYER, start, end, color);
     }
 
-    /// 在指定 64 位渲染层提交一条世界空间线段（自动过滤非有限坐标）。
     pub fn line_on_layer(
         &mut self,
         layer: RenderLayerMask,
@@ -121,12 +102,10 @@ impl DebugWireframeQueue {
             .push(LineVertex::new(end.to_array(), safe_color));
     }
 
-    /// 在默认调试层提交 [`Aabb`] 包围盒的 12 条边框线段。
     pub fn aabb(&mut self, aabb: Aabb, color: [f32; 4]) {
         self.aabb_on_layer(DEFAULT_DEBUG_LAYER, aabb, color);
     }
 
-    /// 在指定 64 位渲染层提交 [`Aabb`] 包围盒线框。
     pub fn aabb_on_layer(&mut self, layer: RenderLayerMask, aabb: Aabb, color: [f32; 4]) {
         if !self.accepts(layer) {
             return;
@@ -134,7 +113,6 @@ impl DebugWireframeQueue {
         append_aabb_wireframe(&mut self.vertices, aabb, sanitize_rgba(color));
     }
 
-    /// 提交世界坐标三轴参考线（X 红、Y 绿、Z 蓝）。
     pub fn axes(&mut self, origin: Vec3, length: f32) {
         if !self.accepts(DEFAULT_DEBUG_LAYER) || !origin.is_finite() {
             return;
@@ -149,7 +127,6 @@ impl DebugWireframeQueue {
         self.line(origin, origin + Vec3::Z * len, [0.15, 0.45, 1.0, 1.0]);
     }
 
-    /// 提交由三条正交圆环组成的球体线框（用于碰撞体与探针可视化）。
     pub fn sphere_wireframe(
         &mut self,
         center: Vec3,
@@ -173,19 +150,16 @@ impl DebugWireframeQueue {
             let (s0, c0) = a0.sin_cos();
             let (s1, c1) = a1.sin_cos();
 
-            // XZ 平面圆环
             self.push_segment(
                 center + Vec3::new(c0 * radius, 0.0, s0 * radius),
                 center + Vec3::new(c1 * radius, 0.0, s1 * radius),
                 safe_color,
             );
-            // XY 平面圆环
             self.push_segment(
                 center + Vec3::new(c0 * radius, s0 * radius, 0.0),
                 center + Vec3::new(c1 * radius, s1 * radius, 0.0),
                 safe_color,
             );
-            // YZ 平面圆环
             self.push_segment(
                 center + Vec3::new(0.0, c0 * radius, s0 * radius),
                 center + Vec3::new(0.0, c1 * radius, s1 * radius),
@@ -194,7 +168,6 @@ impl DebugWireframeQueue {
         }
     }
 
-    /// 在默认调试层提交沿 Y 轴竖直放置的胶囊体线框（用于角色控制器与碰撞体可视化）。
     pub fn capsule_wireframe(
         &mut self,
         center: Vec3,
@@ -246,7 +219,6 @@ impl DebugWireframeQueue {
             let (s0, c0) = a0.sin_cos();
             let (s1, c1) = a1.sin_cos();
 
-            // 顶部半球弧线（XY 与 YZ 平面）。
             self.push_segment(
                 top_center + Vec3::new(c0 * radius, s0 * radius, 0.0),
                 top_center + Vec3::new(c1 * radius, s1 * radius, 0.0),
@@ -258,7 +230,6 @@ impl DebugWireframeQueue {
                 safe_color,
             );
 
-            // 底部半球弧线（XY 与 YZ 平面）。
             self.push_segment(
                 bottom_center + Vec3::new(c0 * radius, -s0 * radius, 0.0),
                 bottom_center + Vec3::new(c1 * radius, -s1 * radius, 0.0),
@@ -272,7 +243,6 @@ impl DebugWireframeQueue {
         }
     }
 
-    /// 在默认调试层提交三维方向箭头线框（用于流场、速度与法线可视化）。
     pub fn arrow(&mut self, start: Vec3, end: Vec3, head_len: f32, color: [f32; 4]) {
         if !self.accepts(DEFAULT_DEBUG_LAYER)
             || !start.is_finite()
@@ -311,7 +281,6 @@ impl DebugWireframeQueue {
         self.push_segment(end, base - up * wing, safe_color);
     }
 
-    /// 在默认调试层提交封闭多边形轮廓线框（用于导航网格与区域边界可视化）。
     pub fn polygon_outline(&mut self, vertices: &[Vec3], color: [f32; 4]) {
         if !self.accepts(DEFAULT_DEBUG_LAYER) || vertices.len() < 2 {
             return;
@@ -329,7 +298,6 @@ impl DebugWireframeQueue {
         }
     }
 
-    /// 追加世界参考地面网格线框（直接复用 [`append_ground_grid`]）。
     pub fn ground_grid(&mut self, config: &GroundGridConfig) {
         if !self.accepts(DEFAULT_DEBUG_LAYER) {
             return;

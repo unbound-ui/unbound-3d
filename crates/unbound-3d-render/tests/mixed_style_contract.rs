@@ -1,8 +1,3 @@
-//! 同屏多风格混搭底层契约集成测试：
-//! 1. `SurfaceShadingFlags`、`MaterialReceptionWeights`、`ToonMaterial` 确定性默认值、安全钳制与零膨胀 96B `GpuInstanceData`；
-//! 2. `DrawPrimitive` 联合 `RenderLayerMask` + `cast_shadow_only` + `AlphaModeFilter` 过滤与确定性合批；
-//! 3. `unbound/toon_shading.slang` 纯数学、零绑定红线校验，以及配合 `unbound.lighting` / `unbound.camera` 的 `slangc` 编译校验。
-
 use core::mem::{align_of, size_of};
 use std::fs;
 use std::path::PathBuf;
@@ -49,13 +44,11 @@ impl Drop for TempTestDir {
 
 #[test]
 fn surface_shading_flags_reception_weights_and_toon_material_sanitize_deterministically() {
-    // 1. GpuInstanceData 严格维持 96 字节布局，绝不因材质着色标记膨胀。
     assert_eq!(size_of::<GpuInstanceData>(), 96);
     assert_eq!(align_of::<GpuInstanceData>(), 4);
     assert_eq!(size_of::<SurfaceShadingFlags>(), 4);
     assert_eq!(size_of::<MaterialReceptionWeights>(), 12);
 
-    // 2. SurfaceShadingFlags 默认值、位操作与未知位清理。
     assert_eq!(
         SurfaceShadingFlags::default(),
         SurfaceShadingFlags::DEFAULT_PBR
@@ -68,7 +61,6 @@ fn surface_shading_flags_reception_weights_and_toon_material_sanitize_determinis
     assert!(!no_ao.contains(SurfaceShadingFlags::RECEIVE_AO));
     assert!(no_ao.contains(SurfaceShadingFlags::RECEIVE_SHADOWS));
 
-    // 3. MaterialReceptionWeights 默认值、预设、钳制与标志位门控。
     let def_w = MaterialReceptionWeights::default();
     assert_eq!(def_w, MaterialReceptionWeights::FULL);
     assert!(def_w.is_valid());
@@ -95,7 +87,6 @@ fn surface_shading_flags_reception_weights_and_toon_material_sanitize_determinis
     assert_eq!(packed[2], 1.0);
     assert_eq!(packed[3].to_bits(), no_ao.bits());
 
-    // 4. ToonMaterial 确定性默认值、全字段消毒与贴图色彩空间强制规范。
     let def_toon = ToonMaterial::default();
     assert!(def_toon.is_valid());
     assert_eq!(def_toon.cel_bands, 2);
@@ -163,7 +154,6 @@ fn surface_shading_flags_reception_weights_and_toon_material_sanitize_determinis
         TextureColorSpace::Linear
     );
 
-    // JSON 缺省字段反序列化向后兼容。
     let decoded: ToonMaterial =
         serde_json::from_str(r#"{"cel_bands":3}"#).expect("deserialize partial toon material");
     assert_eq!(decoded.cel_bands, 3);
@@ -178,7 +168,6 @@ fn filtered_instances_jointly_filter_layer_mask_cast_shadow_and_alpha_mode() {
     let combined_layer = pbr_layer | toon_layer;
 
     let scene_instances = vec![
-        // id 1: PBR, Opaque, cast_shadow = true
         SceneInstance::new(
             1,
             MeshId::new(10),
@@ -188,7 +177,6 @@ fn filtered_instances_jointly_filter_layer_mask_cast_shadow_and_alpha_mode() {
         .with_pass_bucket(RenderPassBucket::Opaque)
         .with_cast_shadow(true)
         .with_material_handle(MaterialHandle::new(1)),
-        // id 2: PBR, Opaque, cast_shadow = false（不应出现在阴影 Pass 中）
         SceneInstance::new(
             2,
             MeshId::new(10),
@@ -198,7 +186,6 @@ fn filtered_instances_jointly_filter_layer_mask_cast_shadow_and_alpha_mode() {
         .with_pass_bucket(RenderPassBucket::Opaque)
         .with_cast_shadow(false)
         .with_material_handle(MaterialHandle::new(1)),
-        // id 3: Toon, AlphaTest(Mask), cast_shadow = true
         SceneInstance::new(
             3,
             MeshId::new(20),
@@ -208,7 +195,6 @@ fn filtered_instances_jointly_filter_layer_mask_cast_shadow_and_alpha_mode() {
         .with_pass_bucket(RenderPassBucket::AlphaTest)
         .with_cast_shadow(true)
         .with_material_handle(MaterialHandle::new(2)),
-        // id 4: Toon, Transparent(Blend), cast_shadow = true（OpaqueOrMask 阴影过滤应排除）
         SceneInstance::new(
             4,
             MeshId::new(30),
@@ -218,7 +204,6 @@ fn filtered_instances_jointly_filter_layer_mask_cast_shadow_and_alpha_mode() {
         .with_pass_bucket(RenderPassBucket::Transparent)
         .with_cast_shadow(true)
         .with_material_handle(MaterialHandle::new(3)),
-        // id 5: Toon, Opaque, cast_shadow = true, visible = false（不可见必须排除）
         SceneInstance::new(
             5,
             MeshId::new(20),
@@ -236,8 +221,6 @@ fn filtered_instances_jointly_filter_layer_mask_cast_shadow_and_alpha_mode() {
     let src = table.filtered_instances().expect("source");
     let meta = table.filtered_instance_metadata().expect("metadata");
 
-    // 1. 阴影 Pass：combined_layer + cast_shadow_only = true + OpaqueOrMask
-    //    命中 id 1 (PBR Opaque) 与 id 3 (Toon Mask)；排除 id 2 (cast_shadow=false)、id 4 (Blend)、id 5 (hidden)。
     let shadow_criteria = InstanceFilterCriteria::new(combined_layer)
         .with_cast_shadow_only(true)
         .with_alpha_filter(Some(AlphaModeFilter::OpaqueOrMask));
@@ -252,7 +235,6 @@ fn filtered_instances_jointly_filter_layer_mask_cast_shadow_and_alpha_mode() {
     assert_eq!(shadow_plan.filtered_out_count, 3);
     assert_eq!(shadow_plan.batches.len(), 2);
 
-    // 与 SceneInstance 直接联合过滤结果 100% 一致。
     let direct_shadow = filter_scene_instances_by_layer_and_shadow(
         &scene_instances,
         combined_layer,
@@ -262,14 +244,12 @@ fn filtered_instances_jointly_filter_layer_mask_cast_shadow_and_alpha_mode() {
     let direct_ids: Vec<u32> = direct_shadow.iter().map(|i| i.instance_id).collect();
     assert_eq!(direct_ids, shadow_ids);
 
-    // 2. 反序输入必须产出逐项一致的合批结果（确定性全序）。
     let rev_entries: Vec<RenderableInstanceEntry> = src.entries.iter().copied().rev().collect();
     let rev_meta: Vec<SortedInstanceMetadata> = meta.iter().copied().rev().collect();
     let shadow_plan_rev =
         filter_and_sort_instances_with_criteria(&rev_entries, Some(&rev_meta), &shadow_criteria);
     assert_eq!(shadow_plan_rev, shadow_plan);
 
-    // 3. PBR 不透明 Pass（不要求投射阴影）：命中 id 1 与 id 2 并合并为 1 个同 mesh 同材质批次。
     let pbr_opaque = InstanceFilterCriteria::new(pbr_layer)
         .with_cast_shadow_only(false)
         .with_alpha_filter(Some(AlphaModeFilter::Opaque));
@@ -278,7 +258,6 @@ fn filtered_instances_jointly_filter_layer_mask_cast_shadow_and_alpha_mode() {
     assert_eq!(pbr_plan.batches.len(), 1);
     assert_eq!(pbr_plan.batches[0].instance_count, 2);
 
-    // 4. 半透明 Blend 过滤：仅命中 id 4。
     let blend_criteria =
         InstanceFilterCriteria::new(combined_layer).with_alpha_filter(Some(AlphaModeFilter::Blend));
     let blend_plan =
@@ -290,7 +269,6 @@ fn filtered_instances_jointly_filter_layer_mask_cast_shadow_and_alpha_mode() {
         .collect();
     assert_eq!(blend_ids, vec![4]);
 
-    // 5. DrawPrimitive 构造器与 serde 往返兼容。
     let prim = DrawPrimitive::shadow_caster_instances(
         combined_layer,
         None,
@@ -300,7 +278,6 @@ fn filtered_instances_jointly_filter_layer_mask_cast_shadow_and_alpha_mode() {
     let decoded: DrawPrimitive = serde_json::from_str(&json).expect("deserialize primitive");
     assert_eq!(decoded, prim);
 
-    // 省略新字段的旧版 FilteredSortedInstances JSON 必须默认 cast_shadow_only = false, alpha_filter = None。
     let legacy_json = r#"{"FilteredSortedInstances":{"layer_mask":1,"material_override":null,"pass_bucket":"Opaque","sort_mode":"FrontToBack"}}"#;
     let legacy_decoded: DrawPrimitive =
         serde_json::from_str(legacy_json).expect("deserialize legacy FilteredSortedInstances");
@@ -361,13 +338,11 @@ fn toon_shading_slang_module_is_pure_math_zero_binding_and_compiles_with_lightin
     }
 
     let Ok(toolchain) = SlangcToolchain::discover() else {
-        // 离线环境未安装 slangc 时跳过真实编译步骤，静态纯数学与零绑定校验已完成。
         return;
     };
 
     let dir = TempTestDir::new("toon_slang_contract");
 
-    // 1. 独立片元着色器同时 import unbound.toon_shading、unbound.lighting 与 unbound.camera。
     let frag_path = dir.path.join("mixed_toon_test.frag.slang");
     fs::write(
         &frag_path,
@@ -422,7 +397,6 @@ float4 fs_main(FsIn input) : SV_Target0 {
         .expect("compile toon fragment shader with unbound.toon_shading + lighting + camera");
     assert!(!frag_out.module.spirv_words.is_empty());
 
-    // 2. 独立描边顶点着色器同时 import unbound.toon_shading 与 unbound.camera。
     let vert_path = dir.path.join("mixed_toon_outline_test.vert.slang");
     fs::write(
         &vert_path,

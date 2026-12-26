@@ -1,10 +1,3 @@
-//! 单轨 Vulkan 1.3 Bindless 资源池与安全延迟销毁 Lavapipe 端到端集成测试。
-//!
-//! 验证覆盖：
-//! 1. `HeadlessDevice` 在 Mesa Lavapipe 软光栅下强制启用 Vulkan 1.3 Descriptor Indexing；
-//! 2. 单次着色器执行通过 Bindless 句柄动态索引多张贴图、采样器、自定义 SSBO 与通用材质 SSBO；
-//! 3. 高频创建/使用/延迟销毁循环在 `VK_LAYER_KHRONOS_validation`（可用时）下零验证层错误且零显存/槽位泄漏。
-
 use std::ffi::{CStr, c_void};
 use std::sync::Mutex;
 
@@ -84,7 +77,6 @@ unsafe extern "system" fn debug_utils_callback(
     vk::FALSE
 }
 
-/// 独立的 Vulkan 1.3 + Bindless 测试夹具（当系统安装 `VK_LAYER_KHRONOS_validation` 时自动启用）。
 struct BindlessValidationHarness {
     _entry: ash::Entry,
     instance: ash::Instance,
@@ -463,7 +455,6 @@ fn headless_renderer_enables_vulkan13_bindless_on_lavapipe() {
     assert!(ctx.bindless_caps.effective_max_textures() >= 1024);
     assert!(ctx.bindless_caps.effective_max_storage_buffers() >= 64);
 
-    // 验证通过 HeadlessDevice 的 DeviceContext 可直接实例化标准 Bindless 资源池。
     let mut pool = VulkanBindlessPool::new(ctx.clone(), BindlessPoolConfig::standard())
         .expect("create VulkanBindlessPool from HeadlessDevice context");
     let tex = pool
@@ -488,7 +479,6 @@ fn bindless_e2e_multi_texture_material_and_custom_ssbo_with_validation_layer() {
         VulkanBindlessPool::new(ctx.clone(), config).expect("create VulkanBindlessPool")
     });
 
-    // 验证 Trait 契约支持 Arc/dyn 多态查询（不依赖私有字段）。
     let check_trait: &dyn BindlessResourcePool = &pool;
     assert_eq!(check_trait.current_generation(), FrameGeneration::ZERO);
 
@@ -513,7 +503,6 @@ fn bindless_e2e_multi_texture_material_and_custom_ssbo_with_validation_layer() {
         .create_storage_buffer((std::mem::size_of::<[f32; 4]>() * 2) as u64, None)
         .expect("create output SSBO");
 
-    // 材质 0：50% 红 + 50% 绿，乘以 tint (1.0, 1.0, 1.0, 1.0)
     let mat_rg = pool
         .upload_material(&CustomStylizedMaterial {
             tex_a: red_tex,
@@ -523,7 +512,6 @@ fn bindless_e2e_multi_texture_material_and_custom_ssbo_with_validation_layer() {
             tint: [1.0, 1.0, 1.0, 1.0],
         })
         .expect("upload mat_rg");
-    // 材质 1：25% 绿 + 75% 蓝，乘以 tint (1.0, 0.8, 0.5, 1.0)
     let mat_gb = pool
         .upload_material(&CustomStylizedMaterial {
             tex_a: green_tex,
@@ -543,7 +531,6 @@ fn bindless_e2e_multi_texture_material_and_custom_ssbo_with_validation_layer() {
     assert!(pool.is_material_valid(mat_rg));
     assert!(pool.is_material_valid(mat_gb));
 
-    // 执行材质 0：单次 Shader 动态索引 red_tex + green_tex + weights_buf + output_buf + mat_rg
     harness.dispatch_and_wait(
         &pool,
         BindlessPushConstants {
@@ -565,7 +552,6 @@ fn bindless_e2e_multi_texture_material_and_custom_ssbo_with_validation_layer() {
     assert!((out_vec[1][0] - 0.25).abs() < 0.02, "got {:?}", out_vec[1]);
     assert!((out_vec[1][1] - 0.25).abs() < 0.02, "got {:?}", out_vec[1]);
 
-    // 执行材质 1：仅切换 MaterialHandle，无需重绑任何描述符集！
     harness.dispatch_and_wait(
         &pool,
         BindlessPushConstants {
@@ -580,7 +566,6 @@ fn bindless_e2e_multi_texture_material_and_custom_ssbo_with_validation_layer() {
         .read_storage_buffer(output_buf, std::mem::size_of::<[f32; 4]>() * 2)
         .expect("read output SSBO for mat_gb");
     let out_vec_2: &[[f32; 4]] = bytemuck::cast_slice(&out_bytes_2);
-    // mix(green, blue, 0.75) = (0, 0.25, 0.75, 1) * tint(1, 0.8, 0.5, 1) = (0, 0.2, 0.375, 1)
     assert!(out_vec_2[0][0].abs() < 0.02, "got {:?}", out_vec_2[0]);
     assert!(
         (out_vec_2[0][1] - 0.2).abs() < 0.02,
@@ -593,7 +578,6 @@ fn bindless_e2e_multi_texture_material_and_custom_ssbo_with_validation_layer() {
         out_vec_2[0]
     );
 
-    // 清理初始测试资源并推进一代，验证延迟销毁与高频创建/销毁压力循环。
     pool.destroy_texture(red_tex).expect("retire red_tex");
     pool.destroy_texture(green_tex).expect("retire green_tex");
     pool.destroy_texture(blue_tex).expect("retire blue_tex");
@@ -611,14 +595,12 @@ fn bindless_e2e_multi_texture_material_and_custom_ssbo_with_validation_layer() {
     assert_eq!(pool.stats().total_pending_retire(), 8);
 
     let initial_done = pool.current_generation();
-    // 传入未来世代必须 Fail-Fast 报错，防止提前释放 GPU 在途资源。
     assert!(pool.reclaim(initial_done.next()).is_err());
     let _ = pool.advance_generation();
     let reclaimed_init = pool.reclaim(initial_done).expect("reclaim initial gen");
     assert_eq!(reclaimed_init.total(), 8);
     assert_eq!(pool.stats().total_pending_retire(), 0);
 
-    // 高频创建/调度/延迟销毁 24 轮（模拟双缓冲滞后 1 帧回收），验证槽位安全复用与零验证层报错。
     let mut prev_submitted_gen: Option<FrameGeneration> = None;
     for round in 0_u32..24 {
         let frame_gen = pool.current_generation();
@@ -648,7 +630,6 @@ fn bindless_e2e_multi_texture_material_and_custom_ssbo_with_validation_layer() {
             })
             .expect("round material");
 
-        // 槽位持续复用，句柄号应始终远小于容量上限（不发生单调耗尽）。
         assert!(t0.raw() < 8, "texture slot not reused: {}", t0.raw());
         assert!(t1.raw() < 8, "texture slot not reused: {}", t1.raw());
         assert!(s.raw() < 4, "sampler slot not reused: {}", s.raw());
@@ -670,11 +651,9 @@ fn bindless_e2e_multi_texture_material_and_custom_ssbo_with_validation_layer() {
             .read_storage_buffer(o, std::mem::size_of::<[f32; 4]>())
             .expect("read round output");
         let res: &[f32; 4] = bytemuck::from_bytes(&res_bytes);
-        // mix(val/255, (255-val)/255, 0.5) 恒等于 0.5
         assert!((res[0] - 0.5).abs() < 0.02, "round {round} got {res:?}");
         assert!((res[1] - 0.5).abs() < 0.02, "round {round} got {res:?}");
 
-        // 在当前帧退场本轮全部资源，但只回收上一帧的退场队列（验证滞后回收不会提前释放）。
         pool.destroy_texture(t0).expect("retire round t0");
         pool.destroy_texture(t1).expect("retire round t1");
         pool.destroy_sampler(s).expect("retire round s");
@@ -697,7 +676,6 @@ fn bindless_e2e_multi_texture_material_and_custom_ssbo_with_validation_layer() {
     assert_eq!(pool.stats().total_live(), 0);
     assert_eq!(pool.stats().total_pending_retire(), 0);
 
-    // 显式销毁资源池并验证零显存残留，随后执行 vkDestroyDevice 级验证层泄漏终检。
     pool.destroy();
     let final_stats = pool.stats();
     assert_eq!(final_stats.total_live(), 0);
@@ -708,7 +686,6 @@ fn bindless_e2e_multi_texture_material_and_custom_ssbo_with_validation_layer() {
     harness.destroy_device_and_assert_clean();
 }
 
-/// 将 f32 转为 IEEE 754 binary16（用于测试 `R16G16_SFLOAT` / `R16G16B16A16_SFLOAT` 上传）。
 fn f32_to_f16_bits(value: f32) -> u16 {
     let bits = value.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
@@ -723,7 +700,6 @@ fn f32_to_f16_bits(value: f32) -> u16 {
     }
 }
 
-/// 创建 2x2、2-mip、6 面 `R16G16B16A16_SFLOAT` Cubemap（mip 0 与 mip 1 使用不同纯色以便校验 LOD 采样）。
 fn create_test_cubemap_rgba16f(
     ctx: &DeviceContext,
     command_pool: vk::CommandPool,
@@ -754,7 +730,6 @@ fn create_test_cubemap_rgba16f(
         }
         out
     };
-    // mip 0: 6 faces * 2x2 * 8B = 192B; mip 1: 6 faces * 1x1 * 8B = 48B
     let p0 = px_bytes(mip0_rgba);
     let p1 = px_bytes(mip1_rgba);
     let mut staging_bytes = Vec::with_capacity(192 + 48);
@@ -879,7 +854,6 @@ fn bindless_e2e_cubemap_sampling_replace_and_two_phase_reclaim_with_validation_l
         |ctx| VulkanBindlessPool::new(ctx.clone(), config).expect("create VulkanBindlessPool"),
     );
 
-    // 1) 测试多 mip R16G16_SFLOAT 与 R16G16B16A16_SFLOAT 2D 纹理上传（如 BRDF LUT / IBL 贴图）
     let mut rg16f_mip0 = Vec::with_capacity(2 * 2 * 4);
     for _ in 0..4 {
         rg16f_mip0.extend_from_slice(&f32_to_f16_bits(0.75).to_le_bytes());
@@ -920,7 +894,6 @@ fn bindless_e2e_cubemap_sampling_replace_and_two_phase_reclaim_with_validation_l
         .expect("upload R16G16B16A16_SFLOAT texture");
     assert!(pool.is_texture_valid(rgba16f_tex));
 
-    // 2) 测试带完整 LOD / 各向异性 / address_mode_w / mipmap_mode 的采样器创建（自动兼容 Lavapipe）
     let sampler = pool
         .create_sampler(BindlessSamplerDesc {
             mag_filter: vk::Filter::LINEAR,
@@ -939,7 +912,6 @@ fn bindless_e2e_cubemap_sampling_replace_and_two_phase_reclaim_with_validation_l
         .create_storage_buffer((std::mem::size_of::<[f32; 4]>() * 2) as u64, None)
         .expect("create output SSBO");
 
-    // 3) 创建两个 2-mip Cubemap 并通过 register_external_cubemap 注册到 binding = 4
     let cube_a_img = create_test_cubemap_rgba16f(
         &harness.ctx,
         harness.command_pool,
@@ -958,11 +930,9 @@ fn bindless_e2e_cubemap_sampling_replace_and_two_phase_reclaim_with_validation_l
         .expect("register external cubemap A");
     assert!(pool.is_cubemap_valid(cube_a_handle));
 
-    // 验证 Trait 契约支持 cubemap 有效性查询
     let check_trait: &dyn BindlessResourcePool = &pool;
     assert!(check_trait.is_cubemap_valid(cube_a_handle));
 
-    // 采样 Cubemap A (LOD 0) 与 rg16f_tex (LOD 0)
     harness.dispatch_bytes_and_wait(
         &pool,
         bytemuck::bytes_of(&CubeSamplePushConstants {
@@ -1001,7 +971,6 @@ fn bindless_e2e_cubemap_sampling_replace_and_two_phase_reclaim_with_validation_l
         out0[1]
     );
 
-    // 采样 Cubemap A (LOD 1) 与 rg16f_tex (LOD 1)，验证多 mip 采样正确
     harness.dispatch_bytes_and_wait(
         &pool,
         bytemuck::bytes_of(&CubeSamplePushConstants {
@@ -1040,7 +1009,6 @@ fn bindless_e2e_cubemap_sampling_replace_and_two_phase_reclaim_with_validation_l
         out1[1]
     );
 
-    // 4) 测试 replace_cubemap + defer_destroy_image 双段延迟回收（新槽位分配 + 旧槽位冷却）
     let gen0 = pool.current_generation();
     let cube_b_handle = pool
         .replace_cubemap(cube_a_handle, cube_b_img.view)
@@ -1051,11 +1019,9 @@ fn bindless_e2e_cubemap_sampling_replace_and_two_phase_reclaim_with_validation_l
         cube_a_handle, cube_b_handle,
         "replace_cubemap must allocate a fresh slot while old slot cools down"
     );
-    // 将旧 Cubemap 底层 GpuImage 挂载到同一 FrameGeneration 延迟销毁队列
     pool.defer_destroy_image(cube_a_img)
         .expect("defer destroy cube A image");
 
-    // 立即使用新句柄采样 Cubemap B
     harness.dispatch_bytes_and_wait(
         &pool,
         bytemuck::bytes_of(&CubeSamplePushConstants {
@@ -1103,13 +1069,11 @@ fn bindless_e2e_cubemap_sampling_replace_and_two_phase_reclaim_with_validation_l
         out_b[1]
     );
 
-    // 推进世代并回收 gen0：同时回收旧 cubemap 槽位与延迟销毁的 cube_a_img
     let _ = pool.advance_generation();
     let reclaimed0 = pool.reclaim(gen0).expect("reclaim gen0");
     assert_eq!(reclaimed0.cubemaps_reclaimed, 1);
     assert_eq!(reclaimed0.deferred_resources_reclaimed, 1);
 
-    // 5) 测试非拥有式 2D 纹理注册与注销 + unregister_cubemap 完整回收
     let ext_2d_img = GpuImage::new(
         &harness.ctx,
         ImageDesc {

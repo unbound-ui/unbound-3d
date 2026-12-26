@@ -1,6 +1,3 @@
-//! `RenderGraph` GPU 执行器：自动驱动瞬态画布分配与别名复用、跨帧 `History` Ping-Pong、
-//! `Synchronization2` 同步屏障以及 Graphics（Dynamic Rendering MRT + Depth/Stencil）与 Compute 混排。
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
@@ -31,37 +28,26 @@ use crate::vk_helpers::{
     submit_one_time,
 };
 
-/// 传递给单个 Pass 录制回调的只读执行上下文。
 pub struct PassExecutionContext<'a> {
-    /// Vulkan 1.3 逻辑设备引用。
     pub device: &'a ash::Device,
-    /// 当前正在录制的命令缓冲。
     pub cmd: vk::CommandBuffer,
-    /// 当前 Pass 句柄。
     pub pass_id: PassId,
-    /// 当前 Pass 唯一名称。
     pub pass_name: &'a str,
-    /// 当前 Pass 类型（Graphics 或 Compute）。
     pub pass_kind: PassKind,
-    /// 对应的声明式 [`PassDesc`]（若通过 `StrategyFramePlan` 编译则始终为 `Some`）。
     pub pass_desc: Option<&'a PassDesc>,
-    /// 本帧视口像素尺寸 `(width, height)`。
     pub viewport_extent: (u32, u32),
     canvas_map: &'a BTreeMap<CanvasId, ResolvedCanvas>,
     history_prev_map: &'a BTreeMap<CanvasId, ResolvedCanvas>,
     resource_map: &'a BTreeMap<ResourceId, ResolvedCanvas>,
-    /// Single-mip image views keyed by `(CanvasId, mip_level)` for multi-mip StorageImage bindings.
     canvas_mip_views: &'a BTreeMap<(CanvasId, u32), vk::ImageView>,
 }
 
 impl PassExecutionContext<'_> {
-    /// 按 [`CanvasId`] 查询当前帧解析后的物理画布句柄（含瞬态别名画布与 `History` 当前写入槽位）。
     #[must_use]
     pub fn canvas(&self, id: CanvasId) -> Option<ResolvedCanvas> {
         self.canvas_map.get(&id).copied()
     }
 
-    /// Look up a single-mip `vk::ImageView` (`level_count == 1`) for the given canvas and mip level.
     #[must_use]
     pub fn canvas_mip_view(&self, id: CanvasId, mip_level: u32) -> Option<vk::ImageView> {
         if let Some(&view) = self.canvas_mip_views.get(&(id, mip_level)) {
@@ -77,22 +63,17 @@ impl PassExecutionContext<'_> {
         None
     }
 
-    /// 按 [`CanvasId`] 查询跨帧 `History` 画布上一帧的物理只读槽位句柄。
     #[must_use]
     pub fn history_previous(&self, id: CanvasId) -> Option<ResolvedCanvas> {
         self.history_prev_map.get(&id).copied()
     }
 
-    /// 按 [`ResourceId`] 查询任意图内逻辑资源对应的物理画布句柄。
     #[must_use]
     pub fn resource_canvas(&self, id: ResourceId) -> Option<ResolvedCanvas> {
         self.resource_map.get(&id).copied()
     }
 }
 
-/// 通用 `RenderGraph` GPU 执行器。
-///
-/// 持有 [`CanvasPool`] 并在多帧之间维护跨帧 `History` 双缓冲状态机与视口缩放重建逻辑。
 pub struct RenderGraphExecutor {
     ctx: DeviceContext,
     canvas_pool: CanvasPool,
@@ -103,7 +84,6 @@ pub struct RenderGraphExecutor {
 }
 
 impl RenderGraphExecutor {
-    /// 基于已有 Vulkan 1.3 [`DeviceContext`] 创建 `RenderGraph` 执行器。
     #[must_use]
     pub fn new(ctx: DeviceContext) -> Self {
         Self {
@@ -116,7 +96,6 @@ impl RenderGraphExecutor {
         }
     }
 
-    /// 配置或关闭中间 Pass 零回读实时检视目标（`None` 恢复正常主输出且零像素漂移）。
     pub fn set_active_inspection(
         &mut self,
         target: Option<PassInspectionTarget>,
@@ -128,18 +107,15 @@ impl RenderGraphExecutor {
         Ok(())
     }
 
-    /// 返回当前激活的实时检视目标配置。
     #[must_use]
     pub const fn active_inspection(&self) -> Option<&PassInspectionTarget> {
         self.active_inspection.as_ref()
     }
 
-    /// 清除当前实时检视目标，恢复正常主输出路径。
     pub fn clear_active_inspection(&mut self) {
         self.active_inspection = None;
     }
 
-    /// 画风中立地枚举指定 [`StrategyFramePlan`] 中所有活跃 Pass 的可检视中间画布列表。
     pub fn list_inspectable_passes(
         &self,
         plan: &StrategyFramePlan,
@@ -150,66 +126,55 @@ impl RenderGraphExecutor {
         Ok(compiled.enumerate_inspectable_passes(plan))
     }
 
-    /// 返回最近一帧执行产出的确定性 [`RenderDiagnosticsSnapshot`]。
     #[must_use]
     pub const fn diagnostics_snapshot(&self) -> &RenderDiagnosticsSnapshot {
         &self.last_diagnostics
     }
 
-    /// 返回当前由执行器画布池持有的总 GPU 显存字节数（别名复用槽位仅计一次）。
     #[must_use]
     pub fn vram_bytes(&self) -> u64 {
         self.canvas_pool.vram_bytes()
     }
 
-    /// 返回当前池中实际分配的瞬态物理槽位数量。
     #[must_use]
     pub fn transient_slot_count(&self) -> usize {
         self.canvas_pool.transient_slot_count()
     }
 
-    /// 返回当前池中维护的跨帧 `History` 画布对数量。
     #[must_use]
     pub fn history_pair_count(&self) -> usize {
         self.canvas_pool.history_pair_count()
     }
 
-    /// 返回累计成功执行的帧数。
     #[must_use]
     pub const fn frame_count(&self) -> u64 {
         self.frame_count
     }
 
-    /// 显式使跨帧历史画布失效（拉低 `is_history_valid()` 并记录失效原因）。
     pub fn invalidate_history(&mut self, reason: HistoryResetReason) {
         self.canvas_pool.invalidate_history(reason);
     }
 
-    /// 返回当前帧跨帧历史画布是否有效。
     #[must_use]
     pub const fn is_history_valid(&self) -> bool {
         self.canvas_pool.is_history_valid()
     }
 
-    /// 返回当前待清除的历史失效原因位标志。
     #[must_use]
     pub const fn pending_history_reset_reason(&self) -> HistoryResetReason {
         self.canvas_pool.pending_history_reset_reason()
     }
 
-    /// 返回底层 [`CanvasPool`] 只读引用（供外部查询逐 Mip 视图或历史状态）。
     #[must_use]
     pub const fn canvas_pool(&self) -> &CanvasPool {
         &self.canvas_pool
     }
 
-    /// 返回底层 [`CanvasPool`] 可变引用。
     #[must_use]
     pub fn canvas_pool_mut(&mut self) -> &mut CanvasPool {
         &mut self.canvas_pool
     }
 
-    /// 纯 CPU 编译指定 [`StrategyFramePlan`]（自动注入当前池中已有 `History` 画布的上一帧语义状态）。
     pub fn compile_plan(
         &self,
         plan: &StrategyFramePlan,
@@ -219,7 +184,6 @@ impl RenderGraphExecutor {
         self.compile_plan_with_inspection(plan, viewport_width, viewport_height, None)
     }
 
-    /// 纯 CPU 编译指定 [`StrategyFramePlan`]，并在指定了实时检视画布时强制延长其瞬态生命周期至帧尾。
     pub fn compile_plan_with_inspection(
         &self,
         plan: &StrategyFramePlan,
@@ -237,18 +201,6 @@ impl RenderGraphExecutor {
         )
     }
 
-    /// 编译并执行一整帧 [`StrategyFramePlan`]：
-    /// 1. 自动按视口尺寸分配/重建瞬态画布（含别名复用）与跨帧 `History` 双缓冲；
-    /// 2. 对首帧或重建后的 `History` 上一帧槽位自动清零；
-    /// 3. 按拓扑顺序发射 `Synchronization2` 图像屏障；
-    /// 4. 对含附件的 Graphics Pass 自动开启/结束 Vulkan 1.3 Dynamic Rendering（支持 MRT 与 Depth+Stencil），
-    ///    对 Compute Pass 直接录制调度命令；
-    /// 5. 回写本帧只读 `History` 上一帧槽位终态、翻转本帧写入过的 `History` Ping-Pong 槽位，
-    ///    并返回确定性 [`RenderDiagnosticsSnapshot`]。
-    ///
-    /// # 同步前提
-    /// 当触发视口缩放重建或策略切换时，内部会立即释放不再兼容或不再活跃的旧画布显存；
-    /// 调用方须保证引用本执行器画布池的上一帧 GPU 命令缓冲已完成执行（如已等待 Fence 或 `device_wait_idle`）。
     pub fn execute_plan<F>(
         &mut self,
         cmd: vk::CommandBuffer,
@@ -273,8 +225,6 @@ impl RenderGraphExecutor {
         Ok(snapshot)
     }
 
-    /// 编译、执行一整帧 [`StrategyFramePlan`] 并在命令缓冲提交完成后同步回读所有请求的中间 Pass 输出画布，
-    /// 返回包含确定性 [`RenderDiagnosticsSnapshot`] 与抓图列表的 [`CapturedFrameReport`]。
     #[expect(
         clippy::too_many_arguments,
         reason = "execute_plan_and_capture mirrors execute_plan parameters with explicit capture targets"
@@ -344,11 +294,6 @@ impl RenderGraphExecutor {
         })
     }
 
-    /// 编译并执行一整帧 [`StrategyFramePlan`]，并在命令缓冲中为请求的任意命名中间 Pass
-    /// 录制离屏抓图拷贝（`Synchronization2` 屏障 -> `vkCmdCopyImageToBuffer` -> 恢复原写入终态）。
-    ///
-    /// 调用方须在提交命令缓冲并等待 GPU 完成后，逐个调用 [`PendingCaptureReadback::read_and_destroy`]
-    /// 取回像素字节并释放 staging 缓冲；或直接使用 [`Self::execute_plan_and_capture`]。
     #[expect(clippy::too_many_arguments)]
     pub fn execute_plan_with_captures<F>(
         &mut self,
@@ -387,8 +332,6 @@ impl RenderGraphExecutor {
         let external_map: BTreeMap<CanvasId, ResolvedCanvas> =
             external_bindings.iter().copied().collect();
 
-        // 1. 先同步所有跨帧 History 画布（若视口缩放导致尺寸变化则重建并重置为未初始化态），
-        //    并回收策略中已移除的旧 History 显存，确保后续 compile_plan 读取到的 history_prev_states 严格一致。
         let mut history_resolved: BTreeMap<CanvasId, (ResolvedCanvas, ResolvedCanvas)> =
             BTreeMap::new();
         let mut active_history_names: Vec<&str> = Vec::new();
@@ -427,7 +370,6 @@ impl RenderGraphExecutor {
         self.canvas_pool
             .retain_history_pairs(&self.ctx.device, &active_history_names);
 
-        // 2. 基于最新 History 状态编译 RenderGraph（拓扑排序、环检测、冲突校验、死 Pass 剔除、别名规划与实时检视生命周期保护）。
         let compiled = self.compile_plan_with_inspection(
             plan,
             viewport_width,
@@ -443,7 +385,6 @@ impl RenderGraphExecutor {
             )));
         }
 
-        // 2.5 校验所有被请求抓图的 Pass 均实际进入执行队列（严禁对已死 Pass 剔除的节点静默返回空图）。
         let mut captures_by_pass: BTreeMap<PassId, Vec<ResolvedCapturePlan>> = BTreeMap::new();
         for cap in planned_captures {
             if !compiled.is_pass_executed(cap.pass_id) {
@@ -455,7 +396,6 @@ impl RenderGraphExecutor {
             captures_by_pass.entry(cap.pass_id).or_default().push(cap);
         }
 
-        // 3. 聚合每个活跃瞬态别名槽位的物理键与合并用途掩码，并按槽位分配/复用物理图像。
         let mut slot_specs: BTreeMap<u32, (TransientSlotKey, vk::ImageUsageFlags)> =
             BTreeMap::new();
         for res_idx in 0..compiled.resource_count() {
@@ -502,7 +442,6 @@ impl RenderGraphExecutor {
         self.canvas_pool
             .retain_transient_slots(&self.ctx.device, &active_slot_ids);
 
-        // 4. 构建逻辑 ResourceId / CanvasId 到物理 ResolvedCanvas 的映射，并对未初始化的 History prev 槽位清零。
         let mut resource_map: BTreeMap<ResourceId, ResolvedCanvas> = BTreeMap::new();
         let mut canvas_map: BTreeMap<CanvasId, ResolvedCanvas> = BTreeMap::new();
         let mut history_prev_map: BTreeMap<CanvasId, ResolvedCanvas> = BTreeMap::new();
@@ -564,7 +503,6 @@ impl RenderGraphExecutor {
             }
         }
 
-        // 5. 按拓扑顺序逐 Pass 发射 Synchronization2 屏障、执行录制回调，并在命中抓图时立即录制回读拷贝。
         let mut pass_stats = Vec::with_capacity(compiled.execution_order().len());
         let mut indexed_pending: Vec<(usize, PendingCaptureReadback)> =
             Vec::with_capacity(captures.len());
@@ -676,7 +614,6 @@ impl RenderGraphExecutor {
             }
             pass_stats.push((pass_id, stats));
 
-            // 若当前 Pass 命中中间抓图请求，在 Dynamic Rendering 结束后立即录制离屏拷贝并恢复原写入终态。
             if let Some(pass_caps) = captures_by_pass.get(&pass_id) {
                 for cap in pass_caps {
                     match record_intermediate_capture(&self.ctx, cmd, &canvas_map, cap) {
@@ -690,8 +627,6 @@ impl RenderGraphExecutor {
             }
         }
 
-        // 5.5 若启用了实时中间 Pass 检视，在全部 Pass 执行完毕后执行纯 GPU `debug_inspect_blit`（零 CPU 回读），
-        //     将目标中间画布直接可视化输出至 `plan.output_canvas`。
         let mut inspected_final_state_override: Option<(CanvasId, ResourceState)> = None;
         if let Some(ref insp) = planned_inspection {
             let source = match canvas_map.get(&insp.canvas_id).copied() {
@@ -757,7 +692,6 @@ impl RenderGraphExecutor {
             }
         }
 
-        // 6. 先回写本帧只读过的 History 上一帧槽位终态，再翻转本帧写入过的 History Ping-Pong 槽位。
         for res_idx in 0..compiled.resource_count() {
             let res_id = ResourceId(res_idx as u32);
             let Some(spec) = compiled.canvas_spec(res_id) else {
@@ -793,7 +727,6 @@ impl RenderGraphExecutor {
             }
         }
 
-        // 7. 构建并缓存确定性 RenderDiagnosticsSnapshot，并按原始请求顺序排序待回读抓图列表。
         let max_msaa = plan
             .canvases
             .iter()
@@ -819,7 +752,6 @@ impl RenderGraphExecutor {
         Ok((snapshot, ordered_pending))
     }
 
-    /// 显式释放执行器画布池与实时检视管线的全部 Vulkan 资源（可幂等重复调用）。
     pub fn destroy(&mut self) {
         if let Some(mut blit) = self.inspect_blit.take() {
             blit.destroy(&self.ctx.device);
@@ -834,7 +766,6 @@ impl Drop for RenderGraphExecutor {
     }
 }
 
-/// 将 [`LoadOp`] 映射为 Vulkan `AttachmentLoadOp`。
 fn map_load_op<T>(op: LoadOp<T>) -> vk::AttachmentLoadOp {
     match op {
         LoadOp::Load => vk::AttachmentLoadOp::LOAD,
@@ -843,7 +774,6 @@ fn map_load_op<T>(op: LoadOp<T>) -> vk::AttachmentLoadOp {
     }
 }
 
-/// 将 [`StoreOp`] 映射为 Vulkan `AttachmentStoreOp`。
 fn map_store_op(op: StoreOp) -> vk::AttachmentStoreOp {
     match op {
         StoreOp::Store => vk::AttachmentStoreOp::STORE,
@@ -851,8 +781,6 @@ fn map_store_op(op: StoreOp) -> vk::AttachmentStoreOp {
     }
 }
 
-/// 根据 [`PassDesc`] 声明的 MRT 颜色附件与 Depth+Stencil 附件自动开启 Vulkan 1.3 Dynamic Rendering，
-/// 并同步设置匹配的 Viewport 与 Scissor。
 fn begin_dynamic_rendering_for_pass(
     device: &ash::Device,
     cmd: vk::CommandBuffer,
@@ -1010,7 +938,6 @@ fn begin_dynamic_rendering_for_pass(
     Ok((w.max(1), h.max(1)))
 }
 
-/// 经构图期校验解析后的单条实时中间 Pass 检视计划。
 struct ResolvedInspectionPlan {
     pass_id: PassId,
     pass_name: String,
@@ -1021,7 +948,6 @@ struct ResolvedInspectionPlan {
     target: PassInspectionTarget,
 }
 
-/// 校验并解析实时检视目标在 [`StrategyFramePlan`] 中对应的 Pass 与逻辑画布。
 fn resolve_inspection_target(
     plan: &StrategyFramePlan,
     target: &PassInspectionTarget,
@@ -1080,7 +1006,6 @@ fn resolve_inspection_target(
     })
 }
 
-/// 经构图期校验解析后的单条中间 Pass 抓图计划。
 struct ResolvedCapturePlan {
     request_index: usize,
     pass_id: PassId,
@@ -1094,14 +1019,12 @@ struct ResolvedCapturePlan {
     bytes_per_pixel: u32,
 }
 
-/// 批量释放中途失败时已分配的待回读 staging 缓冲，杜绝显存泄漏。
 fn destroy_indexed_pending(device: &ash::Device, pending: Vec<(usize, PendingCaptureReadback)>) {
     for (_, item) in pending {
         item.destroy(device);
     }
 }
 
-/// 校验并解析 [`StrategyFramePlan`] 中每条 [`PassCaptureTarget`] 的目标画布、写入终态与拷贝参数。
 fn resolve_capture_targets(
     plan: &StrategyFramePlan,
     captures: &[PassCaptureTarget],
@@ -1153,13 +1076,11 @@ fn resolve_capture_targets(
     Ok(resolved)
 }
 
-/// 解析单个 Pass 写入的目标画布及其写入完成后的语义 [`ResourceState`]。
 fn resolve_pass_written_canvas(
     plan: &StrategyFramePlan,
     pass: &PassDesc,
     requested_canvas: Option<&str>,
 ) -> RenderResult<(CanvasId, ResourceState)> {
-    // 按显式优先级收集该 Pass 实际写入的全部 (CanvasId, ResourceState)。
     let mut written: Vec<(CanvasId, ResourceState)> = Vec::new();
     for att in &pass.color_attachments {
         written.push((att.canvas, ResourceState::ColorAttachmentWrite));
@@ -1238,7 +1159,6 @@ fn resolve_pass_written_canvas(
     })
 }
 
-/// 在中间 Pass 结束后录制 `Synchronization2` 屏障、离屏 `vkCmdCopyImageToBuffer` 与终态恢复屏障。
 fn record_intermediate_capture(
     ctx: &DeviceContext,
     cmd: vk::CommandBuffer,
@@ -1321,7 +1241,6 @@ fn record_intermediate_capture(
         );
     }
 
-    // 恢复原写入终态，确保 RenderGraph 后续 Pass 规划的同步屏障状态机保持 100% 合法。
     cmd_transition_image(
         &ctx.device,
         cmd,

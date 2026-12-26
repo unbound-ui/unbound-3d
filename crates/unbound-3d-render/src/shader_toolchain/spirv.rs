@@ -1,7 +1,3 @@
-//! 纯 SPIR-V 运行时加载与格式校验器（零 C++ `libslang` FFI 依赖）。
-//!
-//! 运行时仅消费构建期离线产出或开发期热重载生成的 `.spv` 字节码与伴随 `ShaderReflectionDesc` 元数据。
-
 use std::fs;
 use std::path::Path;
 
@@ -9,13 +5,10 @@ use crate::contract::{ShaderModuleDesc, ShaderReflectionDesc, ShaderStage};
 use crate::shader_toolchain::error::ShaderToolchainError;
 use crate::shader_toolchain::reflection::load_reflection_desc_from_file;
 
-/// SPIR-V 二进制小端魔数（`0x0723_0203`）。
 pub const SPIRV_MAGIC_NUMBER: u32 = 0x0723_0203;
 
-/// SPIR-V 头部最小指令字数量（Magic、Version、Generator、Bound、Schema）。
 pub const SPIRV_MIN_WORD_COUNT: usize = 5;
 
-/// 校验 SPIR-V 32 位指令字序列的基础合法性（长度与头部魔数）。
 pub fn validate_spirv_words(words: &[u32]) -> Result<(), ShaderToolchainError> {
     if words.len() < SPIRV_MIN_WORD_COUNT {
         return Err(ShaderToolchainError::InvalidSpirv(format!(
@@ -32,7 +25,6 @@ pub fn validate_spirv_words(words: &[u32]) -> Result<(), ShaderToolchainError> {
     Ok(())
 }
 
-/// 将小端字节切片解码并校验为 SPIR-V `Vec<u32>` 指令字序列。
 pub fn spirv_bytes_to_words(bytes: &[u8]) -> Result<Vec<u32>, ShaderToolchainError> {
     if bytes.is_empty() {
         return Err(ShaderToolchainError::InvalidSpirv(
@@ -55,7 +47,6 @@ pub fn spirv_bytes_to_words(bytes: &[u8]) -> Result<Vec<u32>, ShaderToolchainErr
     Ok(words)
 }
 
-/// 将 SPIR-V 指令字序列编码为小端字节数组。
 #[must_use]
 pub fn spirv_words_to_bytes(words: &[u32]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(words.len() * 4);
@@ -65,7 +56,6 @@ pub fn spirv_words_to_bytes(words: &[u32]) -> Vec<u8> {
     bytes
 }
 
-/// 从内存纯 SPIR-V 字节码与反射描述符构造 [`ShaderModuleDesc`]（零编译器运行时依赖）。
 pub fn load_spirv_module_from_bytes(
     stage: ShaderStage,
     entry_point: impl Into<String>,
@@ -99,7 +89,6 @@ pub fn load_spirv_module_from_bytes(
     })
 }
 
-/// 从磁盘纯 `.spv` 字节码文件与伴随 `.refl.json` 反射元数据文件加载 [`ShaderModuleDesc`]。
 pub fn load_spirv_module_from_files(
     stage: ShaderStage,
     entry_point: impl Into<String>,
@@ -168,12 +157,10 @@ mod tests {
         assert_eq!(module.spirv_words, valid_words);
         assert_eq!(module.entry_point, "vs_main");
 
-        // 非 4 字节对齐与错误魔数必须报错。
         assert!(spirv_bytes_to_words(&[1, 2, 3]).is_err());
         let bad_magic = spirv_words_to_bytes(&[0xdead_beef, 0, 0, 0, 0]);
         assert!(spirv_bytes_to_words(&bad_magic).is_err());
 
-        // Compute 阶段缺失工作组尺寸必须显式报错。
         assert!(
             load_spirv_module_from_bytes(
                 ShaderStage::Compute,

@@ -1,10 +1,3 @@
-//! 独立 3D 主光半球方向板与 PBR 光照/材质辅助调节面板（`LightDirectionPad3D`）。
-//!
-//! 直接绑定 `unbound-3d-core` 的 [`LightingConfig`] 与 [`Viewport3DDisplaySettings`]：
-//! - 2D 虚拟半球拖拽板实时调节主方向光方向向量；
-//! - 曝光（Exposure）、IBL 环境光旋转（Env Rotation）与环境光强度（Env Intensity）滑条；
-//! - 可选 PBR 材质调试覆盖（Roughness / Metallic）与线框透明度/配色色板。
-
 use accesskit::Role;
 use unbound_3d_core::{EnvironmentSource, LightingConfig};
 use unbound_a11y::A11yNode;
@@ -22,56 +15,43 @@ use unbound_widgets::{ColorSwatchDesc, ControlState, SliderDesc, SurfaceChrome, 
 use crate::state::Viewport3DDisplaySettings;
 use crate::viewport_3d::{VIEWPORT_3D_DEFAULT_Z, Viewport3DEvent};
 
-/// 光照方向板面板默认宽度（逻辑像素）。
 pub const LIGHT_PAD_3D_DEFAULT_WIDTH: f32 = 280.0;
 
-/// 虚拟半球拖拽板默认直径（逻辑像素）。
 pub const LIGHT_PAD_3D_DEFAULT_PAD_SIZE: f32 = 136.0;
 
-/// 光照方向板默认绘制顺序键。
 pub const LIGHT_PAD_3D_DEFAULT_Z: u16 = VIEWPORT_3D_DEFAULT_Z + 12;
 
-/// 半球映射允许的最小朝向分量，防止光线完全退化至零向量。
 pub const LIGHT_PAD_MIN_Z_COMPONENT: f32 = 0.05;
 
-/// PBR 粗糙度滑条下限。
 pub const LIGHT_PAD_MIN_ROUGHNESS: f32 = 0.04;
 
-/// PBR 粗糙度滑条上限。
 pub const LIGHT_PAD_MAX_ROUGHNESS: f32 = 1.0;
 
-/// HDR 曝光滑条下限。
 pub const LIGHT_PAD_MIN_EXPOSURE: f32 = 0.1;
 
-/// HDR 曝光滑条上限。
 pub const LIGHT_PAD_MAX_EXPOSURE: f32 = 4.0;
 
-/// IBL 环境光强度滑条上限。
 pub const LIGHT_PAD_MAX_ENV_INTENSITY: f32 = 3.0;
 
-/// 主方向光强度滑条下限。
 pub const LIGHT_PAD_MIN_KEY_LIGHT_INTENSITY: f32 = 0.0;
 
-/// 主方向光强度滑条上限。
 pub const LIGHT_PAD_MAX_KEY_LIGHT_INTENSITY: f32 = 10.0;
 
-/// 5 套预设主方向光颜色色板（线性 RGB）。
 pub const KEY_LIGHT_COLOR_SWATCHES: [[f32; 3]; 5] = [
-    [1.00, 0.96, 0.90], // Warm White
-    [1.00, 1.00, 1.00], // Neutral White
-    [0.92, 0.96, 1.00], // Daylight Cool
-    [0.72, 0.84, 1.00], // Sky Blue
-    [1.00, 0.78, 0.48], // Golden Hour
+    [1.00, 0.96, 0.90],
+    [1.00, 1.00, 1.00],
+    [0.92, 0.96, 1.00],
+    [0.72, 0.84, 1.00],
+    [1.00, 0.78, 0.48],
 ];
 
-/// 6 套预设线框高亮颜色色板（线性 RGBA）。
 pub const WIREFRAME_COLOR_SWATCHES: [[f32; 4]; 6] = [
-    [0.10, 0.85, 0.95, 1.0], // Cyan
-    [0.98, 0.98, 0.98, 1.0], // White
-    [0.98, 0.72, 0.22, 1.0], // Amber
-    [0.32, 0.92, 0.48, 1.0], // Emerald
-    [0.95, 0.34, 0.56, 1.0], // Rose
-    [0.12, 0.14, 0.18, 1.0], // Charcoal
+    [0.10, 0.85, 0.95, 1.0],
+    [0.98, 0.98, 0.98, 1.0],
+    [0.98, 0.72, 0.22, 1.0],
+    [0.32, 0.92, 0.48, 1.0],
+    [0.95, 0.34, 0.56, 1.0],
+    [0.12, 0.14, 0.18, 1.0],
 ];
 
 const PANEL_PADDING: f32 = 12.0;
@@ -87,44 +67,25 @@ const SWATCH_ROW_HEIGHT: f32 = 22.0;
 const ACTION_ROW_HEIGHT: f32 = 22.0;
 const ITEM_GAP: f32 = 6.0;
 
-/// [`LightDirectionPad3DDesc`] 的可自定义英文展示文案。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LightDirectionPad3DLabels<'a> {
-    /// 面板标题。
     pub title: &'a str,
-    /// HDR 曝光滑条标签。
     pub exposure: &'a str,
-    /// IBL 环境光旋转滑条标签。
     pub env_rotation: &'a str,
-    /// IBL 环境光强度滑条标签。
     pub env_intensity: &'a str,
-    /// 粗糙度调试滑条标签。
     pub roughness: &'a str,
-    /// 金属度调试滑条标签。
     pub metallic: &'a str,
-    /// 线框透明度滑条标签。
     pub wireframe_opacity: &'a str,
-    /// 线框配色色板标签。
     pub wireframe_color: &'a str,
-    /// 主方向光强度滑条标签。
     pub key_light_intensity: &'a str,
-    /// 主方向光颜色色板标签。
     pub key_light_color: &'a str,
-    /// 主方向光方位角降级滑条标签。
     pub azimuth: &'a str,
-    /// 主方向光仰角降级滑条标签。
     pub elevation: &'a str,
-    /// 清除材质覆盖回原生材质按钮标签。
     pub clear_override: &'a str,
-    /// 材质处于覆盖态的角标提示文案。
     pub overridden_badge: &'a str,
-    /// 重置光照为默认值按钮标签。
     pub reset_lighting: &'a str,
-    /// 重置材质覆盖为原生材质按钮标签。
     pub reset_material: &'a str,
-    /// 原生材质占位文案。
     pub native_value: &'a str,
-    /// 角度单位后缀。
     pub unit_deg: &'a str,
 }
 
@@ -153,45 +114,27 @@ impl Default for LightDirectionPad3DLabels<'static> {
     }
 }
 
-/// [`LightDirectionPad3DDesc`] 的可交互子部件标识。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LightDirectionPadPart {
-    /// 2D 虚拟半球主光方向拖拽板。
     HemispherePad,
-    /// HDR 曝光滑条轨道（`0.1..=4.0`）。
     ExposureTrack,
-    /// IBL 环境光旋转滑条轨道（`0..=2π`）。
     EnvRotationTrack,
-    /// IBL 环境光强度滑条轨道（`0.0..=3.0`）。
     EnvIntensityTrack,
-    /// 可选材质粗糙度滑条轨道（`0.04..=1.0`）。
     RoughnessTrack,
-    /// 可选材质金属度滑条轨道（`0.0..=1.0`）。
     MetallicTrack,
-    /// 线框透明度滑条轨道（`0.0..=1.0`）。
     WireframeOpacityTrack,
-    /// 6 套预设线框配色色板（`0..6`）。
     WireframeSwatch(u8),
-    /// 清除粗糙度覆盖回原生材质按钮（偏移 `14`）。
     ClearRoughness,
-    /// 清除金属度覆盖回原生材质按钮（偏移 `15`）。
     ClearMetallic,
-    /// 重置光照参数为默认按钮（偏移 `16`）。
     ResetLighting,
-    /// 清除全部材质覆盖按钮（偏移 `17`）。
     ResetMaterial,
-    /// 主方向光方位角降级滑条（偏移 `18`）。
     AzimuthTrack,
-    /// 主方向光仰角降级滑条（偏移 `19`）。
     ElevationTrack,
-    /// 主方向光强度滑条（偏移 `20`）。
     KeyLightIntensityTrack,
-    /// 5 套预设主方向光颜色色板（`0..5`，偏移 `21..=25`）。
     KeyLightColorSwatch(u8),
 }
 
 impl LightDirectionPadPart {
-    /// 返回确定性子节点偏移量（保留既有 `1..=13`，新增 `14..=25`）。
     #[must_use]
     pub const fn sub_id_offset(self) -> u64 {
         match self {
@@ -216,13 +159,11 @@ impl LightDirectionPadPart {
         }
     }
 
-    /// 返回指定基节点 `base` 下本子部件的确定性命中节点 ID。
     #[must_use]
     pub const fn hit_node(self, base: u64) -> u64 {
         base.wrapping_add(self.sub_id_offset())
     }
 
-    /// 将命中节点 ID 反向解析为 [`LightDirectionPadPart`]。
     #[must_use]
     pub const fn from_hit_node(base: u64, hit: u64) -> Option<Self> {
         match hit.wrapping_sub(base) {
@@ -255,7 +196,6 @@ impl LightDirectionPadPart {
         }
     }
 
-    /// 返回该子部件是否支持连续指针拖拽调节。
     #[must_use]
     pub const fn is_draggable(self) -> bool {
         matches!(
@@ -274,49 +214,29 @@ impl LightDirectionPadPart {
     }
 }
 
-/// [`LightDirectionPad3DDesc`] 的子部件布局矩形集合。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LightDirectionPadLayout {
-    /// 面板外框矩形。
     pub panel_rect: Rect,
-    /// 标题行矩形。
     pub header_rect: Rect,
-    /// 圆形虚拟半球板外接正方形矩形。
     pub pad_rect: Rect,
-    /// 曝光滑条轨道矩形。
     pub exposure_track: Rect,
-    /// IBL 旋转滑条轨道矩形。
     pub env_rotation_track: Rect,
-    /// IBL 强度滑条轨道矩形。
     pub env_intensity_track: Rect,
-    /// 粗糙度滑条轨道矩形。
     pub roughness_track: Rect,
-    /// 金属度滑条轨道矩形。
     pub metallic_track: Rect,
-    /// 线框透明度滑条轨道矩形。
     pub wireframe_opacity_track: Rect,
-    /// 6 套预设线框配色色板矩形。
     pub wireframe_swatches: [Rect; 6],
-    /// 主方向光强度滑条轨道矩形。
     pub key_light_intensity_track: Rect,
-    /// 5 套预设主方向光颜色色板矩形。
     pub key_light_color_swatches: [Rect; 5],
-    /// Azimuth 方位角降级滑条轨道矩形。
     pub azimuth_track: Rect,
-    /// Elevation 仰角降级滑条轨道矩形。
     pub elevation_track: Rect,
-    /// 清除粗糙度覆盖按钮矩形。
     pub clear_roughness_rect: Rect,
-    /// 清除金属度覆盖按钮矩形。
     pub clear_metallic_rect: Rect,
-    /// 重置光照参数按钮矩形。
     pub reset_lighting_rect: Rect,
-    /// 清除全部材质覆盖按钮矩形。
     pub reset_material_rect: Rect,
 }
 
 impl LightDirectionPadLayout {
-    /// 返回指定子部件对应的命中/绘制矩形。
     #[must_use]
     pub const fn rect_for_part(&self, part: LightDirectionPadPart) -> Rect {
         match part {
@@ -346,52 +266,29 @@ impl LightDirectionPadLayout {
     }
 }
 
-/// 独立 [`LightDirectionPad3D`] 光照与环境参数面板描述符。
 #[derive(Debug, Clone, PartialEq)]
 pub struct LightDirectionPad3DDesc<'a> {
-    /// 世界空间主方向光方向向量（指向光源）。
     pub key_light_dir: [f32; 3],
-    /// 主方向光强度（`0.0..=10.0`）。
     pub key_light_intensity: f32,
-    /// 主方向光颜色（线性 RGB）。
     pub key_light_color: [f32; 3],
-    /// HDR 色调映射前曝光系数（`0.1..=4.0`）。
     pub exposure: f32,
-    /// IBL 环境光绕世界上轴旋转角度（弧度，`0..=2π`）。
     pub env_rotation_rad: f32,
-    /// IBL 环境光整体亮度倍率（`0.0..=3.0`）。
     pub env_intensity: f32,
-    /// 可选材质调试覆盖粗糙度（`0.04..=1.0`）。
     pub roughness: f32,
-    /// 当前是否处于粗糙度显式覆盖态（`false` 表示遵循原生材质）。
     pub roughness_overridden: bool,
-    /// 可选材质调试覆盖金属度（`0.0..=1.0`）。
     pub metallic: f32,
-    /// 当前是否处于金属度显式覆盖态（`false` 表示遵循原生材质）。
     pub metallic_overridden: bool,
-    /// 线框高亮 RGBA 颜色。
     pub wireframe_color: [f32; 4],
-    /// 线框透明度倍率（`0.0..=1.0`）。
     pub wireframe_opacity: f32,
-    /// 是否显示半球板下方的曝光/IBL 与可选材质控件（默认 `true`）。
     pub show_material_controls: bool,
-    /// 是否显式显示 Azimuth/Elevation 双滑块降级路径（默认 `true`）。
     pub show_azimuth_elevation_fallback: bool,
-    /// 可自定义展示文案。
     pub labels: LightDirectionPad3DLabels<'a>,
-    /// 当前悬停子部件。
     pub hovered_part: Option<LightDirectionPadPart>,
-    /// 当前按下/拖拽中的子部件。
     pub active_part: Option<LightDirectionPadPart>,
-    /// 是否发射交互命中区域。
     pub interactive: bool,
-    /// 虚拟半球板直径（逻辑像素，默认 `136.0`）。
     pub pad_size: f32,
-    /// 面板无障碍替代描述文本。
     pub alt: &'a str,
-    /// 基准绘制顺序键。
     pub z: u16,
-    /// 整体不透明度（`0.0..=1.0`）。
     pub opacity: f32,
 }
 
@@ -405,7 +302,6 @@ impl Default for LightDirectionPad3DDesc<'static> {
 }
 
 impl<'a> LightDirectionPad3DDesc<'a> {
-    /// 使用指定主光方向创建光照面板描述符。
     #[must_use]
     pub fn new(key_light_dir: [f32; 3]) -> Self {
         let mut desc = Self::from_lighting(
@@ -416,7 +312,6 @@ impl<'a> LightDirectionPad3DDesc<'a> {
         desc
     }
 
-    /// 直接从 [`LightingConfig`] 与 [`Viewport3DDisplaySettings`] 构造光照与环境面板描述符。
     #[must_use]
     pub fn from_lighting(lighting: &LightingConfig, display: &Viewport3DDisplaySettings) -> Self {
         let (env_intensity, env_rotation_rad) = match lighting.environment {
@@ -464,7 +359,6 @@ impl<'a> LightDirectionPad3DDesc<'a> {
         }
     }
 
-    /// 设置主方向光强度。
     #[must_use]
     pub fn with_key_light_intensity(mut self, intensity: f32) -> Self {
         if intensity.is_finite() {
@@ -476,7 +370,6 @@ impl<'a> LightDirectionPad3DDesc<'a> {
         self
     }
 
-    /// 设置主方向光颜色（线性 RGB）。
     #[must_use]
     pub fn with_key_light_color(mut self, color: [f32; 3]) -> Self {
         if color.iter().all(|c| c.is_finite()) {
@@ -489,7 +382,6 @@ impl<'a> LightDirectionPad3DDesc<'a> {
         self
     }
 
-    /// 设置曝光系数。
     #[must_use]
     pub fn with_exposure(mut self, exposure: f32) -> Self {
         if exposure.is_finite() {
@@ -498,7 +390,6 @@ impl<'a> LightDirectionPad3DDesc<'a> {
         self
     }
 
-    /// 设置 IBL 环境光旋转角度（弧度）。
     #[must_use]
     pub fn with_env_rotation_rad(mut self, rotation_rad: f32) -> Self {
         if rotation_rad.is_finite() {
@@ -507,7 +398,6 @@ impl<'a> LightDirectionPad3DDesc<'a> {
         self
     }
 
-    /// 设置 IBL 环境光强度倍率。
     #[must_use]
     pub fn with_env_intensity(mut self, intensity: f32) -> Self {
         if intensity.is_finite() {
@@ -516,7 +406,6 @@ impl<'a> LightDirectionPad3DDesc<'a> {
         self
     }
 
-    /// 设置粗糙度覆盖值。
     #[must_use]
     pub fn with_roughness(mut self, roughness: f32) -> Self {
         if roughness.is_finite() {
@@ -525,14 +414,12 @@ impl<'a> LightDirectionPad3DDesc<'a> {
         self
     }
 
-    /// 标记粗糙度是否处于显式覆盖态。
     #[must_use]
     pub const fn with_roughness_overridden(mut self, overridden: bool) -> Self {
         self.roughness_overridden = overridden;
         self
     }
 
-    /// 设置金属度覆盖值。
     #[must_use]
     pub fn with_metallic(mut self, metallic: f32) -> Self {
         if metallic.is_finite() {
@@ -541,56 +428,48 @@ impl<'a> LightDirectionPad3DDesc<'a> {
         self
     }
 
-    /// 标记金属度是否处于显式覆盖态。
     #[must_use]
     pub const fn with_metallic_overridden(mut self, overridden: bool) -> Self {
         self.metallic_overridden = overridden;
         self
     }
 
-    /// 设置是否显示伴生参数控件。
     #[must_use]
     pub const fn with_show_material_controls(mut self, show: bool) -> Self {
         self.show_material_controls = show;
         self
     }
 
-    /// 设置是否显示 Azimuth/Elevation 双滑块降级路径。
     #[must_use]
     pub const fn with_show_azimuth_elevation_fallback(mut self, show: bool) -> Self {
         self.show_azimuth_elevation_fallback = show;
         self
     }
 
-    /// 设置自定义展示文案。
     #[must_use]
     pub const fn with_labels(mut self, labels: LightDirectionPad3DLabels<'a>) -> Self {
         self.labels = labels;
         self
     }
 
-    /// 设置当前悬停子部件。
     #[must_use]
     pub const fn with_hovered_part(mut self, part: Option<LightDirectionPadPart>) -> Self {
         self.hovered_part = part;
         self
     }
 
-    /// 设置当前按下/拖拽子部件。
     #[must_use]
     pub const fn with_active_part(mut self, part: Option<LightDirectionPadPart>) -> Self {
         self.active_part = part;
         self
     }
 
-    /// 设置是否可交互。
     #[must_use]
     pub const fn with_interactive(mut self, interactive: bool) -> Self {
         self.interactive = interactive;
         self
     }
 
-    /// 设置虚拟半球板直径（逻辑像素）。
     #[must_use]
     pub fn with_pad_size(mut self, size: f32) -> Self {
         if size.is_finite() && size >= 48.0 {
@@ -599,14 +478,12 @@ impl<'a> LightDirectionPad3DDesc<'a> {
         self
     }
 
-    /// 设置基准绘制顺序键。
     #[must_use]
     pub const fn with_z(mut self, z: u16) -> Self {
         self.z = z;
         self
     }
 
-    /// 返回当前配置下建议的面板高度（逻辑像素）。
     #[must_use]
     pub fn preferred_height(&self) -> f32 {
         let mut h = PANEL_PADDING * 2.0 + HEADER_HEIGHT + SECTION_GAP + self.pad_size;
@@ -614,7 +491,6 @@ impl<'a> LightDirectionPad3DDesc<'a> {
             h += SECTION_GAP + SLIDER_ROW_HEIGHT * 2.0 + ITEM_GAP;
         }
         if self.show_material_controls {
-            // 主光强度 + 5 色板 + 曝光 + IBL 旋转/强度 + 粗糙度/金属度 + 线框透明度 + 线框色板 + 底部重置按钮行。
             h += SECTION_GAP
                 + SLIDER_ROW_HEIGHT * 7.0
                 + ITEM_GAP * 6.0
@@ -632,7 +508,6 @@ impl<'a> LightDirectionPad3DDesc<'a> {
         h
     }
 
-    /// 返回指定滑条子部件对应的标准 `unbound_widgets::SliderDesc`（供上层按标准控件体系装配/降级）。
     #[must_use]
     pub fn slider_desc_for_part(
         &self,
@@ -726,7 +601,6 @@ impl<'a> LightDirectionPad3DDesc<'a> {
         }
     }
 
-    /// 返回指定色板子部件对应的标准 `unbound_widgets::ColorSwatchDesc`（供上层按标准控件体系装配/降级）。
     #[must_use]
     pub fn color_swatch_desc_for_part(
         &self,
@@ -751,7 +625,6 @@ impl<'a> LightDirectionPad3DDesc<'a> {
     }
 }
 
-/// 将 3D 光方向向量转换为 `(azimuth_deg, elevation_deg)`（方位角 `-180..=180`，仰角 `5..=90`）。
 #[must_use]
 pub fn light_dir_to_azimuth_elevation_deg(dir: [f32; 3]) -> (f32, f32) {
     if !dir.iter().all(|v| v.is_finite()) {
@@ -770,7 +643,6 @@ pub fn light_dir_to_azimuth_elevation_deg(dir: [f32; 3]) -> (f32, f32) {
     (az_deg, el_deg)
 }
 
-/// 将 `(azimuth_deg, elevation_deg)` 转换回归一化 3D 光方向向量。
 #[must_use]
 pub fn azimuth_elevation_deg_to_light_dir(azimuth_deg: f32, elevation_deg: f32) -> [f32; 3] {
     let az = if azimuth_deg.is_finite() {
@@ -841,9 +713,6 @@ pub fn hemisphere_point_to_light_dir(local_pos: Vec2, pad_rect: Rect) -> [f32; 3
     [nx / len, ny / len, z / len]
 }
 
-/// Inverse projection from a 3D light direction vector to its 2D indicator position inside `pad_rect`.
-///
-/// Non-finite or zero-length direction vectors map safely to `pad_rect.center()`.
 #[must_use]
 pub fn light_dir_to_hemisphere_point(dir: [f32; 3], pad_rect: Rect) -> Vec2 {
     let center = pad_rect.center();
@@ -877,7 +746,6 @@ pub fn light_dir_to_hemisphere_point(dir: [f32; 3], pad_rect: Rect) -> Vec2 {
     Vec2::new(center.x + ux * radius, center.y - uy * radius)
 }
 
-/// 计算 [`LightDirectionPad3DDesc`] 在给定矩形内的全部确定性子控件布局矩形。
 #[must_use]
 pub fn compute_light_pad_layout(
     rect: Rect,
@@ -997,7 +865,6 @@ fn slider_fraction(pointer_pos: Vec2, track_rect: Rect) -> Option<f32> {
     Some(((pointer_pos.x - track_rect.origin.x) / track_rect.size.x).clamp(0.0, 1.0))
 }
 
-/// 将 [`LightDirectionPadPart`] 上的指针交互映射为 [`Viewport3DEvent`]。
 #[must_use]
 pub fn light_pad_event_for_part(
     part: LightDirectionPadPart,
@@ -1018,8 +885,6 @@ pub fn light_pad_event_for_part(
     light_pad_event_for_part_with_layout(part, pointer_pos, &layout, desc)
 }
 
-/// 复用预计算的 [`LightDirectionPadLayout`] 将指针交互映射为 [`Viewport3DEvent`]，
-/// 避免高频 `PointerMove` 拖曳期间重复计算整个光照面板布局。
 #[must_use]
 pub fn light_pad_event_for_part_with_layout(
     part: LightDirectionPadPart,
@@ -1109,7 +974,6 @@ pub fn light_pad_event_for_part_with_layout(
     }
 }
 
-/// 将子命中节点交互直接映射为 [`Viewport3DEvent`]。
 #[must_use]
 pub fn light_pad_event_for_interaction(
     base: u64,
@@ -1154,7 +1018,6 @@ struct PadSliderSpec<'a> {
     step: f64,
 }
 
-/// 灯光方向盘子控件绘制上下文，避免多个闭包同时可变捕获输出容器。
 struct PadDrawCtx<'a, 'b, F> {
     node: u64,
     desc: &'a LightDirectionPad3DDesc<'b>,
@@ -1349,7 +1212,6 @@ where
     }
 }
 
-/// 不带字形整形器发射独立 [`LightDirectionPad3D`] 控件。
 #[must_use]
 pub fn emit_light_direction_pad_3d(
     node: u64,
@@ -1393,7 +1255,6 @@ where
     let mut sub_hits = Vec::with_capacity(25);
     let mut sub_a11y: Vec<(u64, A11yNode)> = Vec::with_capacity(25);
 
-    // 灯光方向盘外框容器统一经 `SurfaceChrome::card` 解析，响应全局 `SurfaceStyle` 与高对比度降级。
     let chrome = SurfaceChrome::card(rect, base_z)
         .with_node(node)
         .with_radius(PANEL_RADIUS)
@@ -1410,7 +1271,6 @@ where
         &mut payloads,
     );
 
-    // 1. Virtual hemisphere pad (analytic disc + elevation rings + crosshairs + light dot).
     let pad_rect = layout.pad_rect;
     let center = pad_rect.center();
     let radius = pad_rect.size.x.min(pad_rect.size.y) * 0.5;
@@ -1433,7 +1293,6 @@ where
     disc.z_and_opacity = GpuPrimitiveInstance::pack_z_opacity(ctrl_z, opacity);
     primitives.push(disc);
 
-    // Analytic concentric elevation rings at 30 deg (r = 0.866) and 60 deg (r = 0.5).
     for ring_scale in [0.5_f32, 0.866_025_4_f32] {
         arc_stroke(
             [center.x, center.y],
@@ -1449,7 +1308,6 @@ where
         );
     }
 
-    // Azimuth crosshair lines.
     polyline_stroke(
         &[
             [center.x - radius + 4.0, center.y],
@@ -1475,7 +1333,6 @@ where
         &mut payloads,
     );
 
-    // Light direction ray and handle dot.
     let light_pt = light_dir_to_hemisphere_point(desc.key_light_dir, pad_rect);
     polyline_stroke(
         &[[center.x, center.y], [light_pt.x, light_pt.y]],
@@ -1544,7 +1401,6 @@ where
         );
     }
 
-    // 2. 经由绘制上下文统一发射伴生滑条、按钮与色板，避免闭包间多重可变借用冲突。
     let mut ctx = PadDrawCtx {
         node,
         desc,
@@ -1561,7 +1417,6 @@ where
         shape: &mut shape,
     };
 
-    // 4. Azimuth / Elevation 双滑块降级路径（供纯键盘/屏幕阅读器/标准 SliderDesc 路径使用）。
     if desc.show_azimuth_elevation_fallback {
         let az_frac = (az_deg + 180.0) / 360.0;
         let el_frac = (el_deg - 5.0) / 85.0;
@@ -1591,7 +1446,6 @@ where
         });
     }
 
-    // 5. 伴生表面材质与主方向光参数控件。
     if desc.show_material_controls {
         let key_int_frac = (desc.key_light_intensity - LIGHT_PAD_MIN_KEY_LIGHT_INTENSITY)
             / (LIGHT_PAD_MAX_KEY_LIGHT_INTENSITY - LIGHT_PAD_MIN_KEY_LIGHT_INTENSITY);
@@ -1608,7 +1462,6 @@ where
             step: 0.1,
         });
 
-        // 主方向光颜色色板标题与 5 枚预设色块。
         let key_swatch_label_origin = Vec2::new(
             layout.key_light_color_swatches[0].origin.x,
             layout.key_light_color_swatches[0].origin.y - HEADER_HEIGHT - ITEM_GAP,
@@ -1788,7 +1641,6 @@ where
             step: 0.01,
         });
 
-        // 线框配色色板标题与 6 枚预设色块。
         let swatch_label_origin = Vec2::new(
             layout.wireframe_swatches[0].origin.x,
             layout.wireframe_swatches[0].origin.y - HEADER_HEIGHT - ITEM_GAP,
@@ -1863,7 +1715,6 @@ where
             }
         }
 
-        // 底部重置按钮行：重置光照默认 & 清除全部材质覆盖回原生材质。
         ctx.emit_action_button(
             LightDirectionPadPart::ResetLighting,
             layout.reset_lighting_rect,

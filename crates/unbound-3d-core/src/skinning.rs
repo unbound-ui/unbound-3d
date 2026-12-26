@@ -1,26 +1,13 @@
-//! GPU 蒙皮核心数据结构与三态包围盒剔除契约（零 Vulkan 依赖，100% 纯 CPU 确定性）。
-//!
-//! - [`SkinVertex`]：分离蒙皮附加顶点流（Binding 1：`JOINTS_0: [u16; 4]` + `WEIGHTS_0: [f32; 4]`，严格 24 字节）；
-//! - [`Mat3x4`]：48 字节 3x4 行主序仿射骨骼矩阵（`#[repr(C, align(16))]`，严格满足 Vulkan SSBO `std430` 对齐规范）；
-//! - [`BoundsMode`]：三态包围盒剔除契约（`ConservativeStatic` / `PerJointUnion` / `Disabled`），防止骨骼大幅变形触发误剔除。
-
 use bytemuck::{Pod, Zeroable};
 use serde::{Deserialize, Serialize};
 
 use crate::math::{Mat4, Vec3, transform_aabb};
 use crate::mesh::Aabb;
 
-/// 分离式蒙皮附加顶点流元素（绑定至 Vulkan Binding 1，与 64B [`crate::PbrVertex`] 彻底拆分）。
-///
-/// 内存布局（总长 24 字节，4 字节对齐）：
-/// - `joints`：偏移 `0..8`，最多 4 根骨骼的局部关节索引（对应 glTF `JOINTS_0`）；
-/// - `weights`：偏移 `8..24`，对应 4 根骨骼的蒙皮权重（对应 glTF `WEIGHTS_0`）。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable, Serialize, Deserialize)]
 pub struct SkinVertex {
-    /// 影响当前顶点的 4 根骨骼局部索引（`JOINTS_0`）。
     pub joints: [u16; 4],
-    /// 对应 4 根骨骼的线性混合蒙皮权重（`WEIGHTS_0`）。
     pub weights: [f32; 4],
 }
 
@@ -39,14 +26,12 @@ impl Default for SkinVertex {
 }
 
 impl SkinVertex {
-    /// 以给定骨骼索引和权重构造蒙皮附加顶点。
     #[inline]
     #[must_use]
     pub const fn new(joints: [u16; 4], weights: [f32; 4]) -> Self {
         Self { joints, weights }
     }
 
-    /// 构造受单根骨骼 100% 影响的刚性蒙皮顶点。
     #[inline]
     #[must_use]
     pub const fn rigid(joint: u16) -> Self {
@@ -56,7 +41,6 @@ impl SkinVertex {
         }
     }
 
-    /// 消毒非有限/负权重并归一化使四分量权重总和严格为 `1.0`；全零退化时回退至 `[1.0, 0.0, 0.0, 0.0]`。
     #[must_use]
     pub fn normalized(self) -> Self {
         let mut w = [0.0_f32; 4];
@@ -83,21 +67,11 @@ impl SkinVertex {
     }
 }
 
-/// 48 字节紧凑仿射蒙皮矩阵（3x4 行主序，`#[repr(C, align(16))]`），严格满足 Vulkan SSBO `std430` 对齐规范。
-///
-/// 相比 64 字节 `Mat4` 省略恒为 `[0, 0, 0, 1]` 的第四行，节省 25% 显存与带宽。
-/// 内存布局：
-/// - `row0`：偏移 `0..16`，仿射矩阵第 0 行 `[m00, m01, m02, tx]`；
-/// - `row1`：偏移 `16..32`，仿射矩阵第 1 行 `[m10, m11, m12, ty]`；
-/// - `row2`：偏移 `32..48`，仿射矩阵第 2 行 `[m20, m21, m22, tz]`。
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable, Serialize, Deserialize)]
 pub struct Mat3x4 {
-    /// 仿射矩阵第 0 行（`[m00, m01, m02, tx]`）。
     pub row0: [f32; 4],
-    /// 仿射矩阵第 1 行（`[m10, m11, m12, ty]`）。
     pub row1: [f32; 4],
-    /// 仿射矩阵第 2 行（`[m20, m21, m22, tz]`）。
     pub row2: [f32; 4],
 }
 
@@ -121,28 +95,24 @@ impl From<Mat4> for Mat3x4 {
 }
 
 impl Mat3x4 {
-    /// 单位仿射矩阵。
     pub const IDENTITY: Self = Self {
         row0: [1.0, 0.0, 0.0, 0.0],
         row1: [0.0, 1.0, 0.0, 0.0],
         row2: [0.0, 0.0, 1.0, 0.0],
     };
 
-    /// 直接以三行行主序数组构造仿射矩阵。
     #[inline]
     #[must_use]
     pub const fn from_rows(row0: [f32; 4], row1: [f32; 4], row2: [f32; 4]) -> Self {
         Self { row0, row1, row2 }
     }
 
-    /// 从列主序 `glam::Mat4` 压缩提取前三行，生成 48 字节仿射矩阵。
     #[inline]
     #[must_use]
     pub fn from_mat4(matrix: Mat4) -> Self {
         Self::from_cols_array_2d(&matrix.to_cols_array_2d())
     }
 
-    /// 从列主序二维数组 `[[f32; 4]; 4]` 提取前三行生成 48 字节仿射矩阵。
     #[inline]
     #[must_use]
     pub const fn from_cols_array_2d(cols: &[[f32; 4]; 4]) -> Self {
@@ -153,7 +123,6 @@ impl Mat3x4 {
         }
     }
 
-    /// 还原为列主序 `glam::Mat4`（第四行固定为 `[0, 0, 0, 1]`）。
     #[inline]
     #[must_use]
     pub fn to_mat4(self) -> Mat4 {
@@ -165,7 +134,6 @@ impl Mat3x4 {
         ])
     }
 
-    /// 判断全部 12 个标量是否均为有限浮点值。
     #[inline]
     #[must_use]
     pub fn is_finite(self) -> bool {
@@ -174,7 +142,6 @@ impl Mat3x4 {
             && self.row2.iter().all(|v| v.is_finite())
     }
 
-    /// 消毒矩阵：包含任意 `NaN`/`Inf` 时安全回退至 [`Self::IDENTITY`]。
     #[inline]
     #[must_use]
     pub fn sanitized(self) -> Self {
@@ -185,7 +152,6 @@ impl Mat3x4 {
         }
     }
 
-    /// 对 3D 点应用仿射变换（含平移）。
     #[inline]
     #[must_use]
     pub fn transform_point3(self, p: Vec3) -> Vec3 {
@@ -196,7 +162,6 @@ impl Mat3x4 {
         )
     }
 
-    /// 对 3D 方向向量（如切线）应用线性 3x3 变换（不含平移）。
     #[inline]
     #[must_use]
     pub fn transform_vector3(self, v: Vec3) -> Vec3 {
@@ -207,7 +172,6 @@ impl Mat3x4 {
         )
     }
 
-    /// 使用 3x3 伴随矩阵（逆转置缩放等价形式）变换表面法线，确保非均匀缩放与镜像下法线方向正确。
     #[must_use]
     pub fn transform_normal3(self, n: Vec3) -> Vec3 {
         let c0 = Vec3::new(self.row0[0], self.row1[0], self.row2[0]);
@@ -227,22 +191,10 @@ impl Mat3x4 {
     }
 }
 
-/// 渲染对象包围盒剔除模式（三态契约），用于防止蒙皮骨骼大幅位移时触发视锥或阴影误剔除。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum BoundsMode {
-    /// 默认高性能模式：在网格局部静态 AABB 基础上按 `padding` 保守扩展后变换至世界空间。
-    ConservativeStatic {
-        /// 局部空间三轴对称扩展边距（米；负值或非有限值将被消毒为 `0.0`）。
-        padding: f32,
-    },
-    /// 动态精确模式：使用按骨骼世界变换实时求并集得到的世界空间 AABB（适合大跨度变形角色）。
-    ///
-    /// 若 `world_bounds` 为 `None` 或无效，则回退至网格局部 AABB 的常规世界变换。
-    PerJointUnion {
-        /// 本帧按骨骼变换实时求得的并集世界空间包围盒（可由 [`compute_per_joint_union_aabb`] 计算）。
-        world_bounds: Option<Aabb>,
-    },
-    /// 禁用视锥与阴影剔除（逃生舱：始终视为可见，适合全屏或特殊蒙皮件）。
+    ConservativeStatic { padding: f32 },
+    PerJointUnion { world_bounds: Option<Aabb> },
     Disabled,
 }
 
@@ -253,14 +205,12 @@ impl Default for BoundsMode {
 }
 
 impl BoundsMode {
-    /// 构造带局部空间保守扩展边距的静态包围盒模式。
     #[inline]
     #[must_use]
     pub const fn conservative_static(padding: f32) -> Self {
         Self::ConservativeStatic { padding }
     }
 
-    /// 构造指定骨骼实时并集世界包围盒的精确模式。
     #[inline]
     #[must_use]
     pub const fn per_joint_union(world_bounds: Aabb) -> Self {
@@ -269,7 +219,6 @@ impl BoundsMode {
         }
     }
 
-    /// 构造禁用视锥与阴影剔除的逃生舱模式。
     #[inline]
     #[must_use]
     pub const fn disabled() -> Self {
@@ -277,7 +226,6 @@ impl BoundsMode {
     }
 }
 
-/// 在三轴上按非负 `padding` 对称扩展给定 [`Aabb`]；非有限或负 `padding` 视为 `0.0`。
 #[must_use]
 pub fn expand_aabb(aabb: Aabb, padding: f32) -> Aabb {
     if !aabb.is_valid() {
@@ -294,7 +242,6 @@ pub fn expand_aabb(aabb: Aabb, padding: f32) -> Aabb {
     )
 }
 
-/// 计算 `BoundsMode::ConservativeStatic` 对应的世界空间包围盒。
 #[must_use]
 pub fn compute_conservative_aabb(local_aabb: Aabb, padding: f32, model: Mat4) -> Option<Aabb> {
     if !local_aabb.is_valid() {
@@ -305,10 +252,6 @@ pub fn compute_conservative_aabb(local_aabb: Aabb, padding: f32, model: Mat4) ->
     world.is_valid().then_some(world)
 }
 
-/// 按骨骼蒙皮矩阵与各骨骼局部 AABB 实时求并集，计算 `BoundsMode::PerJointUnion` 所需世界空间 AABB。
-///
-/// 对每根同时存在于 `joint_matrices` 与 `joint_local_bounds` 的有效骨骼 `i`，
-/// 计算 `world_joint = model * joint_matrices[i].to_mat4()`，将 `joint_local_bounds[i]` 变换至世界空间后求并集。
 #[must_use]
 pub fn compute_per_joint_union_aabb(
     joint_matrices: &[Mat3x4],
@@ -336,10 +279,6 @@ pub fn compute_per_joint_union_aabb(
     acc
 }
 
-/// 依据 [`BoundsMode`] 解析实例用于视锥/阴影剔除的世界空间 AABB：
-/// - `ConservativeStatic`：局部 AABB 加 `padding` 后变换至世界空间；
-/// - `PerJointUnion`：优先使用已计算的骨骼并集世界 AABB，否则回退至常规局部 AABB 世界变换；
-/// - `Disabled`：返回 `None`（由剔除管线识别为免剔除直通）。
 #[must_use]
 pub fn resolve_instance_world_bounds(
     mode: BoundsMode,
@@ -397,7 +336,6 @@ mod tests {
 
     #[test]
     fn mat3x4_transforms_points_vectors_and_non_uniform_normals_accurately() {
-        // 非均匀缩放下，法线必须与变换后的切线保持正交。
         let non_uniform = Mat3x4::from_mat4(Mat4::from_scale_rotation_translation(
             Vec3::new(2.0, 0.5, 1.0),
             Quat::from_rotation_z(core::f32::consts::FRAC_PI_6),
@@ -417,7 +355,6 @@ mod tests {
             "normal must stay orthogonal to tangent under non-uniform scale"
         );
 
-        // 负行列式镜像矩阵下，法线方向不能翻转到背面。
         let mirrored = Mat3x4::from_mat4(Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0)));
         let mn = mirrored.transform_normal3(Vec3::X);
         assert!((mn - Vec3::NEG_X).length() < 1e-5);
@@ -443,17 +380,14 @@ mod tests {
 
     #[test]
     fn bounds_mode_three_states_behave_distinctly_in_frustum_culling() {
-        // 构造覆盖 x ∈ [-1, 1], y ∈ [-1, 1], z ∈ [-5, 5] 的正交视锥。
         let eye = Vec3::new(0.0, 0.0, 5.0);
         let proj = glam::camera::rh::proj::directx::orthographic(-1.0, 1.0, -1.0, 1.0, 0.1, 10.0);
         let view = glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
         let frustum = Frustum::from_view_proj(proj * view);
 
-        // 静态网格局部 AABB 位于 x ∈ [-0.2, 0.2]，实例放在 x = 1.6（默认静止在视锥外）。
         let local_aabb = Aabb::new([-0.2, -0.2, -0.2], [0.2, 0.2, 0.2]);
         let model = Mat4::from_translation(Vec3::new(1.6, 0.0, 0.0));
 
-        // 1) ConservativeStatic：padding = 0 被剔除；padding = 0.8 扩展至 x = 0.6 后可见。
         let tight = compute_conservative_aabb(local_aabb, 0.0, model).expect("tight aabb");
         assert!(!frustum.intersects_aabb(tight));
         let padded =
@@ -461,7 +395,6 @@ mod tests {
                 .expect("padded aabb");
         assert!(frustum.intersects_aabb(padded));
 
-        // 2) PerJointUnion：骨骼将手臂向左伸展 -1.5m 进入视锥，并集 AABB 应通过剔除。
         let joint_mats = [
             Mat3x4::IDENTITY,
             Mat3x4::from_mat4(Mat4::from_translation(Vec3::new(-1.5, 0.0, 0.0))),
@@ -477,7 +410,6 @@ mod tests {
         .expect("resolved per-joint union");
         assert!(frustum.intersects_aabb(resolved_union));
 
-        // 3) Disabled：返回 None，由剔除管线视为免剔除逃生舱。
         assert!(resolve_instance_world_bounds(BoundsMode::disabled(), local_aabb, model).is_none());
     }
 }

@@ -1,19 +1,11 @@
-//! GPU 蒙皮资源管理：分离式蒙皮顶点流描述与每帧环形全局 SSBO 48B [`Mat3x4`] 骨骼矩阵池。
-
 use ash::vk;
 use unbound_3d_core::{Mat3x4, SkinVertex};
 
 use crate::error::{RenderError, RenderResult};
 use crate::vk_helpers::{DeviceContext, GpuBuffer};
 
-/// 环形全局 SSBO 骨骼矩阵池默认槽位数（三帧在途不冲突轮转）。
 pub const DEFAULT_SKIN_RING_LEN: usize = 3;
 
-/// 返回分离式蒙皮附加顶点流的 Vulkan 顶点输入绑定与属性描述（Binding 1，严格 24 字节 [`SkinVertex`]）。
-///
-/// - Binding 1（`VERTEX` rate，stride `24`）：
-///   - `location 11`：`JOINTS_0`（`[u16; 4]` -> `R16G16B16A16_UINT`）；
-///   - `location 12`：`WEIGHTS_0`（`[f32; 4]` -> `R32G32B32A32_SFLOAT`）。
 pub fn skin_vertex_input_descriptions() -> (
     vk::VertexInputBindingDescription,
     [vk::VertexInputAttributeDescription; 2],
@@ -39,9 +31,6 @@ pub fn skin_vertex_input_descriptions() -> (
     (binding, attrs)
 }
 
-/// 每帧环形全局 SSBO 骨骼矩阵池（每个元素严格 48 字节 `std430` [`Mat3x4`]）。
-///
-/// 多蒙皮实例共享同一全局 SSBO，通过每实例 `skin_palette_offset` 索引各自（或大群共享）骨骼矩阵段。
 pub struct SkinningPalettePool {
     ring: Vec<GpuBuffer>,
     active_slot: usize,
@@ -49,7 +38,6 @@ pub struct SkinningPalettePool {
 }
 
 impl SkinningPalettePool {
-    /// 初始化包含 `DEFAULT_SKIN_RING_LEN` 个槽位的环形骨骼 SSBO 池，每槽预填充 1 个单位矩阵兜底。
     pub fn new(ctx: &DeviceContext) -> RenderResult<Self> {
         let host_props =
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
@@ -76,7 +64,6 @@ impl SkinningPalettePool {
         })
     }
 
-    /// 轮转至下一环形槽位并上传本帧骨骼矩阵数组；容量不足时自动 2x 扩容，返回 `(当前生效缓冲, 可选待延迟销毁的旧缓冲)`。
     pub fn upload_frame(
         &mut self,
         ctx: &DeviceContext,
@@ -125,37 +112,31 @@ impl SkinningPalettePool {
         Ok((self.ring[self.active_slot].buffer, retired))
     }
 
-    /// 返回当前生效槽位的 Vulkan SSBO 句柄。
     #[must_use]
     pub fn active_buffer(&self) -> vk::Buffer {
         self.ring[self.active_slot].buffer
     }
 
-    /// 返回当前生效槽位索引。
     #[must_use]
     pub const fn active_slot(&self) -> usize {
         self.active_slot
     }
 
-    /// 返回环形槽位总数。
     #[must_use]
     pub fn ring_len(&self) -> usize {
         self.ring.len()
     }
 
-    /// 返回最近一帧上传的有效骨骼矩阵数量。
     #[must_use]
     pub const fn active_joint_count(&self) -> usize {
         self.active_joint_count
     }
 
-    /// 返回全部环形槽位占用的显存字节数。
     #[must_use]
     pub fn vram_bytes(&self) -> u64 {
         self.ring.iter().map(|b| b.size).sum()
     }
 
-    /// 释放全部环形骨骼 SSBO 缓冲。
     pub fn destroy(&mut self, device: &ash::Device) {
         for buf in &mut self.ring {
             buf.destroy(device);

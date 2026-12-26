@@ -1,12 +1,3 @@
-//! Reflection Probes core GPU layout, CPU reference OBB math, and zero-race pool.
-//!
-//! Implements the 96-byte `GpuReflectionProbe` record (`6 x float4`, std430-aligned
-//! and immune to `-matrix-layout-column-major`), Fail-Fast descriptor validation,
-//! CPU reference OBB box projection and Top-2 priority blending matching
-//! `unbound/gi_reflection_probe.slang`, and `ReflectionProbePool` with zero-race
-//! hot-swap (`replace_cubemap` + fresh SSBO allocation + `FrameGeneration` deferred
-//! reclamation).
-
 use std::collections::HashMap;
 use std::mem::{align_of, offset_of, size_of};
 
@@ -18,45 +9,25 @@ use unbound_3d_render::{
     BindlessSamplerHandle, FrameGeneration, RenderError, RenderResult, VulkanBindlessPool,
 };
 
-/// Probe is active and eligible for shading evaluation.
 pub const PROBE_FLAG_ENABLED: u32 = 1 << 0;
-/// Apply OBB box-projection parallax correction to the reflection vector.
 pub const PROBE_FLAG_BOX_PROJECTION: u32 = 1 << 1;
-/// Probe has infinite spatial extent (weight = 1.0 everywhere, no box projection).
 pub const PROBE_FLAG_INFINITE: u32 = 1 << 2;
 
-/// Default reflection probe pool capacity before clamping to the Bindless cubemap budget.
 pub const DEFAULT_MAX_REFLECTION_PROBES: u32 = 64;
 
-/// Number of Bindless cubemap slots reserved for global sky/IBL environments.
 const RESERVED_GLOBAL_IBL_CUBEMAPS: u32 = 2;
 
-/// 96-byte GPU reflection probe record (`6 x float4`, std430-aligned).
-///
-/// Matches `unbound.gi_reflection_probe::GpuReflectionProbe` byte-for-byte.
-/// The rigid world-to-local inverse transform is stored as three explicit `float4`
-/// rows (`inv_row0..2`) rather than a `float3x4` matrix so the ABI is invariant
-/// under `-matrix-layout-column-major`.
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct GpuReflectionProbe {
-    /// Row 0 of rigid world-to-local inverse transform: xyz = R^T[0] (orthonormal), w = t_inv.x.
     pub inv_row0: [f32; 4],
-    /// Row 1 of rigid world-to-local inverse transform: xyz = R^T[1] (orthonormal), w = t_inv.y.
     pub inv_row1: [f32; 4],
-    /// Row 2 of rigid world-to-local inverse transform: xyz = R^T[2] (orthonormal), w = t_inv.z.
     pub inv_row2: [f32; 4],
-    /// Local-space OBB half-extents (xyz, meters > 0) and interior fade distance (w, meters >= 0).
     pub half_extents_blend: [f32; 4],
-    /// x = intensity (>= 0), y = max_lod (>= 0), z = reserved (0.0), w = reserved (0.0).
     pub intensity_lod: [f32; 4],
-    /// Bindless `binding = 4` `TextureCube[]` slot handle (`u32::MAX` if not ready).
     pub cubemap_index: u32,
-    /// Bindless `binding = 1` `SamplerState[]` slot handle (Linear + ClampToEdge).
     pub sampler_index: u32,
-    /// Blending priority (higher wins; ties broken by higher spatial weight).
     pub priority: i32,
-    /// Bitmask of `PROBE_FLAG_*` flags.
     pub flags: u32,
 }
 
@@ -75,10 +46,6 @@ const _: () = {
 };
 
 impl GpuReflectionProbe {
-    /// Packs a validated [`ReflectionProbeDesc`] and its Bindless handles into a 96-byte GPU record.
-    ///
-    /// Rotation is normalized into a strictly orthonormal basis `R`, and its transpose `R^T`
-    /// plus rigid inverse translation `-R^T * position` are written into `inv_row0..2`.
     pub fn from_desc(
         desc: &ReflectionProbeDesc,
         cubemap_handle: BindlessCubemapHandle,
@@ -93,8 +60,6 @@ impl GpuReflectionProbe {
             desc.rotation[3],
         )
         .normalize();
-        // Columns of R are the probe's local X, Y, Z axes in world space.
-        // Rows of R^T are therefore those exact same columns.
         let rot = Mat3::from_quat(q);
         let axis_x = rot.x_axis;
         let axis_y = rot.y_axis;
@@ -135,45 +100,28 @@ impl GpuReflectionProbe {
     }
 }
 
-/// Stable identifier of a probe slot managed by [`ReflectionProbePool`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ReflectionProbeId(pub u32);
 
-/// Lifecycle state of a reflection probe in [`ReflectionProbePool`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeState {
-    /// Registered on CPU; awaiting its initial baked cubemap.
     PendingBake,
-    /// Active cubemap bound and eligible for GPU evaluation.
     Ready,
-    /// Re-baking in progress; the previous cubemap remains live for in-flight frames.
     Rebaking,
-    /// Removed from the pool; GPU resources retired via `FrameGeneration`.
     Retired,
 }
 
-/// CPU-side reflection probe descriptor with Fail-Fast validation.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ReflectionProbeDesc {
-    /// World-space probe capture origin and OBB center (meters).
     pub position: [f32; 3],
-    /// Unit quaternion `(x, y, z, w)` defining the OBB orientation in world space.
     pub rotation: [f32; 4],
-    /// Local-space OBB half-extents `(hx, hy, hz)` in meters (must be finite and `> 0` unless `infinite`).
     pub half_extents: [f32; 3],
-    /// Interior edge fade distance in meters (`>= 0`).
     pub blend_distance: f32,
-    /// Specular radiance multiplier (`>= 0`).
     pub intensity: f32,
-    /// Maximum mip LOD of the prefiltered cubemap (`mip_levels - 1`, `>= 0`).
     pub max_lod: f32,
-    /// Blending priority (higher value wins).
     pub priority: i32,
-    /// Enable OBB box-projection parallax correction.
     pub box_projection: bool,
-    /// Treat this probe as having infinite spatial extent.
     pub infinite: bool,
-    /// Enable or disable probe participation in shading.
     pub enabled: bool,
 }
 
@@ -195,7 +143,6 @@ impl Default for ReflectionProbeDesc {
 }
 
 impl ReflectionProbeDesc {
-    /// Fail-Fast parameter validation before uploading or allocating GPU resources.
     pub fn validate(&self) -> RenderResult<()> {
         if !self.position.iter().all(|v| v.is_finite()) {
             return Err(RenderError::InvalidInput(format!(
@@ -260,7 +207,6 @@ impl ReflectionProbeDesc {
     }
 }
 
-/// CPU mirror of `unbound.gi_reflection_probe::ProbeCandidate`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ProbeCandidateCpu {
     pub index: i32,
@@ -268,7 +214,6 @@ pub struct ProbeCandidateCpu {
     pub weight: f32,
 }
 
-/// CPU mirror of `unbound.gi_reflection_probe::ProbeSelection`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ProbeSelectionCpu {
     pub first: ProbeCandidateCpu,
@@ -276,7 +221,6 @@ pub struct ProbeSelectionCpu {
     pub total_weight: f32,
 }
 
-/// CPU mirror of `unbound.gi_reflection_probe::ProbeEvalResult`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ProbeEvalResultCpu {
     pub probe_ibl: Vec3,
@@ -318,7 +262,6 @@ fn safe_normalize_cpu(v: Vec3) -> Vec3 {
     }
 }
 
-/// CPU reference implementation of `unbound.gi_reflection_probe::eval_probe_weight`.
 #[must_use]
 pub fn eval_probe_weight_cpu(p: &GpuReflectionProbe, world_pos: Vec3) -> f32 {
     if (p.flags & PROBE_FLAG_ENABLED) == 0 {
@@ -356,7 +299,6 @@ pub fn eval_probe_weight_cpu(p: &GpuReflectionProbe, world_pos: Vec3) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// CPU reference implementation of `unbound.gi_reflection_probe::project_reflection_dir_obb`.
 #[must_use]
 pub fn project_reflection_dir_obb_cpu(
     p: &GpuReflectionProbe,
@@ -420,7 +362,6 @@ fn candidate_outranks_cpu(a: ProbeCandidateCpu, b: ProbeCandidateCpu) -> bool {
     a.weight > b.weight
 }
 
-/// CPU reference implementation of `unbound.gi_reflection_probe::select_top2_probes`.
 #[must_use]
 pub fn select_top2_probes_cpu(probes: &[GpuReflectionProbe], world_pos: Vec3) -> ProbeSelectionCpu {
     let empty = ProbeCandidateCpu {
@@ -456,7 +397,6 @@ pub fn select_top2_probes_cpu(probes: &[GpuReflectionProbe], world_pos: Vec3) ->
     }
 }
 
-/// CPU reference implementation of Top-2 priority-ordered blending and sky IBL fallback.
 #[must_use]
 pub fn blend_top2_probes_cpu(
     sel: ProbeSelectionCpu,
@@ -493,11 +433,6 @@ pub fn blend_top2_probes_cpu(
     }
 }
 
-/// Computes the maximum safe reflection probe count allowed by a [`VulkanBindlessPool`].
-///
-/// Reserves slots for global sky/IBL cubemaps and divides the remaining clamped
-/// `max_cubemaps` budget by 2 so every active probe can perform zero-race hot-swap
-/// (`replace_cubemap` allocates a new slot before retiring the old one).
 #[must_use]
 pub fn safe_max_probes_for_pool(pool: &VulkanBindlessPool) -> u32 {
     let clamped_cubemaps = pool.config().max_cubemaps;
@@ -513,8 +448,6 @@ struct ProbeEntry {
     image: Option<GpuImage>,
 }
 
-/// Manages local reflection probes, their Bindless cubemap/sampler handles, and
-/// zero-race SSBO uploads with `FrameGeneration`-synchronized deferred reclamation.
 pub struct ReflectionProbePool {
     max_probes: u32,
     next_id: u32,
@@ -528,8 +461,6 @@ pub struct ReflectionProbePool {
 }
 
 impl ReflectionProbePool {
-    /// Creates a new reflection probe pool after validating `requested_max_probes`
-    /// against the Bindless pool's clamped `max_cubemaps` budget.
     pub fn new(pool: &VulkanBindlessPool, requested_max_probes: u32) -> RenderResult<Self> {
         let budget = safe_max_probes_for_pool(pool);
         if requested_max_probes == 0 {
@@ -557,7 +488,6 @@ impl ReflectionProbePool {
         })
     }
 
-    /// Creates a new reflection probe pool sized to `min(DEFAULT_MAX_REFLECTION_PROBES, budget)`.
     pub fn with_auto_budget(pool: &VulkanBindlessPool) -> RenderResult<Self> {
         let budget = safe_max_probes_for_pool(pool);
         if budget == 0 {
@@ -570,13 +500,11 @@ impl ReflectionProbePool {
         Self::new(pool, DEFAULT_MAX_REFLECTION_PROBES.min(budget))
     }
 
-    /// Maximum number of simultaneously live probes allowed in this pool.
     #[must_use]
     pub const fn max_probes(&self) -> u32 {
         self.max_probes
     }
 
-    /// Number of non-retired probes currently registered in the pool.
     #[must_use]
     pub fn live_probe_count(&self) -> usize {
         self.entries
@@ -585,43 +513,36 @@ impl ReflectionProbePool {
             .count()
     }
 
-    /// Current Bindless SSBO handle holding the sorted `GpuReflectionProbe[]` array.
     #[must_use]
     pub fn active_ssbo_handle(&self) -> BindlessBufferHandle {
         self.active_ssbo.unwrap_or(BindlessBufferHandle::INVALID)
     }
 
-    /// Number of GPU-ready probes packed into the current SSBO.
     #[must_use]
     pub fn active_gpu_probe_count(&self) -> u32 {
         self.active_gpu_probes.len() as u32
     }
 
-    /// Read-only CPU mirror of the sorted `GpuReflectionProbe` slice uploaded to the active SSBO.
     #[must_use]
     pub fn active_gpu_probes(&self) -> &[GpuReflectionProbe] {
         &self.active_gpu_probes
     }
 
-    /// Returns the lifecycle state of `id`, if known.
     #[must_use]
     pub fn probe_state(&self, id: ReflectionProbeId) -> Option<ProbeState> {
         self.entries.get(&id).map(|e| e.state)
     }
 
-    /// Returns the current Bindless cubemap handle of `id`, if attached.
     #[must_use]
     pub fn probe_cubemap_handle(&self, id: ReflectionProbeId) -> Option<BindlessCubemapHandle> {
         self.entries.get(&id).and_then(|e| e.cubemap_handle)
     }
 
-    /// Number of retired SSBO handles still awaiting `reclaim_retired_ssbos`.
     #[must_use]
     pub fn pending_retired_ssbo_count(&self) -> usize {
         self.retired_ssbos.len()
     }
 
-    /// Registers a new reflection probe descriptor in [`ProbeState::PendingBake`].
     pub fn insert(&mut self, desc: ReflectionProbeDesc) -> RenderResult<ReflectionProbeId> {
         self.ensure_not_destroyed()?;
         desc.validate()?;
@@ -651,7 +572,6 @@ impl ReflectionProbePool {
         Ok(id)
     }
 
-    /// Updates a probe's descriptor and marks the GPU SSBO dirty for the next sync.
     pub fn update_desc(
         &mut self,
         id: ReflectionProbeId,
@@ -667,7 +587,6 @@ impl ReflectionProbePool {
         Ok(())
     }
 
-    /// Marks a ready probe as [`ProbeState::Rebaking`] while keeping its previous cubemap live.
     pub fn begin_rebake(&mut self, id: ReflectionProbeId) -> RenderResult<()> {
         self.ensure_not_destroyed()?;
         let entry = self.live_entry_mut(id)?;
@@ -681,10 +600,6 @@ impl ReflectionProbePool {
         Ok(())
     }
 
-    /// Attaches a freshly baked prefiltered cubemap to a probe.
-    ///
-    /// If the probe already owns a cubemap (`Ready` or `Rebaking`), this automatically
-    /// performs a zero-race hot-swap via [`Self::hot_swap_cubemap`].
     pub fn attach_cubemap(
         &mut self,
         ctx: &DeviceContext,
@@ -748,13 +663,6 @@ impl ReflectionProbePool {
         Ok(cubemap_handle)
     }
 
-    /// Zero-race hot-swap of an active probe's prefiltered cubemap.
-    ///
-    /// Allocates a brand-new Bindless cubemap slot via `VulkanBindlessPool::replace_cubemap`,
-    /// retires the old handle and `GpuImage` at the current `FrameGeneration`, and marks the
-    /// SSBO dirty so the next [`Self::sync_gpu_buffer`] allocates a fresh SSBO without
-    /// overwriting in-flight GPU data. On any error before handoff, `new_image` is destroyed
-    /// immediately and the previous probe remains `Ready`.
     pub fn hot_swap_cubemap(
         &mut self,
         ctx: &DeviceContext,
@@ -820,8 +728,6 @@ impl ReflectionProbePool {
         Ok((old_handle, new_handle))
     }
 
-    /// Removes a probe and schedules its Bindless cubemap handle and `GpuImage` for
-    /// `FrameGeneration`-synchronized deferred destruction.
     pub fn remove(
         &mut self,
         pool: &mut VulkanBindlessPool,
@@ -844,12 +750,6 @@ impl ReflectionProbePool {
         Ok(())
     }
 
-    /// Synchronizes all `Ready`/`Rebaking` probes to a fresh Bindless SSBO sorted by
-    /// `(priority DESC, id ASC)`.
-    ///
-    /// Never overwrites an in-flight SSBO with `update_storage_buffer`: whenever probe
-    /// data changed, a brand-new SSBO is allocated via `create_storage_buffer_from_slice`
-    /// and the previous SSBO is retired at `pool.current_generation()`.
     pub fn sync_gpu_buffer(
         &mut self,
         pool: &mut VulkanBindlessPool,
@@ -903,9 +803,6 @@ impl ReflectionProbePool {
         Ok(self.active_ssbo_handle())
     }
 
-    /// Prunes retired SSBO tracking entries whose `FrameGeneration` has completed on the GPU.
-    ///
-    /// Call alongside `VulkanBindlessPool::reclaim(completed_generation)` after fence completion.
     pub fn reclaim_retired_ssbos(&mut self, completed_generation: FrameGeneration) -> usize {
         let before = self.retired_ssbos.len();
         self.retired_ssbos
@@ -913,7 +810,6 @@ impl ReflectionProbePool {
         before.saturating_sub(self.retired_ssbos.len())
     }
 
-    /// Retires all active probes, samplers, and SSBOs through `pool`'s deferred destruction queues.
     pub fn destroy(&mut self, pool: &mut VulkanBindlessPool) -> RenderResult<()> {
         if self.destroyed {
             return Ok(());

@@ -1,10 +1,3 @@
-//! 官方 3D Showcase 程序化几何体预设、多子网格 Alpha 与程序化 PBR/MatCap 贴图生成器。
-//!
-//! 纯 CPU 确定性生成，无需外部资产文件即可完整演练：
-//! - 3 种几何体预设（`TorusKnot`、`UvSphere`、`BeveledCube`）；
-//! - 3 种透明模式子网格（`Opaque` 主体 + `Mask` 镂空赤道环 + `Blend` 半透明外环）；
-//! - 完整 PBR 贴图槽（`BaseColor` sRGB、`Normal` 线性切线空间、`ORM` 线性、`Emissive` sRGB、`Mask` 镂空、`MatCap` 球面着色）。
-
 use std::f32::consts::PI;
 
 use glam::Mat4;
@@ -20,52 +13,32 @@ use unbound_3d_pipelines::mixed_style::{
 use unbound_3d_pipelines::{BloomTonemapConfig, CsmShadowConfig, PbrRenderer, SkyAtmosphereConfig};
 use unbound_3d_render::{MeshId, RenderResult, SceneInstance, TextureRgba8};
 
-/// 程序化 `BaseColor` 纹理逻辑 ID（sRGB）。
 pub const TEX_BASE_COLOR: u32 = 1;
-/// 程序化切线空间 `Normal` 纹理逻辑 ID（线性）。
 pub const TEX_NORMAL: u32 = 2;
-/// 程序化 `ORM`（`R=AO, G=Roughness, B=Metallic`）纹理逻辑 ID（线性）。
 pub const TEX_ORM: u32 = 3;
-/// 程序化 `Emissive` 纹理逻辑 ID（sRGB）。
 pub const TEX_EMISSIVE: u32 = 4;
-/// 程序化 `AlphaMode::Mask` 镂空贴图逻辑 ID（sRGB + Alpha）。
 pub const TEX_MASK_ALBEDO: u32 = 5;
-/// 程序化单槽 `MatCap` 球面材质贴图逻辑 ID。
 pub const TEX_MATCAP: u32 = 6;
 
-/// R3 Mixed-Style LookDev 展厅：写实 PBR 柱廊场景渲染层掩码（第 0 层）。
 pub const MIXED_LOOKDEV_PBR_LAYER: RenderLayerMask = RenderLayerMask::layer(0);
-/// R3 Mixed-Style LookDev 展厅：卡通角色脸部渲染层掩码（第 1 层，`ao = 0.0, shadow = 0.0`）。
 pub const MIXED_LOOKDEV_TOON_FACE_LAYER: RenderLayerMask = RenderLayerMask::layer(1);
-/// R3 Mixed-Style LookDev 展厅：卡通角色服饰与发冠渲染层掩码（第 2 层，`ao = 0.25, shadow = 0.7`）。
 pub const MIXED_LOOKDEV_TOON_CLOTH_LAYER: RenderLayerMask = RenderLayerMask::layer(2);
 
-/// R3 Mixed-Style LookDev 展厅：写实 PBR 柱廊主体网格 ID。
 pub const MIXED_LOOKDEV_MESH_COLONNADE: MeshId = MeshId::new(101);
-/// R3 Mixed-Style LookDev 展厅：写实 PBR 前景遮挡柱网格 ID（验证写实几何与卡通描边互遮）。
 pub const MIXED_LOOKDEV_MESH_FORE_PILLAR: MeshId = MeshId::new(102);
-/// R3 Mixed-Style LookDev 展厅：卡通角色脸部网格 ID。
 pub const MIXED_LOOKDEV_MESH_TOON_FACE: MeshId = MeshId::new(103);
-/// R3 Mixed-Style LookDev 展厅：卡通角色服饰/发冠网格 ID。
 pub const MIXED_LOOKDEV_MESH_TOON_CLOTH: MeshId = MeshId::new(104);
 
-/// 官方 3D Showcase 内置的 5 种程序化几何体与 LookDev 展厅预设。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GeometryPreset {
-    /// 缠绕环面结（高曲率法线/切线与高光检验）。
     TorusKnot,
-    /// UV 球体（标准 PBR 粗糙度/金属度与贴图映射检验）。
     UvSphere,
-    /// 倒角立方体（硬边高光过渡与阴影投射检验）。
     BeveledCube,
-    /// 独立 LookDev R1 视觉验收展厅（金属度/粗糙度球阵、柱廊阴影、多光源与高自发光灯带）。
     LookDevR1,
-    /// R3 同屏混搭 LookDev 展厅（写实 PBR 柱廊 + 卡通角色脸部/服饰分离权重 + 反面外扩描边）。
     MixedStyleLookDev,
 }
 
 impl GeometryPreset {
-    /// 全部预设按展示顺序排列。
     pub const ALL: [Self; 5] = [
         Self::TorusKnot,
         Self::UvSphere,
@@ -74,7 +47,6 @@ impl GeometryPreset {
         Self::MixedStyleLookDev,
     ];
 
-    /// 返回预设英文显示标签。
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -86,7 +58,6 @@ impl GeometryPreset {
         }
     }
 
-    /// 返回指定语种的预设显示标签。
     #[must_use]
     pub fn label_for_locale(self, locale: unbound_i18n::Locale) -> &'static str {
         let strings = crate::i18n::SandboxStrings::for_locale(locale);
@@ -99,7 +70,6 @@ impl GeometryPreset {
         }
     }
 
-    /// 循环切换至下一个几何体预设。
     #[must_use]
     pub const fn next(self) -> Self {
         match self {
@@ -112,23 +82,17 @@ impl GeometryPreset {
     }
 }
 
-/// LookDev R1 展厅的太阳高度角与大气色温预设（同时驱动天空盒、IBL 与方向光主光）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum LookDevSunPreset {
-    /// 正午高太阳角晴空（偏冷蓝天顶、高阴影倾角）。
     #[default]
     Noon,
-    /// 黄金时段中低太阳角（暖金色斜射长阴影）。
     GoldenHour,
-    /// 日落低太阳角（暖橙红地平线与极长柱廊投影）。
     Sunset,
 }
 
 impl LookDevSunPreset {
-    /// 全部太阳预设列表。
     pub const ALL: [Self; 3] = [Self::Noon, Self::GoldenHour, Self::Sunset];
 
-    /// 返回指向太阳的归一化方向向量（供天空盒与主方向光共用）。
     #[must_use]
     pub fn sun_direction(self) -> [f32; 3] {
         match self {
@@ -138,7 +102,6 @@ impl LookDevSunPreset {
         }
     }
 
-    /// 构造与当前太阳角联动的程序化大气天空盒配置。
     #[must_use]
     pub fn sky_config(self) -> SkyAtmosphereConfig {
         let mut cfg = match self {
@@ -150,7 +113,6 @@ impl LookDevSunPreset {
         cfg
     }
 
-    /// 构造与当前太阳角联动的全局方向光与曝光配置。
     #[must_use]
     pub fn lighting_config(self) -> LightingConfig {
         let (color, intensity) = match self {
@@ -168,33 +130,17 @@ impl LookDevSunPreset {
     }
 }
 
-/// 独立零 `unbound-engine` 依赖的 LookDev R1 视觉验收展厅完整场景包。
-///
-/// 包含：
-/// - 5×2 金属度（`0.0` / `1.0`）× 粗糙度（`0.1`..`0.9`）材质球阵列；
-/// - 4 根高耸柱廊（用于验证多级联 CSM 阴影投影与级联平滑过渡）；
-/// - 哑光中性灰地面（承接 CSM 阴影与多色点光/聚光光斑）；
-/// - 2 根高自发光 HDR 灯带（`emissive_strength = 10.0`，验证 HDR Bloom 光晕）；
-/// - 3 盏彩色点光源 + 1 盏聚光灯（验证多光源 GPU 缓冲与着色）；
-/// - 与太阳角联动的程序化天空盒、IBL 与 CSM / Bloom 配置。
 #[derive(Debug, Clone)]
 pub struct LookDevR1Scene {
-    /// 展厅完整多子网格 PBR 几何体与材质。
     pub mesh: MeshData,
-    /// 展厅局部点光源列表（暖橙、冷青、洋红三色）。
     pub point_lights: Vec<PointLightDesc>,
-    /// 展厅局部聚光灯列表（翠绿顶射聚光）。
     pub spot_lights: Vec<SpotLightDesc>,
-    /// 当前太阳高度角预设。
     pub sun_preset: LookDevSunPreset,
-    /// CSM 级联阴影零件配置。
     pub csm_config: CsmShadowConfig,
-    /// HDR Bloom + ACES Tonemap 后处理配置。
     pub bloom_config: BloomTonemapConfig,
 }
 
 impl LookDevR1Scene {
-    /// 将展厅几何体、多光源、CSM、天空盒（含 IBL 联动）与 Bloom 一次性装配到 [`PbrRenderer`]。
     pub fn apply_to_renderer(&self, renderer: &mut PbrRenderer) -> RenderResult<()> {
         renderer.upload_mesh(self.mesh.clone())?;
         renderer.set_csm_config(self.csm_config.clone())?;
@@ -204,13 +150,11 @@ impl LookDevR1Scene {
         Ok(())
     }
 
-    /// 返回与当前太阳预设联动的 [`LightingConfig`]。
     #[must_use]
     pub fn lighting_config(&self) -> LightingConfig {
         self.sun_preset.lighting_config()
     }
 
-    /// 全景主视角（完整涵盖 5×2 球阵、柱廊、地面、灯带与地平线天空）。
     #[must_use]
     pub fn hero_camera() -> CameraState {
         CameraState {
@@ -223,7 +167,6 @@ impl LookDevR1Scene {
         }
     }
 
-    /// 柱廊阴影俯视视角（聚焦哑光地面与柱廊级联阴影）。
     #[must_use]
     pub fn shadow_colonnade_camera() -> CameraState {
         CameraState {
@@ -236,7 +179,6 @@ impl LookDevR1Scene {
         }
     }
 
-    /// 天空地平线仰视视角（面向太阳方向与地平线，验证正午 vs 日落大气散射变化）。
     #[must_use]
     pub fn sky_horizon_camera() -> CameraState {
         CameraState {
@@ -249,7 +191,6 @@ impl LookDevR1Scene {
         }
     }
 
-    /// 强自发光灯带特写视角（聚焦高 HDR 自发光灯带与周边暗区，验证 Bloom 光晕）。
     #[must_use]
     pub fn emissive_bloom_camera() -> CameraState {
         CameraState {
@@ -262,7 +203,6 @@ impl LookDevR1Scene {
         }
     }
 
-    /// 多色局部光源地面特写视角（俯视点光与聚光覆盖的哑光地面区域）。
     #[must_use]
     pub fn multi_light_floor_camera() -> CameraState {
         CameraState {
@@ -276,7 +216,6 @@ impl LookDevR1Scene {
     }
 }
 
-/// 构造独立 LookDev R1 视觉验收展厅场景。
 #[must_use]
 pub fn build_lookdev_r1_scene(sun_preset: LookDevSunPreset) -> LookDevR1Scene {
     let mesh = build_lookdev_r1_mesh();
@@ -314,7 +253,6 @@ pub fn build_lookdev_r1_scene(sun_preset: LookDevSunPreset) -> LookDevR1Scene {
     }
 }
 
-/// 构造 LookDev R1 展厅多子网格几何体（所有三角形严格遵守外向逆时针绕序）。
 #[must_use]
 pub fn build_lookdev_r1_mesh() -> MeshData {
     let mut vertices = Vec::new();
@@ -322,7 +260,6 @@ pub fn build_lookdev_r1_mesh() -> MeshData {
     let mut submeshes = Vec::new();
     let mut materials = Vec::new();
 
-    // 子网格 0：哑光中性灰展厅地面（y = -1.0，覆盖 [-9, 9] × [-9, 9]）。
     let floor_mat = PbrMaterial::default()
         .with_base_color([0.48, 0.49, 0.52, 1.0])
         .with_metallic(0.0)
@@ -341,7 +278,6 @@ pub fn build_lookdev_r1_mesh() -> MeshData {
         0,
     ));
 
-    // 子网格 1..=10：5×2 金属度（0.0 / 1.0）× 粗糙度（0.1, 0.3, 0.5, 0.7, 0.9）材质球阵列。
     let roughness_steps = [0.10_f32, 0.30, 0.50, 0.70, 0.90];
     let metallic_rows = [
         (0.0_f32, -1.2_f32, [0.82, 0.24, 0.20, 1.0]),
@@ -370,7 +306,6 @@ pub fn build_lookdev_r1_mesh() -> MeshData {
         }
     }
 
-    // 子网格 11：4 根高耸柱廊（共享暖石材材质，投射清晰 CSM 级联阴影）。
     let pillar_mat_idx = materials.len();
     materials.push(
         PbrMaterial::default()
@@ -393,7 +328,6 @@ pub fn build_lookdev_r1_mesh() -> MeshData {
         pillar_mat_idx,
     ));
 
-    // 子网格 12 & 13：2 根强自发光 HDR 灯带（暖琥珀 + 电光青，驱动 HDR Bloom 光晕）。
     let emissive_amber_idx = materials.len();
     materials.push(
         PbrMaterial::default()
@@ -538,10 +472,8 @@ fn append_box_translated(
     }
 }
 
-/// 程序化纹理最大允许边长，避免异常参数引发整数溢出或 OOM。
 const MAX_PROCEDURAL_TEXTURE_SIZE: u32 = 2048;
 
-/// 向宿主控制器上传官方 Showcase 所需的全部程序化 PBR 与 MatCap 贴图。
 pub fn upload_showcase_textures(host: &Viewport3DHostController) {
     let textures = [
         (TEX_BASE_COLOR, build_albedo_texture(64)),
@@ -558,7 +490,6 @@ pub fn upload_showcase_textures(host: &Viewport3DHostController) {
     }
 }
 
-/// 根据指定预设构造包含 `Opaque` + `Mask` + `Blend` 三子网格的完整 PBR 展示场景（或 LookDev R1 展厅）。
 #[must_use]
 pub fn build_preset_scene(preset: GeometryPreset) -> MeshData {
     if preset == GeometryPreset::LookDevR1 {
@@ -571,7 +502,6 @@ pub fn build_preset_scene(preset: GeometryPreset) -> MeshData {
     let mut indices = Vec::new();
     let mut submeshes = Vec::with_capacity(3);
 
-    // 子网格 0（Opaque）：主展品几何体。
     let hero_offset = u32::try_from(indices.len()).unwrap_or(u32::MAX);
     match preset {
         GeometryPreset::TorusKnot => append_torus_knot(&mut vertices, &mut indices, 96, 18),
@@ -586,7 +516,6 @@ pub fn build_preset_scene(preset: GeometryPreset) -> MeshData {
         .saturating_sub(hero_offset);
     submeshes.push(Submesh::new(hero_offset, hero_count, 0));
 
-    // 子网格 1（Mask）：赤道镂空装饰环（演示 AlphaMode::Mask 裁剪与双面光栅化）。
     let mask_offset = u32::try_from(indices.len()).unwrap_or(u32::MAX);
     append_cylindrical_band(&mut vertices, &mut indices, 1.32, 0.26, 36, 0.0);
     let mask_count = u32::try_from(indices.len())
@@ -594,7 +523,6 @@ pub fn build_preset_scene(preset: GeometryPreset) -> MeshData {
         .saturating_sub(mask_offset);
     submeshes.push(Submesh::new(mask_offset, mask_count, 1));
 
-    // 子网格 2（Blend）：外层半透明光环（演示 AlphaMode::Blend 透明排序）。
     let blend_offset = u32::try_from(indices.len()).unwrap_or(u32::MAX);
     append_torus_ring(&mut vertices, &mut indices, 1.54, 0.08, 36, 12);
     let blend_count = u32::try_from(indices.len())
@@ -801,7 +729,6 @@ fn append_beveled_cube(
     half_extent: f32,
     bevel: f32,
 ) {
-    // 通过细分球投影至倒角超立方体表面构造平滑倒角立方体，兼顾硬边与倒角高光。
     let inner = (half_extent - bevel).max(0.1);
     let steps = 8_u32;
     let faces: [([f32; 3], [f32; 3], [f32; 3]); 6] = [
@@ -954,7 +881,6 @@ fn append_torus_ring(
     }
 }
 
-/// 将程序化纹理边长夹紧到安全范围并计算 RGBA8 字节容量（防除零与整数溢出）。
 fn allocate_rgba8_pixels(raw_size: u32) -> Option<(u32, Vec<u8>)> {
     let size = raw_size.clamp(1, MAX_PROCEDURAL_TEXTURE_SIZE);
     let byte_len = usize::try_from(size)
@@ -1000,7 +926,6 @@ fn build_normal_texture(size: u32) -> Option<TextureRgba8> {
 }
 
 fn build_orm_texture(size: u32) -> Option<TextureRgba8> {
-    // R = AO, G = Roughness, B = Metallic（严格线性空间）。
     let (size, mut pixels) = allocate_rgba8_pixels(size)?;
     for y in 0..size {
         let v = (y as f32) / (size as f32);
@@ -1082,18 +1007,12 @@ fn build_matcap_texture(size: u32) -> Option<TextureRgba8> {
     TextureRgba8::new(size, size, pixels).ok()
 }
 
-/// 导航预设切换结果（供壳层在不静默覆盖自定义偏好的前提下更新状态与通知）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct NavPresetSwitchOutcome {
-    /// 切换前的完整导航配置（供撤销栈记录）。
     pub previous: unbound_3d_ui::Viewport3DNavigationConfig,
-    /// 切换后的完整导航配置（仅替换 `preset` 字段，保留全部自定义参数）。
     pub next: unbound_3d_ui::Viewport3DNavigationConfig,
-    /// 是否检测到并保留了用户自定义导航参数。
     pub preserved_custom: bool,
-    /// 预设枚举本身是否发生变化。
     pub changed_preset: bool,
-    /// 建议向 `NoticeHost` 派发的可实时重译通知描述符。
     pub notice: Option<crate::i18n::NoticeDescriptor>,
 }
 
@@ -1102,7 +1021,6 @@ fn float_differs(a: f32, b: f32) -> bool {
     !a.is_finite() || !b.is_finite() || (a - b).abs() > f32::EPSILON
 }
 
-/// 检测给定导航配置是否偏离默认的高级参数（忽略 `preset` 字段本身，且显式捕获非有限值）。
 #[must_use]
 pub fn has_custom_nav_params(config: &unbound_3d_ui::Viewport3DNavigationConfig) -> bool {
     let baseline = unbound_3d_ui::Viewport3DNavigationConfig::default();
@@ -1116,7 +1034,6 @@ pub fn has_custom_nav_params(config: &unbound_3d_ui::Viewport3DNavigationConfig)
         || drs_diff
 }
 
-/// 非破坏性切换导航预设：仅替换键鼠映射字段 `preset`，完整保留全部自定义参数。
 #[must_use]
 pub fn switch_nav_preset_preserving_custom(
     current: unbound_3d_ui::Viewport3DNavigationConfig,
@@ -1139,7 +1056,6 @@ pub fn switch_nav_preset_preserving_custom(
     }
 }
 
-/// 显式构造指定导航预设的默认参数配置（仅在用户确认恢复默认时调用）。
 #[must_use]
 pub fn restore_nav_preset_defaults(
     target: unbound_3d_ui::Viewport3DNavigationPreset,
@@ -1147,14 +1063,12 @@ pub fn restore_nav_preset_defaults(
     unbound_3d_ui::Viewport3DNavigationConfig::default().with_preset(target)
 }
 
-/// 恢复导航预设默认值的二次确认状态模型。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct NavPresetConfirmModel {
     pending_preset: Option<unbound_3d_ui::Viewport3DNavigationPreset>,
 }
 
 impl NavPresetConfirmModel {
-    /// 构造空闲确认模型。
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -1162,29 +1076,24 @@ impl NavPresetConfirmModel {
         }
     }
 
-    /// 是否存在待确认的恢复默认请求。
     #[must_use]
     pub const fn is_open(&self) -> bool {
         self.pending_preset.is_some()
     }
 
-    /// 返回当前待确认的目标预设。
     #[must_use]
     pub const fn pending_preset(&self) -> Option<unbound_3d_ui::Viewport3DNavigationPreset> {
         self.pending_preset
     }
 
-    /// 发起恢复默认确认请求。
     pub fn request_restore(&mut self, preset: unbound_3d_ui::Viewport3DNavigationPreset) {
         self.pending_preset = Some(preset);
     }
 
-    /// 取消确认请求并保持当前自定义参数不变。
     pub fn cancel(&mut self) {
         self.pending_preset = None;
     }
 
-    /// 确认恢复默认，返回目标默认配置与可重译通知描述符。
     pub fn confirm(
         &mut self,
     ) -> Option<(
@@ -1199,22 +1108,14 @@ impl NavPresetConfirmModel {
     }
 }
 
-/// R3 同屏混搭 LookDev 展厅完整数据（纯 CPU 确定性生成，零 `unbound-engine` 依赖）。
 #[derive(Debug, Clone)]
 pub struct MixedStyleLookDevScene {
-    /// 写实 PBR 柱廊主体（地面 + 背墙 + 双侧立柱 + 顶梁遮阳檐）。
     pub colonnade_mesh: MeshData,
-    /// 写实 PBR 前景遮挡柱（与卡通角色描边形成共享 Reverse-Z 深度互遮）。
     pub fore_pillar_mesh: MeshData,
-    /// 卡通角色脸部网格（`TOON_FACE`：`ao = 0.0, shadow = 0.0`）。
     pub toon_face_mesh: MeshData,
-    /// 卡通角色服饰与发冠网格（`TOON_CLOTH`：`ao = 0.25, shadow = 0.7`）。
     pub toon_cloth_mesh: MeshData,
-    /// 合并后的代表性网格（用于包围盒、地面高程与顶点数/三角形数统计）。
     pub combined_mesh: MeshData,
-    /// 展厅多物体实例列表（分别绑定 `PBR` / `TOON_FACE` / `TOON_CLOTH` 渲染层掩码）。
     pub instances: Vec<SceneInstance>,
-    /// 配套 [`MixedStyleConfig`]（启用单次 Prepass + CSM + GTAO + Sky + Fog + Bloom）。
     pub config: MixedStyleConfig,
 }
 
@@ -1304,7 +1205,6 @@ fn finalize_single_submesh(
     )
 }
 
-/// 构造 R3 同屏混搭 LookDev 展厅的 [`MixedStyleConfig`]（写实 PBR 柱廊 + 卡通角色脸部/服饰分离权重 + 描边）。
 #[must_use]
 pub fn build_mixed_style_lookdev_config() -> MixedStyleConfig {
     let toon_all = MIXED_LOOKDEV_TOON_FACE_LAYER.union(MIXED_LOOKDEV_TOON_CLOTH_LAYER);
@@ -1330,12 +1230,10 @@ pub fn build_mixed_style_lookdev_config() -> MixedStyleConfig {
         .with_base_color([0.96, 0.86, 0.78, 1.0])
         .with_outline([0.10, 0.07, 0.14, 1.0], 0.022, 0.5, 25.0);
 
-    // 卡通角色脸部：ao = 0.0, shadow = 0.0（保持通透洁净）
     let face_mat = ToonMaterial::default()
         .with_base_color([0.98, 0.87, 0.78, 1.0])
         .with_outline([0.12, 0.08, 0.14, 1.0], 0.020, 0.5, 25.0)
         .with_reception_weights(MaterialReceptionWeights::TOON_FACE);
-    // 卡通角色服饰与发冠：ao = 0.25, shadow = 0.7（保留接触层次与投影）
     let cloth_mat = ToonMaterial::default()
         .with_base_color([0.30, 0.54, 0.90, 1.0])
         .with_outline([0.08, 0.08, 0.16, 1.0], 0.024, 0.5, 25.0)
@@ -1353,16 +1251,13 @@ pub fn build_mixed_style_lookdev_config() -> MixedStyleConfig {
     cfg
 }
 
-/// 构造 R3 同屏混搭 LookDev 展厅完整场景数据（写实 PBR 柱廊 + 卡通角色脸部/服饰）。
 #[must_use]
 pub fn build_mixed_style_lookdev_scene() -> MixedStyleLookDevScene {
-    // 1. 写实 PBR 柱廊主体：石材地台、背墙、左右对称柱列与顶部遮阳檐（吃 CSM + GTAO）。
     let mut col_v = Vec::new();
     let mut col_i = Vec::new();
     let stone_floor = [0.64, 0.62, 0.58];
     let stone_wall = [0.74, 0.72, 0.68];
     let stone_pillar = [0.82, 0.79, 0.73];
-    // 地台
     append_colored_box(
         &mut col_v,
         &mut col_i,
@@ -1370,7 +1265,6 @@ pub fn build_mixed_style_lookdev_scene() -> MixedStyleLookDevScene {
         [3.0, -0.85, 2.0],
         stone_floor,
     );
-    // 背墙
     append_colored_box(
         &mut col_v,
         &mut col_i,
@@ -1378,7 +1272,6 @@ pub fn build_mixed_style_lookdev_scene() -> MixedStyleLookDevScene {
         [3.0, 2.2, -1.9],
         stone_wall,
     );
-    // 左/右对称柱廊（每侧 2 根方柱 + 底座/柱头）
     for &x in &[-2.1_f32, -1.15, 1.15, 2.1] {
         for &z in &[-1.35_f32, 0.15] {
             append_colored_box(
@@ -1404,7 +1297,6 @@ pub fn build_mixed_style_lookdev_scene() -> MixedStyleLookDevScene {
             );
         }
     }
-    // 顶部横梁与遮阳檐（投射清晰 CSM 级联阴影覆盖中轴卡通角色与柱廊地面）
     append_colored_box(
         &mut col_v,
         &mut col_i,
@@ -1418,7 +1310,6 @@ pub fn build_mixed_style_lookdev_scene() -> MixedStyleLookDevScene {
         .with_roughness(0.55);
     let colonnade_mesh = finalize_single_submesh(col_v.clone(), col_i.clone(), colonnade_mat);
 
-    // 2. 写实 PBR 前景遮挡柱（位于卡通角色左前方，用于验证写实几何精确遮挡卡通描边）。
     let mut fore_v = Vec::new();
     let mut fore_i = Vec::new();
     append_colored_box(
@@ -1434,7 +1325,6 @@ pub fn build_mixed_style_lookdev_scene() -> MixedStyleLookDevScene {
         .with_roughness(0.42);
     let fore_pillar_mesh = finalize_single_submesh(fore_v.clone(), fore_i.clone(), fore_mat);
 
-    // 3. 卡通角色脸部（Layer 1，TOON_FACE: ao = 0.0, shadow = 0.0）。
     let mut face_v = Vec::new();
     let mut face_i = Vec::new();
     append_offset_sphere(
@@ -1452,10 +1342,8 @@ pub fn build_mixed_style_lookdev_scene() -> MixedStyleLookDevScene {
         .with_roughness(0.85);
     let toon_face_mesh = finalize_single_submesh(face_v.clone(), face_i.clone(), face_mat);
 
-    // 4. 卡通角色服饰与发冠（Layer 2，TOON_CLOTH: ao = 0.25, shadow = 0.7）。
     let mut cloth_v = Vec::new();
     let mut cloth_i = Vec::new();
-    // 躯干外套
     append_colored_box(
         &mut cloth_v,
         &mut cloth_i,
@@ -1463,7 +1351,6 @@ pub fn build_mixed_style_lookdev_scene() -> MixedStyleLookDevScene {
         [0.34, 0.36, 0.22],
         [0.32, 0.56, 0.92],
     );
-    // 下摆披风/裙摆
     append_colored_box(
         &mut cloth_v,
         &mut cloth_i,
@@ -1471,7 +1358,6 @@ pub fn build_mixed_style_lookdev_scene() -> MixedStyleLookDevScene {
         [0.44, -0.18, 0.28],
         [0.24, 0.42, 0.78],
     );
-    // 领巾/肩饰
     append_colored_box(
         &mut cloth_v,
         &mut cloth_i,
@@ -1479,7 +1365,6 @@ pub fn build_mixed_style_lookdev_scene() -> MixedStyleLookDevScene {
         [0.40, 0.40, 0.26],
         [0.95, 0.68, 0.22],
     );
-    // 顶部发冠装饰（与脸部衔接）
     append_colored_box(
         &mut cloth_v,
         &mut cloth_i,
@@ -1493,14 +1378,12 @@ pub fn build_mixed_style_lookdev_scene() -> MixedStyleLookDevScene {
         .with_roughness(0.65);
     let toon_cloth_mesh = finalize_single_submesh(cloth_v.clone(), cloth_i.clone(), cloth_mat);
 
-    // 合并代表性网格（按 3 个语义子网格组织：PBR 柱廊环境 / 卡通脸部 / 卡通服饰，兼容整体包围盒与统计计数）
     let mut combined_v =
         Vec::with_capacity(col_v.len() + fore_v.len() + face_v.len() + cloth_v.len());
     let mut combined_i =
         Vec::with_capacity(col_i.len() + fore_i.len() + face_i.len() + cloth_i.len());
     let mut combined_submeshes = Vec::with_capacity(3);
 
-    // 子网格 0：写实 PBR 柱廊 + 前景遮挡柱
     let pbr_offset = u32::try_from(combined_i.len()).unwrap_or(u32::MAX);
     for (part_v, part_i) in [(&col_v, &col_i), (&fore_v, &fore_i)] {
         let base = u32::try_from(combined_v.len()).unwrap_or(u32::MAX);
@@ -1512,7 +1395,6 @@ pub fn build_mixed_style_lookdev_scene() -> MixedStyleLookDevScene {
         .saturating_sub(pbr_offset);
     combined_submeshes.push(Submesh::new(pbr_offset, pbr_count, 0));
 
-    // 子网格 1：卡通角色脸部
     let face_offset = u32::try_from(combined_i.len()).unwrap_or(u32::MAX);
     let face_base = u32::try_from(combined_v.len()).unwrap_or(u32::MAX);
     combined_v.extend_from_slice(&face_v);
@@ -1522,7 +1404,6 @@ pub fn build_mixed_style_lookdev_scene() -> MixedStyleLookDevScene {
         .saturating_sub(face_offset);
     combined_submeshes.push(Submesh::new(face_offset, face_count, 1));
 
-    // 子网格 2：卡通角色服饰与发冠
     let cloth_offset = u32::try_from(combined_i.len()).unwrap_or(u32::MAX);
     let cloth_base = u32::try_from(combined_v.len()).unwrap_or(u32::MAX);
     combined_v.extend_from_slice(&cloth_v);
@@ -1584,7 +1465,6 @@ pub fn build_mixed_style_lookdev_scene() -> MixedStyleLookDevScene {
     }
 }
 
-/// 将 R3 同屏混搭 LookDev 展厅上传至 [`Viewport3DHostController`] 并切换为 [`MixedStyleStrategy`]。
 pub fn apply_mixed_style_lookdev_scene(
     host: &Viewport3DHostController,
 ) -> RenderResult<MixedStyleLookDevScene> {
@@ -1703,7 +1583,6 @@ mod nav_preset_tests {
             [0.0, 1.0, 0.0]
         );
 
-        // 零边长纹理应被夹紧至 1x1 而非除零或 panic。
         let zero_tex = super::build_albedo_texture(0);
         assert!(zero_tex.is_some());
         assert!(super::build_normal_texture(0).is_some());
@@ -1712,14 +1591,12 @@ mod nav_preset_tests {
         assert!(super::build_mask_texture(0).is_some());
         assert!(super::build_matcap_texture(0).is_some());
 
-        // 非有限导航灵敏度必须被识别为偏离默认配置（防止 NaN 逃逸）。
         let nan_cfg = Viewport3DNavigationConfig {
             orbit_sensitivity: f32::NAN,
             ..Viewport3DNavigationConfig::default()
         };
         assert!(has_custom_nav_params(&nan_cfg));
 
-        // 全部内置几何体预设顶点与法线必须保持有限值，索引不越界。
         for preset in super::GeometryPreset::ALL {
             let mesh = super::build_preset_scene(preset);
             let vertex_len = mesh.vertices.len();

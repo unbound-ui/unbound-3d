@@ -1,11 +1,3 @@
-//! `RenderGraph` 画布显存池：管理任意格式/维度瞬态画布（含显存别名复用）与跨帧双缓冲 `History` 画布。
-//!
-//! 本模块负责：
-//! - 将画风中立的 [`CanvasDesc`]（含 MRT、`Depth+Stencil`、`D2Array`、`D3`、`Cube`）映射为物理 Vulkan 1.3 图像；
-//! - 按编译期别名槽位复用不相交生命周期的瞬态物理画布，降低峰值显存占用；
-//! - 为 `CanvasLifetime::History` 画布维护双缓冲 Ping-Pong 物理槽位与跨帧语义状态追踪，
-//!   并在首帧或视口尺寸变更重建后执行确定性清零，杜绝读取未初始化历史数据。
-
 use std::collections::BTreeMap;
 
 use ash::vk;
@@ -18,29 +10,19 @@ use crate::error::{RenderError, RenderResult};
 use crate::render_graph::ResourceState;
 use crate::vk_helpers::{DeviceContext, ImageBarrierDesc, cmd_transition_image};
 
-/// 编译期解析后的单张逻辑画布规格（已解析具体像素尺寸、Mip 层数与子资源维度）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CanvasResourceSpec {
-    /// 所属 `StrategyFramePlan` 中的画布句柄。
     pub canvas_id: CanvasId,
-    /// 原始画风中立画布描述符。
     pub desc: CanvasDesc,
-    /// 已解析的三维像素尺寸 `(width, height, depth)`（均 `>= 1`）。
     pub resolved_extent: (u32, u32, u32),
-    /// 已解析的物理 Mipmap 层数（`>= 1`；当 `desc.mip_levels == 0` 时展开为完整金字塔）。
     pub mip_levels: u32,
-    /// 图像数组层数（`D2` / `D3` 为 `1`，`Cube` 为 `6`，`D2Array` 为 `layers`，`CubeArray` 为 `layers * 6`）。
     pub array_layers: u32,
-    /// 对应的 Vulkan 子资源方面掩码。
     pub aspect: vk::ImageAspectFlags,
-    /// 是否属于跨帧 `History` 生命周期画布。
     pub is_history: bool,
-    /// 是否代表该 `History` 画布的上一帧只读视图（`<name>@prev`）。
     pub is_history_prev: bool,
 }
 
 impl CanvasResourceSpec {
-    /// 根据画布描述符与当前视口像素尺寸确定性构建解析规格。
     #[must_use]
     pub fn from_desc(
         canvas_id: CanvasId,
@@ -72,7 +54,6 @@ impl CanvasResourceSpec {
         }
     }
 
-    /// 返回用于瞬态显存别名槽位兼容判定的物理键（忽略逻辑名称与用途差异）。
     #[must_use]
     pub fn alias_compatibility_key(&self) -> TransientSlotKey {
         TransientSlotKey {
@@ -86,45 +67,28 @@ impl CanvasResourceSpec {
     }
 }
 
-/// 瞬态画布物理槽位兼容键。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TransientSlotKey {
-    /// 画布像素格式。
     pub format: CanvasFormat,
-    /// 画布维度类型。
     pub dimension: CanvasDimension,
-    /// 已解析的三维像素尺寸 `(width, height, depth)`。
     pub extent: (u32, u32, u32),
-    /// 已解析的物理 Mipmap 层数。
     pub mip_levels: u32,
-    /// 图像数组层数。
     pub array_layers: u32,
-    /// MSAA 采样数。
     pub msaa_samples: u8,
 }
 
-/// 已解析到物理 GPU 句柄的画布视图信息（供 Pass 录制回调使用）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResolvedCanvas {
-    /// 物理 Vulkan 图像句柄。
     pub image: vk::Image,
-    /// 完整子资源范围的附件/默认图像视图句柄（组合深度+模板格式包含 `DEPTH | STENCIL`）。
     pub view: vk::ImageView,
-    /// 符合 Vulkan 采样描述符规范的图像视图句柄（组合深度+模板格式仅含 `DEPTH` 方面，其余格式与 `view` 相同）。
     pub sampled_view: vk::ImageView,
-    /// Vulkan 像素格式。
     pub format: vk::Format,
-    /// 物理三维像素尺寸 `(width, height, depth)`。
     pub extent: (u32, u32, u32),
-    /// 物理 Mipmap 层数。
     pub mip_levels: u32,
-    /// 物理图像数组层数。
     pub array_layers: u32,
-    /// 子资源方面掩码。
     pub aspect: vk::ImageAspectFlags,
 }
 
-/// 将 [`CanvasFormat`] 映射为对应的 [`vk::Format`]。
 #[must_use]
 pub const fn canvas_format_to_vk(format: CanvasFormat) -> vk::Format {
     match format {
@@ -146,7 +110,6 @@ pub const fn canvas_format_to_vk(format: CanvasFormat) -> vk::Format {
     }
 }
 
-/// 返回 [`CanvasFormat`] 对应的 Vulkan 图像子资源方面掩码。
 #[must_use]
 pub const fn canvas_format_aspect(format: CanvasFormat) -> vk::ImageAspectFlags {
     match format {
@@ -160,7 +123,6 @@ pub const fn canvas_format_aspect(format: CanvasFormat) -> vk::ImageAspectFlags 
     }
 }
 
-/// 将 [`CanvasUsage`] 映射为 [`vk::ImageUsageFlags`]。
 #[must_use]
 pub fn canvas_usage_to_vk(usage: CanvasUsage) -> vk::ImageUsageFlags {
     let mut flags = vk::ImageUsageFlags::empty();
@@ -185,7 +147,6 @@ pub fn canvas_usage_to_vk(usage: CanvasUsage) -> vk::ImageUsageFlags {
     flags
 }
 
-/// 将画布 MSAA 采样数映射为 [`vk::SampleCountFlags`]。
 #[must_use]
 pub const fn canvas_msaa_to_vk(samples: u8) -> vk::SampleCountFlags {
     match samples {
@@ -196,14 +157,11 @@ pub const fn canvas_msaa_to_vk(samples: u8) -> vk::SampleCountFlags {
     }
 }
 
-/// 单个物理分配的 Vulkan 图像及其独立设备内存。
 struct AllocatedCanvasImage {
     image: vk::Image,
     memory: vk::DeviceMemory,
     view: vk::ImageView,
-    /// 仅对组合深度+模板格式额外创建的纯 `DEPTH` 采样视图（满足 Vulkan 采样描述符单方面规范）。
     depth_sampled_view: Option<vk::ImageView>,
-    /// 当 `key.mip_levels > 1` 时为每个 Mip 级别创建的独立单级视图（`level_count = 1`）。
     per_mip_views: Vec<vk::ImageView>,
     key: TransientSlotKey,
     usage: vk::ImageUsageFlags,
@@ -212,7 +170,6 @@ struct AllocatedCanvasImage {
 }
 
 impl AllocatedCanvasImage {
-    /// 根据画布兼容键与合并用途分配物理 Vulkan 图像、设备本地内存与默认/逐 Mip 视图。
     fn create(
         ctx: &DeviceContext,
         key: TransientSlotKey,
@@ -302,8 +259,6 @@ impl AllocatedCanvasImage {
             return Err(err.into());
         }
 
-        // Depth+Stencil 图像在常规采样视图中通常需指定 DEPTH 方面或完整方面；
-        // 对于附件与通用视图，保持与 Vulkan 1.3 Dynamic Rendering 兼容的 aspect。
         let view_aspect = if key.format.has_depth() && key.format.has_stencil() {
             vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
         } else {
@@ -413,7 +368,6 @@ impl AllocatedCanvasImage {
         })
     }
 
-    /// 按 Mip 级别查询单级 `vk::ImageView`（单级画布直接复用 `view`）。
     #[must_use]
     fn mip_view(&self, mip_level: u32) -> Option<vk::ImageView> {
         if self.key.mip_levels <= 1 {
@@ -423,7 +377,6 @@ impl AllocatedCanvasImage {
         }
     }
 
-    /// 转换为只读 [`ResolvedCanvas`] 句柄。
     #[must_use]
     fn as_resolved(&self) -> ResolvedCanvas {
         ResolvedCanvas {
@@ -438,7 +391,6 @@ impl AllocatedCanvasImage {
         }
     }
 
-    /// 释放该图像视图、逐 Mip 视图、图像句柄与设备内存。
     fn destroy(&mut self, device: &ash::Device) {
         unsafe {
             for mip_view in self.per_mip_views.drain(..) {
@@ -468,16 +420,13 @@ impl AllocatedCanvasImage {
     }
 }
 
-/// 跨帧持久化 `History` 画布的单个 Ping-Pong 物理槽位。
 struct HistorySlot {
     gpu: AllocatedCanvasImage,
     last_state: ResourceState,
     initialized: bool,
 }
 
-/// 跨帧持久化 `History` 画布的双缓冲状态机。
 struct HistoryPair {
-    /// 当前帧写入目标槽位索引（`0` 或 `1`）；上一帧只读槽位为 `1 - current_idx`。
     current_idx: usize,
     slots: [HistorySlot; 2],
 }
@@ -488,7 +437,6 @@ impl HistoryPair {
         key: TransientSlotKey,
         usage: vk::ImageUsageFlags,
     ) -> RenderResult<Self> {
-        // 强制附加 TRANSFER_DST，以便首帧或视口缩放重建后执行确定性清零。
         let history_usage = usage | vk::ImageUsageFlags::TRANSFER_DST;
         let mut slot0 = AllocatedCanvasImage::create(ctx, key, history_usage)?;
         let slot1 = match AllocatedCanvasImage::create(ctx, key, history_usage) {
@@ -544,17 +492,11 @@ impl HistoryPair {
     }
 }
 
-/// `RenderGraph` GPU 画布分配与别名复用池。
 pub struct CanvasPool {
-    /// 按编译期别名槽位索引缓存的瞬态物理图像。
     transient_slots: BTreeMap<u32, AllocatedCanvasImage>,
-    /// 按逻辑画布名称缓存的跨帧双缓冲 `History` 图像对。
     history_pairs: BTreeMap<String, HistoryPair>,
-    /// 最近一次同步的视口像素尺寸。
     last_viewport: Option<(u32, u32)>,
-    /// 当前跨帧历史数据是否有效（首帧或触发 [`Self::invalidate_history`] 后为 `false`）。
     history_valid: bool,
-    /// 最近一次触发的历史失效原因累计掩码（下一帧历史写回提交后自动清零）。
     pending_history_reset: HistoryResetReason,
 }
 
@@ -565,7 +507,6 @@ impl Default for CanvasPool {
 }
 
 impl CanvasPool {
-    /// 创建空的 GPU 画布分配池（首帧默认处于 `FIRST_FRAME` 历史无效态，防止采样清黑缓冲引发黑闪）。
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -577,7 +518,6 @@ impl CanvasPool {
         }
     }
 
-    /// 显式使跨帧历史失效并记录原因（拉低 `is_history_valid()` 并重置上一帧槽位待清零标记）。
     pub fn invalidate_history(&mut self, reason: HistoryResetReason) {
         if reason.is_empty() {
             return;
@@ -589,19 +529,16 @@ impl CanvasPool {
         }
     }
 
-    /// 返回当前帧的跨帧 `History` 数据是否有效（对应 `CameraUniform.history_flags` 的 `CAMERA_HISTORY_VALID` 位）。
     #[must_use]
     pub const fn is_history_valid(&self) -> bool {
         self.history_valid
     }
 
-    /// 返回当前尚未被新帧写回清除的历史失效原因位标志。
     #[must_use]
     pub const fn pending_history_reset_reason(&self) -> HistoryResetReason {
         self.pending_history_reset
     }
 
-    /// 查询指定瞬态别名槽位某一 Mip 级别的单级 `vk::ImageView`。
     #[must_use]
     pub fn transient_mip_view(&self, slot_id: u32, mip_level: u32) -> Option<vk::ImageView> {
         self.transient_slots
@@ -609,7 +546,6 @@ impl CanvasPool {
             .and_then(|img| img.mip_view(mip_level))
     }
 
-    /// 查询指定 `History` 画布当前写入槽位某一 Mip 级别的单级 `vk::ImageView`。
     #[must_use]
     pub fn history_current_mip_view(&self, name: &str, mip_level: u32) -> Option<vk::ImageView> {
         self.history_pairs
@@ -617,7 +553,6 @@ impl CanvasPool {
             .and_then(|pair| pair.current().gpu.mip_view(mip_level))
     }
 
-    /// 查询指定 `History` 画布上一帧只读槽位某一 Mip 级别的单级 `vk::ImageView`。
     #[must_use]
     pub fn history_previous_mip_view(&self, name: &str, mip_level: u32) -> Option<vk::ImageView> {
         self.history_pairs
@@ -625,7 +560,6 @@ impl CanvasPool {
             .and_then(|pair| pair.previous().gpu.mip_view(mip_level))
     }
 
-    /// 返回当前池内所有瞬态槽位与跨帧历史槽位的真实 GPU 显存占用总字节数（别名复用槽位仅计一次）。
     #[must_use]
     pub fn vram_bytes(&self) -> u64 {
         let transient: u64 = self
@@ -641,19 +575,16 @@ impl CanvasPool {
         transient.saturating_add(history)
     }
 
-    /// 返回当前池中实际分配的瞬态物理槽位数量（供单测验证别名复用收敛）。
     #[must_use]
     pub fn transient_slot_count(&self) -> usize {
         self.transient_slots.len()
     }
 
-    /// 返回当前池中维护的跨帧 `History` 画布对数量。
     #[must_use]
     pub fn history_pair_count(&self) -> usize {
         self.history_pairs.len()
     }
 
-    /// 返回每个已有 `History` 画布上一帧槽位的当前语义状态（未初始化槽位在清零后进入 `TransferDst`）。
     #[must_use]
     pub fn history_prev_states(&self) -> BTreeMap<String, ResourceState> {
         self.history_pairs
@@ -670,7 +601,6 @@ impl CanvasPool {
             .collect()
     }
 
-    /// 当视口尺寸变化时返回 `true` 并记录新尺寸（非首帧变更时自动以 `RESIZE` 使历史失效）。
     pub fn sync_viewport(&mut self, viewport_width: u32, viewport_height: u32) -> bool {
         let next = (viewport_width.max(1), viewport_height.max(1));
         if self.last_viewport == Some(next) {
@@ -684,7 +614,6 @@ impl CanvasPool {
         true
     }
 
-    /// 确保指定瞬态别名槽位存在且兼容所需键与用途（不兼容时重建）。
     pub fn ensure_transient_slot(
         &mut self,
         ctx: &DeviceContext,
@@ -710,7 +639,6 @@ impl CanvasPool {
         Ok(img.as_resolved())
     }
 
-    /// 回收本帧不再使用的多余瞬态别名槽位，避免策略切换或缩容后残留旧显存。
     pub fn retain_transient_slots(&mut self, device: &ash::Device, active_slots: &[u32]) {
         let stale_ids: Vec<u32> = self
             .transient_slots
@@ -725,8 +653,6 @@ impl CanvasPool {
         }
     }
 
-    /// 确保指定跨帧 `History` 画布对存在且兼容当前解析尺寸与用途；
-    /// 若尺寸/格式变化则自动销毁并重建，新槽位重置为未初始化态。
     pub fn ensure_history_canvas(
         &mut self,
         ctx: &DeviceContext,
@@ -757,8 +683,6 @@ impl CanvasPool {
         ))
     }
 
-    /// 若指定 `History` 画布的上一帧槽位尚未初始化（首帧或窗口缩放重建后），
-    /// 在命令缓冲中自动发射 `Undefined -> TransferDst` 屏障并清零，使其进入确定性 `TransferDst` 状态。
     pub fn ensure_history_previous_initialized(
         &mut self,
         device: &ash::Device,
@@ -840,7 +764,6 @@ impl CanvasPool {
         Ok(true)
     }
 
-    /// 回收本帧策略中不再存在的历史画布对，避免策略切换后残留旧显存。
     pub fn retain_history_pairs(&mut self, device: &ash::Device, active_names: &[&str]) {
         let stale_names: Vec<String> = self
             .history_pairs
@@ -855,7 +778,6 @@ impl CanvasPool {
         }
     }
 
-    /// 更新本帧被只读引用过的 `History` 上一帧槽位终态布局（防止只读帧未翻转时 `old_layout` 过期）。
     pub fn update_history_previous_state(&mut self, name: &str, final_state: ResourceState) {
         if let Some(pair) = self.history_pairs.get_mut(name) {
             let prev = pair.previous_mut();
@@ -864,7 +786,6 @@ impl CanvasPool {
         }
     }
 
-    /// 帧结束后提交本帧写入过的 `History` 画布终态、翻转其 Ping-Pong 槽位并恢复历史有效标志。
     pub fn commit_history_frame(&mut self, name: &str, final_state: ResourceState) {
         if let Some(pair) = self.history_pairs.get_mut(name) {
             let cur = pair.current_mut();
@@ -876,7 +797,6 @@ impl CanvasPool {
         }
     }
 
-    /// 显式销毁池内所有瞬态与历史画布的 Vulkan 图像与显存。
     pub fn destroy(&mut self, device: &ash::Device) {
         for mut img in std::mem::take(&mut self.transient_slots).into_values() {
             img.destroy(device);

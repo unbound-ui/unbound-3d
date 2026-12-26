@@ -1,10 +1,3 @@
-//! World-space scale bar HUD widget (`Viewport3DScaleBar`).
-//!
-//! Computes clean `1-2-5` stepped world-space lengths (`10^k * {1, 2, 5}`) from the
-//! active [`OrbitCamera`] distance, vertical FOV, and viewport height in both
-//! `Perspective` and `Orthographic` projections, and renders a crisp bracket scale bar
-//! with formatted unit label.
-
 use accesskit::Role;
 use unbound_3d_core::OrbitCamera;
 use unbound_a11y::A11yNode;
@@ -21,16 +14,12 @@ use unbound_widgets::CONTROL_LAYER;
 use unbound_widgets::primitive::{glyphs_with_opacity, instance};
 use unbound_widgets::{ControlState, OverlayElevationTier, SurfaceChrome, WidgetOutput};
 
-/// Default target bar width in logical pixels.
 pub const VIEWPORT_3D_SCALE_BAR_DEFAULT_WIDTH_PX: f32 = 96.0;
 
-/// Default inset margin from the host viewport edges in logical pixels.
 pub const VIEWPORT_3D_SCALE_BAR_DEFAULT_MARGIN: f32 = 12.0;
 
-/// Default draw-order key for the scale bar (above the 3D surface).
 pub const VIEWPORT_3D_SCALE_BAR_DEFAULT_Z: u16 = VIEWPORT_3D_DEFAULT_Z + 10;
 
-/// Sub-node offset for the scale bar hit region.
 pub const VIEWPORT_3D_SCALE_BAR_BG_SUB_OFFSET: u64 = 300;
 
 const PILL_RADIUS: f32 = 8.0;
@@ -39,18 +28,13 @@ const PILL_PAD_X: f32 = 10.0;
 const BAR_STROKE: f32 = 2.0;
 const TICK_HEIGHT: f32 = 6.0;
 
-/// Calculated world-space and screen-space metrics for [`Viewport3DScaleBarDesc`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Viewport3DScaleBarMetrics {
-    /// Snapped `1-2-5` world-space length represented by the bar.
     pub world_length: f32,
-    /// Exact screen-space bar width in logical pixels corresponding to `world_length`.
     pub pixel_width: f32,
-    /// Human-readable formatted label (e.g. `"2 m"`, `"0.5 m"`, `"10"`).
     pub label: String,
 }
 
-/// Computes `1-2-5` stepped world-space scale bar metrics using `"m"` as the default unit label.
 #[must_use]
 pub fn compute_world_scale_bar(
     camera: &OrbitCamera,
@@ -60,10 +44,6 @@ pub fn compute_world_scale_bar(
     compute_world_scale_bar_with_unit(camera, viewport_height_px, target_bar_width_px, "m")
 }
 
-/// Computes `1-2-5` stepped world-space scale bar metrics with an explicit unit suffix.
-///
-/// Works consistently for both `ProjectionMode::Perspective` (at target plane depth `camera.distance`)
-/// and `ProjectionMode::Orthographic` (where `half_h = camera.distance * tan(fov_y / 2)`).
 #[must_use]
 pub fn compute_world_scale_bar_with_unit(
     camera: &OrbitCamera,
@@ -157,24 +137,15 @@ fn format_scale_label(world_length: f32, unit_label: &str) -> String {
     }
 }
 
-/// Descriptor for the [`Viewport3DScaleBar`] world-space scale bar HUD widget.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Viewport3DScaleBarDesc<'a> {
-    /// Active 3D camera used to compute world-to-pixel scale.
     pub camera: OrbitCamera,
-    /// Target bar width in logical pixels before 1-2-5 snapping (default `96.0`).
     pub target_width_px: f32,
-    /// Unit suffix appended to the formatted world length (default `"m"`).
     pub unit_label: &'a str,
-    /// Anchor corner or edge inside the host viewport (default `BottomRight`).
     pub anchor: Viewport3DHudAnchor,
-    /// Inset margin from host viewport edges in logical pixels (default `12.0`).
     pub margin: f32,
-    /// Base draw-order key (default `VIEWPORT_3D_DEFAULT_Z + 10`).
     pub z: u16,
-    /// Whether the scale bar emits a blocking hit region (default `true`).
     pub interactive: bool,
-    /// Accessibility label for the scale bar.
     pub alt: &'a str,
 }
 
@@ -185,7 +156,6 @@ impl Default for Viewport3DScaleBarDesc<'static> {
 }
 
 impl<'a> Viewport3DScaleBarDesc<'a> {
-    /// Creates a scale bar descriptor synchronized with `camera`.
     #[must_use]
     pub fn new(camera: OrbitCamera) -> Self {
         Self {
@@ -200,7 +170,6 @@ impl<'a> Viewport3DScaleBarDesc<'a> {
         }
     }
 
-    /// Sets the target bar width in logical pixels.
     #[must_use]
     pub fn with_target_width_px(mut self, width_px: f32) -> Self {
         self.target_width_px = if width_px.is_finite() && width_px >= 8.0 {
@@ -211,21 +180,18 @@ impl<'a> Viewport3DScaleBarDesc<'a> {
         self
     }
 
-    /// Sets the unit label suffix (e.g. `"m"`, `"cm"`, `"mm"`, or `""`).
     #[must_use]
     pub const fn with_unit_label(mut self, unit_label: &'a str) -> Self {
         self.unit_label = unit_label;
         self
     }
 
-    /// Sets the anchor corner or edge inside the host viewport.
     #[must_use]
     pub const fn with_anchor(mut self, anchor: Viewport3DHudAnchor) -> Self {
         self.anchor = anchor;
         self
     }
 
-    /// Sets the inset margin from the host viewport edges.
     #[must_use]
     pub fn with_margin(mut self, margin: f32) -> Self {
         self.margin = if margin.is_finite() && margin >= 0.0 {
@@ -236,28 +202,24 @@ impl<'a> Viewport3DScaleBarDesc<'a> {
         self
     }
 
-    /// Sets the base draw-order key.
     #[must_use]
     pub const fn with_z(mut self, z: u16) -> Self {
         self.z = z;
         self
     }
 
-    /// Enables or disables the pointer-blocking hit region.
     #[must_use]
     pub const fn with_interactive(mut self, interactive: bool) -> Self {
         self.interactive = interactive;
         self
     }
 
-    /// Sets the accessibility label.
     #[must_use]
     pub const fn with_alt(mut self, alt: &'a str) -> Self {
         self.alt = alt;
         self
     }
 
-    /// Computes the scale bar metrics for `host_rect`.
     #[must_use]
     pub fn metrics(&self, host_rect: Rect) -> Viewport3DScaleBarMetrics {
         compute_world_scale_bar_with_unit(
@@ -268,7 +230,6 @@ impl<'a> Viewport3DScaleBarDesc<'a> {
         )
     }
 
-    /// 复用已计算的比例尺度量结果推导外层胶囊矩形，避免单帧内重复计算与文本分配。
     #[must_use]
     pub fn scale_bar_rect_for_metrics(
         &self,
@@ -300,7 +261,6 @@ impl<'a> Viewport3DScaleBarDesc<'a> {
         )
     }
 
-    /// Computes the outer container rectangle inside `host_rect`.
     #[must_use]
     pub fn scale_bar_rect(&self, host_rect: Rect) -> Rect {
         let metrics = self.metrics(host_rect);
@@ -308,7 +268,6 @@ impl<'a> Viewport3DScaleBarDesc<'a> {
     }
 }
 
-/// Emits primitives and hit regions for [`Viewport3DScaleBarDesc`] without text glyph shaping.
 #[must_use]
 pub fn emit_viewport_3d_scale_bar(
     node: u64,
@@ -319,7 +278,6 @@ pub fn emit_viewport_3d_scale_bar(
     emit_viewport_3d_scale_bar_with_shaper(node, host_rect, desc, state, |_, _, _| Vec::new())
 }
 
-/// Emits primitives and hit regions for [`Viewport3DScaleBarDesc`] with a custom text shaper.
 #[must_use]
 pub fn emit_viewport_3d_scale_bar_with_shaper<F>(
     node: u64,
@@ -360,7 +318,6 @@ where
     let mut payloads: Vec<GpuPayload> = Vec::new();
     let mut sub_hits = Vec::with_capacity(1);
 
-    // 比例尺浮层底板统一经 `SurfaceChrome::overlay` 解析（8dp 圆角与 Island 20dp 海拔阴影）。
     let chrome = SurfaceChrome::overlay(pill_rect, base_z)
         .with_node(node)
         .with_radius(PILL_RADIUS)
@@ -374,7 +331,6 @@ where
     let bar_x = pill_rect.origin.x + (pill_rect.width() - bar_w) * 0.5;
     let bar_y = pill_rect.max().y - 7.0;
 
-    // Horizontal scale line.
     let mut h_bar = instance(
         Rect::new(bar_x, bar_y, bar_w, BAR_STROKE),
         [0.0; 4],
@@ -389,7 +345,6 @@ where
     h_bar.z_and_opacity = GpuPrimitiveInstance::pack_z_opacity(bar_z, opacity);
     primitives.push(h_bar);
 
-    // Left end tick.
     let mut left_tick = instance(
         Rect::new(
             bar_x,
@@ -409,7 +364,6 @@ where
     left_tick.z_and_opacity = GpuPrimitiveInstance::pack_z_opacity(bar_z, opacity);
     primitives.push(left_tick);
 
-    // Right end tick.
     let mut right_tick = instance(
         Rect::new(
             bar_x + bar_w - BAR_STROKE,
@@ -429,7 +383,6 @@ where
     right_tick.z_and_opacity = GpuPrimitiveInstance::pack_z_opacity(bar_z, opacity);
     primitives.push(right_tick);
 
-    // Label above the bracket.
     let font_size = 10.5;
     let est_w =
         (metrics.label.chars().count() as f32 * 5.8).min((pill_rect.width() - 8.0).max(0.0));

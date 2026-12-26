@@ -45,3 +45,6 @@ opt-level = 0
 [profile.test.package."*"]
 opt-level = 3
 debug = 0
+
+[workspace.lints.clippy]
+missing_safety_doc = "allow"

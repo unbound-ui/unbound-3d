@@ -1,9 +1,3 @@
-//! 程序化棚拍 IBL 资源生成与上传：
-//! 1. 预积分 Split-Sum 2D BRDF LUT（`64x64`, `R16G16_SFLOAT`）；
-//! 2. 程序化棚拍三点柔光箱预滤波环境 Cubemap（`32x32x6`, 5 级 mip, `R16G16B16A16_SFLOAT`）。
-//!
-//! 外部 HDRI/Cubemap 注入接口可通过 [`ProceduralIblResources`] 同构替换，为 `EnvironmentSource::ExternalCubemap` 预留无缝扩展路径。
-
 use ash::vk;
 use serde::{Deserialize, Serialize};
 
@@ -14,34 +8,22 @@ use unbound_3d_render::vk_helpers::{
     submit_one_time,
 };
 
-/// 预积分 BRDF LUT 分辨率。
 const BRDF_LUT_SIZE: u32 = 64;
-/// 预滤波棚拍环境 Cubemap 基础面分辨率。
 const PREFILTER_BASE_SIZE: u32 = 32;
-/// 预滤波棚拍环境 Cubemap Mip 级数（对应着色器 `MAX_PREFILTER_LOD = 4.0`）。
 const PREFILTER_MIP_LEVELS: u32 = 5;
 
-/// 与程序化天空盒联动的 IBL 环境参数（驱动预滤波环境 Cubemap 的天空基色与太阳主方向辐射）。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SkyIblParams {
-    /// 指向太阳的世界空间方向向量（调用方传入后经校验并归一化，不得为零向量或非有限值）。
     pub sun_direction: [f32; 3],
-    /// 太阳辐射强度缩放（必须有限且 `>= 0.0`）。
     pub sun_intensity: f32,
-    /// 天顶线性 HDR 基色（必须有限且各通道 `>= 0.0`）。
     pub zenith_color: [f32; 3],
-    /// 地平线线性 HDR 散射基色（必须有限且各通道 `>= 0.0`）。
     pub horizon_color: [f32; 3],
-    /// 地面反射线性 HDR 基色（必须有限且各通道 `>= 0.0`）。
     pub ground_color: [f32; 3],
-    /// 太阳主方向高光瓣线性 HDR 颜色（必须有限且各通道 `>= 0.0`）。
     pub sun_color: [f32; 3],
-    /// 整体环境光倍率（必须有限且 `>= 0.0`）。
     pub ambient_scale: f32,
 }
 
 impl SkyIblParams {
-    /// 根据太阳方向与主光强度推导物理近似的天空 IBL 参数（高太阳冷蓝天，低太阳暖色黄昏，地平线下夜空）。
     #[must_use]
     pub fn from_sun_direction(sun_direction: [f32; 3], sun_intensity: f32) -> Self {
         let dir = normalize3(sun_direction, [0.0, 1.0, 0.0]);
@@ -51,7 +33,6 @@ impl SkyIblParams {
             smoothstep(-0.22, 0.05, sun_elev) * (1.0 - smoothstep(0.08, 0.50, sun_elev));
         let sun_above = smoothstep(-0.04, 0.04, sun_elev);
 
-        // 与天空盒着色器一致的 Rayleigh 路径消光近似，保证色温联动一致。
         let air_mass = 1.0 / (sun_elev.max(0.0) + 0.14);
         let transmittance = [
             (-0.058 * air_mass * 0.55).exp(),
@@ -105,7 +86,6 @@ impl SkyIblParams {
         }
     }
 
-    /// 校验天空 IBL 参数合法性（Fail-Fast 拦截非有限值、零方向向量或负辐射值）。
     pub fn validate(&self) -> RenderResult<()> {
         if !self.sun_direction.iter().all(|v| v.is_finite()) {
             return Err(RenderError::InvalidInput(
@@ -146,20 +126,14 @@ impl SkyIblParams {
     }
 }
 
-/// 天空 IBL 方向辐射摘要（供单元测试与外层诊断观测环境色温与主方向联动）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SkyIblSummary {
-    /// 天顶方向（`+Y`）线性 HDR 辐射度。
     pub zenith_radiance: [f32; 3],
-    /// 地平线方向（太阳方位角水平投影）线性 HDR 辐射度。
     pub horizon_radiance: [f32; 3],
-    /// 太阳主方向线性 HDR 辐射度。
     pub sun_dir_radiance: [f32; 3],
-    /// 地面方向（`-Y`）线性 HDR 辐射度。
     pub ground_radiance: [f32; 3],
 }
 
-/// 评估给定天空 IBL 参数在世界方向 `dir` 上的线性 HDR 环境辐射度（保证有限且非负）。
 #[must_use]
 pub fn evaluate_sky_ibl_radiance(params: &SkyIblParams, dir: [f32; 3]) -> [f32; 3] {
     let d = normalize3(dir, [0.0, 1.0, 0.0]);
@@ -198,7 +172,6 @@ pub fn evaluate_sky_ibl_radiance(params: &SkyIblParams, dir: [f32; 3]) -> [f32; 
     ]
 }
 
-/// 采样当前天空 IBL 的天顶、地平线、太阳方向与地面辐射摘要。
 #[must_use]
 pub fn sample_sky_ibl_summary(params: &SkyIblParams) -> SkyIblSummary {
     let sun_dir = normalize3(params.sun_direction, [0.0, 1.0, 0.0]);
@@ -211,20 +184,14 @@ pub fn sample_sky_ibl_summary(params: &SkyIblParams) -> SkyIblSummary {
     }
 }
 
-/// 程序化棚拍 IBL GPU 资源包。
 pub struct ProceduralIblResources {
-    /// 2D 预积分 BRDF LUT 图像（`R16G16_SFLOAT`）。
     pub brdf_lut: GpuImage,
-    /// BRDF LUT 钳制线性采样器。
     pub brdf_sampler: vk::Sampler,
-    /// 预滤波环境 Cubemap 图像（`R16G16B16A16_SFLOAT`, 5 级 mip）。
     pub prefilter_env: GpuImage,
-    /// 环境 Cubemap 三线性采样器。
     pub env_sampler: vk::Sampler,
 }
 
 impl ProceduralIblResources {
-    /// 生成程序化棚拍 BRDF LUT 与预滤波环境 Cubemap 并上传至 GPU。
     pub fn create(ctx: &DeviceContext, command_pool: vk::CommandPool) -> RenderResult<Self> {
         Self::create_with_submit(ctx, &mut |record| {
             submit_one_time(ctx, command_pool, |cmd| {
@@ -234,7 +201,6 @@ impl ProceduralIblResources {
         })
     }
 
-    /// 通过外部加锁一次性命令提交器生成并上传程序化棚拍 IBL 资源（供宿主集成零队列冲突调用）。
     pub fn create_with_submit<F>(ctx: &DeviceContext, submit: &mut F) -> RenderResult<Self>
     where
         F: FnMut(&mut dyn FnMut(vk::CommandBuffer)) -> RenderResult<()>,
@@ -247,7 +213,6 @@ impl ProceduralIblResources {
         Self::create_with_cubemap_data(ctx, submit, &cube_data, &cube_regions)
     }
 
-    /// 根据程序化天空大气参数生成并上传 BRDF LUT 与天空联动预滤波环境 Cubemap。
     pub fn create_from_sky(
         ctx: &DeviceContext,
         command_pool: vk::CommandPool,
@@ -265,7 +230,6 @@ impl ProceduralIblResources {
         )
     }
 
-    /// 通过外部加锁一次性命令提交器，根据程序化天空参数生成并上传 IBL 资源。
     pub fn create_from_sky_with_submit<F>(
         ctx: &DeviceContext,
         submit: &mut F,
@@ -282,7 +246,6 @@ impl ProceduralIblResources {
         Self::create_with_cubemap_data(ctx, submit, &cube_data, &cube_regions)
     }
 
-    /// 根据更新后的太阳方向/大气参数原地刷新预滤波环境 Cubemap（保持现有 `vk::Image` 与采样器句柄不变）。
     pub fn update_prefilter_from_sky(
         &self,
         ctx: &DeviceContext,
@@ -301,7 +264,6 @@ impl ProceduralIblResources {
         )
     }
 
-    /// 通过外部加锁一次性命令提交器，根据太阳方向/大气参数原地刷新预滤波环境 Cubemap。
     pub fn update_prefilter_from_sky_with_submit<F>(
         &self,
         ctx: &DeviceContext,
@@ -565,13 +527,11 @@ impl ProceduralIblResources {
         })
     }
 
-    /// 返回 IBL 纹理占用的显存字节数。
     #[must_use]
     pub fn vram_bytes(&self) -> u64 {
         self.brdf_lut.size + self.prefilter_env.size
     }
 
-    /// 显式销毁所有 IBL GPU 资源。
     pub fn destroy(&mut self, device: &ash::Device) {
         unsafe {
             if self.brdf_sampler != vk::Sampler::null() {
@@ -588,7 +548,6 @@ impl ProceduralIblResources {
     }
 }
 
-/// IEEE 754 `f32` 转 `f16`（半精度无符号位表示），供 `R16G16_SFLOAT` / `R16G16B16A16_SFLOAT` 上传。
 #[must_use]
 pub fn f32_to_f16(value: f32) -> u16 {
     if value == 0.0 {
@@ -677,7 +636,6 @@ fn geometry_smith_ibl(ndotv: f32, ndotl: f32, roughness: f32) -> f32 {
     geometry_schlick_ggx_ibl(ndotv, roughness) * geometry_schlick_ggx_ibl(ndotl, roughness)
 }
 
-/// 生成 `size x size` 的 Split-Sum 2D BRDF LUT（每像素 2 个 `f16`：Scale 与 Bias）。
 fn generate_brdf_lut_f16(size: u32) -> Vec<u16> {
     const SAMPLES: u32 = 64;
     let mut out = Vec::with_capacity((size * size * 2) as usize);
@@ -724,17 +682,14 @@ fn generate_brdf_lut_f16(size: u32) -> Vec<u16> {
     out
 }
 
-/// 评估程序化棚拍三点柔光箱辐射度（线性 HDR 空间）。
 fn eval_studio_radiance(dir: [f32; 3]) -> [f32; 3] {
     let d = normalize3(dir, [0.0, 1.0, 0.0]);
     let up_t = (d[1] * 0.5 + 0.5).clamp(0.0, 1.0);
 
-    // 柔和棚拍穹顶渐变（地面中性暖灰 -> 顶部中性微冷白）。
     let base_r = 0.14 + 0.34 * up_t;
     let base_g = 0.15 + 0.36 * up_t;
     let base_b = 0.18 + 0.42 * up_t;
 
-    // 三盏棚拍柔光箱（主顶暖光、右侧冷补光、背侧轮廓光）。
     let key_dir = normalize3([0.55, 0.75, 0.45], [0.0, 1.0, 0.0]);
     let fill_dir = normalize3([-0.75, 0.35, 0.50], [0.0, 1.0, 0.0]);
     let rim_dir = normalize3([0.05, 0.45, -0.88], [0.0, 1.0, 0.0]);
@@ -752,12 +707,12 @@ fn eval_studio_radiance(dir: [f32; 3]) -> [f32; 3] {
 
 fn cubemap_face_dir(face: u32, u: f32, v: f32) -> [f32; 3] {
     let dir = match face {
-        0 => [1.0, -v, -u],  // +X
-        1 => [-1.0, -v, u],  // -X
-        2 => [u, 1.0, v],    // +Y
-        3 => [u, -1.0, -v],  // -Y
-        4 => [u, -v, 1.0],   // +Z
-        _ => [-u, -v, -1.0], // -Z
+        0 => [1.0, -v, -u],
+        1 => [-1.0, -v, u],
+        2 => [u, 1.0, v],
+        3 => [u, -1.0, -v],
+        4 => [u, -v, 1.0],
+        _ => [-u, -v, -1.0],
     };
     normalize3(dir, [0.0, 1.0, 0.0])
 }
@@ -771,7 +726,6 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// 生成程序化预滤波环境 Cubemap（各 Mip 按粗糙度 GGX 重要性采样卷积）。
 fn generate_prefilter_cubemap_f16<F>(
     base_size: u32,
     mip_levels: u32,
@@ -913,14 +867,12 @@ mod tests {
             assert!(sample.iter().all(|c| c.is_finite() && *c >= 0.0));
         }
 
-        // 正午天顶偏蓝，黄昏地平线偏暖红。
         assert!(noon_sum.zenith_radiance[2] > noon_sum.zenith_radiance[0]);
         assert!(sunset_sum.horizon_radiance[0] > sunset_sum.horizon_radiance[2]);
         let noon_rb = noon_sum.horizon_radiance[0] / noon_sum.horizon_radiance[2].max(1e-4);
         let sunset_rb = sunset_sum.horizon_radiance[0] / sunset_sum.horizon_radiance[2].max(1e-4);
         assert!(sunset_rb > noon_rb);
 
-        // 太阳方位角转向 +X 与 -X 时，主辐射方向随之同步偏移。
         let east_sun = SkyIblParams::from_sun_direction([0.85, 0.45, -0.25], 1.0);
         let west_sun = SkyIblParams::from_sun_direction([-0.85, 0.45, -0.25], 1.0);
         let east_at_pos_x = evaluate_sky_ibl_radiance(&east_sun, [0.85, 0.45, -0.25]);

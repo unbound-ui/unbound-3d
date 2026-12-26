@@ -1,12 +1,3 @@
-//! 无头 Mesa Lavapipe（`UNBOUND_TEST_GPU=cpu`）高级 PBR 材质扩展视觉回归测试。
-//!
-//! 覆盖 `#244` 全部验收项：
-//! 1. 256B `PbrMaterialSlot` 编译期/运行期字节布局与 `VulkanBindlessPool` 上传闭环；
-//! 2. 普通 PBR 材质（`material_flags & 0x07 == 0`）零开销早退与逐像素 0 漂移回归；
-//! 3. Clearcoat 清漆：低粗糙度清漆球体在掠射角呈现清晰二次高光峰且底层能量守恒衰减；
-//! 4. Subsurface Scattering（SSS）：背光球体在阴影过渡区呈现指定 `scatter_color` 柔和次表面透射光晕；
-//! 5. Anisotropy 各向异性：各向异性金属球体高光沿切线旋转方向呈显著拉长椭圆且随 `rotation` 角度旋转。
-
 use core::f32::consts::{FRAC_PI_2, PI};
 use core::mem::{offset_of, size_of};
 
@@ -33,7 +24,6 @@ fn build_uv_sphere(stacks: u32, slices: u32, radius: f32, material: PbrMaterial)
 
         for slice in 0..=slices {
             let u = slice as f32 / slices as f32;
-            // 使球体正面（z > 0）位于 u = 0.5 处，切线 T 沿 +X 水平方向、副切线 B 沿 +Y 垂直方向。
             let theta = (u - 0.5) * 2.0 * PI;
             let sin_theta = theta.sin();
             let cos_theta = theta.cos();
@@ -44,7 +34,6 @@ fn build_uv_sphere(stacks: u32, slices: u32, radius: f32, material: PbrMaterial)
 
             let pos = [nx * radius, ny * radius, nz * radius];
             let normal = [nx, ny, nz];
-            // 沿经线切线方向（水平向右）：d(pos)/d(theta) 归一化。
             let tangent = [cos_theta, 0.0, -sin_theta, 1.0];
 
             vertices.push(
@@ -116,7 +105,6 @@ fn pbr_material_slot_256b_layout_and_bindless_upload_are_valid() {
     );
     assert_eq!(slot256.material_flags() & MAT_FLAGS_PBR_EXT_MASK, 0);
 
-    // 验证 256B PbrMaterialSlot 可直接经由 VulkanBindlessPool 现有 256B 槽位上传。
     let device = HeadlessDevice::new().expect("headless Vulkan 1.3 Bindless device must init");
     let mut pool = VulkanBindlessPool::new(
         device.device_context().clone(),
@@ -160,7 +148,6 @@ fn plain_pbr_early_out_has_zero_pixel_drift() {
         .expect("upload plain sphere");
     let plain_img = renderer.render_rgba8(&input).expect("render plain sphere");
 
-    // 显式挂接零强度扩展：编码器应保持 (material_flags & 0x07) == 0，着色器走零开销早退，逐像素误差为 0。
     let zero_ext = plain
         .with_clearcoat(ClearcoatExtension::new(0.0, 0.08))
         .with_subsurface(SubsurfaceExtension::new([1.0, 0.2, 0.1], 0.0))
@@ -193,7 +180,6 @@ fn clearcoat_produces_grazing_secondary_specular_peak_and_energy_conserving_atte
     let size = 128_u32;
     let mut input = RenderPassInput::new(size, size);
     input.camera = ortho_sphere_camera();
-    // 掠射斜角强主光，使球体边缘掠射区产生鲜明的清漆二次高光峰。
     input.lighting = LightingConfig {
         key_light_direction: [0.85, 0.25, 0.45],
         key_light_color: [1.0, 1.0, 1.0],
@@ -239,7 +225,6 @@ fn clearcoat_produces_grazing_secondary_specular_peak_and_energy_conserving_atte
         }
     }
 
-    // 1. 低粗糙度清漆层必须在掠射角/高光区产生显著的二次高光峰值，且呈白色电介质高光。
     assert!(
         max_coat_luma > max_matte_luma + 30.0,
         "clearcoat peak luma ({max_coat_luma:.1}, px={peak_coat_px:?}) must strongly exceed rough matte ({max_matte_luma:.1})"
@@ -249,7 +234,6 @@ fn clearcoat_produces_grazing_secondary_specular_peak_and_energy_conserving_atte
         "clearcoat dielectric specular peak should carry neutral white/blue energy, got {peak_coat_px:?}"
     );
 
-    // 2. 远离高光瓣的漫反射正面中心处，清漆层 Fresnel (1 - Fc) 必须守恒衰减底层能量（不凭空增亮）。
     let center_matte = pixel_at(&matte_img, size, size / 2, size / 2);
     let center_coat = pixel_at(&coat_img, size, size / 2, size / 2);
     assert!(
@@ -264,7 +248,6 @@ fn subsurface_scattering_produces_tinted_backlit_transmission_in_shadow_transiti
     let size = 128_u32;
     let mut input = RenderPassInput::new(size, size);
     input.camera = ortho_sphere_camera();
-    // 背光方向：光源位于球体后方偏右上方，面向相机的正面大部分处于阴影过渡区（NdotL <= 0）。
     input.lighting = LightingConfig {
         key_light_direction: [0.25, 0.15, -0.95],
         key_light_color: [1.0, 1.0, 1.0],
@@ -305,7 +288,6 @@ fn subsurface_scattering_produces_tinted_backlit_transmission_in_shadow_transiti
     let center_plain = pixel_at(&plain_img, size, size / 2, size / 2);
     let center_sss = pixel_at(&sss_img, size, size / 2, size / 2);
 
-    // 背光正面普通 PBR 无直接光贡献，而 SSS 必须呈现明显的暖红/橙色次表面透射光晕。
     assert!(
         center_sss[0] > center_plain[0].saturating_add(30),
         "SSS backlit center red ({center_sss:?}) must clearly exceed plain backlit ({center_plain:?})"
@@ -380,7 +362,6 @@ fn anisotropy_elongates_metallic_specular_along_tangent_and_rotates_with_angle()
         .with_metallic(1.0)
         .with_roughness(0.32);
 
-    // rotation = 0：高光沿切线 T（水平 X 轴）显著拉长。
     let aniso_horiz = base_metal.with_anisotropy(AnisotropyExtension::new(0.85, 0.0));
     renderer
         .upload_mesh(build_uv_sphere(36, 56, 0.95, aniso_horiz))
@@ -389,7 +370,6 @@ fn anisotropy_elongates_metallic_specular_along_tangent_and_rotates_with_angle()
         .render_rgba8(&input)
         .expect("render horizontal anisotropic sphere");
 
-    // rotation = PI/2：高光旋转 90 度，沿副切线 B（垂直 Y 轴）显著拉长。
     let aniso_vert = base_metal.with_anisotropy(AnisotropyExtension::new(0.85, FRAC_PI_2));
     renderer
         .upload_mesh(build_uv_sphere(36, 56, 0.95, aniso_vert))

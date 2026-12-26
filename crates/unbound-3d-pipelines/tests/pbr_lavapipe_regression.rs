@@ -1,16 +1,3 @@
-//! 无头 Mesa Lavapipe（`UNBOUND_TEST_GPU=cpu`）PBR 像素回归测试集。
-//!
-//! 覆盖验收项：
-//! - Cook-Torrance GGX 金属/粗糙响应；
-//! - 切线空间 Normal 扰动与 TBN 手性；
-//! - 线性 ORM（R=AO, G=Roughness, B=Metallic）；
-//! - Emissive + 线性 HDR → ACES Filmic Tonemap → `linear_to_srgb()` 闭环；
-//! - `Opaque` / `Mask` / `Blend` 透明排序与混合 + `double_sided` 双面渲染；
-//! - 独立 U/V 寻址模式（重点验证 `MirroredRepeat`）；
-//! - 程序化棚拍 IBL 漫反射/高光能量；
-//! - 4x MSAA 边缘抗锯齿与动态 `render_scale`；
-//! - `vbo_ring` 多帧动画顶点热更新（零重建 IBO）。
-
 use unbound_3d_core::{
     AlphaMode, CameraProjection, CameraState, EnvironmentSource, FrameVertexUpdate, LightingConfig,
     MeshData, PbrMaterial, PbrVertex, Submesh, TextureSlot, WrapMode,
@@ -113,7 +100,6 @@ fn pbr_ggx_metallic_and_roughness_response() {
         "smooth GGX peak ({smooth_px:?}) must exceed rough ({rough_px:?})"
     );
 
-    // 使用中等光照强度与粗糙度，避免正入射 GGX 峰值在 ACES 高光压缩区饱和至纯白。
     input.lighting.key_light_intensity = 0.6;
     let gold_metal = PbrMaterial::default()
         .with_base_color([1.0, 0.78, 0.35, 1.0])
@@ -178,7 +164,6 @@ fn pbr_tangent_space_normal_perturbation() {
 #[test]
 fn pbr_linear_orm_channels_ao_roughness_and_metallic() {
     let mut renderer = HeadlessRenderer::new().expect("headless renderer");
-    // R=AO, G=Roughness, B=Metallic
     let high_ao_rough = TextureRgba8::new(1, 1, vec![255, 220, 0, 255]).expect("orm1");
     let low_ao_rough = TextureRgba8::new(1, 1, vec![20, 220, 0, 255]).expect("orm2");
     let smooth_nonmetal = TextureRgba8::new(1, 1, vec![255, 32, 0, 255]).expect("orm3");
@@ -350,9 +335,6 @@ fn pbr_alpha_opaque_mask_blend_and_double_sided() {
         exposure: 1.0,
     };
 
-    // 子网格 0：前景 Blend（绿色 50% 半透，特意放在前面以验证 Opaque->Mask->Blend 排序）
-    // 子网格 1：中景 Mask（左半丢弃、右半红色不透明）
-    // 子网格 2：背景 Opaque（纯蓝）
     let (mut v_bg, i_bg) = make_quad(-0.95, -0.95, 0.95, 0.95, -1.0, 1.0, 1.0);
     let (v_mask, i_mask) = make_quad(-0.95, -0.95, 0.95, 0.95, 0.0, 1.0, 1.0);
     let (v_blend, i_blend) = make_quad(-0.95, -0.95, -0.05, 0.95, 0.5, 1.0, 1.0);
@@ -403,20 +385,17 @@ fn pbr_alpha_opaque_mask_blend_and_double_sided() {
         .expect("upload alpha scene");
     let img = renderer.render_rgba8(&input).expect("render alpha scene");
 
-    // 左侧：Mask 丢弃后，前景绿色半透 Blend 叠加在背景蓝色 Opaque 之上 -> G 与 B 均应显著大于 80。
     let left_px = pixel_at(&img, 64, 14, 32);
     assert!(
         left_px[1] > 80 && left_px[2] > 80 && left_px[0] < 30,
         "left pixel must blend green over blue after mask discard: {left_px:?}"
     );
-    // 右侧：Mask 保留红色且位于背景之上 -> R 显著主导。
     let right_px = pixel_at(&img, 64, 50, 32);
     assert!(
         right_px[0] > 180 && right_px[2] < 30,
         "right pixel must retain masked red over blue: {right_px:?}"
     );
 
-    // 验证 double_sided：顺时针背面绕序四边形，关闭双面时应被剔除，开启双面时应可见。
     let (cw_verts, mut cw_indices) = make_quad(-0.9, -0.9, 0.9, 0.9, 0.0, 1.0, 1.0);
     cw_indices.reverse();
     let single_sided = PbrMaterial::default()
@@ -455,7 +434,6 @@ fn pbr_alpha_opaque_mask_blend_and_double_sided() {
 #[test]
 fn pbr_mirrored_repeat_uv_addressing() {
     let mut renderer = HeadlessRenderer::new().expect("headless renderer");
-    // 2x1 纹理：左红、右蓝。
     let tex = TextureRgba8::new(2, 1, vec![255, 20, 20, 255, 20, 20, 255, 255]).expect("tex");
     renderer.upload_texture(30, &tex).expect("upload tex");
 
@@ -490,10 +468,10 @@ fn pbr_mirrored_repeat_uv_addressing() {
     };
 
     let img = renderer.render_rgba8(&input).expect("render mirrored");
-    let q1 = pixel_at(&img, 64, 8, 32); // u ~ 0.25 -> 红
-    let q2 = pixel_at(&img, 64, 24, 32); // u ~ 0.75 -> 蓝
-    let q3 = pixel_at(&img, 64, 40, 32); // u ~ 1.25 -> 镜像为蓝！
-    let q4 = pixel_at(&img, 64, 56, 32); // u ~ 1.75 -> 镜像为红！
+    let q1 = pixel_at(&img, 64, 8, 32);
+    let q2 = pixel_at(&img, 64, 24, 32);
+    let q3 = pixel_at(&img, 64, 40, 32);
+    let q4 = pixel_at(&img, 64, 56, 32);
 
     assert!(q1[0] > q1[2] + 50, "u=0.25 must be red: {q1:?}");
     assert!(q2[2] > q2[0] + 50, "u=0.75 must be blue: {q2:?}");
@@ -549,7 +527,6 @@ fn pbr_procedural_studio_ibl_contributes_energy() {
 #[test]
 fn pbr_msaa_4x_edge_antialiasing_and_dynamic_render_scale() {
     let mut renderer = HeadlessRenderer::new().expect("headless renderer");
-    // 非 45° 斜边白三角形（纯自发光 0.8 避免 HDR 过曝掩盖子采样覆盖），检验 4x MSAA 边缘抗锯齿。
     let vertices = vec![
         PbrVertex::new([-0.85, -0.9, 0.0], [0.0, 0.0, 1.0]),
         PbrVertex::new([0.9, -0.7, 0.0], [0.0, 0.0, 1.0]),
@@ -596,7 +573,6 @@ fn pbr_msaa_4x_edge_antialiasing_and_dynamic_render_scale() {
         "4x MSAA resolve must produce anti-aliased intermediate edge pixels, got {intermediate_edge_pixels}"
     );
 
-    // 验证动态 render_scale = 0.5 缩减内部 HDR 目标尺寸并正确输出至 64x64。
     input.render_scale = 0.5;
     let img_scaled = renderer.render_rgba8(&input).expect("render scaled");
     assert_eq!(renderer.renderer().hdr_extent(), Some((32, 32)));
@@ -625,7 +601,6 @@ fn pbr_vbo_ring_frame_vertex_hot_update_zero_ibo_rebuilds() {
     assert!(pixel_at(&frame0, 64, 14, 32)[1] > 180);
     assert!(pixel_at(&frame0, 64, 50, 32)[1] < 5);
 
-    // 连续热更 4 帧（跨越 3 槽位 vbo_ring 回绕），将四边形平稳迁移至右侧。
     for step in 1..=4_u32 {
         let t = (step as f32) / 4.0;
         let x0 = -0.9 + 1.1 * t;
@@ -664,7 +639,6 @@ fn render_graph_diagnostics_snapshot_tracks_passes_draws_triangles_and_vram() {
         ))
         .expect("upload quad");
 
-    // 1. 开启 Studio 阴影（1024）：Shadow -> PBR -> Tonemap 全部 3 道 Pass 活跃执行。
     let mut input = RenderPassInput::new(64, 64);
     input.camera = ortho_camera();
     input.quality_tier = unbound_3d_core::RenderQualityTier::Studio;
@@ -704,13 +678,11 @@ fn render_graph_diagnostics_snapshot_tracks_passes_draws_triangles_and_vram() {
     assert_eq!(p_tone.draw_calls, 1);
     assert_eq!(p_tone.triangles, 1);
 
-    // 验证纯数据诊断快照可完整 JSON 往返序列化。
     let json = serde_json::to_string(&snap).expect("serialize diagnostics snapshot");
     let decoded: unbound_3d_render::RenderDiagnosticsSnapshot =
         serde_json::from_str(&json).expect("deserialize diagnostics snapshot");
     assert_eq!(decoded, snap);
 
-    // 2. 关闭阴影并切换至 Preview：首帧初始化 1x1 占位阴影贴图，次帧 shadow_depth 被死 Pass 剔除跳过。
     input.quality_tier = unbound_3d_core::RenderQualityTier::Preview;
     input.shadows_enabled = false;
     let _ = renderer.render_rgba8(&input).expect("init dummy shadow");
@@ -733,7 +705,6 @@ fn render_graph_diagnostics_snapshot_tracks_passes_draws_triangles_and_vram() {
 fn multi_mesh_instancing_1000_plus_and_per_view_per_shadow_culling() {
     let mut renderer = HeadlessRenderer::new().expect("headless renderer");
 
-    // 网格 1：漫反射白四边形，由每实例 color_tint 调制 albedo 决定最终颜色。
     let (quad_verts, quad_indices) = make_quad(-0.18, -0.18, 0.18, 0.18, 0.0, 1.0, 1.0);
     let matte_white = PbrMaterial::default()
         .with_base_color([1.0, 1.0, 1.0, 1.0])
@@ -752,7 +723,6 @@ fn multi_mesh_instancing_1000_plus_and_per_view_per_shadow_culling() {
         )
         .expect("upload pool quad mesh");
 
-    // 网格 2：漫反射白三角形，验证多网格同时合批绘制。
     let tri_verts = vec![
         PbrVertex::new([-0.18, -0.18, 0.0], [0.0, 0.0, 1.0]),
         PbrVertex::new([0.18, -0.18, 0.0], [0.0, 0.0, 1.0]),
@@ -772,7 +742,6 @@ fn multi_mesh_instancing_1000_plus_and_per_view_per_shadow_culling() {
         .expect("upload pool tri mesh");
     assert_eq!(renderer.renderer().pool_mesh_count(), 2);
 
-    // 构造 1,050 个实例：1,000 个四边形（200 视锥内偏左红 + 800 远端视锥外）与 50 个三角形（30 视锥内偏右绿 + 20 远端不投射阴影）。
     let mut instances = Vec::with_capacity(1050);
     let mut next_id = 1_u32;
 
@@ -851,7 +820,6 @@ fn multi_mesh_instancing_1000_plus_and_per_view_per_shadow_culling() {
         .render_rgba8(&input)
         .expect("render instanced scene");
 
-    // 校验左侧红四边形实例化着色、右侧绿三角形实例化着色以及中央留白。
     let left_px = pixel_at(&rgba, 64, 16, 32);
     let right_px = pixel_at(&rgba, 64, 48, 32);
     let center_px = pixel_at(&rgba, 64, 32, 32);
@@ -868,7 +836,6 @@ fn multi_mesh_instancing_1000_plus_and_per_view_per_shadow_culling() {
         "center gap between batches must stay dark background: {center_px:?}"
     );
 
-    // 校验 RenderDiagnosticsSnapshot 中的 Per-View / Per-Shadow 剔除统计与合批 DrawCall 计数。
     let snap = renderer.diagnostics_snapshot().clone();
     assert_eq!(snap.culling.total_instances, 1050);
     assert_eq!(snap.culling.visible_instances, 230);
@@ -886,7 +853,6 @@ fn multi_mesh_instancing_1000_plus_and_per_view_per_shadow_culling() {
     let p_shadow = snap.find_pass("shadow_depth").expect("shadow_depth pass");
     assert_eq!(p_shadow.draw_calls, 2);
 
-    // 校验清空实例列表后单物体旧 API 100% 向后兼容回退。
     renderer.clear_instances();
     renderer
         .upload_mesh(single_quad_mesh(
@@ -918,7 +884,6 @@ fn gpu_skinning_multi_instance_offsets_and_shadow_pass_sync() {
 
     let mut renderer = HeadlessRenderer::new().expect("headless vulkan 1.3 renderer must init");
 
-    // 1) 未蒙皮静态背景接收面（z = -0.8），用于承接蒙皮物体投射的方向光阴影。
     let (bg_verts, bg_indices) = make_quad(-1.0, -1.0, 1.0, 1.0, -0.8, 1.0, 1.0);
     let bg_mat = PbrMaterial::default()
         .with_base_color([0.92, 0.92, 0.92, 1.0])
@@ -935,7 +900,6 @@ fn gpu_skinning_multi_instance_offsets_and_shadow_pass_sync() {
         .upload_pool_mesh(MeshId::new(10), bg_mesh)
         .expect("upload static receiver quad");
 
-    // 2) 分离顶点流的蒙皮四边形（初始位于原点 [-0.14, 0.14]^2, z = 0.0，受 joint 1 刚性驱动）。
     let (skin_verts, skin_indices) = make_quad(-0.14, -0.14, 0.14, 0.14, 0.0, 1.0, 1.0);
     let skin_stream = vec![SkinVertex::rigid(1); skin_verts.len()];
     let skin_mat = PbrMaterial::default()
@@ -954,9 +918,6 @@ fn gpu_skinning_multi_instance_offsets_and_shadow_pass_sync() {
         .upload_pool_mesh(MeshId::new(20), skinned_mesh)
         .expect("upload skinned quad");
 
-    // 3) 全局 SSBO 48B Mat3x4 骨骼矩阵池：
-    //    - 偏移 0（实例 A，红色）：joint 1 平移至左侧 (-0.55, 0.0, 0.15)
-    //    - 偏移 2（实例 B，绿色）：joint 1 平移至右侧 (+0.55, 0.0, 0.15) 并附加非均匀缩放 (1.0, 1.4, 1.0)
     let frame1_palette = vec![
         Mat3x4::IDENTITY,
         Mat3x4::from_mat4(Mat4::from_translation(Vec3::new(-0.55, 0.0, 0.15))),
@@ -987,7 +948,6 @@ fn gpu_skinning_multi_instance_offsets_and_shadow_pass_sync() {
     input.quality_tier = unbound_3d_core::RenderQualityTier::Studio;
     input.shadows_enabled = true;
     input.requested_msaa = 1;
-    // 光源沿 (+0.35, 0.0, 1.0) 方向斜射，将蒙皮后实例 B (+0.55, 0, 0.15) 的阴影投向 z=-0.8 背景面的 x ≈ +0.22 处。
     input.lighting = LightingConfig {
         key_light_direction: [0.35, 0.0, 1.0],
         key_light_color: [1.0, 1.0, 1.0],
@@ -1003,7 +963,6 @@ fn gpu_skinning_multi_instance_offsets_and_shadow_pass_sync() {
         .render_rgba8(&input)
         .expect("render skinned scene frame 1");
 
-    // 屏幕坐标换算：正交 [-1, 1] 映射到 [0, 128)，x = -0.55 -> px 29，x = +0.55 -> px 99，y = 0 -> px 64。
     let left_red = pixel_at(&rgba1, 128, 29, 64);
     let right_green = pixel_at(&rgba1, 128, 99, 64);
     assert!(
@@ -1014,7 +973,6 @@ fn gpu_skinning_multi_instance_offsets_and_shadow_pass_sync() {
         right_green[1] > 140 && right_green[1] > right_green[0].saturating_add(80),
         "instance B (offset 2) must skin to right green quad: {right_green:?}"
     );
-    // 验证非均匀缩放 (1.0, 1.4, 1.0)：原半高 0.14 拉伸至 0.196，y = +0.17 (py = 53) 处应仍为绿色。
     let right_green_stretched = pixel_at(&rgba1, 128, 99, 53);
     assert!(
         right_green_stretched[1] > 140
@@ -1022,7 +980,6 @@ fn gpu_skinning_multi_instance_offsets_and_shadow_pass_sync() {
         "instance B non-uniform 1.4x Y scale must stretch to y=+0.17: {right_green_stretched:?}"
     );
 
-    // 验证阴影 Pass 同步蒙皮：实例 B 蒙皮后投影到白色背景 x ≈ +0.22 (px 78, 64) 处应显著暗于上方受光背景 (px 78, 16)。
     let lit_bg = pixel_at(&rgba1, 128, 78, 16);
     let shadowed_bg = pixel_at(&rgba1, 128, 78, 64);
     assert!(
@@ -1039,7 +996,6 @@ fn gpu_skinning_multi_instance_offsets_and_shadow_pass_sync() {
         "2 skinned instances sharing MeshId(20) must collapse into 1 skinned shadow draw call"
     );
 
-    // 4) 第二帧更新环形全局 SSBO 骨骼池：将实例 A 移至左上 (-0.55, +0.55, 0.15)，验证环形槽位更新生效。
     let frame2_palette = vec![
         Mat3x4::IDENTITY,
         Mat3x4::from_mat4(Mat4::from_translation(Vec3::new(-0.55, 0.55, 0.15))),
@@ -1053,7 +1009,6 @@ fn gpu_skinning_multi_instance_offsets_and_shadow_pass_sync() {
     let rgba2 = renderer
         .render_rgba8(&input)
         .expect("render skinned scene frame 2");
-    // y = +0.55 在屏幕坐标系中位于顶部 128 * (1 - 0.55) / 2 ≈ 29。
     let top_left_red = pixel_at(&rgba2, 128, 29, 29);
     let old_left_bg = pixel_at(&rgba2, 128, 29, 64);
     assert!(

@@ -1,13 +1,3 @@
-//! 开发期 `.slang` 着色器异步依赖图热重载管理器。
-//!
-//! 特性：
-//! - 解析 `.slang` 的 `import` 与 `#include` 传递依赖边并维护正向/反向索引，
-//!   修改共享模块（如 `unbound/*.slang`）时仅重编实际引用该模块的入口着色器；
-//! - 在后台工作线程异步执行 `slangc` CLI 编译，主线程轮询接口严格零阻塞；
-//! - 暴露显式 [`ShaderHotReloader::notify_paths_changed`] 路径推送接口，不强绑任何 OS 文件监控依赖；
-//! - 当编辑引入语法或类型错误时绝不崩溃，完整保留上一个已知可用 [`ShaderModuleDesc`]，
-//!   并在 [`ShaderHotReloadStatus`] 中输出版本号、编译耗时与带精确源码行号的结构化错误诊断。
-
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs;
@@ -22,70 +12,45 @@ use crate::shader_toolchain::compiler::{
 };
 use crate::shader_toolchain::error::{ShaderDiagnostic, ShaderToolchainError};
 
-/// 热重载编译策略（显式传入所有参数，避免隐式默认值）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShaderReloadPolicy {
-    /// 模块搜索目录列表（如可选 `unbound.*` 公共模块根目录或业务自定义模块目录）。
     pub include_dirs: Vec<PathBuf>,
-    /// 预处理器宏定义列表。
     pub defines: Vec<(String, Option<String>)>,
-    /// `slangc` 优化等级。
     pub optimization: SlangOptimizationLevel,
-    /// 是否强制使用 `spirv-val` 校验重编后的 SPIR-V。
     pub validate_spirv: bool,
 }
 
-/// 单个受监控着色器的注册规格。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShaderWatchSpec {
-    /// 着色器唯一标识（同时用作 `source_label`）。
     pub id: String,
-    /// `.slang` 源文件路径。
     pub source_path: PathBuf,
-    /// 着色器阶段。
     pub stage: ShaderStage,
-    /// 入口函数名。
     pub entry_point: String,
-    /// 编译策略。
     pub policy: ShaderReloadPolicy,
 }
 
-/// 单次轮询产生的着色器热重载事件。
 #[derive(Debug)]
 pub enum ShaderReloadEvent {
-    /// 重编译成功，已原子切换至新版本纯 SPIR-V 模块。
     Updated {
-        /// 着色器唯一标识。
         id: String,
-        /// 递增后的模块版本号。
         version: u64,
-        /// 新编译产出的纯 SPIR-V 模块与反射信息。
         module: ShaderModuleDesc,
     },
-    /// 重编译失败，已安全保留上一个可用版本（零崩溃、零黑屏）。
     Failed {
-        /// 着色器唯一标识。
         id: String,
-        /// 带准确源码文件路径与行号的编译错误。
         error: ShaderToolchainError,
-        /// 当前仍保留生效的已知可用版本号。
         retained_version: u64,
     },
 }
 
-/// 结构化热重载错误诊断快照（便于调试面板、宿主控制器与测试直接消费）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShaderReloadErrorSummary {
-    /// 人类可读的错误摘要消息。
     pub summary: String,
-    /// 触发错误的源文件路径（如有）。
     pub source_path: Option<PathBuf>,
-    /// 解析后的结构化编译器诊断列表（含文件、行号、列号与错误码）。
     pub diagnostics: Vec<ShaderDiagnostic>,
 }
 
 impl ShaderReloadErrorSummary {
-    /// 从 [`ShaderToolchainError`] 提取结构化错误诊断快照。
     #[must_use]
     pub fn from_error(error: &ShaderToolchainError) -> Self {
         match error {
@@ -107,55 +72,35 @@ impl ShaderReloadErrorSummary {
     }
 }
 
-/// 单个受监控着色器的结构化热重载状态快照。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShaderEntryReloadStatus {
-    /// 着色器唯一标识。
     pub id: String,
-    /// 入口源文件路径。
     pub source_path: PathBuf,
-    /// 当前生效版本号（从 `1` 开始，每次成功热替换递增）。
     pub version: u64,
-    /// 是否有后台异步编译任务正在执行中。
     pub compiling: bool,
-    /// 最近一次编译耗时（毫秒，尚未触发过编译时为 `None`）。
     pub last_compile_duration_ms: Option<u64>,
-    /// 最近一次失败的结构化错误诊断（成功恢复后自动清空）。
     pub last_error: Option<ShaderReloadErrorSummary>,
-    /// 当前依赖图追踪的传递依赖文件数量（含入口文件自身）。
     pub tracked_dependency_count: usize,
 }
 
-/// 整个 [`ShaderHotReloader`] 的聚合结构化热重载状态快照。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShaderHotReloadStatus {
-    /// 已注册受监控着色器总数。
     pub watched_count: usize,
-    /// 当前后台工作线程中正在编译的任务数。
     pub pending_compilations: usize,
-    /// 累计成功热重载次数。
     pub total_reloads_succeeded: u64,
-    /// 累计失败热重载次数（已自动回退保留旧版本）。
     pub total_reloads_failed: u64,
-    /// 最近一次完成的编译耗时（毫秒）。
     pub last_compile_duration_ms: Option<u64>,
-    /// 最近一次失败的着色器 ID 与错误诊断（若有）。
     pub last_error: Option<(String, ShaderReloadErrorSummary)>,
-    /// 按着色器 ID 排序的逐条目状态快照。
     pub entries: Vec<ShaderEntryReloadStatus>,
 }
 
-/// Slang 源文件 `import` / `#include` 传递依赖图与反向索引。
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ShaderDependencyGraph {
-    /// 正向索引：入口着色器 ID -> 其传递依赖的所有规范化文件路径（含自身）。
     forward: BTreeMap<String, BTreeSet<PathBuf>>,
-    /// 反向索引：规范化文件路径 -> 所有直接或间接依赖该文件的入口着色器 ID。
     reverse: BTreeMap<PathBuf, BTreeSet<String>>,
 }
 
 impl ShaderDependencyGraph {
-    /// 创建空依赖图。
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -164,7 +109,6 @@ impl ShaderDependencyGraph {
         }
     }
 
-    /// 更新指定入口着色器的传递依赖集合，并同步刷新反向索引。
     pub fn update_shader(&mut self, id: &str, deps: BTreeSet<PathBuf>) {
         if let Some(old_deps) = self.forward.remove(id) {
             for old_path in old_deps {
@@ -186,7 +130,6 @@ impl ShaderDependencyGraph {
         self.forward.insert(id.to_owned(), deps);
     }
 
-    /// 移除指定入口着色器的所有正向与反向依赖边。
     pub fn remove_shader(&mut self, id: &str) {
         if let Some(old_deps) = self.forward.remove(id) {
             for old_path in old_deps {
@@ -200,13 +143,11 @@ impl ShaderDependencyGraph {
         }
     }
 
-    /// 查询指定入口着色器当前追踪的全部传递依赖文件路径（含入口文件自身）。
     #[must_use]
     pub fn dependencies_of(&self, id: &str) -> Option<&BTreeSet<PathBuf>> {
         self.forward.get(id)
     }
 
-    /// 查询直接或间接依赖指定文件路径的所有入口着色器 ID（按字典序去重）。
     #[must_use]
     pub fn dependents_of(&self, path: &Path) -> Vec<String> {
         let normalized = normalize_path(path);
@@ -216,7 +157,6 @@ impl ShaderDependencyGraph {
             .unwrap_or_default()
     }
 
-    /// 给定一组发生变更的文件路径，返回所有受影响的入口着色器 ID（按字典序去重）。
     #[must_use]
     pub fn affected_shaders(&self, changed_paths: &[PathBuf]) -> Vec<String> {
         let mut affected = BTreeSet::new();
@@ -305,7 +245,6 @@ impl AsyncCompileWorker {
 
 impl Drop for AsyncCompileWorker {
     fn drop(&mut self) {
-        // 先关闭发送端，通知后台线程退出循环，再等待线程干净收尾。
         drop(self.job_tx.take());
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
@@ -333,7 +272,6 @@ struct WatchedShaderEntry {
     last_error: Option<ShaderReloadErrorSummary>,
 }
 
-/// 开发期 `.slang` 着色器异步依赖图热重载管理器。
 #[derive(Debug)]
 pub struct ShaderHotReloader {
     toolchain: SlangcToolchain,
@@ -347,9 +285,6 @@ pub struct ShaderHotReloader {
 }
 
 impl ShaderHotReloader {
-    /// 使用指定 [`SlangcToolchain`] 创建热重载管理器。
-    ///
-    /// 后台编译线程按需懒启动，并在管理器销毁时自动安全回收。
     #[must_use]
     pub const fn new(toolchain: SlangcToolchain) -> Self {
         Self {
@@ -364,39 +299,33 @@ impl ShaderHotReloader {
         }
     }
 
-    /// 返回底层工具链只读引用。
     #[inline]
     #[must_use]
     pub const fn toolchain(&self) -> &SlangcToolchain {
         &self.toolchain
     }
 
-    /// 返回当前维护的 `.slang` 依赖图与反向索引只读引用。
     #[inline]
     #[must_use]
     pub const fn dependency_graph(&self) -> &ShaderDependencyGraph {
         &self.dep_graph
     }
 
-    /// 查询指定入口着色器当前追踪的全部传递依赖文件路径（含入口文件自身）。
     #[must_use]
     pub fn dependencies_of(&self, id: &str) -> Option<&BTreeSet<PathBuf>> {
         self.dep_graph.dependencies_of(id)
     }
 
-    /// 查询直接或间接依赖指定文件路径的所有入口着色器 ID（按字典序去重）。
     #[must_use]
     pub fn dependents_of(&self, path: &Path) -> Vec<String> {
         self.dep_graph.dependents_of(path)
     }
 
-    /// 返回当前是否有后台异步编译任务正在执行。
     #[must_use]
     pub fn has_pending_compilations(&self) -> bool {
         self.entries.values().any(|entry| entry.compiling)
     }
 
-    /// 返回当前后台异步编译中的任务数量。
     #[must_use]
     pub fn pending_compilation_count(&self) -> usize {
         self.entries
@@ -405,7 +334,6 @@ impl ShaderHotReloader {
             .count()
     }
 
-    /// 返回单个受监控着色器的结构化状态快照。
     #[must_use]
     pub fn entry_status(&self, id: &str) -> Option<ShaderEntryReloadStatus> {
         let entry = self.entries.get(id)?;
@@ -421,7 +349,6 @@ impl ShaderHotReloader {
         })
     }
 
-    /// 返回聚合热重载状态快照（含版本号、耗时、最后一次错误诊断及逐条目状态）。
     #[must_use]
     pub fn status(&self) -> ShaderHotReloadStatus {
         let entries = self
@@ -440,7 +367,6 @@ impl ShaderHotReloader {
         }
     }
 
-    /// 注册 `.slang` 着色器、解析其传递依赖图并立即执行首次编译（版本从 `1` 开始）。
     pub fn register_and_compile(
         &mut self,
         spec: ShaderWatchSpec,
@@ -482,7 +408,6 @@ impl ShaderHotReloader {
             })
     }
 
-    /// 以离线预编译的纯 SPIR-V 模块作为初始版本（版本 `1`）注册热重载条目并构建依赖图。
     pub fn register_with_initial_module(
         &mut self,
         spec: ShaderWatchSpec,
@@ -515,22 +440,16 @@ impl ShaderHotReloader {
         Ok(())
     }
 
-    /// 获取指定着色器当前生效的纯 SPIR-V [`ShaderModuleDesc`]。
     #[must_use]
     pub fn current_module(&self, id: &str) -> Option<&ShaderModuleDesc> {
         self.entries.get(id).map(|entry| &entry.current_module)
     }
 
-    /// 获取指定着色器当前生效版本号。
     #[must_use]
     pub fn current_version(&self, id: &str) -> Option<u64> {
         self.entries.get(id).map(|entry| entry.version)
     }
 
-    /// 显式推送外部检测到的变更文件路径，仅对依赖图中受影响的入口着色器派发异步重编。
-    ///
-    /// 本接口**严格零阻塞**：立即返回本次派发至后台工作线程的着色器 ID 列表，
-    /// 调用方在渲染主循环中通过 [`Self::poll_async_results`] 非阻塞回收编译结果。
     pub fn notify_paths_changed(&mut self, changed_paths: &[PathBuf]) -> Vec<String> {
         let affected = self.dep_graph.affected_shaders(changed_paths);
         if affected.is_empty() {
@@ -546,7 +465,6 @@ impl ShaderHotReloader {
         dispatched
     }
 
-    /// 显式将单个受监控着色器派发至后台工作线程执行异步重编（零阻塞）。
     pub fn enqueue_async_reload(&mut self, id: &str) -> Result<u64, ShaderToolchainError> {
         let (spec, generation) = {
             let entry = self.entries.get_mut(id).ok_or_else(|| {
@@ -557,7 +475,6 @@ impl ShaderHotReloader {
             (entry.spec.clone(), entry.in_flight_generation)
         };
 
-        // 刷新依赖图与指纹，确保新加入或移除的 `import` / `#include` 及时反映在反向索引中。
         let deps = resolve_transitive_dependencies(&spec);
         if let Ok(fp) = compute_dependencies_fingerprint(&deps)
             && let Some(entry) = self.entries.get_mut(id)
@@ -582,10 +499,6 @@ impl ShaderHotReloader {
         Ok(generation)
     }
 
-    /// 扫描所有受监控着色器各自依赖集合的内容指纹变化，并将发生改动的条目派发至后台异步编译。
-    ///
-    /// 与同步 [`Self::poll_changes`] 不同，本接口不等待 `slangc` 返回，适合无外部文件监控时的
-    /// 低开销主循环轮询。
     pub fn scan_and_enqueue_changes(&mut self) -> Vec<String> {
         let ids: Vec<String> = self.entries.keys().cloned().collect();
         let mut dispatched = Vec::new();
@@ -617,11 +530,6 @@ impl ShaderHotReloader {
         dispatched
     }
 
-    /// 非阻塞回收后台编译工作线程已完成的全部热重载结果。
-    ///
-    /// - 严格使用 `try_recv()`，主线程零阻塞；
-    /// - 对快速连续编辑产生的过期编译任务自动丢弃，仅应用最新 `generation` 的结果；
-    /// - 编译失败时完整保留上一版有效 [`ShaderModuleDesc`] 与版本号，并记录结构化错误诊断。
     pub fn poll_async_results(&mut self) -> Vec<ShaderReloadEvent> {
         let mut outcomes = Vec::new();
         if let Some(worker) = self.worker.as_ref() {
@@ -638,7 +546,6 @@ impl ShaderHotReloader {
             let Some(entry) = self.entries.get_mut(&outcome.id) else {
                 continue;
             };
-            // 丢弃已被更新一次派发取代的过期后台任务结果，防止旧结果覆盖新编辑。
             if outcome.generation < entry.in_flight_generation {
                 continue;
             }
@@ -685,7 +592,6 @@ impl ShaderHotReloader {
         events
     }
 
-    /// 显式同步触发单个着色器的热重载；编译失败时保留上一可用版本并返回带行号的错误。
     pub fn reload_shader(&mut self, id: &str) -> Result<u64, ShaderToolchainError> {
         let spec = self
             .entries
@@ -737,10 +643,6 @@ impl ShaderHotReloader {
         }
     }
 
-    /// 同步轮询所有已注册着色器各自依赖图内的内容指纹变化，仅对受影响的条目执行热重载。
-    ///
-    /// 编译失败不会中断轮询也不会崩溃，调用方可在 [`ShaderReloadEvent::Failed`] 中读取
-    /// 精确源码行号诊断，同时继续渲染上一个可用版本。
     pub fn poll_changes(&mut self) -> Vec<ShaderReloadEvent> {
         let ids: Vec<String> = self.entries.keys().cloned().collect();
         let mut events = Vec::new();
@@ -776,7 +678,6 @@ impl ShaderHotReloader {
                 continue;
             }
 
-            // 无论本次编译成功还是失败均更新指纹与依赖图，避免对同一份错误源码逐帧重复触发编译。
             if let Some(entry) = self.entries.get_mut(&id) {
                 entry.last_fingerprint = new_fingerprint;
             }
@@ -860,7 +761,6 @@ fn build_compile_request(spec: &ShaderWatchSpec) -> SlangcCompileRequest {
     }
 }
 
-/// 解析单个 `.slang` 入口着色器的所有传递 `import` / `#include` 依赖文件（含自身，防环）。
 #[must_use]
 pub fn resolve_transitive_dependencies(spec: &ShaderWatchSpec) -> BTreeSet<PathBuf> {
     let root = normalize_path(&spec.source_path);
@@ -892,15 +792,11 @@ pub fn resolve_transitive_dependencies(spec: &ShaderWatchSpec) -> BTreeSet<PathB
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DependencyDirective {
-    /// `import foo.bar;` 模块路径。
     Module(String),
-    /// `#include "rel/path.slang"` 或 `import "rel/path.slang";`。
     RelativePath(String),
-    /// `#include <path/to/header.slangh>`。
     SystemPath(String),
 }
 
-/// 从 Slang 源码中提取所有 `import` 与 `#include` 依赖指令（自动跳过单行与块注释）。
 fn parse_slang_dependency_directives(source: &str) -> Vec<DependencyDirective> {
     let stripped = strip_slang_comments(source);
     let mut directives = Vec::new();
@@ -911,7 +807,6 @@ fn parse_slang_dependency_directives(source: &str) -> Vec<DependencyDirective> {
             continue;
         }
 
-        // 1. 预处理指令：`#include "foo.slang"` 或 `#include <foo.slangh>`。
         if let Some(after_hash) = trimmed.strip_prefix('#') {
             let after_hash = after_hash.trim_start();
             if let Some(after_inc) = after_hash.strip_prefix("include")
@@ -940,7 +835,6 @@ fn parse_slang_dependency_directives(source: &str) -> Vec<DependencyDirective> {
             }
         }
 
-        // 2. Slang `import` 语句（支持 `import a.b;`, `exported import a.b;`, `__exported import a.b;`, `import "a/b.slang";`）。
         for statement in trimmed.split(';') {
             let stmt = statement.trim();
             if stmt.is_empty() {
@@ -971,7 +865,6 @@ fn parse_slang_dependency_directives(source: &str) -> Vec<DependencyDirective> {
                     }
                 }
             } else if !target.is_empty() {
-                // 模块名允许 `a.b.c` 或带空格的 `a . b`，提取合法标识符与点号序列。
                 let module_name: String = target
                     .chars()
                     .filter(|ch| !ch.is_whitespace())
@@ -987,7 +880,6 @@ fn parse_slang_dependency_directives(source: &str) -> Vec<DependencyDirective> {
     directives
 }
 
-/// 剥离 `//` 行注释与 `/* ... */` 块注释，同时完整保留字符串字面量与换行结构。
 fn strip_slang_comments(source: &str) -> String {
     let mut out = String::with_capacity(source.len());
     let bytes = source.as_bytes();
@@ -1129,7 +1021,6 @@ fn normalize_path(path: &Path) -> PathBuf {
     normalized
 }
 
-/// 计算单个着色器实际传递依赖文件集合的确定性 64 位 FNV-1a 内容指纹。
 fn compute_dependencies_fingerprint(
     tracked_files: &BTreeSet<PathBuf>,
 ) -> Result<u64, ShaderToolchainError> {

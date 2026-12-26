@@ -1,13 +1,3 @@
-//! 无头 Mesa Lavapipe（`UNBOUND_TEST_GPU=cpu`）端到端测试：
-//! 验证完整 Graphics/Compute `ShaderPipeline` 状态翻译与 PSO 缓存，以及灵活绘制原语：
-//! - 无顶点全屏三角形（`DrawPrimitive::FullscreenTriangle`）与 PSO 缓存命中/失效；
-//! - 自定义 Blend（`ALPHA_BLEND`、`ADDITIVE`、自定义 `ColorWriteMask`）；
-//! - 8 位硬件 Stencil 遮罩写入与剔除（`CompareOp::Equal` / `NotEqual` + `D32FloatS8Uint`）；
-//! - MRT 双颜色附件输出 + `CullMode` + Reverse-Z `DepthState`；
-//! - 64 位 `RenderLayerMask` 分层过滤批量绘制（`DrawPrimitive::FilteredInstances`）；
-//! - `DrawPrimitive::VertexPulling`（空顶点布局从 SSBO 拉取顶点）、`Instanced` 与 `Indirect`；
-//! - Compute `ShaderPipeline` 编译、缓存与 `record_dispatch_compute` SSBO 回读。
-
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use unbound_3d_core::{CullMode, FrontFace, MaterialHandle, RenderLayerMask};
@@ -26,8 +16,6 @@ use unbound_3d_render::{
     record_draw_command,
 };
 
-// 下方 7 组 SPIR-V 指令字均由 GLSL 450 经 `glslc --target-env=vulkan1.3 -O` 编译并经
-// `spirv-val --target-env vulkan1.3` 严格校验，内置零外部编译工具依赖以确保跨平台确定性运行。
 const FULLSCREEN_COLOR_VERT_SPV: &[u32] = &[
     0x07230203, 0x00010600, 0x000d000b, 0x00000030, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
     0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
@@ -454,7 +442,6 @@ fn fullscreen_triangle_and_pso_cache_hit_miss_behavior() {
     assert_eq!(cache.stats().hits, 1);
     assert_eq!(cache.stats().graphics_count, 1);
 
-    // 任意 Blend 状态变动均必须生成独立 PSO。
     let desc_b = fullscreen_pipeline_desc(BlendState::ALPHA_BLEND, StencilState::default(), None);
     let pso_b = cache
         .get_or_create(ctx, &desc_b, layout)
@@ -576,9 +563,6 @@ fn custom_blend_alpha_additive_and_color_write_mask() {
     let mut target = create_color_target(ctx, width, height);
     let resolver = SimpleDrawResourceTable::new();
 
-    // 步骤 1：纯蓝底 (0, 0, 1, 1) + Alpha 混合半透明红 (1, 0, 0, 0.5) => (0.5, 0, 0.5, 1)
-    // 步骤 2：Additive 混合绿色 (0, 0.25, 0, 1.0) => (0.5, 0.25, 0.5, 1)
-    // 步骤 3：仅写 G 通道覆盖 (1, 1, 1, 1) => (0.5, 1.0, 0.5, 1)
     submit_one_time(ctx, pool, |cmd| {
         transition_color_to_attachment(&ctx.device, cmd, target.image);
         let color_att = vk::RenderingAttachmentInfo::default()
@@ -697,7 +681,6 @@ fn stencil_mask_write_and_cull_end_to_end() {
     )
     .expect("fs layout");
 
-    // Pass 1：仅向左半屏写入 Stencil = 1，不写入颜色（ColorWriteMask::NONE）。
     let stencil_write_face = StencilFaceState {
         fail_op: StencilOp::Keep,
         pass_op: StencilOp::Replace,
@@ -747,7 +730,6 @@ fn stencil_mask_write_and_cull_end_to_end() {
         push_constant_size: 32,
     });
 
-    // Pass 2：模板 == 1 通过 -> 绘制绿色。
     let stencil_eq_face = StencilFaceState {
         fail_op: StencilOp::Keep,
         pass_op: StencilOp::Keep,
@@ -767,7 +749,6 @@ fn stencil_mask_write_and_cull_end_to_end() {
         Some(CanvasFormat::D32FloatS8Uint),
     );
 
-    // Pass 3：模板 != 1 通过 -> 绘制红色。
     let stencil_ne_face = StencilFaceState {
         compare_op: CompareOp::NotEqual,
         ..stencil_eq_face
@@ -792,7 +773,6 @@ fn stencil_mask_write_and_cull_end_to_end() {
         .get_or_create(ctx, &stencil_ne_desc, fs_layout)
         .expect("stencil ne pso");
 
-    // 左半屏矩形顶点（NDC x in [-1, 0], y in [-1, 1]）。
     let left_quad_verts: [[f32; 2]; 6] = [
         [-1.0, -1.0],
         [0.0, -1.0],
@@ -1013,7 +993,6 @@ fn mrt_two_targets_cull_mode_and_reverse_z_depth() {
         .get_or_create(ctx, &mrt_desc, layout)
         .expect("compile mrt pso");
 
-    // Vulkan NDC Y 向下：CCW 正面三角形与 CW 背面三角形（CW 将被 CullMode::Back 剔除）。
     let ccw_tri: [[f32; 2]; 3] = [[-0.9, -0.9], [-0.9, 0.9], [0.9, 0.0]];
     let cw_tri: [[f32; 2]; 3] = [[-0.9, -0.9], [0.9, 0.0], [-0.9, 0.9]];
     let mut vbo_ccw = create_host_buffer(
@@ -1108,9 +1087,6 @@ fn mrt_two_targets_cull_mode_and_reverse_z_depth() {
         }
         set_viewport_scissor(&ctx.device, cmd, width, height);
 
-        // 1) CCW 正面三角形（Reverse-Z z = 0.7）写入 MRT0=红、MRT1=青。
-        // 注意：POS2D_PC_VERT_SPV 的 pc.offset_depth 与 MRT_TWO_FRAG_SPV 的 pc.color1 共享 [16..32)，
-        // 因此让 offset_depth = [0.0, 0.0, 0.7, 1.0]，MRT1 预期输出 (0, 0, 178, 255)。
         resolver.set_filtered_instances(
             vec![RenderableInstanceEntry {
                 instance_id: 1,
@@ -1139,7 +1115,6 @@ fn mrt_two_targets_cull_mode_and_reverse_z_depth() {
             &resolver,
         )?;
 
-        // 2) 更远深度（Reverse-Z z = 0.2 < 0.7）的 CCW 绿色三角形应被深度测试剔除。
         let pc_far: [f32; 8] = [0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.2, 1.0];
         record_draw_command(
             &ctx.device,
@@ -1156,7 +1131,6 @@ fn mrt_two_targets_cull_mode_and_reverse_z_depth() {
             &resolver,
         )?;
 
-        // 3) 更近深度（Reverse-Z z = 0.9）但 CW 绕序的黄色三角形应被 CullMode::Back 剔除。
         resolver.set_filtered_instances(
             vec![RenderableInstanceEntry {
                 instance_id: 2,
@@ -1299,7 +1273,6 @@ fn render_layer_mask_filtered_instances_draw_primitive() {
         .expect("empty layout");
     let pso = build_instanced_2d_pipeline(ctx, &mut cache, layout);
 
-    // 局部小方块（半宽 0.2），通过每实例 offset 分别放置在左、中、右三处。
     let quad_verts: [[f32; 2]; 4] = [[-0.2, -0.2], [0.2, -0.2], [0.2, 0.2], [-0.2, 0.2]];
     let quad_indices: [u32; 6] = [0, 1, 2, 0, 2, 3];
     let mut vbo = create_host_buffer(
@@ -1397,7 +1370,6 @@ fn render_layer_mask_filtered_instances_draw_primitive() {
         }
         set_viewport_scissor(&ctx.device, cmd, width, height);
 
-        // 仅绘制第 0 层与第 63 层：左红、右蓝必须出现，中间绿（第 1 层）必须被过滤。
         let stats = record_draw_command(
             &ctx.device,
             cmd,
@@ -1463,7 +1435,6 @@ fn vertex_pulling_instanced_and_indirect_draw_primitives() {
     let width = 64;
     let height = 32;
 
-    // 1) VertexPulling：空顶点布局，直接从 SSBO 按 gl_VertexIndex 拉取三角形顶点。
     let binding = vk::DescriptorSetLayoutBinding::default()
         .binding(0)
         .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
@@ -1627,7 +1598,6 @@ fn vertex_pulling_instanced_and_indirect_draw_primitives() {
         "vertex pulling from SSBO must output magenta"
     );
 
-    // 2) Instanced 与 Indirect 绘制原语端到端验证。
     let empty_layout = build_pipeline_layout(&ctx.device, &[], 0, vk::ShaderStageFlags::empty())
         .expect("empty layout");
     let inst_pso = build_instanced_2d_pipeline(ctx, &mut cache, empty_layout);
@@ -1716,7 +1686,6 @@ fn vertex_pulling_instanced_and_indirect_draw_primitives() {
     assert_eq!(pixel_at(&rgba_inst, width, 16, 16), [255, 255, 0, 255]);
     assert_eq!(pixel_at(&rgba_inst, width, 48, 16), [0, 255, 255, 255]);
 
-    // 3) Indirect 绘制验证：使用 DrawIndexedIndirectCommand 绘制单个居中绿色方块。
     let pos_layout = build_pipeline_layout(
         &ctx.device,
         &[],

@@ -1,16 +1,3 @@
-//! Mesa Lavapipe 无头端到端量化回归测试：验证距离与指数高度雾 Pass 零件、
-//! 天空地平线仰角柔化与共享 Slang 模块 `unbound/height_fog.slang`（Issue #219）。
-//!
-//! 全程仅依赖 `unbound-3d-core`、`unbound-3d-render` 公开 API 与 `unbound-3d-pipelines`，
-//! 零 `ash` 依赖，在 Lavapipe 上定量验证：
-//! 1. 距离单调性：近/中/远景雾浓严格单调递增，且与 CPU 参考实现逐通道高精度对齐；
-//! 2. 高度衰减：相同距离下低海拔雾浓显著高于高海拔；
-//! 3. 天空地平线衔接：Reverse-Z 远平面（`depth = 0.0`）地平线随 `sky_horizon_blend` 柔化融入雾色，
-//!    高仰角太阳盘与高空大气完整保留不被抹平；
-//! 4. 太阳方向前向散射：顺光方向雾色向 `inscattering_color` 偏移；
-//! 5. `enabled = false` 零偏移直通（含 Alpha 保真）及 `NaN`/`Inf` 极端输入清洗（0 NaN/Inf）；
-//! 6. `unbound/height_fog.slang` 零 `[[vk::binding]]`、画风中立、Compute 友好且可被半透明/Toon 复用。
-
 use std::fs;
 use std::path::PathBuf;
 
@@ -30,22 +17,12 @@ use unbound_3d_render::{
     ShaderStage, StencilState, StoreOp, StrategyFrameInput, StrategyFramePlan, VertexInputLayout,
 };
 
-/// 合成场景源 Pass 的 Push Constants（同时输出 `Rgba16Float` HDR 颜色与 `D32Float` Reverse-Z 深度）。
-///
-/// - `mode = 0.0`：左/中/右三列不同深度（`near_z`, `mid_z`, `far_z`）+ 均匀底色，用于距离单调性与精度校验；
-/// - `mode = 1.0`：全屏统一深度 `mid_z` + 均匀底色，用于同距离下低海拔 vs 高海拔高度衰减校验；
-/// - `mode = 2.0`：全屏 Reverse-Z 天空（`depth = 0.0`），高仰角区含高亮度 HDR 太阳盘，用于地平线融合与太阳盘保护校验；
-/// - `mode = 3.0`：在几何深度上注入 `NaN`/`+Inf`/`-Inf` 毒化像素，验证 0 NaN/Inf 清洗。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct SyntheticScenePushConstants {
-    /// `x = mode`, `y = near_plane`, `z = far_plane`, `w = alpha`。
     mode_clip_alpha: [f32; 4],
-    /// `x = z_left`, `y = z_mid`, `z = z_right`, `w = sun_disk_u`。
     depths_and_sun_u: [f32; 4],
-    /// 基础场景线性 HDR 颜色（`xyz`）与太阳盘中心 `v`（`w`）。
     base_rgb_and_sun_v: [f32; 4],
-    /// 太阳盘 HDR 辐射亮度（`xyz`）与太阳盘半径（`w`）。
     sun_hdr_and_radius: [f32; 4],
 }
 
@@ -89,7 +66,6 @@ fn build_synthetic_scene_pipeline() -> ShaderPipelineDesc {
     })
 }
 
-/// 使用合成 HDR + Reverse-Z 深度源驱动 `HeightFogPart` + `BloomTonemapPart` 的独立测试策略。
 struct SyntheticHeightFogStrategy {
     scene: SyntheticScenePushConstants,
     fog_part: HeightFogPart,
@@ -202,7 +178,6 @@ impl RenderStrategy for SyntheticHeightFogStrategy {
     }
 }
 
-/// 将 IEEE-754 half-precision (`f16`) 位模式解码为 `f32`。
 fn f16_to_f32(bits: u16) -> f32 {
     let sign = u32::from((bits >> 15) & 1);
     let exp = u32::from((bits >> 10) & 0x1f);
@@ -229,7 +204,6 @@ fn f16_to_f32(bits: u16) -> f32 {
     f32::from_bits(f32_bits)
 }
 
-/// 解码 `Rgba16Float` 抓帧缓冲中指定像素 `(x, y)` 的 `[r, g, b, a]`。
 fn sample_rgba16f(bytes: &[u8], width: u32, x: u32, y: u32) -> [f32; 4] {
     let offset = ((y * width + x) as usize) * 8;
     [
@@ -323,7 +297,6 @@ fn lavapipe_distance_monotonicity_and_cpu_parity() {
 
     let (_in_bytes, fog_bytes) = execute_fog_frame(scene, fog, camera, sun_dir, width, height);
 
-    // 校验全图 0 NaN/Inf 且 Alpha 严格保留为 0.85。
     for y in 0..height {
         for x in 0..width {
             let px = sample_rgba16f(&fog_bytes, width, x, y);
@@ -339,19 +312,16 @@ fn lavapipe_distance_monotonicity_and_cpu_parity() {
         }
     }
 
-    // 中心水平线（y = height / 2）取左（近 8m）、中（中 28m）、右（远 75m）三点。
     let mid_y = height / 2;
     let p_near = sample_rgba16f(&fog_bytes, width, width / 6, mid_y);
     let p_mid = sample_rgba16f(&fog_bytes, width, width / 2, mid_y);
     let p_far = sample_rgba16f(&fog_bytes, width, width * 5 / 6, mid_y);
 
-    // 蓝通道（受雾色主导）随距离严格单调递增。
     assert!(
         p_near[2] > 0.08 && p_mid[2] > p_near[2] + 0.1 && p_far[2] > p_mid[2] + 0.1,
         "expected monotonic fog increase with distance: near={p_near:?}, mid={p_mid:?}, far={p_far:?}"
     );
 
-    // 中心像素（z = 28m, 正前方）与 CPU 参考实现逐通道高精度对齐。
     let cpu_eval = eval_height_fog_cpu([0.0, 2.0, -28.0], camera.position, sun_dir, &fog);
     let cpu_rgb = apply_height_fog_cpu([0.05, 0.06, 0.08], cpu_eval);
     for ch in 0..3 {
@@ -369,7 +339,7 @@ fn lavapipe_altitude_falloff_low_heavier_than_high() {
     let width = 64_u32;
     let height = 64_u32;
     let camera = horizontal_camera();
-    let sun_dir = [0.0, 0.0, 1.0]; // 背光避免散射干扰高度对比
+    let sun_dir = [0.0, 0.0, 1.0];
     let fog = HeightFogConfig {
         enabled: true,
         fog_color: [0.8, 0.85, 0.92],
@@ -392,7 +362,6 @@ fn lavapipe_altitude_falloff_low_heavier_than_high() {
 
     let (_in_bytes, fog_bytes) = execute_fog_frame(scene, fog, camera, sun_dir, width, height);
 
-    // Vulkan 正高度视口 + +f 投影：v_uv.y < 0.5 对应低海拔，v_uv.y > 0.5 对应高海拔。
     let low_px = sample_rgba16f(&fog_bytes, width, width / 2, 8);
     let high_px = sample_rgba16f(&fog_bytes, width, width / 2, height - 9);
     assert!(
@@ -429,7 +398,6 @@ fn lavapipe_sky_horizon_blend_preserves_high_elevation_sun_disk() {
 
     let (_in_bytes, fog_bytes) = execute_fog_frame(scene, fog, camera, sun_dir, width, height);
 
-    // 地平线像素（y = height / 2, elevation ≈ 0）应明显向雾色融合。
     let horizon_px = sample_rgba16f(&fog_bytes, width, width / 2, height / 2);
     let expected_horizon =
         eval_sky_horizon_fog_cpu([0.0, 0.0, -1.0], camera.position, sun_dir, &fog);
@@ -439,7 +407,6 @@ fn lavapipe_sky_horizon_blend_preserves_high_elevation_sun_disk() {
         "horizon sky must blend toward fog: got={horizon_px:?}, expected={expected_rgb:?}"
     );
 
-    // 高仰角太阳盘像素（u = 0.5, v = 0.88）必须保持高亮度不被雾抹平（> 95% 原始 HDR 亮度）。
     let sun_y = ((0.88 * height as f32) as u32).min(height - 1);
     let sun_px = sample_rgba16f(&fog_bytes, width, width / 2, sun_y);
     assert!(
@@ -447,7 +414,6 @@ fn lavapipe_sky_horizon_blend_preserves_high_elevation_sun_disk() {
         "high-elevation sun disk must be preserved without flattening: got={sun_px:?}"
     );
 
-    // sky_horizon_blend = 0.0 时地平线保持原始天空色。
     let mut no_horizon_fog = fog;
     no_horizon_fog.sky_horizon_blend = 0.0;
     let (_in2, fog2) = execute_fog_frame(scene, no_horizon_fog, camera, sun_dir, width, height);
@@ -465,7 +431,6 @@ fn lavapipe_disabled_is_bit_exact_passthrough_and_nan_is_sanitized() {
     let camera = horizontal_camera();
     let sun_dir = [0.0, 0.4, -0.9];
 
-    // 1. enabled = false 零偏移逐字节直通（含 Alpha）。
     let disabled_fog = HeightFogConfig {
         enabled: false,
         density: 0.25,
@@ -485,7 +450,6 @@ fn lavapipe_disabled_is_bit_exact_passthrough_and_nan_is_sanitized() {
         "disabled height fog must be a zero-offset bit-exact passthrough"
     );
 
-    // 2. NaN / +Inf / -Inf 极端输入在启用高度雾时被清洗为 0 NaN/Inf 有限结果。
     let enabled_fog = HeightFogConfig {
         enabled: true,
         density: 0.05,

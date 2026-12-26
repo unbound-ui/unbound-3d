@@ -1,15 +1,3 @@
-//! `unbound-3d-sandbox`：官方 3D PBR / IBL / 阴影 / 调试着色 Showcase 应用库。
-//!
-//! 完整串联 `unbound-3d` 四层架构（`core` -> `render` -> `host` + `ui`）与 `unbound-ui` 桌面壳层：
-//! - 顶部原生无边框自定义标题栏（`ViewBuilder::title_bar_custom` + 贴边 46×32 窗口控制按钮、
-//!   更新状态徽标、三态明暗主题切换、7 语种切换与设置中心入口）；
-//! - 全局非侵入式更新横幅（按 ADR-0121 在设置中心 `Updates` 页自动抑制重复显示）；
-//! - 统一声明式设置中心（`unbound-settings` + `SettingsController` + `StandardDesktopCapabilities::minimal()`
-//!   + 自定义 `"viewport_3d"` 3D 视口设置模块，`Ctrl+,` / `Esc` 快捷切换）；
-//! - 100% 满屏纯色 Solid `0px` 3D 主视口，内嵌 4 个受控 HUD 控件与顶部紧凑浮岛工具条、
-//!   右侧默认收起三 Tab 检查器及 `<920px` 窄窗抽屉自动避让；
-//! - 严格遵守 0-FPS 休眠契约：绝不在 `view()` 中自增动画状态，静止态 `Tick` 返回 `DirtyFlags::NONE`。
-
 pub mod i18n;
 pub mod scenes;
 pub mod settings;
@@ -73,24 +61,15 @@ use unbound_text::GlyphQuad;
 use unbound_updater_ui::{BridgeEventOutcome, BridgeHostAction};
 use unbound_widgets::{TITLE_BAR_HEIGHT, UpdateBannerAction};
 
-/// 官方 3D Showcase 主视口唯一标识。
 pub const SHOWCASE_VIEWPORT_ID: ViewportId = ViewportId::new(1);
 
-/// 主视口及内嵌 HUD 控件节点键。
 pub const NODE_VIEWPORT: u64 = 10_000;
-/// 右上角三维方向球节点键。
 pub const NODE_GIZMO: u64 = 11_000;
-/// 左上角浮层工具栏节点键。
 pub const NODE_TOOLBAR: u64 = 12_000;
-/// 左下角统计叠层节点键。
 pub const NODE_STATS: u64 = 13_000;
-/// 右下角世界比例尺节点键。
 pub const NODE_SCALE_BAR: u64 = 14_000;
-/// 通用 3D 渲染调试检视面板（`Viewport3DDebugInspectorPanel`）节点键。
 pub const NODE_DEBUG_INSPECTOR_PANEL: u64 = 16_000;
-/// 侧边栏独立相机检视器节点键。
 pub const NODE_CAMERA_INSPECTOR: u64 = 21_000;
-/// 侧边栏独立光照方向与 IBL 面板节点键。
 pub const NODE_LIGHT_PAD: u64 = 22_000;
 
 const NODE_WINDOW_SHELL: u64 = 900;
@@ -149,7 +128,6 @@ const BTN_CLEAR_ROUGHNESS: u64 = 3_072;
 const BTN_CLEAR_METALLIC: u64 = 3_073;
 const BTN_RESET_CAMERA: u64 = 3_074;
 
-/// 顶部高频浮岛工具条及弹出选择器节点键。
 const NODE_TOP_BAR: u64 = 4_000;
 const BTN_TOP_SHADING_TRIGGER: u64 = 4_001;
 const NODE_TOP_SHADING_POPUP: u64 = 4_002;
@@ -167,7 +145,6 @@ const BTN_TOP_RESET_CAM: u64 = 4_044;
 const NODE_TOP_SCOPE_BADGE: u64 = 4_045;
 const BTN_TOP_DEBUG_INSPECTOR: u64 = 4_046;
 
-/// 右侧三 Tab 浮岛检查器与 `<920px` 窄窗抽屉节点键。
 const NODE_DRAWER_SCRIM: u64 = 4_100;
 const NODE_INSPECTOR_TABS: u64 = 4_101;
 const BTN_TAB_CAMERA: u64 = 4_110;
@@ -175,20 +152,17 @@ const BTN_TAB_LIGHT: u64 = 4_111;
 const BTN_TAB_SCENE: u64 = 4_112;
 const BTN_INSPECTOR_CLOSE: u64 = 4_113;
 
-/// 单通道可重译通知浮层节点键（禁止堆叠 Toast）。
 const NODE_NOTICE_SURFACE: u64 = 4_200;
 const NODE_NOTICE_TEXT: u64 = 4_201;
 const BTN_NOTICE_PRIMARY: u64 = 4_202;
 const BTN_NOTICE_SECONDARY: u64 = 4_203;
 
-/// 快捷键帮助浮层节点键。
 const NODE_SHORTCUT_SCRIM: u64 = 4_300;
 const NODE_SHORTCUT_MODAL: u64 = 4_301;
 const BTN_SHORTCUT_CLOSE: u64 = 4_302;
 const NODE_SHORTCUT_TITLE: u64 = 4_303;
 const NODE_SHORTCUT_BODY_0: u64 = 4_310;
 
-/// 恢复导航预设默认值二次确认浮层节点键。
 const NODE_NAV_CONFIRM_SCRIM: u64 = 4_400;
 const NODE_NAV_CONFIRM_MODAL: u64 = 4_401;
 const NODE_NAV_CONFIRM_TITLE: u64 = 4_402;
@@ -206,23 +180,16 @@ const NOTICE_BOTTOM_Y_OFFSET_PX: f32 = 64.0;
 const MAX_WINDOW_DIM_PX: f32 = 16_384.0;
 const MAX_ANIM_DT_SECS: f32 = 0.1;
 
-/// 主窗口当前激活的内容视图（3D 主视口或统一设置中心）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveView {
-    /// 3D PBR 交互主视口。
     Viewport,
-    /// 统一声明式设置中心（含 General / Language / Network / Prompts / Updates / 3D Viewport）。
     Settings,
 }
 
-/// 右侧三 Tab 浮岛检查器的页签标识。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InspectorTab {
-    /// 相机与视角/裁剪面参数页签。
     Camera,
-    /// 光照、环境 IBL、材质覆盖与线框参数页签。
     LightingMaterial,
-    /// 场景预设、光栅化、导航预设、动画与自更新页签。
     SceneUpdates,
 }
 
@@ -231,7 +198,6 @@ fn is_finite_vec2(pos: Vec2) -> bool {
     pos.x.is_finite() && pos.y.is_finite()
 }
 
-/// 校验并夹紧窗口逻辑尺寸，拦截最小化 `(0, 0)`、负值与非有限值。
 #[inline]
 fn sanitize_window_size(size: Vec2) -> Option<Vec2> {
     if !is_finite_vec2(size) || size.x < 1.0 || size.y < 1.0 {
@@ -243,7 +209,6 @@ fn sanitize_window_size(size: Vec2) -> Option<Vec2> {
     ))
 }
 
-/// 按包围盒包围球半径比例计算地面网格高程偏移（覆盖微米级至超大尺度，拦截非有限值与平方溢出）。
 fn compute_ground_elevation(min: [f32; 3], max: [f32; 3], up_axis: UpAxis) -> f32 {
     if !min.iter().all(|v| v.is_finite()) || !max.iter().all(|v| v.is_finite()) {
         return 0.0;
@@ -261,92 +226,54 @@ fn compute_ground_elevation(min: [f32; 3], max: [f32; 3], up_axis: UpAxis) -> f3
     if elev.is_finite() { elev } else { 0.0 }
 }
 
-/// 官方 3D Showcase 运行时状态（纯 CPU 权威状态，经由 `host-bridge` 同步至 GPU 宿主）。
 pub struct ShowcaseState {
-    /// 当前激活的主窗口视图（3D 视口或统一设置中心）。
     pub active_view: ActiveView,
-    /// 统一声明式设置中心状态与控制器。
     pub settings: ShowcaseSettings,
-    /// 3D 视口权威交互状态机（相机、12 种着色模式、光照、显示、Turntable、撤销栈与惯性）。
     pub viewport: Viewport3DState,
-    /// 消费通用 `AppEvent` 的 3D 视口事件控制器。
     pub controller: Viewport3DController,
-    /// 当前激活的程序化几何体预设。
     pub preset: GeometryPreset,
-    /// 当前预设的静止基准顶点位置（供 `AppEvent::Tick` 动画变形参考）。
     pub base_positions: Vec<[f32; 3]>,
-    /// 当前预设的静止基准顶点法线。
     pub base_normals: Vec<[f32; 3]>,
-    /// 当前网格顶点数（用于 `Viewport3DStatsOverlay` 实时展示）。
     pub vertex_count: u32,
-    /// 当前网格三角形数（用于 `Viewport3DStatsOverlay` 实时展示）。
     pub triangle_count: u32,
-    /// 当前渲染画质档位。
     pub quality_tier: RenderQualityTier,
-    /// 是否启用主光阴影贴图。
     pub shadows_enabled: bool,
-    /// 动态面剔除模式。
     pub cull_mode: CullMode,
-    /// 动态正面绕序。
     pub front_face: FrontFace,
-    /// 是否开启由 `AppEvent::Tick` 驱动的顶点热更新动画（默认关闭以保持 0-FPS 休眠）。
     pub animate_vertices: bool,
-    /// 当前顶点动画累计相位（弧度）。
     pub anim_phase: f32,
-    /// 是否绑定自定义程序化 `MatCap` 纹理（关闭时回落渲染器内置陶瓷 MatCap）。
     pub custom_matcap_enabled: bool,
-    /// 右侧三 Tab 浮岛检查器 / 窄窗抽屉是否展开（方案 C 默认收起保持低噪）。
     pub inspector_open: bool,
-    /// 右侧检查器当前激活页签。
     pub inspector_tab: InspectorTab,
-    /// 顶部工具条 12 种调试着色模式直选弹层是否展开（BG-05）。
     pub shading_picker_open: bool,
-    /// 快捷键帮助浮层是否展开（BG-09）。
     pub shortcut_help_open: bool,
-    /// 单通道可实时重译的活跃通知槽位（BG-04 / BG-06 / BG-08）。
     pub active_notice: ActiveNoticeState,
-    /// 恢复导航预设默认值二次确认状态模型（BG-06）。
     pub nav_confirm: NavPresetConfirmModel,
-    /// 最近一次裁剪面防倒挂夹紧信息（仅用于内联告警，禁双通道重复 Toast，BG-10）。
     pub clip_clamp_info: Option<ClipPlaneClampInfo>,
-    /// 当前是否处于文本输入聚焦态（暂停单键视口快捷键，BG-09）。
     pub text_input_paused: bool,
-    /// 最近一次窗口逻辑尺寸（用于 `<920px` 窄窗响应式折叠与 R2-1 避让）。
     pub last_window_size: Vec2,
-    /// 最近一次布局求解得到的主视口逻辑矩形。
     pub last_viewport_rect: Rc<Cell<Rect>>,
-    /// 最近一次布局求解得到的相机检视器逻辑矩形。
     pub last_camera_inspector_rect: Rc<Cell<Rect>>,
-    /// 最近一次布局求解得到的光照方向面板逻辑矩形。
     pub last_light_pad_rect: Rc<Cell<Rect>>,
-    /// 相机检视器当前拖拽中的滑条部件。
     active_inspector_drag: Option<CameraInspectorPart>,
-    /// 光照方向面板当前拖拽中的半球/滑条部件。
     active_light_pad_drag: Option<LightDirectionPadPart>,
-    /// 侧边栏更新区最近一次投影快照（用于仅在状态变化时触发重绘）。
     pub update_ui: UpdateUiProjection,
-    /// 最近一次同步 `update_ui` 时使用的界面语种（用于静止态 `Tick` 零分配短路）。
     last_update_ui_locale: unbound_i18n::Locale,
-    /// 是否显示 `unbound-3d-ui` 通用 3D 渲染调试检视面板（默认关闭，切换至 R3 LookDev 展厅时自动展开）。
     pub debug_inspector_open: bool,
-    /// 挂载于独立 3D 展厅的通用 `Viewport3DDebugInspectorPanel` 状态（零重复逻辑）。
     pub debug_inspector_panel: Viewport3DDebugInspectorPanel,
 }
 
 impl ShowcaseState {
-    /// 返回当前应用是否处于静止态（允许宿主严格 0-FPS 休眠）。
     #[must_use]
     pub fn is_idle(&self) -> bool {
         !self.animate_vertices && !self.viewport.is_animating()
     }
 
-    /// 返回当前窗口是否处于 `<920px` 窄窗紧凑降级态。
     #[must_use]
     pub fn is_narrow(&self) -> bool {
         self.last_window_size.x < NARROW_BREAKPOINT_PX
     }
 
-    /// 返回面向 `"viewport_3d"` 设置模块的只读快照。
     #[must_use]
     pub fn viewport_settings_snapshot(&self) -> Viewport3DSettingsSnapshot {
         Viewport3DSettingsSnapshot {
@@ -362,7 +289,6 @@ impl ShowcaseState {
         }
     }
 
-    /// 返回当前是否存在栈顶瞬态弹出层、帮助弹窗、确认弹窗或窄窗覆盖抽屉。
     #[must_use]
     pub fn has_dismissible_overlay(&self) -> bool {
         self.shortcut_help_open
@@ -371,7 +297,6 @@ impl ShowcaseState {
             || (self.is_narrow() && self.inspector_open)
     }
 
-    /// 按严格优先顺序关闭最顶层弹出层或窄窗抽屉；返回是否有状态变化。
     pub fn dismiss_top_overlay(&mut self) -> bool {
         if self.shortcut_help_open {
             self.shortcut_help_open = false;
@@ -397,7 +322,6 @@ impl ShowcaseState {
             .shading_mode_label(self.viewport.shading_mode)
     }
 
-    /// 切换几何体预设、重建多子网格并同步至宿主控制器。
     pub fn load_preset(&mut self, preset: GeometryPreset, host: &Viewport3DHostController) {
         self.preset = preset;
         let mesh = build_preset_scene(preset);
@@ -412,7 +336,6 @@ impl ShowcaseState {
         }
         self.anim_phase = 0.0;
         if preset == GeometryPreset::MixedStyleLookDev {
-            // R3 同屏混搭 LookDev 展厅：切换至 MixedStyleStrategy、上传分层柱廊与卡通角色并展开调试面板。
             let lookdev_cam = OrbitCamera {
                 target: [0.0, 0.28, 0.0],
                 distance: 4.8,
@@ -429,7 +352,6 @@ impl ShowcaseState {
             self.debug_inspector_open = true;
             self.debug_inspector_panel.sync_from_host(host);
         } else {
-            // 恢复默认单网格 DefaultPbrStrategy，清空多物体池与中间 Pass 检视覆盖。
             host.clear_instances();
             host.clear_pool_meshes();
             let _ = host.set_pass_inspection(None);
@@ -443,7 +365,6 @@ impl ShowcaseState {
         self.sync_all_to_host(host);
     }
 
-    /// 切换世界坐标系上轴（`YUp` / `ZUp`）并同步地面网格高程至宿主控制器。
     pub fn set_up_axis(&mut self, up_axis: UpAxis, host: &Viewport3DHostController) {
         self.viewport.camera.set_up_axis(up_axis);
         self.viewport.default_camera.set_up_axis(up_axis);
@@ -453,7 +374,6 @@ impl ShowcaseState {
         self.sync_all_to_host(host);
     }
 
-    /// 检查当前裁剪面状态并在手动裁剪模式下刷新内联告警（BG-10，禁止双通道重复 Toast）。
     fn refresh_clip_clamp_warning(&mut self, near_was: f32, far_was: f32) {
         if !near_was.is_finite() || !far_was.is_finite() {
             return;
@@ -476,7 +396,6 @@ impl ShowcaseState {
         }
     }
 
-    /// 将全部权威状态与光栅/画质设置无损同步至宿主控制器。
     pub fn sync_all_to_host(&self, host: &Viewport3DHostController) {
         self.viewport.sync_to_host(host);
         host.set_quality_tier(self.quality_tier);
@@ -515,7 +434,6 @@ impl ShowcaseState {
     }
 }
 
-/// 基于 `unbound_app::Application` 的官方 3D Showcase 应用入口。
 pub struct ShowcaseApp {
     host: Viewport3DHostController,
     updater: ShowcaseUpdater,
@@ -529,7 +447,6 @@ impl Default for ShowcaseApp {
 }
 
 impl ShowcaseApp {
-    /// 创建新的官方 3D Showcase 应用实例（默认内存设置、关闭启动自动检查以保护无头测试）。
     #[must_use]
     pub fn new() -> Self {
         let host = Viewport3DHostController::new(SHOWCASE_VIEWPORT_ID)
@@ -541,38 +458,32 @@ impl ShowcaseApp {
         }
     }
 
-    /// 启用或禁用设置中心文件持久化（窗口化生产入口开启，无头测试保持内存态）。
     #[must_use]
     pub fn with_persistent_settings(mut self, enabled: bool) -> Self {
         self.persistent_settings = enabled;
         self
     }
 
-    /// 启用或禁用窗口启动阶段的自动更新检查（默认关闭以保持无头与单测 0-FPS 休眠）。
     #[must_use]
     pub fn with_startup_auto_check(mut self, enabled: bool) -> Self {
         self.updater = self.updater.with_startup_auto_check(enabled);
         self
     }
 
-    /// 返回自更新控制器克隆句柄（供窗口退出后执行 `on_exit` 延迟交接）。
     #[must_use]
     pub fn updater_handle(&self) -> ShowcaseUpdater {
         self.updater.clone()
     }
 
-    /// 返回底层线程安全宿主控制器句柄（供诊断与测试校验）。
     #[must_use]
     pub const fn host(&self) -> &Viewport3DHostController {
         &self.host
     }
 
-    /// 切换几何体预设并同步至宿主（便于测试与外部命令调用）。
     pub fn set_preset(&self, state: &mut ShowcaseState, preset: GeometryPreset) {
         state.load_preset(preset, &self.host);
     }
 
-    /// 切换调试着色模式并同步至宿主。
     pub fn set_debug_mode(&self, state: &mut ShowcaseState, mode: DebugShadingMode) {
         let _ = state
             .viewport
@@ -580,18 +491,15 @@ impl ShowcaseApp {
         state.sync_all_to_host(&self.host);
     }
 
-    /// 切换渲染画质档位并同步至宿主。
     pub fn set_quality_tier(&self, state: &mut ShowcaseState, tier: RenderQualityTier) {
         state.quality_tier = tier;
         state.sync_all_to_host(&self.host);
     }
 
-    /// 切换世界坐标系上轴（`YUp` / `ZUp`）并同步地面网格高程。
     pub fn set_up_axis(&self, state: &mut ShowcaseState, up_axis: UpAxis) {
         state.set_up_axis(up_axis, &self.host);
     }
 
-    /// 切换顶点动画开关（关闭后无其他动画时自动恢复 0-FPS 休眠）。
     pub fn set_animate_vertices(&self, state: &mut ShowcaseState, enabled: bool) {
         state.animate_vertices = enabled;
     }
@@ -668,7 +576,6 @@ impl ShowcaseApp {
         }
     }
 
-    /// 供集成测试直接开关 `Viewport3DDebugInspectorPanel` 浮岛面板并同步宿主检视列表。
     pub fn set_debug_inspector_open(&self, state: &mut ShowcaseState, open: bool) {
         state.debug_inspector_open = open;
         if open {
@@ -755,7 +662,6 @@ impl ShowcaseApp {
     }
 
     fn handle_button_click(&mut self, state: &mut ShowcaseState, node: u64) -> bool {
-        // 顶部 12 种调试着色模式直选弹层（BG-05）。
         let shading_end = BTN_SHADING_DIRECT_BASE + DebugShadingMode::ALL.len() as u64;
         if (BTN_SHADING_DIRECT_BASE..shading_end).contains(&node) {
             let idx = (node - BTN_SHADING_DIRECT_BASE) as usize;
@@ -886,7 +792,6 @@ impl ShowcaseApp {
                 true
             }
             BTN_TOGGLE_SHADOWS => {
-                // 非受光着色模式下显式禁用阴影开关并提示原因（BG-10）。
                 if !shading_mode_uses_shadows(state.viewport.shading_mode) {
                     state
                         .active_notice
@@ -1067,7 +972,6 @@ impl ShowcaseApp {
         locale: unbound_i18n::Locale,
         col: &mut ViewBuilder<'_>,
     ) {
-        // 检查器标题栏 + 关闭按钮。
         let header_desc = RawNodeDesc::container()
             .row()
             .width(Dim::percent(100.0))
@@ -1080,7 +984,6 @@ impl ShowcaseApp {
             hdr.button(BTN_INSPECTOR_CLOSE, close_btn);
         });
 
-        // 三 Tab 切换条：相机 / 光照材质 / 场景与更新。
         col.row_wrap(NODE_INSPECTOR_TABS, 4.0, |tabs| {
             tabs.button(
                 BTN_TAB_CAMERA,
@@ -1107,7 +1010,6 @@ impl ShowcaseApp {
 
         match state.inspector_tab {
             InspectorTab::Camera => {
-                // 相机重置按钮（BG-02）与独立 Viewport3DCameraInspector（含 BG-10 内联裁剪面告警）。
                 col.button(
                     BTN_RESET_CAMERA,
                     ButtonDesc::new(Rect::ZERO, strings.btn_reset_camera)
@@ -1142,7 +1044,6 @@ impl ShowcaseApp {
                 );
             }
             InspectorTab::LightingMaterial => {
-                // 重置默认与清除材质覆盖入口（BG-02）。
                 col.row_wrap(NODE_MAT_ACTIONS_ROW, 6.0, |row| {
                     row.button(
                         BTN_RESET_LIGHTING,
@@ -1174,7 +1075,6 @@ impl ShowcaseApp {
                     }
                 });
 
-                // LightDirectionPad3D（已包含主光色块、光强滑块、Azimuth/Elevation 降级滑块与独立子级 A11y）。
                 let lighting_snapshot = state.viewport.lighting;
                 let display_snapshot = state.viewport.display;
                 let light_labels = strings.light_direction_pad_labels();
@@ -1209,7 +1109,6 @@ impl ShowcaseApp {
                 );
             }
             InspectorTab::SceneUpdates => {
-                // 诊断读数（使用静态标签消除每帧 format!("{:?}") 堆分配）。
                 let diag = self.host.diagnostics();
                 col.text_muted(
                     NODE_DIAG_LINE_1,
@@ -1230,7 +1129,6 @@ impl ShowcaseApp {
                     12.0,
                 );
 
-                // 自更新器状态卡（BG-08 独立主/次/取消动作 + R2-4 错误长词软换行）。
                 let status_style = TextStyle {
                     font_size: 12.0,
                     weight: 400,
@@ -1277,7 +1175,6 @@ impl ShowcaseApp {
                     }
                 });
 
-                // 几何体预设切换。
                 col.row_wrap(NODE_PRESET_ROW, 6.0, |row| {
                     row.button(
                         BTN_PRESET_TORUS,
@@ -1316,7 +1213,6 @@ impl ShowcaseApp {
                     );
                 });
 
-                // 着色步进与 MatCap 纹理开关。
                 col.row_wrap(NODE_SHADING_ROW, 6.0, |row| {
                     row.button(
                         BTN_SHADING_PREV,
@@ -1339,7 +1235,6 @@ impl ShowcaseApp {
                     );
                 });
 
-                // 3 档画质与主光阴影（非受光模式下提示仅受光模式生效，BG-10）。
                 let shadows_usable = shading_mode_uses_shadows(state.viewport.shading_mode);
                 col.row_wrap(NODE_QUALITY_ROW, 6.0, |row| {
                     row.button(
@@ -1380,7 +1275,6 @@ impl ShowcaseApp {
                     );
                 }
 
-                // 动态光栅化状态与上轴切换。
                 col.row_wrap(NODE_RASTER_ROW, 6.0, |row| {
                     row.button(
                         BTN_CYCLE_CULL,
@@ -1414,7 +1308,6 @@ impl ShowcaseApp {
                     );
                 });
 
-                // 导航预设（全量多语言 + 保留自定义偏好，BG-04 / BG-06）。
                 col.row_wrap(NODE_AXIS_NAV_ROW, 6.0, |row| {
                     let preset = state.viewport.navigation.preset;
                     for (btn_key, target) in [
@@ -1446,7 +1339,6 @@ impl ShowcaseApp {
                         );
                     });
                 }
-                // 高级导航开关（BG-07）。
                 col.row_wrap(NODE_NAV_ADV_ROW, 6.0, |row| {
                     row.button(
                         BTN_NAV_INVERT_Y,
@@ -1471,7 +1363,6 @@ impl ShowcaseApp {
                     );
                 });
 
-                // 顶点动画与自动转台开关。
                 col.row_wrap(NODE_ANIM_ROW, 6.0, |row| {
                     row.button(
                         BTN_TOGGLE_ANIM,
@@ -1513,7 +1404,6 @@ impl Application for ShowcaseApp {
     type State = ShowcaseState;
 
     fn init(&mut self, ctx: &mut AppContext) -> Self::State {
-        // 动态注册 CustomViewportPass v2 工厂（单窗、多窗、OffscreenTestHarness 与 DeviceLost 全自动闭环）。
         let host_for_factory = self.host.clone();
         ctx.register_viewport_pass_factory(SHOWCASE_VIEWPORT_ID, move || {
             Box::new(host_for_factory.build_pass())
@@ -1573,7 +1463,6 @@ impl Application for ShowcaseApp {
             animate_vertices: false,
             anim_phase: 0.0,
             custom_matcap_enabled: true,
-            // 方案 C：右侧检查器默认收起以保障 ≥88% 无遮挡 3D 视口面积。
             inspector_open: false,
             inspector_tab: InspectorTab::SceneUpdates,
             shading_picker_open: false,
@@ -1628,7 +1517,6 @@ impl Application for ShowcaseApp {
     ) -> EventOutcome {
         state.text_input_paused = ctx.is_text_input_active();
 
-        // 1. Tick 统一驱动相机过渡/惯性/Turntable 与可选顶点热更新动画；静止态返回 DirtyFlags::NONE。
         if let AppEvent::Tick { dt } = event {
             let mut changed = if state.active_view == ActiveView::Viewport {
                 state
@@ -1677,7 +1565,6 @@ impl Application for ShowcaseApp {
         let mut host_dirty = false;
         let mut click_consumed = false;
 
-        // 2. 响应窗口尺寸、标题栏、设置中心与 3D 视口事件。
         match &event {
             AppEvent::Resize { size } => {
                 if let Some(valid_size) = sanitize_window_size(*size)
@@ -1930,19 +1817,16 @@ impl Application for ShowcaseApp {
                 pressed: true,
                 modifiers,
             } => {
-                // 全局快捷键 Ctrl+, 打开或关闭统一设置中心。
                 if modifiers.ctrl && !modifiers.alt && *key == AppKey::Character(',') {
                     let _ =
                         self.handle_title_bar_action(state, TitleBarAction::ToggleSettings, ctx);
                     changed = true;
                 } else if state.active_view == ActiveView::Settings {
-                    // 设置中心内按 Esc 立即返回 3D 视口。
                     if *key == AppKey::Escape {
                         state.active_view = ActiveView::Viewport;
                         changed = true;
                     }
                 } else if *key == AppKey::Escape {
-                    // Esc 三级优先级回滚（BG-03）：取消编辑 -> 关闭栈顶浮层/抽屉 -> 无操作。
                     let has_overlay = state.has_dismissible_overlay();
                     match state.viewport.handle_escape(has_overlay) {
                         EscapeOutcome::RolledBackEdit => {
@@ -1961,7 +1845,6 @@ impl Application for ShowcaseApp {
                         EscapeOutcome::NoOp => {}
                     }
                 } else if !state.text_input_paused {
-                    // 非输入聚焦态：统一翻译视口与全局快捷键（BG-09）。
                     if let Some(ev) = translate_viewport_shortcut_with_state(
                         *key,
                         *modifiers,
@@ -2024,7 +1907,6 @@ impl Application for ShowcaseApp {
             _ => {}
         }
 
-        // 3. 将 3D 视口下的非键盘、未被浮层消费且坐标有效的通用事件委派给 Viewport3DController。
         let non_finite_pointer = matches!(
             &event,
             AppEvent::PointerDown { pos, .. }
@@ -2056,7 +1938,6 @@ impl Application for ShowcaseApp {
     }
 
     fn view(&mut self, state: &Self::State, view: &mut ViewBuilder<'_>) {
-        // 严守 0-FPS 休眠契约：view() 严格只读，绝不推进任何动画状态。
         let locale = state.settings.locale();
         let strings = SandboxStrings::for_locale(locale);
         let theme_pref = state.settings.theme_preference();
@@ -2071,7 +1952,6 @@ impl Application for ShowcaseApp {
             .fill(Token::CANVAS_BACKDROP.raw());
 
         view.container(NODE_WINDOW_SHELL, shell_desc, |shell| {
-            // 1. 顶部无边框桌面自定义标题栏（贴边 46×32 窗口控制按钮 + 更新徽标 + 主题 + 语言 + 设置）。
             emit_showcase_title_bar(
                 shell,
                 TitleBarRenderParams {
@@ -2083,14 +1963,12 @@ impl Application for ShowcaseApp {
                 },
             );
 
-            // 2. 全局非侵入式更新横幅（按 ADR-0121 在设置中心 Updates 页自动抑制）。
             if !suppress_global_banner
                 && let Some(banner_state) = self.updater.global_banner_state()
             {
                 emit_showcase_update_banner(shell, banner_state, locale);
             }
 
-            // 3. 主内容区：统一设置中心 或 3D PBR 交互主视口。
             if state.active_view == ActiveView::Settings {
                 let settings_config = state
                     .settings
@@ -2118,7 +1996,6 @@ impl Application for ShowcaseApp {
             }
 
             let is_narrow = state.is_narrow();
-            // R2-1：窄窗展开覆盖抽屉时自动隐藏右上 6 轴姿态指示器与统计叠层，关闭后立即恢复。
             let hide_corner_huds = is_narrow && state.inspector_open;
             let effective_stats_collapsed = is_narrow || state.viewport.stats_collapsed;
 
@@ -2130,7 +2007,6 @@ impl Application for ShowcaseApp {
                 .fill(Token::CANVAS_BACKDROP.raw());
 
             shell.container(NODE_ROOT, root_desc, |ui| {
-                // 100% 满屏纯色 Solid 0px 3D 主视口 + 4 个受控 HUD 控件。
                 let stage_desc = RawNodeDesc::container()
                     .flex_grow(1.0)
                     .width(Dim::percent(100.0))
@@ -2183,7 +2059,6 @@ impl Application for ShowcaseApp {
                                 .width(Dim::percent(100.0))
                                 .height(Dim::percent(100.0));
 
-                            // HUD 1/4: OrientationGizmo3D（右上角六向方向球；窄窗抽屉展开时自动隐藏避让 R2-1）。
                             if !hide_corner_huds {
                                 mount_custom_3d_widget(
                                     ov,
@@ -2203,7 +2078,6 @@ impl Application for ShowcaseApp {
                                 );
                             }
 
-                            // HUD 2/4: Viewport3DToolbar（左上角浮动工具栏，注入本地化标签与诚实选中态 BG-04/BG-05）。
                             mount_custom_3d_widget(
                                 ov,
                                 NODE_TOOLBAR,
@@ -2231,7 +2105,6 @@ impl Application for ShowcaseApp {
                                 },
                             );
 
-                            // HUD 3/4: Viewport3DStatsOverlay（窄窗自动折叠为单行胶囊，抽屉展开时隐藏 R2-1）。
                             if !hide_corner_huds {
                                 mount_custom_3d_widget(
                                     ov,
@@ -2257,7 +2130,6 @@ impl Application for ShowcaseApp {
                                 );
                             }
 
-                            // HUD 4/4: Viewport3DScaleBar（左下角世界空间比例尺）。
                             mount_custom_3d_widget(
                                 ov,
                                 NODE_SCALE_BAR,
@@ -2278,7 +2150,6 @@ impl Application for ShowcaseApp {
                                 },
                             );
 
-                            // R3 通用 3D 渲染调试检视面板（直接挂载 unbound-3d-ui 的 Viewport3DDebugInspectorPanel）。
                             if state.debug_inspector_open {
                                 let mut panel_snapshot = state.debug_inspector_panel.clone();
                                 panel_snapshot.sync_from_host(&self.host);
@@ -2315,7 +2186,6 @@ impl Application for ShowcaseApp {
                     );
                 });
 
-                // 方案 A：顶部居中紧凑高频浮岛工具条（检查器入口统一更名为 Inspector）。
                 let top_bar_x = if is_narrow {
                     SAFE_MARGIN_PX
                 } else {
@@ -2434,7 +2304,6 @@ impl Application for ShowcaseApp {
                     },
                 );
 
-                // 12 种调试着色模式直选弹出层（BG-05）。
                 if state.shading_picker_open {
                     ui.floating_surface(
                         NODE_TOP_SHADING_POPUP,
@@ -2457,7 +2326,6 @@ impl Application for ShowcaseApp {
                     );
                 }
 
-                // 右侧三 Tab 检查器：窄窗 `<920px` 走覆盖式 `drawer_right`，宽屏走浮岛 `floating_surface`。
                 if state.inspector_open {
                     if is_narrow {
                         ui.drawer_right(
@@ -2517,7 +2385,6 @@ impl Application for ShowcaseApp {
                     }
                 }
 
-                // 单通道可实时重译通知浮层（BG-04 / BG-06 / BG-08，禁堆叠 Toast）。
                 if let Some(notice) = state.active_notice.render_for_locale(locale) {
                     let notice_y = (state.last_window_size.y - NOTICE_BOTTOM_Y_OFFSET_PX)
                         .max(TITLE_BAR_HEIGHT + TOP_BAR_Y_PX);
@@ -2546,7 +2413,6 @@ impl Application for ShowcaseApp {
                     );
                 }
 
-                // 快捷键帮助浮层（BG-09）。
                 if state.shortcut_help_open {
                     let modal_w = 380.0;
                     let modal_x = ((state.last_window_size.x - modal_w) * 0.5).max(SAFE_MARGIN_PX);
@@ -2594,7 +2460,6 @@ impl Application for ShowcaseApp {
                     );
                 }
 
-                // 恢复导航预设默认值二次确认浮层（BG-06）。
                 if let Some(target_preset) = state.nav_confirm.pending_preset() {
                     let modal_w = 360.0;
                     let modal_x = ((state.last_window_size.x - modal_w) * 0.5).max(SAFE_MARGIN_PX);
@@ -2679,7 +2544,6 @@ mod tests {
         let mut ctx = AppContext::new(Vec2::new(1280.0, 800.0));
         let mut state = app.init(&mut ctx);
 
-        // 默认静止态必须处于 0-FPS 休眠，Tick 返回 DirtyFlags::NONE；方案 C 检查器默认收起。
         assert!(state.is_idle());
         assert!(!state.inspector_open);
         assert_eq!(state.active_view, ActiveView::Viewport);
@@ -2687,14 +2551,12 @@ mod tests {
         assert_eq!(idle_outcome.dirty, DirtyFlags::NONE);
         assert_eq!(state.anim_phase, 0.0);
 
-        // 开启顶点动画后 Tick 推进相位并返回 DirtyFlags::PAINT。
         app.set_animate_vertices(&mut state, true);
         assert!(!state.is_idle());
         let active_outcome = app.reduce(&mut state, AppEvent::Tick { dt: 0.1 }, &mut ctx);
         assert_eq!(active_outcome.dirty, DirtyFlags::PAINT);
         assert!(state.anim_phase > 0.0);
 
-        // 关闭后立刻恢复 0-FPS 休眠。
         app.set_animate_vertices(&mut state, false);
         assert!(state.is_idle());
         let stopped_outcome = app.reduce(&mut state, AppEvent::Tick { dt: 0.1 }, &mut ctx);
@@ -2767,7 +2629,6 @@ mod tests {
         assert_eq!(state.preset, GeometryPreset::BeveledCube);
         assert!(state.vertex_count > 0);
 
-        // 默认折叠相机检视器，且微尺度地面高程按包围半径比例偏移而非固定 -0.05。
         assert!(!state.viewport.camera_inspector_open);
         let micro_elev =
             compute_ground_elevation([-0.01, -0.01, -0.01], [0.01, 0.01, 0.01], UpAxis::YUp);
@@ -2789,7 +2650,6 @@ mod tests {
         );
         assert!(state.is_narrow());
 
-        // 打开抽屉后按 Esc 优先关闭抽屉；若同时打开着色直选弹层，先关弹层再关抽屉。
         assert!(app.handle_button_click(&mut state, BTN_TOP_INSPECTOR_TOGGLE));
         assert!(state.inspector_open);
         assert!(app.handle_button_click(&mut state, BTN_TOP_SHADING_TRIGGER));
@@ -2825,7 +2685,6 @@ mod tests {
         let mut ctx = AppContext::new(Vec2::new(1280.0, 800.0));
         let mut state = app.init(&mut ctx);
 
-        // 自定义导航参数在切换预设后不得被静默覆盖。
         state.viewport.navigation.invert_y = true;
         assert!(app.handle_button_click(&mut state, BTN_NAV_BLENDER));
         assert_eq!(
@@ -2835,7 +2694,6 @@ mod tests {
         assert!(state.viewport.navigation.invert_y);
         assert!(state.active_notice.active().is_some());
 
-        // 非受光模式下点击阴影开关不应修改 shadows_enabled，而是给出原因提示。
         app.set_debug_mode(&mut state, DebugShadingMode::Normals);
         let prev_shadows = state.shadows_enabled;
         assert!(app.handle_button_click(&mut state, BTN_TOGGLE_SHADOWS));
@@ -2852,7 +2710,6 @@ mod tests {
         let mut ctx = AppContext::new(Vec2::new(1280.0, 800.0));
         let mut state = app.init(&mut ctx);
 
-        // 按一次 G 应仅翻转一次地面网格显隐。
         let grid_before = state.viewport.display.show_grid;
         let _ = app.reduce(
             &mut state,
@@ -2865,7 +2722,6 @@ mod tests {
         );
         assert_eq!(state.viewport.display.show_grid, !grid_before);
 
-        // 按一次 P 应仅切换一次投影模式（无双触发，且不再冲突死代码）。
         let proj_before = state.viewport.camera.projection;
         let _ = app.reduce(
             &mut state,
@@ -2878,7 +2734,6 @@ mod tests {
         );
         assert_ne!(state.viewport.camera.projection, proj_before);
 
-        // 连续两次修改着色模式后，按一次 Ctrl+Z 应仅回退一步。
         app.set_debug_mode(&mut state, DebugShadingMode::Normals);
         app.set_debug_mode(&mut state, DebugShadingMode::Wireframe);
         let ctrl = Modifiers {
@@ -2904,7 +2759,6 @@ mod tests {
         let mut state = app.init(&mut ctx);
         let original_size = state.last_window_size;
 
-        // 最小化 (0,0)、负尺寸、NaN 与 Inf 尺寸不得污染 last_window_size 且不触发无效重绘。
         for bad_size in [
             Vec2::new(0.0, 0.0),
             Vec2::new(-320.0, 720.0),
@@ -2916,7 +2770,6 @@ mod tests {
             assert_eq!(state.last_window_size, original_size);
         }
 
-        // 超大尺寸应被夹紧到安全上限 MAX_WINDOW_DIM_PX。
         let clamped_outcome = app.reduce(
             &mut state,
             AppEvent::Resize {
@@ -2930,7 +2783,6 @@ mod tests {
             Vec2::new(MAX_WINDOW_DIM_PX, MAX_WINDOW_DIM_PX)
         );
 
-        // 非有限指针坐标不得触发重绘或污染相机。
         let cam_before = state.viewport.camera;
         for ev in [
             AppEvent::PointerDown {
@@ -2954,7 +2806,6 @@ mod tests {
         }
         assert_eq!(state.viewport.camera, cam_before);
 
-        // 顶点动画在极端 dt（NaN / Inf / 负值 / 休眠恢复超大值）下必须安全夹紧并归一化相位。
         app.set_animate_vertices(&mut state, true);
         for invalid_dt in [f32::NAN, f32::INFINITY, -1.0, 0.0] {
             let outcome = app.reduce(&mut state, AppEvent::Tick { dt: invalid_dt }, &mut ctx);
@@ -2978,11 +2829,9 @@ mod tests {
             compute_ground_elevation([0.0, 0.0, 0.0], [f32::INFINITY, 1.0, 1.0], UpAxis::ZUp),
             0.0
         );
-        // 超大坐标下 f64 半径计算不应溢出成 NaN/Inf。
         let huge = compute_ground_elevation([-1e20, -1e20, -1e20], [1e20, 1e20, 1e20], UpAxis::YUp);
         assert!(huge.is_finite() && huge < -1e20);
 
-        // 极端步长循环着色模式不得发生整数溢出。
         let mut app = ShowcaseApp::new();
         let mut ctx = AppContext::new(Vec2::new(1280.0, 800.0));
         let mut state = app.init(&mut ctx);

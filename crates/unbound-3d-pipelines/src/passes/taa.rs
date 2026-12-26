@@ -1,17 +1,3 @@
-//! 通用可插拔线性 HDR 空间 TAA 时序抗锯齿与历史颜色 Mip 金字塔零件（[`TaaPart`]）。
-//!
-//! 严格运行于线性 HDR 颜色空间（Bloom / Tonemap 之前，位于 Opaque / SSR / HeightFog / Translucent 之后），
-//! 零 `ash::` 私有后门、零 `unbound-engine` 依赖，完整实现 R4 `#223` 契约：
-//! 1. **Halton(2,3) 确定性相机抖动**：支持 `8` / `16` 帧周期，与 Vulkan NDC Y 轴符号严格对齐；
-//!    [`TaaTemporalState`] 同步维护 `unjittered_view_proj`、`jittered_view_proj`、`prev_view_proj`
-//!    与 `CAMERA_HISTORY_VALID` 位标志，保证静止相机下静止物体 Motion Vector 精确为 `(0.0, 0.0)`；
-//! 2. **HDR 空间 TAA Resolve**：Karis / Reinhard 感知加权（`1 / (1 + luma)`）+ YCoCg 3×3
-//!    Variance Clipping（`[μ - γσ, μ + γσ]`, `γ ∈ [1.0, 1.25]`）+ 消费全分辨率 `ReactiveMask`
-//!    （`R8Unorm`，`history_weight *= (1.0 - reactive)`）+ 消费 `CAMERA_HISTORY_VALID`（为 `0` 时
-//!    直接直通输出 `curr_hdr`，杜绝首帧黑闪与 `CAMERA_CUT` 残影）；
-//! 3. **`HistoryColorMipGen`（5–6 级 Mip 金字塔）**：对解析后的 `curr_taa_hdr` 生成多级
-//!    `CanvasLifetime::History` Karis 加权降采样 Mip 链，供下一帧 SSR 通过 `HistoryPreviousRead` 消费。
-
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
@@ -32,39 +18,28 @@ use crate::passes::taa_shaders_spv::{
     HISTORY_COLOR_MIP_GEN_FRAG_SPV, TAA_RESOLVE_FRAG_SPV, TAA_RESOLVE_REACTIVE_FRAG_SPV,
 };
 
-/// TAA 默认最大历史混合权重（`0.90` 表示约 10 帧指数收敛，兼顾抗锯齿收敛与动态响应）。
 pub const DEFAULT_TAA_HISTORY_BLEND_MAX: f32 = 0.90;
 
-/// TAA 默认 YCoCg 3×3 Variance Clipping 系数 `γ`（推荐区间 `[1.0, 1.25]`）。
 pub const DEFAULT_TAA_VARIANCE_CLIP_GAMMA: f32 = 1.15;
 
-/// YCoCg Variance Clipping 系数下限。
 pub const MIN_TAA_VARIANCE_CLIP_GAMMA: f32 = 1.0;
 
-/// YCoCg Variance Clipping 系数上限。
 pub const MAX_TAA_VARIANCE_CLIP_GAMMA: f32 = 1.25;
 
-/// `HistoryColorMipGen` 默认生成的历史颜色 Mip 金字塔层数（含 Mip 0，供下一帧 SSR 消费）。
 pub const DEFAULT_TAA_HISTORY_MIP_LEVELS: u32 = 5;
 
-/// `HistoryColorMipGen` 允许的最大 Mip 金字塔层数（含 Mip 0）。
 pub const MAX_TAA_HISTORY_MIP_LEVELS: u32 = 6;
 
-/// `Rgba16Float` 安全亮度上限，防止极端 HDR 峰值或 NaN/Inf 污染历史缓冲。
 pub const DEFAULT_TAA_CLAMP_MAX_LUMA: f32 = 65_000.0;
 
-/// Halton(2,3) 确定性相机抖动周期（8 帧或 16 帧）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum TaaJitterPeriod {
-    /// 8 帧周期（更低延迟，适合快速响应场景）。
     Period8,
-    /// 16 帧周期（默认，更高亚像素覆盖均匀度）。
     #[default]
     Period16,
 }
 
 impl TaaJitterPeriod {
-    /// 返回抖动序列周期长度（`8` 或 `16`）。
     #[inline]
     #[must_use]
     pub const fn len(self) -> u32 {
@@ -74,7 +49,6 @@ impl TaaJitterPeriod {
         }
     }
 
-    /// 抖动周期恒为非空（`8` 或 `16` 帧）。
     #[inline]
     #[must_use]
     pub const fn is_empty(self) -> bool {
@@ -82,7 +56,6 @@ impl TaaJitterPeriod {
     }
 }
 
-/// 计算标准 Halton 基底 `base` 的第 `index`（1-based）项基数逆（结果严格位于 `[0.0, 1.0)`）。
 #[must_use]
 pub fn halton_radical_inverse(mut index: u32, base: u32) -> f32 {
     if base < 2 || index == 0 {
@@ -99,9 +72,6 @@ pub fn halton_radical_inverse(mut index: u32, base: u32) -> f32 {
     result as f32
 }
 
-/// 计算指定帧序号与周期对应的 Halton(2,3) 亚像素像素空间抖动偏移（范围 `[-0.5, +0.5)` 像素）。
-///
-/// 采用 1-based 相位索引 `(frame_index % period) + 1`，避开 `(0, 0)` 零点，提升 8/16 帧低差异覆盖均匀度。
 #[must_use]
 pub fn halton_jitter_pixels(frame_index: u64, period: TaaJitterPeriod) -> [f32; 2] {
     let phase = (frame_index % u64::from(period.len())) as u32 + 1;
@@ -110,10 +80,6 @@ pub fn halton_jitter_pixels(frame_index: u64, period: TaaJitterPeriod) -> [f32; 
     [hx, hy]
 }
 
-/// 计算指定帧序号与视口像素尺寸对应的 Vulkan NDC 空间亚像素抖动偏移 `[ndc_x, ndc_y]`。
-///
-/// 严格对齐 Vulkan Y 轴翻转符号（`ndc_x = +2 * px_x / width`, `ndc_y = -2 * px_y / height`），
-/// 视口尺寸非法（`0`）时安全返回 `[0.0, 0.0]`。
 #[must_use]
 pub fn halton_jitter_ndc(
     frame_index: u64,
@@ -131,11 +97,6 @@ pub fn halton_jitter_ndc(
     ]
 }
 
-/// 将 NDC 空间亚像素抖动偏移 `[jx, jy]` 注入未抖动视图投影矩阵，同时兼容透视（含 Reverse-Z）与正交投影。
-///
-/// 满足 `clip_jittered.xy = clip_unjittered.xy + jitter_ndc * clip.w`，从而
-/// `ndc_jittered.xy = ndc_unjittered.xy + jitter_ndc`，与 `motion_vectors_camera.frag.slang` 中
-/// `curr_ndc_xy = uv_to_ndc(uv) - curr_jitter_ndc` 的解抖动公式逐位一致。
 #[must_use]
 pub fn apply_ndc_jitter(
     unjittered_view_proj: [[f32; 4]; 4],
@@ -149,7 +110,6 @@ pub fn apply_ndc_jitter(
     (jitter_mat * vp).to_cols_array_2d()
 }
 
-/// 根据视口尺寸与请求的 Mip 层数（含 Mip 0）确定性计算各层物理像素尺寸（至少包含 Mip 0）。
 #[must_use]
 pub fn compute_history_mip_extents(
     viewport_width: u32,
@@ -172,36 +132,25 @@ pub fn compute_history_mip_extents(
     extents
 }
 
-/// 单帧由 [`TaaTemporalState::begin_frame`] 产出的完整时域相机矩阵与历史契约快照。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct TaaCameraMatrices {
-    /// 当前帧未抖动（unjittered）视图投影矩阵（列主序）。
     pub unjittered_view_proj: [[f32; 4]; 4],
-    /// 当前帧已注入 Halton(2,3) 亚像素抖动的视图投影矩阵（列主序，供主场景与 Prepass 绘制）。
     pub jittered_view_proj: [[f32; 4]; 4],
-    /// 上一帧未抖动视图投影矩阵（首帧或触发 `invalidate_history` 后为 `None`）。
     pub prev_view_proj: Option<[[f32; 4]; 4]>,
-    /// 当前帧 NDC 空间亚像素抖动偏移 `[jx, jy]`。
     pub jitter_ndc: [f32; 2],
-    /// 上一帧 NDC 空间亚像素抖动偏移 `[prev_jx, prev_jy]`。
     pub prev_jitter_ndc: [f32; 2],
-    /// 当前单调递增帧序号（截断至 `u32` 对齐 `CameraUniform.frame_index`）。
     pub frame_index: u32,
-    /// 时域历史状态位标志（bit0 = [`CAMERA_HISTORY_VALID`]）。
     pub history_flags: u32,
-    /// 本帧触发历史失效的原因位标志（有效时为 [`HistoryResetReason::NONE`]）。
     pub reset_reason: HistoryResetReason,
 }
 
 impl TaaCameraMatrices {
-    /// 判断本帧时序历史是否有效（`history_flags & CAMERA_HISTORY_VALID != 0`）。
     #[inline]
     #[must_use]
     pub const fn is_history_valid(&self) -> bool {
         (self.history_flags & CAMERA_HISTORY_VALID) != 0
     }
 
-    /// 将当前帧抖动/未抖动矩阵、抖动偏移、帧序号与历史有效位写回标准 [`CameraUniform`]。
     pub fn apply_to_camera_uniform(&self, uniform: &mut CameraUniform) {
         uniform.view_proj = self.jittered_view_proj;
         let jittered = Mat4::from_cols_array_2d(&self.jittered_view_proj);
@@ -216,7 +165,6 @@ impl TaaCameraMatrices {
         uniform.history_flags = self.history_flags;
     }
 
-    /// 构造与本帧严格对齐的 [`MotionVectorsFrameParams`]（未抖动当前/历史矩阵 + 当前抖动偏移）。
     #[inline]
     #[must_use]
     pub const fn to_motion_vectors_params(&self) -> MotionVectorsFrameParams {
@@ -227,7 +175,6 @@ impl TaaCameraMatrices {
         }
     }
 
-    /// 构造与本帧严格对齐的 [`TaaFrameParams`]（透传 `history_flags` 与 `reset_reason`）。
     #[inline]
     #[must_use]
     pub const fn to_taa_frame_params(&self) -> TaaFrameParams {
@@ -238,12 +185,6 @@ impl TaaCameraMatrices {
     }
 }
 
-/// 策略侧或宿主侧持有的每视口 TAA 时域相机状态机（纯 CPU、零 GPU 句柄）。
-///
-/// 统一管理 Halton(2,3) 抖动相位、上一帧未抖动视图投影矩阵以及 [`HistoryResetReason`] 失效契约：
-/// - 首帧默认携带 [`HistoryResetReason::FIRST_FRAME`]，`history_flags` 置 `0`；
-/// - 视口分辨率变更时自动置位 [`HistoryResetReason::RESIZE`]；
-/// - 外部在切镜/瞬移/切 IBL/热重载时调用 [`Self::invalidate_history`] 即可确保下一帧无黑闪、无残影。
 #[derive(Debug, Clone)]
 pub struct TaaTemporalState {
     jitter_period: TaaJitterPeriod,
@@ -261,7 +202,6 @@ impl Default for TaaTemporalState {
 }
 
 impl TaaTemporalState {
-    /// 创建新的每视口 TAA 时域状态机（首帧自动标记 [`HistoryResetReason::FIRST_FRAME`]）。
     #[must_use]
     pub const fn new(jitter_period: TaaJitterPeriod) -> Self {
         Self {
@@ -274,34 +214,28 @@ impl TaaTemporalState {
         }
     }
 
-    /// 返回当前配置的 Halton 抖动周期。
     #[inline]
     #[must_use]
     pub const fn jitter_period(&self) -> TaaJitterPeriod {
         self.jitter_period
     }
 
-    /// 更新 Halton 抖动周期（不强制失效历史）。
     pub fn set_jitter_period(&mut self, period: TaaJitterPeriod) {
         self.jitter_period = period;
     }
 
-    /// 返回累计推进的逻辑帧计数。
     #[inline]
     #[must_use]
     pub const fn frame_index(&self) -> u64 {
         self.frame_index
     }
 
-    /// 返回当前待消费的历史失效原因位标志。
     #[inline]
     #[must_use]
     pub const fn pending_reset_reason(&self) -> HistoryResetReason {
         self.pending_reset
     }
 
-    /// 主动标记下一帧时序历史失效（如 `CAMERA_CUT`、`ENV_CHANGE`、`MANUAL_RESET`），
-    /// 并同步清空 `prev_unjittered_view_proj` 以阻止错误重投影。
     pub fn invalidate_history(&mut self, reason: HistoryResetReason) {
         if reason.is_empty() {
             return;
@@ -310,11 +244,6 @@ impl TaaTemporalState {
         self.prev_unjittered_view_proj = None;
     }
 
-    /// 推进一帧并返回当前帧完整 [`TaaCameraMatrices`]。
-    ///
-    /// - `unjittered_view_proj`：当前帧未抖动视图投影矩阵；
-    /// - `viewport_width` / `viewport_height`：当前视口像素尺寸；
-    /// - `taa_enabled`：当前是否启用 TAA（关闭时抖动恒为 `[0.0, 0.0]`，仍维持历史矩阵追踪）。
     pub fn begin_frame(
         &mut self,
         unjittered_view_proj: [[f32; 4]; 4],
@@ -371,17 +300,13 @@ impl TaaTemporalState {
     }
 }
 
-/// [`TaaPart::attach`] 所需的每帧历史有效性参数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaaFrameParams {
-    /// 与 `CameraUniform.history_flags` 一致的位标志（bit0 = [`CAMERA_HISTORY_VALID`]）。
     pub history_flags: u32,
-    /// 本帧历史失效原因（有效时为 [`HistoryResetReason::NONE`]）。
     pub reset_reason: HistoryResetReason,
 }
 
 impl TaaFrameParams {
-    /// 构造历史有效帧参数（`history_flags = CAMERA_HISTORY_VALID`）。
     #[inline]
     #[must_use]
     pub const fn valid() -> Self {
@@ -391,7 +316,6 @@ impl TaaFrameParams {
         }
     }
 
-    /// 构造历史失效帧参数（`history_flags = 0`，着色器直通输出 `curr_hdr`）。
     #[inline]
     #[must_use]
     pub const fn invalid(reason: HistoryResetReason) -> Self {
@@ -401,7 +325,6 @@ impl TaaFrameParams {
         }
     }
 
-    /// 直接从 [`StrategyFrameInput`] 与可选历史失效原因推导帧参数。
     #[must_use]
     pub fn from_frame_input(input: &StrategyFrameInput, pending_reset: HistoryResetReason) -> Self {
         if !pending_reset.is_empty() {
@@ -413,7 +336,6 @@ impl TaaFrameParams {
         }
     }
 
-    /// 判断本帧 TAA 是否允许消费历史缓冲。
     #[inline]
     #[must_use]
     pub const fn is_history_valid(&self) -> bool {
@@ -445,30 +367,18 @@ struct HistoryMipGenPushConstants {
 
 const _: () = assert!(core::mem::size_of::<HistoryMipGenPushConstants>() == 16);
 
-/// [`TaaPart`] 的显式 Pass 与画布配置。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TaaPassConfig {
-    /// 最大历史混合权重（合法范围 `[0.0, 0.98]`，默认 `0.90`）。
     pub history_blend_max: f32,
-    /// YCoCg 3×3 Variance Clipping 系数 `γ`（合法范围 `[1.0, 1.25]`，默认 `1.15`）。
     pub variance_clip_gamma: f32,
-    /// `ReactiveMask` 调制强度（合法范围 `[0.0, 1.0]`，默认 `1.0`）。
     pub reactive_strength: f32,
-    /// 推荐的 Halton(2,3) 相机抖动周期（默认 16 帧）。
     pub jitter_period: TaaJitterPeriod,
-    /// 生成的历史颜色 Mip 金字塔层数（含 Mip 0，合法范围 `1..=6`，默认 `5`）。
     pub history_mip_levels: u32,
-    /// 线性 HDR 安全钳制上限（必须为有限正数，默认 `65000.0`）。
     pub clamp_max_luma: f32,
-    /// TAA Resolve Pass 名称。
     pub resolve_pass_name: String,
-    /// `HistoryColorMipGen` 降采样 Pass 名称前缀（追加 `_mip{level}`）。
     pub mip_gen_pass_prefix: String,
-    /// TAA 历史 HDR 颜色画布名称（Mip 0，`CanvasLifetime::History`）。
     pub history_canvas_name: String,
-    /// 是否标记最终 Pass 具备外部副作用（防止孤立测试被死 Pass 剔除）。
     pub side_effect: bool,
-    /// 是否允许中间 Pass 离屏抓帧导出。
     pub capture_output: bool,
 }
 
@@ -479,7 +389,6 @@ impl Default for TaaPassConfig {
 }
 
 impl TaaPassConfig {
-    /// 构造标准 R4 线性 HDR TAA 配置（5 级历史 Mip 金字塔、`γ = 1.15`、最大历史权重 `0.90`）。
     #[must_use]
     pub fn standard() -> Self {
         Self {
@@ -497,7 +406,6 @@ impl TaaPassConfig {
         }
     }
 
-    /// Fail-Fast 校验全部标量参数与命名约束。
     pub fn validate(&self) -> RenderResult<()> {
         if !self.history_blend_max.is_finite() || !(0.0..=0.98).contains(&self.history_blend_max) {
             return Err(RenderError::InvalidInput(format!(
@@ -544,60 +452,40 @@ impl TaaPassConfig {
     }
 }
 
-/// [`TaaPart::attach`] 挂载后向调用方策略返回的输出句柄集合。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaaOutputs {
-    /// 解析后的全分辨率线性 HDR 输出画布（即 `curr_taa_hdr` Mip 0，可直接送入 `BloomTonemapPart`）。
     pub resolved_hdr_canvas: CanvasId,
-    /// 供下一帧 SSR 消费的历史颜色 Mip 金字塔画布链（索引 `0` 为全分辨率 `resolved_hdr_canvas`，
-    /// 后续 `1..effective_mip_levels` 为逐级半分辨率 `CanvasLifetime::History` 画布）。
     pub history_mip_canvases: Vec<CanvasId>,
-    /// 本帧实际生成的历史颜色 Mip 总层数（含 Mip 0）。
     pub effective_mip_levels: u32,
-    /// 按执行顺序注入的 Pass 名称列表（`taa_resolve` + `history_color_mip_gen_mip1..`）。
     pub pass_names: Vec<String>,
-    /// 本次挂载注册的全部 PSO 句柄。
     pub pipelines: Vec<ShaderPipelineHandle>,
-    /// 本帧是否有效消费了历史缓冲（`false` 表示首帧或已触发失效直通）。
     pub history_valid: bool,
-    /// 本帧是否挂载并消费了 `ReactiveMask`（`R8Unorm`）。
     pub uses_reactive_mask: bool,
 }
 
-/// 可插拔画风中立线性 HDR 空间 TAA 时序抗锯齿与历史颜色 Mip 金字塔零件。
 #[derive(Debug, Clone)]
 pub struct TaaPart {
     config: TaaPassConfig,
 }
 
 impl TaaPart {
-    /// 校验配置并创建 TAA 零件实例。
     pub fn new(config: TaaPassConfig) -> RenderResult<Self> {
         config.validate()?;
         Ok(Self { config })
     }
 
-    /// 返回当前配置的只读引用。
     #[inline]
     #[must_use]
     pub const fn config(&self) -> &TaaPassConfig {
         &self.config
     }
 
-    /// 运行时更新配置（Fail-Fast 校验，失败时保持原状态不变）。
     pub fn set_config(&mut self, config: TaaPassConfig) -> RenderResult<()> {
         config.validate()?;
         self.config = config;
         Ok(())
     }
 
-    /// 向调用方 [`StrategyFramePlan`] 注入线性 HDR `TAAResolve` 与 `HistoryColorMipGen`（5–6 级 Mip 链）。
-    ///
-    /// - `curr_hdr_canvas`：当前帧抖动渲染的线性 HDR 场景颜色画布（Opaque/SSR/HeightFog/Translucent 之后，需含 `SAMPLED`）；
-    /// - `motion_vectors_canvas`：[`MotionVectorsPart`](crate::passes::MotionVectorsPart) 输出的 `Rg16Float` 速度图；
-    /// - `reactive_mask_canvas`：可选全分辨率 `R8Unorm` `ReactiveMask`（半透明/Toon 描边写入防拖影）；
-    /// - `frame_params`：本帧历史有效标志（[`TaaFrameParams`]）；
-    /// - `viewport_width` / `viewport_height`：当前视口像素尺寸（必须非零）。
     #[expect(
         clippy::too_many_arguments,
         reason = "Pass explicit input canvases and viewport dimensions to avoid implicit defaults"
@@ -665,7 +553,6 @@ impl TaaPart {
             }
         }
 
-        // 1. 注册跨帧 Ping-Pong 历史 HDR 画布（Mip 0 = `curr_taa_hdr`）。
         let history_hdr_canvas = plan.add_canvas(CanvasDesc {
             name: self.config.history_canvas_name.clone(),
             format: CanvasFormat::Rgba16Float,
@@ -775,7 +662,6 @@ impl TaaPart {
         history_mip_canvases.push(history_hdr_canvas);
         let mut pipelines = vec![resolve_pso];
 
-        // 2. 注入 `HistoryColorMipGen`（4-tap Karis 加权 HDR 降采样金字塔，供下一帧 SSR 消费）。
         if has_mip_passes {
             let mip_push_size = core::mem::size_of::<HistoryMipGenPushConstants>() as u32;
             let mip_pso = plan.add_pipeline(build_fullscreen_hdr_pipeline(

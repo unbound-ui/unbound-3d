@@ -1,7 +1,3 @@
-//! 着色器构建脚本：优先通过 `slangc` 将 `.slang` 编译为 SPIR-V 1.6、导出伴随反射 JSON，
-//! 并使用 `spirv-val` 校验；无 `slangc` 环境时自动回退至签入仓库的 `shaders/spv/*.spv` 与
-//! `shaders/spv/*.refl.json` 预编译产物。
-
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,9 +6,7 @@ use std::process::Command;
 use serde_json::{Value, json};
 
 struct ShaderSpec {
-    /// 着色器基础名称（对应 `shaders/<name>.slang` 与 `shaders/spv/<name>.spv`）。
     name: &'static str,
-    /// Slang 管线阶段参数（`vertex`、`fragment` 或 `compute`）。
     stage: &'static str,
 }
 
@@ -153,7 +147,6 @@ fn main() {
     }
 }
 
-/// 优先检查显式环境变量，其次 `$VULKAN_SDK/bin`，最后回退至 `PATH`。
 fn find_tool(env_override: &str, program: &str, probe_flag: &str) -> Option<PathBuf> {
     if let Ok(explicit) = env::var(env_override) {
         let trimmed = explicit.trim();
@@ -243,7 +236,6 @@ fn validate_with_spirv_val(spirv_val: &Path, spv: &Path) {
     }
 }
 
-/// 将 `slangc -reflection-json` 原始输出实时归一化为标准 `ShaderReflectionDesc` JSON 写入 `OUT_DIR`。
 fn export_normalized_reflection(raw_path: &Path, out_path: &Path, stage: &str, entry_point: &str) {
     let raw_text = fs::read_to_string(raw_path).unwrap_or_else(|err| {
         panic!(

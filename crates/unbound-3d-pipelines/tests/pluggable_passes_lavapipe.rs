@@ -1,12 +1,3 @@
-//! Mesa Lavapipe 无头端到端集成测试：验证可插拔通用 Pass 零件库与中间 Pass 抓图能力（Issue #177）。
-//!
-//! 本测试文件全程仅依赖 `unbound-3d-core`、`unbound-3d-render` 公开原语与 `unbound-3d-pipelines`，
-//! 零 `ash` 依赖、零裸 Vulkan 句柄操作，验证外部自定义非 PBR [`RenderStrategy`] 可以：
-//! 1. 按需单独挂载 `DepthNormalPrepassPart`、`CsmShadowPart` 或 `BloomTonemapPart`；
-//! 2. 自由组合多个零件并在单帧中抓取任意命名中间 Pass 的深度、法线、阴影与后处理画布；
-//! 3. 产出确定性 [`RenderDiagnosticsSnapshot`] 与可导出的 PPM P6 视觉调试图像；
-//! 4. 对非法抓图目标（未知 Pass、未写入画布、越界数组层、被剔除死 Pass）执行 Fail-Fast 拦截。
-
 use glam::Mat4;
 use unbound_3d_core::{
     CameraProjection, CameraState, CullMode, MaterialHandle, PbrVertex, RenderLayerMask,
@@ -24,7 +15,6 @@ use unbound_3d_render::{
     look_at_rh_glam, perspective_rh_zo_reverse_z_glam,
 };
 
-/// 构造面向 +Z 方向的单位正方形网格（局部坐标 `[-half, +half]`，位于 `z = 0` 平面）。
 fn unit_front_quad(half_extent: f32) -> (Vec<PbrVertex>, Vec<u32>) {
     let normal = [0.0, 0.0, 1.0];
     let tangent = [1.0, 0.0, 0.0, 1.0];
@@ -66,7 +56,6 @@ fn unit_front_quad(half_extent: f32) -> (Vec<PbrVertex>, Vec<u32>) {
     (vertices, indices)
 }
 
-/// 构造位于 `+Z` 轴看向原点的标准测试相机与 Reverse-Z 视图投影矩阵。
 fn front_camera_and_vp(width: u32, height: u32) -> (CameraState, [[f32; 4]; 4]) {
     let fov_y_rad = 60.0_f32.to_radians();
     let camera = CameraState {
@@ -87,7 +76,6 @@ fn front_camera_and_vp(width: u32, height: u32) -> (CameraState, [[f32; 4]; 4]) 
     (camera, (proj * view).to_cols_array_2d())
 }
 
-/// 为空白输出画布追加最小清屏 Pass，满足 `StrategyFramePlan` 输出画布必须被写入的契约。
 fn append_clear_output_pass(plan: &mut StrategyFramePlan, clear_rgba: [f32; 4]) {
     let output_canvas = plan.output_canvas;
     plan.add_pass(PassDesc {
@@ -110,7 +98,6 @@ fn append_clear_output_pass(plan: &mut StrategyFramePlan, clear_rgba: [f32; 4]) 
     });
 }
 
-/// 仅挂载 `DepthNormalPrepassPart` 的最小非 PBR 自定义策略。
 struct PrepassOnlyStrategy {
     part: DepthNormalPrepassPart,
     view_proj: [[f32; 4]; 4],
@@ -145,7 +132,6 @@ impl RenderStrategy for PrepassOnlyStrategy {
     }
 }
 
-/// 仅挂载 `CsmShadowPart` 的最小非 PBR 自定义策略。
 struct CsmOnlyStrategy {
     part: CsmShadowPart,
 }
@@ -179,7 +165,6 @@ impl RenderStrategy for CsmOnlyStrategy {
     }
 }
 
-/// 仅挂载 `BloomTonemapPart` 的最小非 PBR 自定义策略（使用 HDR 清屏源替代完整 PBR 光照）。
 struct HdrBloomOnlyStrategy {
     hdr_clear: [f32; 4],
     part: BloomTonemapPart,
@@ -246,7 +231,6 @@ impl RenderStrategy for HdrBloomOnlyStrategy {
     }
 }
 
-/// 同时组合 Depth/Normal Prepass + CSM Shadow + HDR + Bloom/Tonemap 的非 PBR 自定义策略。
 struct CombinedNonPbrStrategy {
     prepass: DepthNormalPrepassPart,
     csm: CsmShadowPart,
@@ -468,7 +452,6 @@ fn independent_csm_shadow_part_filters_instances_by_layer_mask_and_writes_depth(
         .with_canvas("csm_shadow_cascade_0", "csm_shadow_depth_cascade_0")
         .with_canvas("csm_shadow_cascade_1", "csm_shadow_depth_cascade_1");
 
-    // 仅挂载未命中 shadow_layer 的实例：阴影深度图应保持全 1.0 清屏值。
     inspector.set_instances(vec![RenderableInstanceEntry {
         instance_id: 10,
         mesh_id: MeshId(10),
@@ -489,7 +472,6 @@ fn independent_csm_shadow_part_filters_instances_by_layer_mask_and_writes_depth(
         "instance outside shadow_layer must not write shadow depth"
     );
 
-    // 切换为命中 shadow_layer 的实例：两级级联均应写入严格小于 1.0 的阴影深度。
     inspector.set_instances(vec![RenderableInstanceEntry {
         instance_id: 11,
         mesh_id: MeshId(10),
@@ -525,7 +507,6 @@ fn independent_bloom_tonemap_part_supports_bloom_enabled_and_tonemap_only_modes(
     let input = StrategyFrameInput::new(64, 64);
     let hdr_clear = [4.0, 4.0, 2.0, 1.0];
 
-    // 模式 A：启用 Bloom + ACES Tonemap（使用较温和曝光便于验证 Bloom 能量叠加增益）
     let mut with_bloom = HdrBloomOnlyStrategy {
         hdr_clear,
         part: BloomTonemapPart::new(BloomTonemapConfig::with_bloom(1.0, 0.8, 0.4))
@@ -565,7 +546,6 @@ fn independent_bloom_tonemap_part_supports_bloom_enabled_and_tonemap_only_modes(
     let stats_bloom = compute_rgba8_channel_stats(final_bloom);
     assert!(stats_bloom.mean_rgba[0] > 200.0);
 
-    // 模式 B：关闭 Bloom，仅保留 ACES Tonemap
     let mut tonemap_only = HdrBloomOnlyStrategy {
         hdr_clear,
         part: BloomTonemapPart::new(BloomTonemapConfig::tonemap_only(0.4))
@@ -648,7 +628,6 @@ fn combined_non_pbr_strategy_multi_pass_capture_determinism_ppm_and_fail_fast() 
         .with_canvas("post_bloom_extract", "post_bloom_bright")
         .with_primary("post_tonemap");
 
-    // 连续执行两帧完全相同输入，验证确定性诊断快照与抓图摘要哈希逐位一致。
     let report_a = inspector
         .capture_strategy(&mut strategy, &input, &requests)
         .expect("frame A must succeed");
@@ -676,7 +655,6 @@ fn combined_non_pbr_strategy_multi_pass_capture_determinism_ppm_and_fail_fast() 
         "dead_unused_pass should be culled and reported in diagnostics"
     );
 
-    // 验证中间 Pass 抓图可导出标准 PPM P6 二进制流供 Agent 视觉调试消费。
     let normal_cap = report_a
         .find_capture("depth_normal_prepass", Some("prepass_normal"))
         .expect("normal capture");
@@ -688,21 +666,18 @@ fn combined_non_pbr_strategy_multi_pass_capture_determinism_ppm_and_fail_fast() 
         expected_header.len() + (width * height * 3) as usize
     );
 
-    // Fail-Fast 1：抓取不存在的 Pass 名称
     let bad_pass = PassCaptureRequestSet::new().with_primary("non_existent_pass");
     let err = inspector
         .capture_strategy(&mut strategy, &input, &bad_pass)
         .expect_err("unknown pass capture must fail fast");
     assert!(matches!(err, RenderError::InvalidInput(_)));
 
-    // Fail-Fast 2：抓取被 RenderGraph 剔除的死 Pass
     let culled_pass = PassCaptureRequestSet::new().with_primary("dead_unused_pass");
     let err = inspector
         .capture_strategy(&mut strategy, &input, &culled_pass)
         .expect_err("culled pass capture must fail fast");
     assert!(matches!(err, RenderError::InvalidInput(_)));
 
-    // Fail-Fast 3：抓取该 Pass 未写入的画布名
     let unwritten_canvas =
         PassCaptureRequestSet::new().with_canvas("depth_normal_prepass", "output_color");
     let err = inspector
@@ -710,7 +685,6 @@ fn combined_non_pbr_strategy_multi_pass_capture_determinism_ppm_and_fail_fast() 
         .expect_err("unwritten canvas capture must fail fast");
     assert!(matches!(err, RenderError::InvalidInput(_)));
 
-    // Fail-Fast 4：抓取越界的 array_layer
     let bad_layer =
         PassCaptureRequestSet::new().with_canvas_layer("depth_normal_prepass", "prepass_normal", 1);
     let err = inspector

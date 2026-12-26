@@ -1,8 +1,3 @@
-//! 可替换整帧渲染策略（[`RenderStrategy`]）与单帧声明式构图计划契约。
-//!
-//! 无论策略内部采用何种多 Pass 拓扑（延迟、前向、风格化卡通、Compute 粒子或自定义后处理），
-//! 均通过本模块的画风中立契约表达，并在最终出口遵守 `SrgbEncodedUnorm8` 宿主合成契约。
-
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
@@ -16,51 +11,32 @@ use crate::contract::pass_desc::{
 use crate::contract::shader_pipeline::{ShaderPipelineDesc, ShaderPipelineHandle};
 use crate::error::{RenderError, RenderResult};
 
-/// 策略最终输出色彩空间契约（对接 `unbound-3d-host` 与 `unbound-ui` 合成器）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum OutputColorContract {
-    /// 线性空间渲染后经色调映射与 `linear_to_srgb` 编码输出至 `R8G8B8A8_UNORM` 目标。
     #[default]
     SrgbEncodedUnorm8,
 }
 
-/// 每帧传递给 [`RenderStrategy`] 的画风中立输入上下文。
-///
-/// 不包含任何 PBR 专属参数（如粗糙度/金属度调试覆盖或固定光照模型字段），
-/// 由各策略自行持有或通过独立配置注入其业务参数。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StrategyFrameInput {
-    /// 当前视口输出宽度（像素）。
     pub viewport_width: u32,
-    /// 当前视口输出高度（像素）。
     pub viewport_height: u32,
-    /// 视口动态渲染缩放因子（默认 `1.0`）。
     pub render_scale: f32,
-    /// 逻辑帧序号（单调递增）。
     pub frame_index: u64,
-    /// 全局 Bindless 资源池当前帧世代。
     pub frame_generation: FrameGeneration,
-    /// 距离上一帧的时间间隔（秒）。
     pub delta_seconds: f32,
-    /// 当前视口相机状态快照。
     pub camera: CameraState,
-    /// 宿主提供的最终输出目标画布名称。
     pub output_canvas_name: String,
-    /// 宿主最终输出目标像素格式。
     pub output_format: CanvasFormat,
-    /// 上一帧未抖动（unjittered）视图投影矩阵（`None` 表示首帧或相机切镜，下游安全回退为零速度）。
     #[serde(default)]
     pub prev_view_proj: Option<[[f32; 4]; 4]>,
-    /// 当前帧亚像素相机抖动偏移（NDC 空间 `[x, y]`，未启用 TAA 时为 `[0.0, 0.0]`）。
     #[serde(default)]
     pub jitter_ndc: [f32; 2],
-    /// 上一帧亚像素相机抖动偏移（NDC 空间 `[x, y]`，默认 `[0.0, 0.0]`）。
     #[serde(default)]
     pub prev_jitter_ndc: [f32; 2],
 }
 
 impl StrategyFrameInput {
-    /// 构造给定视口尺寸的默认画风中立帧输入。
     #[must_use]
     pub fn new(viewport_width: u32, viewport_height: u32) -> Self {
         Self {
@@ -79,14 +55,12 @@ impl StrategyFrameInput {
         }
     }
 
-    /// 设置上一帧未抖动视图投影矩阵（`None` 表示首帧或历史失效）。
     #[must_use]
     pub const fn with_prev_view_proj(mut self, prev_view_proj: Option<[[f32; 4]; 4]>) -> Self {
         self.prev_view_proj = prev_view_proj;
         self
     }
 
-    /// 设置当前帧与上一帧的 NDC 亚像素抖动偏移。
     #[must_use]
     pub const fn with_jitter_ndc(
         mut self,
@@ -98,7 +72,6 @@ impl StrategyFrameInput {
         self
     }
 
-    /// 返回当前帧是否携带有效有限的上一帧相机历史矩阵。
     #[inline]
     #[must_use]
     pub fn has_valid_camera_history(&self) -> bool {
@@ -107,24 +80,15 @@ impl StrategyFrameInput {
     }
 }
 
-/// [`RenderStrategy`] 为单帧生成的纯声明式构图计划。
-///
-/// 包含本帧所需画布描述符、`ShaderPipeline` 描述符、Pass 序列与最终输出画布句柄，
-/// 由 `RenderGraph` 执行器在后续编译与调度阶段统一执行屏障推导与显存管理。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StrategyFramePlan {
-    /// 本帧声明的全部画布描述符（索引即对应 [`CanvasId`]）。
     pub canvases: Vec<CanvasDesc>,
-    /// 本帧引用的全部 `ShaderPipeline` 描述符（索引即对应 [`ShaderPipelineHandle`]）。
     pub pipelines: Vec<ShaderPipelineDesc>,
-    /// 本帧声明的全部 Graphics / Compute Pass 描述符。
     pub passes: Vec<PassDesc>,
-    /// 最终交付给宿主合成的输出画布句柄。
     pub output_canvas: CanvasId,
 }
 
 impl StrategyFramePlan {
-    /// 创建以指定最终输出画布描述符为根（`CanvasId(0)`）的空构图计划。
     #[must_use]
     pub fn new(output_canvas_desc: CanvasDesc) -> Self {
         Self {
@@ -135,7 +99,6 @@ impl StrategyFramePlan {
         }
     }
 
-    /// 向计划中注册一张新画布并返回其 [`CanvasId`]（超出 `u32::MAX - 1` 上限时返回 [`CanvasId::INVALID`]，交由 `validate()` 拦截）。
     pub fn add_canvas(&mut self, desc: CanvasDesc) -> CanvasId {
         let id = u32::try_from(self.canvases.len())
             .ok()
@@ -145,7 +108,6 @@ impl StrategyFramePlan {
         id
     }
 
-    /// 向计划中注册一个 `ShaderPipeline` 描述符并返回其 [`ShaderPipelineHandle`]（超出上限时返回 [`ShaderPipelineHandle::INVALID`]，交由 `validate()` 拦截）。
     pub fn add_pipeline(&mut self, desc: ShaderPipelineDesc) -> ShaderPipelineHandle {
         let handle = u32::try_from(self.pipelines.len())
             .ok()
@@ -155,12 +117,10 @@ impl StrategyFramePlan {
         handle
     }
 
-    /// 向计划中追加一个 Pass 描述符。
     pub fn add_pass(&mut self, pass: PassDesc) {
         self.passes.push(pass);
     }
 
-    /// 纯 CPU 校验构图计划的完整性与自洽性（画布唯一性、附件与指令类型匹配、句柄边界）。
     pub fn validate(&self) -> RenderResult<()> {
         if self.canvases.is_empty() {
             return Err(RenderError::InvalidInput(
@@ -344,7 +304,6 @@ impl StrategyFramePlan {
     }
 }
 
-/// 校验指令携带的 Push Constant 字节数组长度上限与 4 字节对齐约束。
 fn validate_push_constants(
     pass_name: &str,
     push_constants: &[u8],
@@ -368,26 +327,17 @@ fn validate_push_constants(
     Ok(())
 }
 
-/// 定义一整帧多 Pass 渲染流程的可替换策略契约。
-///
-/// 官方 `DefaultPbrStrategy` 与外部业务自定义风格化策略（如混合延迟/前向、卡通着色、
-/// 自定义描边、Compute 粒子与后处理）均通过实现本 trait 平等挂载至 `Viewport3DHostController`。
 pub trait RenderStrategy: Send + 'static {
-    /// 返回策略名称（用于诊断快照与调试观测）。
     fn name(&self) -> &str;
 
-    /// 返回该策略最终交付给宿主合成器的色彩空间契约（默认 [`OutputColorContract::SrgbEncodedUnorm8`]）。
     fn output_color_contract(&self) -> OutputColorContract {
         OutputColorContract::SrgbEncodedUnorm8
     }
 
-    /// 视口物理像素尺寸发生变化时触发的可选生命周期钩子。
     fn on_resize(&mut self, _width: u32, _height: u32) {}
 
-    /// 策略从视口卸载或设备重建销毁前触发的可选生命周期钩子。
     fn on_detach(&mut self) {}
 
-    /// 根据当前帧画风中立输入构建单帧声明式构图计划。
     fn build_frame_plan(&mut self, input: &StrategyFrameInput) -> RenderResult<StrategyFramePlan>;
 }
 
@@ -408,7 +358,6 @@ mod tests {
     };
     use crate::error::RenderResult;
 
-    /// 仅依赖底座公开契约的最小自定义风格化策略示例（零 PBR 类型、零 Vulkan 句柄）。
     struct MinimalCustomStrategy {
         resized_to: Option<(u32, u32)>,
     }
@@ -592,13 +541,11 @@ mod tests {
         let input = StrategyFrameInput::new(320, 180);
         let base_plan = strategy.build_frame_plan(&input).expect("valid base plan");
 
-        // Compute Pass 不得执行 Draw 指令。
         let mut bad_cmd = base_plan.clone();
         let draw_cmd = bad_cmd.passes[1].commands[0].clone();
         bad_cmd.passes[0].commands.push(draw_cmd);
         assert!(bad_cmd.validate().is_err());
 
-        // HistoryPreviousRead 不得引用非 History 生命周期画布。
         let mut bad_history = base_plan.clone();
         bad_history.passes[0].accesses.push(PassResourceBinding {
             canvas: bad_history.output_canvas,
@@ -606,7 +553,6 @@ mod tests {
         });
         assert!(bad_history.validate().is_err());
 
-        // Push Constant 超出管线声明大小或未 4 字节对齐时必须拦截。
         let mut bad_push = base_plan;
         if let PassCommand::Draw(ref mut draw) = bad_push.passes[1].commands[0] {
             draw.push_constants = vec![1, 2, 3, 4];

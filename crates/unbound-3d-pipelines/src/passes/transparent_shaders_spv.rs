@@ -1,5 +1,3 @@
-//! 场景快照与半透明折射 Pass 预编译 SPIR-V 指令字（经 `glslangValidator --target-env vulkan1.3` + `spirv-opt -O` 编译并由 `spirv-val --target-env vulkan1.3` 校验）。
-
 #[rustfmt::skip]
 pub const SCENE_SNAPSHOT_VERT_SPV: &[u32] = &[
     0x07230203, 0x00010600, 0x0008000b, 0x0000002f, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,

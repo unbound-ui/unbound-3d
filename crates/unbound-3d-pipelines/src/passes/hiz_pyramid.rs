@@ -1,15 +1,3 @@
-//! Style-neutral, configurable Hi-Z conservative min-depth pyramid pass part ([`HiZPyramidPart`]).
-//!
-//! Designed for zero-modification reuse across:
-//! - R4 `#221` Screen-Space Reflections (`is_history = false`, transient per-frame pyramid),
-//! - R5 `#252` Near-field SSGI (`is_history = false`, transient per-frame pyramid), and
-//! - R5 `#248` Two-Pass Hi-Z Occlusion Culling (`is_history = false` for pass-1 mid-pyramid,
-//!   `is_history = true` for pass-2 final pyramid consumed as `prev_hiz` on the next frame).
-//!
-//! Uses Reverse-Z (`near = 1.0, far = 0.0`) conservative `min` reduction with odd-dimension
-//! 3-tap border sampling (up to 9 taps at an odd-by-odd corner) so every coarse texel strictly
-//! lower-bounds all covered mip-0 depth texels with zero missed pixels.
-
 use bytemuck::{Pod, Zeroable};
 use serde::{Deserialize, Serialize};
 use unbound_3d_render::{
@@ -22,10 +10,8 @@ use unbound_3d_render::{
 
 use crate::passes::hiz_pyramid_spv::{HIZ_COPY_MIP0_SPV, HIZ_DOWNSAMPLE_SPV};
 
-/// Workgroup size `[x, y, z]` used by both mip-0 copy and mip downsample compute dispatches.
 pub const HIZ_WORKGROUP_SIZE: [u32; 3] = [8, 8, 1];
 
-/// 24-byte push constants shared by mip-0 copy and per-mip downsample dispatches.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
 struct HiZPushConstants {
@@ -37,26 +23,15 @@ struct HiZPushConstants {
     dst_mip: u32,
 }
 
-/// Explicit configuration for [`HiZPyramidPart`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HiZPyramidConfig {
-    /// Whether the Hi-Z pyramid pass is enabled; when `false`, no canvas or pass is added.
     pub enabled: bool,
-    /// Input Reverse-Z depth canvas name (default `"prepass_depth"`).
     pub source_depth_canvas: String,
-    /// Output `R32Float` Hi-Z pyramid canvas name (default `"hiz_depth"`).
     pub target_hiz_canvas: String,
-    /// `false` allocates `CanvasLifetime::Transient`; `true` allocates `CanvasLifetime::History`
-    /// so the next frame can read `prev_hiz` (used by R5 `#248` two-pass occlusion culling).
     pub is_history: bool,
-    /// Pass name prefix (default `"hiz_pyramid"`), allowing multiple instances in one frame.
     pub pass_name_prefix: String,
-    /// Requested mip count; `0` expands automatically to the full pyramid
-    /// `floor(log2(max(width, height))) + 1`.
     pub mip_levels: u32,
-    /// Keep the pass alive even if no downstream pass consumes `target_hiz_canvas`.
     pub side_effect: bool,
-    /// Allow intermediate capture of `target_hiz_canvas`.
     pub capture_output: bool,
 }
 
@@ -67,7 +42,6 @@ impl Default for HiZPyramidConfig {
 }
 
 impl HiZPyramidConfig {
-    /// Construct the default transient full-pyramid configuration (`prepass_depth` -> `hiz_depth`).
     #[must_use]
     pub fn standard() -> Self {
         Self {
@@ -82,7 +56,6 @@ impl HiZPyramidConfig {
         }
     }
 
-    /// Validate configuration invariants before constructing [`HiZPyramidPart`].
     pub fn validate(&self) -> RenderResult<()> {
         if self.source_depth_canvas.is_empty() || self.target_hiz_canvas.is_empty() {
             return Err(RenderError::InvalidInput(
@@ -103,24 +76,16 @@ impl HiZPyramidConfig {
     }
 }
 
-/// Handles and resolved mip chain metadata returned by [`HiZPyramidPart::attach`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HiZPyramidOutputs {
-    /// Name of the injected Hi-Z compute pass.
     pub pass_name: String,
-    /// Handle of the `R32Float` Hi-Z pyramid canvas.
     pub hiz_canvas: CanvasId,
-    /// Resolved physical mip level count (`>= 1`).
     pub mip_levels: u32,
-    /// Pixel extents `(width, height)` for each mip level `0..mip_levels`.
     pub mip_extents: Vec<(u32, u32)>,
-    /// Compute PSO handle for mip-0 depth copy.
     pub copy_pipeline: ShaderPipelineHandle,
-    /// Compute PSO handle for mip `k - 1 -> k` min-depth downsample (`None` when `mip_levels == 1`).
     pub downsample_pipeline: Option<ShaderPipelineHandle>,
 }
 
-/// Compute the full mip pyramid count `floor(log2(max(width, height))) + 1` (minimum 1).
 #[inline]
 #[must_use]
 pub const fn compute_hiz_full_mip_levels(width: u32, height: u32) -> u32 {
@@ -129,7 +94,6 @@ pub const fn compute_hiz_full_mip_levels(width: u32, height: u32) -> u32 {
     u32::BITS - safe_dim.leading_zeros()
 }
 
-/// Resolve the effective mip level count and per-mip `(width, height)` extents.
 #[must_use]
 pub fn compute_hiz_mip_extents(
     base_width: u32,
@@ -155,9 +119,6 @@ pub fn compute_hiz_mip_extents(
     extents
 }
 
-/// Pure CPU reference implementation of one Reverse-Z conservative min-depth downsample step.
-///
-/// Mirrors `hiz_downsample.comp.slang` bit-for-bit, including odd-dimension 3-tap borders.
 #[must_use]
 pub fn downsample_hiz_min_cpu(
     src: &[f32],
@@ -200,29 +161,22 @@ pub fn downsample_hiz_min_cpu(
     (dst_w, dst_h, dst)
 }
 
-/// Pluggable Hi-Z conservative min-depth pyramid pass part.
 #[derive(Debug, Clone)]
 pub struct HiZPyramidPart {
     config: HiZPyramidConfig,
 }
 
 impl HiZPyramidPart {
-    /// Validate configuration and construct a [`HiZPyramidPart`].
     pub fn new(config: HiZPyramidConfig) -> RenderResult<Self> {
         config.validate()?;
         Ok(Self { config })
     }
 
-    /// Return a read-only reference to the active configuration.
     #[must_use]
     pub const fn config(&self) -> &HiZPyramidConfig {
         &self.config
     }
 
-    /// Attach the Hi-Z pyramid canvas and compute pass to `plan`.
-    ///
-    /// When `config.enabled == false`, returns `Ok(None)` without registering any canvas
-    /// (preventing unconditional `History` canvas allocation).
     pub fn attach(
         &self,
         plan: &mut StrategyFramePlan,
@@ -460,7 +414,6 @@ mod tests {
 
     #[test]
     fn hiz_odd_dimension_cpu_downsample_captures_border_minimum() {
-        // 5x5 grid with a single minimum value in the bottom-right odd border corner (4, 4).
         let mut src = vec![0.8_f32; 25];
         src[4 * 5 + 4] = 0.05;
         let (dw, dh, dst) = downsample_hiz_min_cpu(&src, 5, 5);

@@ -1,14 +1,3 @@
-//! `unbound-3d-render`：画风中立、无表达上限的 Vulkan 1.3（Dynamic Rendering + Synchronization2）渲染底座。
-//!
-//! 严格遵循 ADR-0003 平权拓扑，不包含任何 PBR 专属着色器、硬编码三段式流程或特权结构；
-//! 统一向官方 `unbound-3d-pipelines` 与外部自定义 `RenderStrategy` 开放以下 6 项公开原语：
-//! - 可执行 `RenderGraph` 运行时与瞬态/跨帧历史画布池（[`render_graph`]）；
-//! - 单轨 Vulkan 1.3 Bindless 资源池与安全延迟销毁（[`bindless`]）；
-//! - 完整 Graphics / Compute `ShaderPipeline` 状态翻译与 PSO 缓存（[`shader_pipeline`]）；
-//! - 按 `RenderLayerMask` 筛选、无顶点全屏、Vertex Pulling、Instanced 与 Indirect 绘制原语（[`draw_primitives`]）；
-//! - `slangc` 离线/热重载编译、反射导出与可选 `unbound.*` Slang 公共模块（[`shader_toolchain`]）；
-//! - 共享 Mesh / 骨骼 / 纹理基础显存设施与画风中立无头设备 [`HeadlessDevice`]（[`headless`]）。
-
 pub mod batching;
 pub mod bindless;
 pub mod contract;

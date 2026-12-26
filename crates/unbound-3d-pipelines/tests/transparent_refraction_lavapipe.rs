@@ -1,15 +1,3 @@
-//! Mesa Lavapipe 无头端到端集成测试：验证三队列半透明排序、场景背景快照与基础折射 Pass（Issue #222）。
-//!
-//! 全程仅依赖 `unbound-3d-core`、`unbound-3d-render` 公开 API 与 `unbound-3d-pipelines`，零 `ash` 依赖。
-//! 定量验证以下核心契约：
-//! 1. 三队列筛选与 Back-to-Front 排序：远红 + 近蓝两层 50% 半透明叠加准确产出 `(0.25, 0.0, 0.50)`，
-//!    且半透明绘制严格保持只读深度（`depth_write = false`），不破坏不透明深度缓冲；
-//! 2. 场景背景快照：支持 `FULL_VIEWPORT` / `HALF_VIEWPORT` HDR 拷贝与可选 `R32Float` 深度快照；
-//! 3. 基础屏幕空间折射与零前景渗色：法线倾斜玻璃对背景产生可量化 UV 偏移；当折射偏移落入前景
-//!    不透明遮挡物时，基于 Reverse-Z 深度对比自动回退原始屏幕 UV，前景颜色渗漏严格 `< 0.05`；
-//! 4. 零开销跳过与片元级高度雾挂点：无半透明实例时自动跳过快照与半透明 Pass；启用高度雾挂点时
-//!    半透明片元按预期叠加雾色。
-
 use unbound_3d_core::{
     CameraProjection, CameraState, CullMode, FrontFace, HeightFogConfig, MaterialHandle, PbrVertex,
     RenderLayerMask,
@@ -30,7 +18,6 @@ use unbound_3d_render::{
     filter_and_sort_instances, look_at_rh_glam, perspective_rh_zo_reverse_z_glam,
 };
 
-/// 最小不透明顶点色顶点着色器（仅用于构造测试不透明背景与前景遮挡物）。
 #[rustfmt::skip]
 const OPAQUE_COLOR_VERT_SPV: &[u32] = &[
     0x07230203, 0x00010600, 0x0008000b, 0x00000028, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
@@ -76,7 +63,6 @@ const OPAQUE_COLOR_VERT_SPV: &[u32] = &[
     0x000100fd, 0x00010038,
 ];
 
-/// 最小不透明顶点色片元着色器。
 #[rustfmt::skip]
 const OPAQUE_COLOR_FRAG_SPV: &[u32] = &[
     0x07230203, 0x00010600, 0x0008000b, 0x00000013, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
@@ -97,7 +83,6 @@ const OPAQUE_COLOR_FRAG_SPV: &[u32] = &[
     0x0003003e, 0x00000009, 0x00000012, 0x000100fd, 0x00010038,
 ];
 
-/// 构造矩形平面网格（指定 `[x_min, x_max] x [y_min, y_max]`、深度 `z`、法线与顶点 RGB 色）。
 fn colored_quad_mesh(
     x_min: f32,
     x_max: f32,
@@ -146,7 +131,6 @@ fn colored_quad_mesh(
     (vertices, indices)
 }
 
-/// 构造位于 `+Z` 轴看向原点的标准 Reverse-Z 测试相机与视图投影矩阵。
 fn front_camera_and_vp(width: u32, height: u32) -> (CameraState, [[f32; 4]; 4]) {
     let fov_y_rad = 60.0_f32.to_radians();
     let camera = CameraState {
@@ -167,7 +151,6 @@ fn front_camera_and_vp(width: u32, height: u32) -> (CameraState, [[f32; 4]; 4]) 
     (camera, (proj * view).to_cols_array_2d())
 }
 
-/// 测试用自定义策略：不透明 Pass -> 场景快照 -> 半透明折射 Pass。
 struct TransparentTestStrategy {
     opaque_clear: [f32; 4],
     opaque_layer_mask: RenderLayerMask,
@@ -319,7 +302,6 @@ impl RenderStrategy for TransparentTestStrategy {
 
 #[test]
 fn lavapipe_three_queue_back_to_front_blending_order_and_readonly_depth() {
-    // 1. 纯 CPU 三队列（Opaque / AlphaTest / Transparent）Back-to-Front 排序核验。
     let entries = [
         RenderableInstanceEntry {
             instance_id: 1,
@@ -346,7 +328,6 @@ fn lavapipe_three_queue_back_to_front_blending_order_and_readonly_depth() {
             buffer_slot: 2,
         },
     ];
-    // quantized_depth 越大表示越远；实例 3（40000）远于实例 2（10000）。
     let metadata = [
         SortedInstanceMetadata::new(RenderPassBucket::Opaque, 30_000),
         SortedInstanceMetadata::new(RenderPassBucket::Transparent, 10_000),
@@ -371,7 +352,6 @@ fn lavapipe_three_queue_back_to_front_blending_order_and_readonly_depth() {
         "Transparent bucket must sort far (depth=40000, id=3) before near (depth=10000, id=2)"
     );
 
-    // 2. Lavapipe 真实 GPU 渲染验证：故意按近先远后输入两层 50% 半透明片元，验证按远先近后正确混合。
     let mut inspector =
         IntermediateCaptureInspector::new().expect("Lavapipe inspector must initialize");
     let width = 64_u32;
@@ -418,7 +398,6 @@ fn lavapipe_three_queue_back_to_front_blending_order_and_readonly_depth() {
         opaque_mvp: vp,
         snapshot_part: SceneSnapshotPart::new(snap_cfg).expect("snapshot part"),
         transparent_part: TransparentRefractionPart::new(trans_cfg).expect("transparent part"),
-        // 故意先传近处蓝色，再传远处红色，验证零件内部自动按 Back-to-Front 排成先红后蓝。
         transparent_draws: vec![
             TransparentDrawInput {
                 layer_mask: RenderLayerMask::layer(1),
@@ -462,7 +441,6 @@ fn lavapipe_three_queue_back_to_front_blending_order_and_readonly_depth() {
         .as_rgba16f_f32()
         .expect("decode Rgba16Float scene_hdr");
     let center = pixels[((height / 2) * width + (width / 2)) as usize];
-    // 正确 Back-to-Front（先红后蓝，各 50% alpha）：R = 0.25, G = 0.0, B = 0.50。
     assert!(
         (center[0] - 0.25).abs() < 0.03
             && center[1].abs() < 0.02
@@ -471,7 +449,6 @@ fn lavapipe_three_queue_back_to_front_blending_order_and_readonly_depth() {
         "Back-to-Front 50% far-red + 50% near-blue must produce ~(0.25, 0.0, 0.50), got {center:?}"
     );
 
-    // 验证半透明 Pass 未覆写深度缓冲（中心深度仍保持清屏值 0.0）。
     let depth_cap = report
         .find_capture("opaque_scene", Some("scene_depth"))
         .expect("captured scene_depth");
@@ -493,15 +470,12 @@ fn lavapipe_refraction_uv_shift_and_zero_foreground_bleeding() {
     let height = 64_u32;
     let (camera, vp) = front_camera_and_vp(width, height);
 
-    // 左红右绿不透明背景板（位于 z = -3.0）。
     let (bg_left_v, bg_left_i) =
         colored_quad_mesh(-6.0, 0.0, -4.0, 4.0, -3.0, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
     let (bg_right_v, bg_right_i) =
         colored_quad_mesh(0.0, 6.0, -4.0, 4.0, -3.0, [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]);
-    // 蓝色不透明前景遮挡物（位于 z = +0.5，在玻璃前方，覆盖右半屏 x >= 0）。
     let (fg_right_v, fg_right_i) =
         colored_quad_mesh(0.0, 4.0, -4.0, 4.0, 0.5, [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]);
-    // 法线向 +X 倾斜的折射玻璃板（位于 z = -1.0，覆盖画面中心）。
     let tilted_normal = [0.65, 0.0, 0.76];
     let (glass_v, glass_i) =
         colored_quad_mesh(-2.0, 2.0, -2.0, 2.0, -1.0, tilted_normal, [1.0, 1.0, 1.0]);
@@ -562,7 +536,6 @@ fn lavapipe_refraction_uv_shift_and_zero_foreground_bleeding() {
     input.camera = camera;
     let probe_idx = ((height / 2) * width + (width / 2 - 3)) as usize;
 
-    // 子用例 A：无前景遮挡，验证折射使中心偏左 3px 的像素向右偏移采样到右半屏绿色背景。
     let mut snap_cfg = SceneSnapshotConfig::full_resolution().with_depth_snapshot(true);
     snap_cfg.side_effect = true;
     let mut trans_cfg = TransparentRefractionConfig::standard(RenderLayerMask::ALL);
@@ -603,7 +576,6 @@ fn lavapipe_refraction_uv_shift_and_zero_foreground_bleeding() {
         "tilted refractive glass just left of center must shift UV into right green backdrop, got {probe_refract:?}"
     );
 
-    // 对照组：thickness = 0.0（零折射偏移）时同一像素应直接透出左半屏红色背景。
     refract_strategy.transparent_draws[0].material.thickness = 0.0;
     let unshifted_report = inspector
         .capture_strategy(&mut refract_strategy, &input, &captures)
@@ -619,7 +591,6 @@ fn lavapipe_refraction_uv_shift_and_zero_foreground_bleeding() {
         "zero-thickness glass just left of center must stay on left red backdrop, got {probe_unshifted:?}"
     );
 
-    // 子用例 B：在右半屏玻璃前方放置蓝色不透明前景遮挡物，验证零前景渗色（自动回退原屏幕 UV）。
     let mut fg_strategy = TransparentTestStrategy {
         opaque_clear: [0.0, 0.0, 0.0, 1.0],
         opaque_layer_mask: layer_bg | layer_fg,
@@ -652,7 +623,6 @@ fn lavapipe_refraction_uv_shift_and_zero_foreground_bleeding() {
         probe_fg[2] < 0.05 && probe_fg[0] > 0.7,
         "foreground blue occluder must NOT bleed into refracted glass (fallback to red screen UV), got {probe_fg:?}"
     );
-    // 右半屏前景不透明物体自身必须通过硬件深度测试完全遮挡后方玻璃。
     let right_fg_pixel = fg_pixels[((height / 2) * width + (width * 3 / 4)) as usize];
     assert!(
         right_fg_pixel[2] > 0.8 && right_fg_pixel[0] < 0.1 && right_fg_pixel[1] < 0.1,
@@ -686,7 +656,6 @@ fn lavapipe_half_res_snapshot_auto_skip_and_height_fog_hook() {
     let mut input = StrategyFrameInput::new(width, height);
     input.camera = camera;
 
-    // 1. 场景无半透明实例时自动跳过快照与半透明 Pass。
     let mut skip_strategy = TransparentTestStrategy {
         opaque_clear: [0.2, 0.4, 0.6, 1.0],
         opaque_layer_mask: RenderLayerMask::EMPTY,
@@ -718,7 +687,6 @@ fn lavapipe_half_res_snapshot_auto_skip_and_height_fog_hook() {
         "when no transparent instances exist, snapshot and transparent passes must be skipped"
     );
 
-    // 2. HALF_VIEWPORT 快照分辨率 + 片元级高度雾挂点核验。
     let mut half_cfg = SceneSnapshotConfig::half_resolution().with_depth_snapshot(true);
     half_cfg.side_effect = true;
     let mut trans_cfg = TransparentRefractionConfig::standard(RenderLayerMask::ALL);
@@ -785,7 +753,6 @@ fn lavapipe_half_res_snapshot_auto_skip_and_height_fog_hook() {
         .as_rgba16f_f32()
         .expect("decode fogged transparent hdr");
     let fog_center = fogged_pixels[((height / 2) * width + (width / 2)) as usize];
-    // 纯红片元在强青色高度雾（density=0.5, dist~4.5）作用下，G/B 通道显著抬升、R 通道显著衰减。
     assert!(
         fog_center[1] > 0.6 && fog_center[2] > 0.6 && fog_center[0] < 0.4,
         "height fog hook must blend cyan fog onto distant red transparent quad, got {fog_center:?}"

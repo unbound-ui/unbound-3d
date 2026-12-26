@@ -1,8 +1,3 @@
-//! `MixedStyleStrategy` 离屏分层着色 Pass 内嵌 SPIR-V 字节码（由 `slangc` + `spirv-val` 编译校验）。
-//!
-//! 包含 `hdr_pbr_opaque`、`hdr_toon_opaque` 与 `hdr_toon_outline` 三组着色器，
-//! 直接导入 `unbound.gtao` 与 `unbound.toon_shading` 公共模块。
-
 pub(crate) const MIXED_PBR_VERT_SPV: &[u32] = &[
     0x07230203, 0x00010600, 0x00280000, 0x00000028, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
     0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,

@@ -1,8 +1,3 @@
-//! 确定性绘制调用排序键、实例化合批与视锥剔除 + LOD 滞回一体化管线。
-//!
-//! 100% 纯 CPU 无头可测，仅使用确定性有序集合（`BTreeMap` / `BTreeSet`），
-//! 对候选实例输入顺序严格比特级无关。
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -12,26 +7,20 @@ use unbound_3d_core::{
 
 use crate::instancing::MeshId;
 
-/// 单个可渲染实例支持的最大 LOD 槽位数。
 pub const MAX_LOD_LEVELS: usize = 4;
 
-/// 渲染通道排序桶，控制粗粒度绘制顺序与深度排序方向。
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
 )]
 #[repr(u8)]
 pub enum RenderPassBucket {
-    /// 不透明几何体：优先按状态（管线/材质/网格）聚类，再按从近到远深度排序以利 Early-Z。
     #[default]
     Opaque = 0,
-    /// AlphaTest 镂空几何体：位于不透明之后，状态优先并从近到远排序。
     AlphaTest = 1,
-    /// 半透明混合几何体：严格按从远到近深度排序，同深度再按状态聚类。
     Transparent = 2,
 }
 
 impl RenderPassBucket {
-    /// 由核心材质 [`AlphaMode`] 映射至对应的三队列渲染排序桶。
     #[inline]
     #[must_use]
     pub const fn from_alpha_mode(mode: AlphaMode) -> Self {
@@ -52,26 +41,10 @@ impl RenderPassBucket {
     }
 }
 
-/// 打包为 64 位的确定性绘制调用排序键。
-///
-/// 位布局：
-/// - **Opaque / AlphaTest**（最小化管线与材质描述符切换，兼顾从近到远 Early-Z）：
-///   - `63..=62` (2 bits): [`RenderPassBucket`]
-///   - `61..=48` (14 bits): `pipeline_id`（升序）
-///   - `47..=32` (16 bits): `material_id`（升序）
-///   - `31..=16` (16 bits): `(mesh_id & 0x3FFF) << 2 | (lod_level & 0x3)`（升序）
-///   - `15..=0`  (16 bits): `quantized_depth`（从近到远升序）
-/// - **Transparent**（严格从远到近半透明混合，同深度再按状态聚类）：
-///   - `63..=62` (2 bits): [`RenderPassBucket::Transparent`]
-///   - `61..=46` (16 bits): `u16::MAX - quantized_depth`（从远到近）
-///   - `45..=32` (14 bits): `pipeline_id`（升序）
-///   - `31..=16` (16 bits): `material_id`（升序）
-///   - `15..=0`  (16 bits): `(mesh_id & 0x3FFF) << 2 | (lod_level & 0x3)`（升序）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct DrawSortKey(u64);
 
 impl DrawSortKey {
-    /// 编码单个绘制项的确定性 64 位排序键。
     #[inline]
     #[must_use]
     pub const fn encode(
@@ -100,21 +73,18 @@ impl DrawSortKey {
         Self(bits)
     }
 
-    /// 返回底层打包的 `u64` 排序键。
     #[inline]
     #[must_use]
     pub const fn raw(self) -> u64 {
         self.0
     }
 
-    /// 提取高 2 位编码的 [`RenderPassBucket`]。
     #[inline]
     #[must_use]
     pub const fn pass_bucket(self) -> RenderPassBucket {
         RenderPassBucket::from_bits(((self.0 >> 62) & 0x3) as u8)
     }
 
-    /// 将视距确定性量化至 `[0, 65535]`；非有限或非正距离归零。
     #[inline]
     #[must_use]
     pub fn quantize_depth_u16(distance: f32, max_distance: f32) -> u16 {
@@ -130,31 +100,20 @@ impl DrawSortKey {
     }
 }
 
-/// 提交至 [`RenderBatchPipeline`] 的候选可渲染实例。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RenderableInstanceInput {
-    /// 稳定的实例唯一标识（用于 LOD 滞回追踪与确定性平局决胜）。
     pub instance_id: u32,
-    /// 世界空间包围盒（用于视锥剔除与相机距离计算）。
     pub world_aabb: Aabb,
-    /// 渲染通道排序桶（`Opaque` / `AlphaTest` / `Transparent`）。
     pub pass_bucket: RenderPassBucket,
-    /// 管线/着色器标识（`0..=16383` 直接编码进排序键）。
     pub pipeline_id: u16,
-    /// 材质/描述符集标识。
     pub material_id: u16,
-    /// 各 LOD 档位（`0..MAX_LOD_LEVELS`）对应的网格标识（`0` 为最高细节）。
     pub lod_meshes: [MeshId; MAX_LOD_LEVELS],
-    /// 粗粒度可见开关。
     pub visible: bool,
-    /// 64 位渲染层掩码。
     pub layers: RenderLayerMask,
-    /// 是否投射阴影。
     pub cast_shadow: bool,
 }
 
 impl RenderableInstanceInput {
-    /// 构造默认可见的不透明可渲染实例（所有 LOD 槽位共享 `mesh_id`）。
     #[must_use]
     pub const fn new(instance_id: u32, mesh_id: MeshId, world_aabb: Aabb) -> Self {
         Self {
@@ -170,49 +129,42 @@ impl RenderableInstanceInput {
         }
     }
 
-    /// 设置渲染通道排序桶。
     #[must_use]
     pub const fn with_pass_bucket(mut self, bucket: RenderPassBucket) -> Self {
         self.pass_bucket = bucket;
         self
     }
 
-    /// 设置管线标识。
     #[must_use]
     pub const fn with_pipeline(mut self, pipeline_id: u16) -> Self {
         self.pipeline_id = pipeline_id;
         self
     }
 
-    /// 设置材质标识。
     #[must_use]
     pub const fn with_material(mut self, material_id: u16) -> Self {
         self.material_id = material_id;
         self
     }
 
-    /// 设置各 LOD 档位对应的网格标识（`[LOD0, LOD1, LOD2, LOD3]`）。
     #[must_use]
     pub const fn with_lod_meshes(mut self, lod_meshes: [MeshId; MAX_LOD_LEVELS]) -> Self {
         self.lod_meshes = lod_meshes;
         self
     }
 
-    /// 设置粗粒度可见开关。
     #[must_use]
     pub const fn with_visible(mut self, visible: bool) -> Self {
         self.visible = visible;
         self
     }
 
-    /// 设置 64 位渲染层掩码。
     #[must_use]
     pub const fn with_layers(mut self, layers: RenderLayerMask) -> Self {
         self.layers = layers;
         self
     }
 
-    /// 设置是否投射阴影。
     #[must_use]
     pub const fn with_cast_shadow(mut self, cast_shadow: bool) -> Self {
         self.cast_shadow = cast_shadow;
@@ -220,24 +172,15 @@ impl RenderableInstanceInput {
     }
 }
 
-/// 经视锥剔除、LOD 决议与确定性排序后的绘制项。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SortedDrawItem {
-    /// 确定性 64 位绘制排序键。
     pub sort_key: DrawSortKey,
-    /// 稳定的实例唯一标识。
     pub instance_id: u32,
-    /// 选中 LOD 档位解析后的网格标识。
     pub mesh_id: MeshId,
-    /// 选中的 LOD 档位（`0..MAX_LOD_LEVELS`）。
     pub lod_level: u8,
-    /// 渲染通道排序桶。
     pub pass_bucket: RenderPassBucket,
-    /// 管线标识。
     pub pipeline_id: u16,
-    /// 材质标识。
     pub material_id: u16,
-    /// 量化后的视距（`[0, 65535]`）。
     pub quantized_depth: u16,
 }
 
@@ -252,51 +195,31 @@ impl SortedDrawItem {
     }
 }
 
-/// 指向 [`RenderBatchPipeline::sorted_items`] 连续区间的实例化合批描述符。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InstancedDrawBatch {
-    /// 本批次所有实例共享的排序桶。
     pub pass_bucket: RenderPassBucket,
-    /// 本批次共享的管线标识。
     pub pipeline_id: u16,
-    /// 本批次共享的材质标识。
     pub material_id: u16,
-    /// 本批次共享的网格标识。
     pub mesh_id: MeshId,
-    /// 本批次共享的 LOD 档位。
     pub lod_level: u8,
-    /// 在 [`RenderBatchPipeline::sorted_items`] 中的起始索引。
     pub first_item: usize,
-    /// 连续实例数量。
     pub instance_count: usize,
 }
 
-/// 帧级视锥剔除、LOD 选择与实例化合批统计信息。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BatchPipelineStats {
-    /// 本帧评估的候选实例总数。
     pub total_candidates: usize,
-    /// 因粗粒度可见开关或渲染层掩码不匹配而被剔除的实例数。
     pub culled_by_visibility: usize,
-    /// 因包围盒非有限或相机位置非有限而被剔除的实例数。
     pub culled_by_invalid_bounds: usize,
-    /// 被视锥裁剪剔除的实例数。
     pub culled_by_frustum: usize,
-    /// 通过筛选进入排序列表的可见实例数。
     pub visible_instances: usize,
-    /// 合并后的不透明实例批次数。
     pub opaque_batches: usize,
-    /// 合并后的 AlphaTest 实例批次数。
     pub alpha_test_batches: usize,
-    /// 合并后的半透明实例批次数。
     pub transparent_batches: usize,
-    /// 总合批数（`opaque + alpha_test + transparent`）。
     pub total_batches: usize,
-    /// 各 LOD 档位（`0..MAX_LOD_LEVELS`）的可见实例分布直方图。
     pub lod_histogram: [usize; MAX_LOD_LEVELS],
 }
 
-/// 确定性 CPU 视锥剔除 + LOD 滞回 + 排序键归类 + 实例化合批管线。
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenderBatchPipeline {
     lod_selector: LodHysteresisSelector,
@@ -315,7 +238,6 @@ impl Default for RenderBatchPipeline {
 }
 
 impl RenderBatchPipeline {
-    /// 使用给定的 LOD 滞回选择器与最大深度量化距离构造合批管线。
     #[must_use]
     pub fn new(lod_selector: LodHysteresisSelector, max_sort_distance: f32) -> Self {
         let safe_max_dist = if max_sort_distance.is_finite() && max_sort_distance > 1e-3 {
@@ -334,56 +256,48 @@ impl RenderBatchPipeline {
         }
     }
 
-    /// 返回当前生效的 [`LodHysteresisSelector`]。
     #[inline]
     #[must_use]
     pub const fn lod_selector(&self) -> &LodHysteresisSelector {
         &self.lod_selector
     }
 
-    /// 返回最近一帧排序后的可见绘制项切片。
     #[inline]
     #[must_use]
     pub fn sorted_items(&self) -> &[SortedDrawItem] {
         &self.last_items
     }
 
-    /// 返回最近一帧合并后的实例化批次切片。
     #[inline]
     #[must_use]
     pub fn batches(&self) -> &[InstancedDrawBatch] {
         &self.last_batches
     }
 
-    /// 返回最近一帧的剔除与合批统计信息。
     #[inline]
     #[must_use]
     pub const fn last_stats(&self) -> &BatchPipelineStats {
         &self.last_stats
     }
 
-    /// 查询 `instance_id` 当前缓存的滞回 LOD 档位。
     #[inline]
     #[must_use]
     pub fn cached_lod(&self, instance_id: u32) -> Option<usize> {
         self.lod_cache.get(&instance_id).copied()
     }
 
-    /// 返回当前 LOD 滞回缓存追踪的实例数量。
     #[inline]
     #[must_use]
     pub fn lod_cache_len(&self) -> usize {
         self.lod_cache.len()
     }
 
-    /// 返回自创建或上次重置以来已处理的帧数。
     #[inline]
     #[must_use]
     pub const fn frame_count(&self) -> u64 {
         self.frame_count
     }
 
-    /// 对候选实例执行视锥剔除、LOD 滞回选择、确定性排序与连续实例化合批。
     pub fn process_frame(
         &mut self,
         frustum: &ViewFrustumPlanes,
@@ -400,7 +314,6 @@ impl RenderBatchPipeline {
             ..BatchPipelineStats::default()
         };
 
-        // 清理已离开候选集的过期 LOD 滞回缓存条目。
         let mut seen_ids = BTreeSet::new();
         for c in candidates {
             seen_ids.insert(c.instance_id);
@@ -469,7 +382,6 @@ impl RenderBatchPipeline {
             });
         }
 
-        // 严格全序排序，保证与候选实例输入排列顺序完全无关。
         self.last_items.sort_unstable_by(|a, b| {
             a.sort_key
                 .cmp(&b.sort_key)
@@ -478,7 +390,6 @@ impl RenderBatchPipeline {
                 .then_with(|| a.instance_id.cmp(&b.instance_id))
         });
 
-        // 合并连续兼容绘制项为实例化批次。
         let mut idx = 0;
         while idx < self.last_items.len() {
             let head = self.last_items[idx];
@@ -520,7 +431,6 @@ impl RenderBatchPipeline {
         stats
     }
 
-    /// 计算涵盖排序项、合批结果、LOD 缓存与帧计数器的确定性 64 位 FNV-1a 哈希。
     #[must_use]
     pub fn state_hash(&self) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325_u64;
@@ -551,7 +461,6 @@ impl RenderBatchPipeline {
         h
     }
 
-    /// 清空 LOD 滞回缓存、排序项、批次、统计信息与帧计数器（用于场景硬重置）。
     pub fn reset(&mut self) {
         self.lod_cache.clear();
         self.last_items.clear();

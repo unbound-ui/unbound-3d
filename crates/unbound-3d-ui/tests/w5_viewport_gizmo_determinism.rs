@@ -1,11 +1,3 @@
-//! Wave-5 视口交互控制与方向球（OrientationGizmo）确定性与边界防护无头集成测试。
-//!
-//! 零 `HashMap` / `HashSet` / `Instant::now` / `SystemTime`，纯 CPU 无头可测：
-//! - 1,000 步合成指针/滚轮/方向球点击序列双跑逐比特一致；
-//! - 极端 HiDPI（0.0、NaN、0.25、4.0、1e6 等）、极大/极小/负/零/非有限增量与退化视口零 panic；
-//! - 方向球多轴重叠命中时的确定性优先级与深度排序 tie-break 契约；
-//! - 状态重置（`ResetCamera` + `reset_interaction`）后连续手势序列逐比特可重放。
-
 use unbound_3d_ui::{
     GizmoAxis, GizmoCorner, MotionPolicy, OrbitCamera, OrientationGizmo3DDesc, ProjectionMode,
     UpAxis, ViewPreset, Viewport3DController, Viewport3DDesc, Viewport3DDragMode, Viewport3DEvent,
@@ -23,7 +15,6 @@ use unbound_widgets::ControlState;
 
 const VIEWPORT_NODE: u64 = 10_000;
 
-/// 确定性 xorshift64 伪随机数生成器（零系统时钟与非确定性熵源）。
 struct XorShift64(u64);
 
 impl XorShift64 {
@@ -187,7 +178,6 @@ fn run_synthetic_1000_step_sequence(seed: u64) -> (OrbitCamera, [u32; 6]) {
 
         let op = rng.next_u64() % 10;
         match op {
-            // 0..=3: 轨道或平移拖拽脉冲（PointerDown -> Move -> Move -> PointerUp）
             0..=3 => {
                 let is_pan = op >= 2;
                 let (button, modifiers) = match state.navigation.preset {
@@ -255,7 +245,6 @@ fn run_synthetic_1000_step_sequence(seed: u64) -> (OrbitCamera, [u32; 6]) {
                 );
                 ctx.modifiers = Modifiers::default();
             }
-            // 4..=5: 滚轮缩放
             4..=5 => {
                 let wheel_y = rng.next_f32_signed(6.0);
                 let _ = controller.handle_app_event(
@@ -268,7 +257,6 @@ fn run_synthetic_1000_step_sequence(seed: u64) -> (OrbitCamera, [u32; 6]) {
                     &mut ctx,
                 );
             }
-            // 6..=7: 方向球投影命中测试与点击吸附
             6..=7 => {
                 let projected = project_gizmo_axes(gizmo_rect, &state.camera);
                 let pick_idx = (rng.next_u64() % 6) as usize;
@@ -286,7 +274,6 @@ fn run_synthetic_1000_step_sequence(seed: u64) -> (OrbitCamera, [u32; 6]) {
                     );
                 }
             }
-            // 8: 动画帧步进（收敛视角过渡与惯性阻尼）
             8 => {
                 let _ = controller.handle_app_event(
                     &AppEvent::Tick { dt: 0.016 },
@@ -294,7 +281,6 @@ fn run_synthetic_1000_step_sequence(seed: u64) -> (OrbitCamera, [u32; 6]) {
                     &mut ctx,
                 );
             }
-            // 9: 双击聚焦或取消残余捕获
             _ => {
                 if step % 2 == 0 {
                     let _ = controller.handle_app_event(
@@ -380,10 +366,8 @@ fn extreme_hidpi_and_malformed_pointer_wheel_deltas_never_panic_or_poison_camera
     let vp = ViewportId::new(5002);
     let (mut controller, mut state, mut ctx) = new_harness(5002);
 
-    // 1. Viewport3DPointerTracker 直接承受极端 DPI 与极端增量。
     let mut tracker = Viewport3DPointerTracker::new();
     for &dpi in &extreme_dpis {
-        // 非有限起始点必须被安全拒绝。
         assert!(
             tracker
                 .on_pointer_down_with_modifiers(
@@ -447,7 +431,6 @@ fn extreme_hidpi_and_malformed_pointer_wheel_deltas_never_panic_or_poison_camera
         assert!(tracker.on_pointer_up(PointerButton::Left));
     }
 
-    // 2. 瞬态 NaN/Inf PointerMove 不得污染活跃拖拽会话，后续合法移动仍可产出有限手势。
     assert!(tracker.on_pointer_down(vp, PointerButton::Left, false, Vec2::new(50.0, 50.0)));
     assert!(
         tracker
@@ -468,7 +451,6 @@ fn extreme_hidpi_and_malformed_pointer_wheel_deltas_never_panic_or_poison_camera
     );
     assert!(tracker.on_pointer_up(PointerButton::Left));
 
-    // 3. Viewport3DController 在极端 HiDPI 下驱动完整事件循环零 panic 且保持有限状态。
     for &dpi in &extreme_dpis {
         controller.set_dpi_scale(dpi);
         assert!(controller.dpi_scale().is_finite() && controller.dpi_scale() > 0.0);
@@ -593,7 +575,6 @@ fn degenerate_viewports_and_rapid_gizmo_switching_never_panic_and_stay_finite() 
         assert!(metrics.pixel_width.is_finite() && metrics.pixel_width >= 8.0);
     }
 
-    // 超大距离相机下比例尺仍保持有限。
     let huge_dist_cam = OrbitCamera {
         distance: f32::MAX,
         ..OrbitCamera::default()
@@ -602,7 +583,6 @@ fn degenerate_viewports_and_rapid_gizmo_switching_never_panic_and_stay_finite() 
     assert!(huge_metrics.world_length.is_finite() && huge_metrics.world_length > 0.0);
     assert!(huge_metrics.pixel_width.is_finite() && huge_metrics.pixel_width >= 8.0);
 
-    // 快速连续切换方向球 6 轴 + 上轴 + 投影 + 极端 dt tick 零 panic。
     let (mut controller, mut state, mut ctx) = new_harness(5004);
     let axes = GizmoAxis::ALL;
     for step in 0..240_usize {
@@ -647,7 +627,6 @@ fn degenerate_viewports_and_rapid_gizmo_switching_never_panic_and_stay_finite() 
 
 #[test]
 fn gizmo_overlapping_axes_obey_strict_depth_and_tie_break_priority_contract() {
-    // 1. 正视图下 +X/-X/+Y/-Y 四轴深度同为 0.0：不得出现 -0.0，且严格遵循 tie_break_priority 升序。
     let mut front_cam = OrbitCamera::default();
     front_cam.snap_to_preset(ViewPreset::Front);
     let normal_rect = Rect::new(544.0, 12.0, 84.0, 84.0);
@@ -677,8 +656,6 @@ fn gizmo_overlapping_axes_obey_strict_depth_and_tie_break_priority_contract() {
         );
     }
 
-    // 2. 极小重叠矩形下全部 6 个轴端在中心重叠：命中测试必须严格返回最前项 projected[5]，
-    //    且与 emit_orientation_gizmo_3d 中 z 最大的 sub_hit 节点完全一致。
     let overlapping_rect = Rect::new(100.0, 100.0, 10.0, 10.0);
     let test_presets = [
         ViewPreset::Front,
@@ -694,7 +671,6 @@ fn gizmo_overlapping_axes_obey_strict_depth_and_tie_break_priority_contract() {
             cam.snap_to_preset(preset);
 
             let proj = project_gizmo_axes(overlapping_rect, &cam);
-            // 验证整体单调非降序（按 (depth, tie_break_priority) 严格有序）。
             for pair in proj.windows(2) {
                 let ord = pair[0].depth.total_cmp(&pair[1].depth).then_with(|| {
                     pair[0]
@@ -712,7 +688,6 @@ fn gizmo_overlapping_axes_obey_strict_depth_and_tie_break_priority_contract() {
                 "overlapping gizmo hit must pick highest-priority front axis"
             );
 
-            // 验证发射出的 sub_hits 中最后一项（z 最大）与命中测试结果完全一致。
             let desc = OrientationGizmo3DDesc::new(cam)
                 .with_corner(GizmoCorner::TopLeft)
                 .with_size(10.0)
@@ -743,7 +718,6 @@ fn state_reset_and_controller_reset_guarantee_bit_exact_gesture_replay() {
                            state: &mut Viewport3DState,
                            ctx: &mut AppContext| {
         controller.set_dpi_scale(2.0);
-        // 1. 轨道拖拽
         let _ = controller.handle_app_event(
             &AppEvent::PointerDown {
                 pos: Vec2::new(300.0, 200.0),
@@ -771,11 +745,9 @@ fn state_reset_and_controller_reset_guarantee_bit_exact_gesture_replay() {
             state,
             ctx,
         );
-        // 2. 惯性滑行 3 帧
         for _ in 0..3 {
             let _ = controller.handle_app_event(&AppEvent::Tick { dt: 0.016 }, state, ctx);
         }
-        // 3. 右键平移 + 滚轮缩放
         let _ = controller.handle_app_event(
             &AppEvent::PointerDown {
                 pos: Vec2::new(344.0, 226.0),
@@ -812,7 +784,6 @@ fn state_reset_and_controller_reset_guarantee_bit_exact_gesture_replay() {
             state,
             ctx,
         );
-        // 4. 方向球吸附并收敛 2 帧
         let _ = controller.handle_app_event(
             &AppEvent::Click {
                 node: GizmoAxis::PosX.hit_node(VIEWPORT_NODE),
@@ -827,12 +798,10 @@ fn state_reset_and_controller_reset_guarantee_bit_exact_gesture_replay() {
         }
     };
 
-    // 基线：全新实例直接运行序列。
     let (mut fresh_ctrl, mut fresh_state, mut fresh_ctx) = new_harness(5005);
     replay_sequence(&mut fresh_ctrl, &mut fresh_state, &mut fresh_ctx);
     assert_camera_all_finite(&fresh_state.camera, "fresh replay baseline");
 
-    // 污染态：先经历复杂拖拽、转台、未释放捕获与非法输入，再重置后重放同一序列。
     let (mut dirty_ctrl, mut dirty_state, mut dirty_ctx) = new_harness(5005);
     let _ = dirty_state.apply_event(&Viewport3DEvent::SetTurntable(true));
     let _ = dirty_state.tick(0.5, MotionPolicy::normal());
@@ -854,7 +823,6 @@ fn state_reset_and_controller_reset_guarantee_bit_exact_gesture_replay() {
         &mut dirty_state,
         &mut dirty_ctx,
     );
-    // 故意不抬起鼠标直接执行 ResetCamera + reset_interaction。
     assert!(dirty_state.apply_event(&Viewport3DEvent::ResetCamera));
     dirty_ctrl.reset_interaction();
     assert!(!dirty_state.is_interacting);

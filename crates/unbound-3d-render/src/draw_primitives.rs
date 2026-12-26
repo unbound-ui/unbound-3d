@@ -1,14 +1,3 @@
-//! 画风中立的灵活绘制原语执行与 64 位 [`RenderLayerMask`] 筛选合批。
-//!
-//! 本模块不写死 `PbrVertex` 或任何固定顶点格式，完整支持 [`DrawPrimitive`] 的 5 类绘制原语：
-//! - [`DrawPrimitive::FilteredInstances`]：按 64 位 [`RenderLayerMask`] 筛选并确定性合批绘制；
-//! - [`DrawPrimitive::FullscreenTriangle`]：无顶点缓冲全屏三角形（`cmd_draw(3, 1, 0, 0)`）；
-//! - [`DrawPrimitive::VertexPulling`]：空顶点输入布局，着色器直接从 Bindless SSBO 拉取顶点；
-//! - [`DrawPrimitive::Instanced`]：显式实例化绘制；
-//! - [`DrawPrimitive::Indirect`]：GPU 驱动间接绘制（`cmd_draw_indexed_indirect`）。
-//!
-//! 同时提供 [`record_dispatch_compute`] 统一录制 Compute Pass 调度指令。
-
 use std::collections::BTreeMap;
 
 use ash::vk;
@@ -23,16 +12,11 @@ use crate::error::{RenderError, RenderResult};
 use crate::instancing::{MeshId, SceneInstance};
 use crate::shader_pipeline::CompiledPipelineInfo;
 
-/// 可渲染实例的附加三队列分桶、阴影投射、透明模式与量化深度元数据（供声明式过滤绘制原语使用）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SortedInstanceMetadata {
-    /// 实例所属三队列渲染排序桶（`Opaque` / `AlphaTest` / `Transparent`）。
     pub pass_bucket: RenderPassBucket,
-    /// 相机视距量化深度（`[0, 65535]`，由 [`DrawSortKey::quantize_depth_u16`] 生成）。
     pub quantized_depth: u16,
-    /// 是否参与阴影深度 Pass 投射（默认 `true`，与 [`SceneInstance::cast_shadow`] 一致）。
     pub cast_shadow: bool,
-    /// 实例材质对应的透明模式类别（`Opaque` / `Mask` / `Blend`）。
     pub alpha_mode: AlphaModeFilter,
 }
 
@@ -49,7 +33,6 @@ impl Default for SortedInstanceMetadata {
 }
 
 impl SortedInstanceMetadata {
-    /// 构造指定排序桶与量化深度的实例排序元数据（默认投射阴影并按排序桶推导透明模式）。
     #[inline]
     #[must_use]
     pub const fn new(pass_bucket: RenderPassBucket, quantized_depth: u16) -> Self {
@@ -61,7 +44,6 @@ impl SortedInstanceMetadata {
         }
     }
 
-    /// 设置实例是否投射阴影。
     #[inline]
     #[must_use]
     pub const fn with_cast_shadow(mut self, cast_shadow: bool) -> Self {
@@ -69,7 +51,6 @@ impl SortedInstanceMetadata {
         self
     }
 
-    /// 按核心材质 [`AlphaMode`] 同步设置透明模式类别与对应的三队列排序桶。
     #[inline]
     #[must_use]
     pub const fn with_alpha_mode(mut self, mode: AlphaMode) -> Self {
@@ -78,7 +59,6 @@ impl SortedInstanceMetadata {
         self
     }
 
-    /// 显式设置透明模式过滤类别。
     #[inline]
     #[must_use]
     pub const fn with_alpha_mode_filter(mut self, alpha_mode: AlphaModeFilter) -> Self {
@@ -86,7 +66,6 @@ impl SortedInstanceMetadata {
         self
     }
 
-    /// 由 [`SceneInstance`] 的世界平移位置、阴影标记、排序桶与相机位置确定性计算过滤与排序元数据。
     #[must_use]
     pub fn from_scene_instance(
         instance: &SceneInstance,
@@ -109,20 +88,13 @@ impl SortedInstanceMetadata {
     }
 }
 
-/// 声明式实例过滤与排序统一条件（覆盖 `RenderLayerMask`、`cast_shadow_only`、`alpha_filter`、三队列桶与排序模式）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InstanceFilterCriteria {
-    /// Pass 过滤掩码（仅保留 `instance.mask & layer_mask != 0` 的实例）。
     pub layer_mask: RenderLayerMask,
-    /// 可选通用材质覆盖句柄（`None` 表示沿用实例自身材质句柄）。
     pub material_override: Option<MaterialHandle>,
-    /// 可选三队列渲染桶过滤（`None` 表示保留全部桶）。
     pub pass_bucket: Option<RenderPassBucket>,
-    /// 确定性绘制排序模式。
     pub sort_mode: DrawSortMode,
-    /// 是否仅保留 `cast_shadow == true` 的实例。
     pub cast_shadow_only: bool,
-    /// 可选透明模式过滤条件（`None` 表示保留全部透明模式）。
     pub alpha_filter: Option<AlphaModeFilter>,
 }
 
@@ -134,7 +106,6 @@ impl Default for InstanceFilterCriteria {
 }
 
 impl InstanceFilterCriteria {
-    /// 构造默认状态合批优先的层过滤条件。
     #[inline]
     #[must_use]
     pub const fn new(layer_mask: RenderLayerMask) -> Self {
@@ -148,7 +119,6 @@ impl InstanceFilterCriteria {
         }
     }
 
-    /// 设置材质覆盖句柄。
     #[inline]
     #[must_use]
     pub const fn with_material_override(
@@ -159,7 +129,6 @@ impl InstanceFilterCriteria {
         self
     }
 
-    /// 设置三队列排序桶过滤条件。
     #[inline]
     #[must_use]
     pub const fn with_pass_bucket(mut self, pass_bucket: Option<RenderPassBucket>) -> Self {
@@ -167,7 +136,6 @@ impl InstanceFilterCriteria {
         self
     }
 
-    /// 设置确定性排序模式。
     #[inline]
     #[must_use]
     pub const fn with_sort_mode(mut self, sort_mode: DrawSortMode) -> Self {
@@ -175,7 +143,6 @@ impl InstanceFilterCriteria {
         self
     }
 
-    /// 设置是否仅保留投射阴影的实例。
     #[inline]
     #[must_use]
     pub const fn with_cast_shadow_only(mut self, cast_shadow_only: bool) -> Self {
@@ -183,7 +150,6 @@ impl InstanceFilterCriteria {
         self
     }
 
-    /// 设置透明模式过滤条件。
     #[inline]
     #[must_use]
     pub const fn with_alpha_filter(mut self, alpha_filter: Option<AlphaModeFilter>) -> Self {
@@ -192,25 +158,17 @@ impl InstanceFilterCriteria {
     }
 }
 
-/// 画风中立的可渲染实例元数据条目（用于 64 位 [`RenderLayerMask`] 筛选与材质覆盖）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RenderableInstanceEntry {
-    /// 稳定实例逻辑标识（用于确定性排序）。
     pub instance_id: u32,
-    /// 目标网格标识。
     pub mesh_id: MeshId,
-    /// 64 位 CPU/场景级渲染层掩码。
     pub layer_mask: RenderLayerMask,
-    /// 实例默认通用材质句柄。
     pub material: MaterialHandle,
-    /// 粗粒度可见性开关。
     pub visible: bool,
-    /// 实例在关联实例缓冲中的槽位索引（用于 `first_instance` 或重排索引）。
     pub buffer_slot: u32,
 }
 
 impl RenderableInstanceEntry {
-    /// 从 [`SceneInstance`] 与其在实例缓冲中的槽位构造画风中立筛选条目。
     #[inline]
     #[must_use]
     pub const fn from_scene_instance(instance: &SceneInstance, buffer_slot: u32) -> Self {
@@ -225,36 +183,21 @@ impl RenderableInstanceEntry {
     }
 }
 
-/// 经 [`RenderLayerMask`] 过滤后的单个确定性合批绘制批次。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FilteredDrawBatch {
-    /// 目标网格标识。
     pub mesh_id: MeshId,
-    /// 本批次最终生效的材质句柄（受 `material_override` 覆写影响）。
     pub effective_material: MaterialHandle,
-    /// 本批次在重排实例缓冲中的起始索引（`first_instance`）。
     pub first_instance: u32,
-    /// 本批次合并绘制的实例数量（`instance_count`）。
     pub instance_count: u32,
 }
 
-/// 纯 CPU [`RenderLayerMask`] 过滤与确定性合批结果。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FilteredInstancePlan {
-    /// 按确定性全序排列、通过层过滤的实例条目（其顺序与 `batches` 的 `first_instance..+instance_count` 严格一致）。
     pub matched_entries: Vec<RenderableInstanceEntry>,
-    /// 合并后的同 `(mesh_id, effective_material)` 绘制批次列表。
     pub batches: Vec<FilteredDrawBatch>,
-    /// 被可见性开关或 [`RenderLayerMask`] 排除的实例总数。
     pub filtered_out_count: u32,
 }
 
-/// 纯 CPU 按 64 位 [`RenderLayerMask`] 筛选实例并执行确定性合批。
-///
-/// 规则：
-/// - 仅保留 `entry.visible && entry.layer_mask.intersects(layer_mask)` 的实例；
-/// - 若 `material_override` 为 `Some(mat)`，则所有命中实例的 `effective_material` 统一覆写为 `mat`；
-/// - 按 `(mesh_id, effective_material, instance_id, buffer_slot)` 全序排序后合批，确保与输入切片顺序无关。
 #[must_use]
 pub fn filter_and_batch_by_layer(
     entries: &[RenderableInstanceEntry],
@@ -271,14 +214,6 @@ pub fn filter_and_batch_by_layer(
     )
 }
 
-/// 纯 CPU 按 64 位 [`RenderLayerMask`]、可选 [`RenderPassBucket`] 队列桶与 [`DrawSortMode`] 确定性筛选、排序并合批。
-///
-/// 规则：
-/// - 仅保留 `entry.visible && entry.layer_mask.intersects(layer_mask)` 且满足 `pass_bucket`（若为 `Some`）的实例；
-/// - 若 `metadata` 为 `None` 或长度不足，缺失条目默认按 `Opaque` 桶、`quantized_depth = 0` 处理；
-/// - `BatchCoherent` 按状态/合批聚类优先；`FrontToBack` 按从近到远深度优先并用 [`DrawSortKey`] 决胜；
-///   `BackToFront` 通过 [`DrawSortKey::encode`] 的半透明编码执行严格从远到近排序；
-/// - 所有模式均采用严格全序决胜，对输入切片排列顺序比特级无关。
 #[must_use]
 pub fn filter_and_sort_instances(
     entries: &[RenderableInstanceEntry],
@@ -295,14 +230,6 @@ pub fn filter_and_sort_instances(
     filter_and_sort_instances_with_criteria(entries, metadata, &criteria)
 }
 
-/// 纯 CPU 按完整 [`InstanceFilterCriteria`]（`RenderLayerMask` + `cast_shadow_only` + `alpha_filter`
-/// + `pass_bucket` + `sort_mode`）确定性筛选、排序并合批。
-///
-/// 规则：
-/// - 仅保留同时满足 `entry.visible`、`entry.layer_mask.intersects(criteria.layer_mask)`、
-///   `!criteria.cast_shadow_only || meta.cast_shadow`、`pass_bucket` 与 `alpha_filter` 的实例；
-/// - 若 `metadata` 为 `None` 或长度不足，缺失条目默认按 `Opaque` 桶、`cast_shadow = true`、`quantized_depth = 0` 处理；
-/// - 所有排序模式均采用严格全序决胜，对输入切片排列顺序比特级无关。
 #[must_use]
 pub fn filter_and_sort_instances_with_criteria(
     entries: &[RenderableInstanceEntry],
@@ -436,7 +363,6 @@ pub fn filter_and_sort_instances_with_criteria(
     }
 }
 
-/// 纯 CPU 按 64 位 [`RenderLayerMask`] 过滤 [`SceneInstance`] 切片并返回确定性有序副本。
 #[must_use]
 pub fn filter_scene_instances_by_layer(
     instances: &[SceneInstance],
@@ -445,7 +371,6 @@ pub fn filter_scene_instances_by_layer(
     filter_scene_instances_by_layer_and_shadow(instances, layer_mask, false, None)
 }
 
-/// 纯 CPU 按 64 位 [`RenderLayerMask`]、`cast_shadow_only` 与 [`AlphaModeFilter`] 联合过滤 [`SceneInstance`]。
 #[must_use]
 pub fn filter_scene_instances_by_layer_and_shadow(
     instances: &[SceneInstance],
@@ -475,31 +400,20 @@ pub fn filter_scene_instances_by_layer_and_shadow(
     out
 }
 
-/// 单个网格在灵活绘制原语执行时的 GPU 缓冲绑定描述（不绑定死 `PbrVertex`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MeshDrawBinding {
-    /// 可选顶点缓冲（`None` 表示该网格使用无顶点或 Vertex Pulling 模式）。
     pub vertex_buffer: Option<vk::Buffer>,
-    /// 顶点缓冲起始字节偏移。
     pub vertex_buffer_offset: vk::DeviceSize,
-    /// 可选索引缓冲（`Some` 时使用 `cmd_draw_indexed`，`None` 时按 `vertex_count` 使用 `cmd_draw`）。
     pub index_buffer: Option<vk::Buffer>,
-    /// 索引缓冲起始字节偏移。
     pub index_buffer_offset: vk::DeviceSize,
-    /// 索引元素类型（默认 `vk::IndexType::UINT32`）。
     pub index_type: vk::IndexType,
-    /// 索引数量（当 `index_buffer` 为 `Some` 时使用）。
     pub index_count: u32,
-    /// 起始索引偏移。
     pub first_index: u32,
-    /// 顶点索引基准偏移。
     pub vertex_offset: i32,
-    /// 非索引绘制时的顶点数量（当 `index_buffer` 为 `None` 时使用）。
     pub vertex_count: u32,
 }
 
 impl MeshDrawBinding {
-    /// 构造标准索引网格绑定（`UINT32` 索引）。
     #[must_use]
     pub const fn indexed(
         vertex_buffer: Option<vk::Buffer>,
@@ -519,7 +433,6 @@ impl MeshDrawBinding {
         }
     }
 
-    /// 构造非索引网格绑定（仅顶点缓冲或程序化顶点数）。
     #[must_use]
     pub const fn non_indexed(vertex_buffer: Option<vk::Buffer>, vertex_count: u32) -> Self {
         Self {
@@ -536,37 +449,27 @@ impl MeshDrawBinding {
     }
 }
 
-/// 供 [`DrawPrimitive::FilteredInstances`] 使用的实例数据源与可选实例缓冲绑定。
 #[derive(Debug, Clone, Copy)]
 pub struct FilteredInstanceSource<'a> {
-    /// 候选实例元数据切片。
     pub entries: &'a [RenderableInstanceEntry],
-    /// 可选逐实例顶点缓冲（绑定至 `instance_binding_index`，`None` 时仅按 `buffer_slot` 透传 `first_instance`）。
     pub instance_buffer: Option<vk::Buffer>,
-    /// 实例缓冲绑定的顶点流槽位编号（默认 `1`，若网格无 VBO 可设为 `0`）。
     pub instance_binding_index: u32,
 }
 
-/// 灵活绘制原语执行期所需的最小资源解析接口（解耦 Bindless 池与网格显存池具体实现）。
 pub trait DrawResourceResolver {
-    /// 解析网格标识对应的 GPU 缓冲绑定。
     fn resolve_mesh(&self, mesh_id: MeshId) -> Option<MeshDrawBinding>;
 
-    /// 解析 Bindless SSBO/Indirect/Instance 缓冲句柄对应的 `vk::Buffer`。
     fn resolve_buffer(&self, handle: BindlessBufferHandle) -> Option<vk::Buffer>;
 
-    /// 返回当前 Pass 可用的候选实例源（供 [`DrawPrimitive::FilteredInstances`] 与 [`DrawPrimitive::FilteredSortedInstances`] 筛选）。
     fn filtered_instances(&self) -> Option<FilteredInstanceSource<'_>> {
         None
     }
 
-    /// 返回与 [`Self::filtered_instances`] 索引一一对应的三队列与深度排序元数据（可选）。
     fn filtered_instance_metadata(&self) -> Option<&[SortedInstanceMetadata]> {
         None
     }
 }
 
-/// 轻量内置资源解析表（供策略执行器与端到端测试直接注册网格、缓冲与候选实例）。
 #[derive(Debug, Default)]
 pub struct SimpleDrawResourceTable {
     meshes: BTreeMap<MeshId, MeshDrawBinding>,
@@ -578,7 +481,6 @@ pub struct SimpleDrawResourceTable {
 }
 
 impl SimpleDrawResourceTable {
-    /// 创建空资源解析表（默认实例缓冲绑定槽位为 `1`）。
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -591,17 +493,14 @@ impl SimpleDrawResourceTable {
         }
     }
 
-    /// 注册或替换指定 [`MeshId`] 的 GPU 缓冲绑定。
     pub fn insert_mesh(&mut self, mesh_id: MeshId, binding: MeshDrawBinding) {
         self.meshes.insert(mesh_id, binding);
     }
 
-    /// 注册或替换指定 [`BindlessBufferHandle`] 的 `vk::Buffer`。
     pub fn insert_buffer(&mut self, handle: BindlessBufferHandle, buffer: vk::Buffer) {
         self.buffers.insert(handle, buffer);
     }
 
-    /// 配置供 [`DrawPrimitive::FilteredInstances`] 使用的候选实例列表与可选实例缓冲。
     pub fn set_filtered_instances(
         &mut self,
         entries: Vec<RenderableInstanceEntry>,
@@ -614,7 +513,6 @@ impl SimpleDrawResourceTable {
         self.instance_binding_index = instance_binding_index;
     }
 
-    /// 配置候选实例列表及对应的三队列/量化深度排序元数据。
     pub fn set_filtered_instances_with_metadata(
         &mut self,
         entries: Vec<RenderableInstanceEntry>,
@@ -628,7 +526,6 @@ impl SimpleDrawResourceTable {
         self.instance_binding_index = instance_binding_index;
     }
 
-    /// 直接由 [`SceneInstance`] 切片与相机位置构建候选实例与三队列排序元数据。
     pub fn set_scene_instances(
         &mut self,
         scene_instances: &[SceneInstance],
@@ -683,18 +580,13 @@ impl DrawResourceResolver for SimpleDrawResourceTable {
     }
 }
 
-/// 单条绘制指令录制后的执行统计。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DrawExecutionStats {
-    /// 实际录制到 CommandBuffer 的绘制调用次数（`cmd_draw*`）。
     pub draw_calls: u32,
-    /// 实际参与绘制的实例总数（注：[`DrawPrimitive::Indirect`] 的实例数由 GPU 间接缓冲决定，CPU 侧记为 `0`）。
     pub instances_drawn: u32,
-    /// 被 `RenderLayerMask` 或可见性过滤掉的实例总数。
     pub filtered_out_instances: u32,
 }
 
-/// 校验 Push Constants 长度与对齐要求（纯 CPU）。
 pub fn validate_push_constant_slice(
     push_constants: &[u8],
     pipeline_push_constant_size: u32,
@@ -714,10 +606,6 @@ pub fn validate_push_constant_slice(
     Ok(())
 }
 
-/// 校验 [`DrawPrimitive::Indirect`] 的步长与字节偏移合法性（纯 CPU）。
-///
-/// `is_indexed` 为 `true` 时按 `vk::DrawIndexedIndirectCommand`（20 字节）校验最小步长，
-/// 为 `false` 时按 `vk::DrawIndirectCommand`（16 字节）校验最小步长。
 pub fn validate_indirect_draw_params(
     offset_bytes: u64,
     draw_count: u32,
@@ -743,7 +631,6 @@ pub fn validate_indirect_draw_params(
     Ok(())
 }
 
-/// 录制单条 [`DrawCommand`]：绑定 Graphics PSO、推送 Push Constants 并执行对应的 [`DrawPrimitive`]。
 pub fn record_draw_command(
     device: &ash::Device,
     cmd: vk::CommandBuffer,
@@ -761,7 +648,6 @@ pub fn record_draw_command(
     )
 }
 
-/// 绑定 Graphics PSO、推送可选 Push Constants 并按 [`DrawPrimitive`] 录制 GPU 绘制指令。
 pub fn record_draw_primitive(
     device: &ash::Device,
     cmd: vk::CommandBuffer,
@@ -960,7 +846,6 @@ pub fn record_draw_primitive(
     }
 }
 
-/// 统一执行 [`DrawPrimitive::FilteredInstances`] 与 [`DrawPrimitive::FilteredSortedInstances`] 的合批绘制录制。
 fn record_filtered_instances_draw(
     device: &ash::Device,
     cmd: vk::CommandBuffer,
@@ -989,8 +874,6 @@ fn record_filtered_instances_draw(
     let mut draw_calls = 0_u32;
     let mut instances_drawn = 0_u32;
 
-    // 为保证原始实例缓冲的 `buffer_slot` 无需重排即可精确命中，将同一批次中 `buffer_slot` 连续的区间合批绘制，
-    // 非连续槽位自动切分为最小连续段，确保过滤后的每个实例严格对应其在实例缓冲中的真实槽位。
     for batch in &plan.batches {
         let mesh = resolver.resolve_mesh(batch.mesh_id).ok_or_else(|| {
             RenderError::InvalidInput(format!(
@@ -1042,7 +925,6 @@ fn record_filtered_instances_draw(
     })
 }
 
-/// 绑定网格的可选顶点缓冲、可选实例缓冲与可选索引缓冲。
 fn bind_mesh_and_optional_instance_buffers(
     device: &ash::Device,
     cmd: vk::CommandBuffer,
@@ -1062,7 +944,6 @@ fn bind_mesh_and_optional_instance_buffers(
     }
 }
 
-/// 按网格绑定类型发射 `cmd_draw_indexed` 或 `cmd_draw`，返回是否实际发射了绘制调用。
 fn emit_mesh_draw(
     device: &ash::Device,
     cmd: vk::CommandBuffer,
@@ -1099,7 +980,6 @@ fn emit_mesh_draw(
     }
 }
 
-/// 录制单条 [`DispatchComputeCommand`]：绑定 Compute PSO、推送 Push Constants 并执行 `cmd_dispatch`。
 pub fn record_dispatch_compute(
     device: &ash::Device,
     cmd: vk::CommandBuffer,
@@ -1187,7 +1067,6 @@ mod tests {
             },
         ];
 
-        // 仅筛选第 0 层与第 63 层：命中 instance 10 与 30；排除 layer 1 与不可见实例 40。
         let mask = RenderLayerMask::DEFAULT | RenderLayerMask::layer(63);
         let plan = filter_and_batch_by_layer(&entries, mask, None);
         assert_eq!(plan.filtered_out_count, 2);
@@ -1200,12 +1079,10 @@ mod tests {
         assert_eq!(plan.batches[1].mesh_id, MeshId::new(2));
         assert_eq!(plan.batches[1].effective_material, MaterialHandle::new(10));
 
-        // 输入反序应产出逐项一致的结果（确定性全序）。
         let reversed: Vec<_> = entries.iter().copied().rev().collect();
         let plan_rev = filter_and_batch_by_layer(&reversed, mask, None);
         assert_eq!(plan_rev, plan);
 
-        // 材质覆盖应统一覆写所有命中批次的 effective_material，并合并同 mesh 批次。
         let override_mat = MaterialHandle::new(99);
         let plan_override =
             filter_and_batch_by_layer(&entries, RenderLayerMask::ALL, Some(override_mat));
@@ -1216,7 +1093,6 @@ mod tests {
         assert_eq!(plan_override.batches[0].effective_material, override_mat);
         assert_eq!(plan_override.batches[1].effective_material, override_mat);
 
-        // 空掩码应过滤全部实例。
         let empty_plan = filter_and_batch_by_layer(&entries, RenderLayerMask::EMPTY, None);
         assert!(empty_plan.matched_entries.is_empty());
         assert_eq!(empty_plan.filtered_out_count, 4);
@@ -1261,35 +1137,30 @@ mod tests {
         use unbound_3d_core::Vec3;
 
         let instances = vec![
-            // Opaque 远处 (z = -20)
             SceneInstance::new(
                 10,
                 MeshId::new(1),
                 Mat4::from_translation(Vec3::new(0.0, 0.0, -20.0)),
             )
             .with_pass_bucket(RenderPassBucket::Opaque),
-            // Opaque 近处 (z = -4)
             SceneInstance::new(
                 11,
                 MeshId::new(2),
                 Mat4::from_translation(Vec3::new(0.0, 0.0, -4.0)),
             )
             .with_pass_bucket(RenderPassBucket::Opaque),
-            // AlphaTest 中距 (z = -10)
             SceneInstance::new(
                 20,
                 MeshId::new(3),
                 Mat4::from_translation(Vec3::new(0.0, 0.0, -10.0)),
             )
             .with_pass_bucket(RenderPassBucket::AlphaTest),
-            // Transparent 近处 (z = -5)
             SceneInstance::new(
                 30,
                 MeshId::new(4),
                 Mat4::from_translation(Vec3::new(0.0, 0.0, -5.0)),
             )
             .with_pass_bucket(RenderPassBucket::Transparent),
-            // Transparent 远处 (z = -25)
             SceneInstance::new(
                 31,
                 MeshId::new(5),
@@ -1303,7 +1174,6 @@ mod tests {
         let src = table.filtered_instances().expect("source");
         let meta = table.filtered_instance_metadata().expect("metadata");
 
-        // 1) Opaque + FrontToBack：仅保留 Opaque 桶且近处 11 先于远处 10。
         let opaque_ftb = filter_and_sort_instances(
             src.entries,
             Some(meta),
@@ -1320,7 +1190,6 @@ mod tests {
         assert_eq!(opaque_ids, vec![11, 10]);
         assert_eq!(opaque_ftb.filtered_out_count, 3);
 
-        // 2) AlphaTest 过滤：仅保留 20。
         let alpha_plan = filter_and_sort_instances(
             src.entries,
             Some(meta),
@@ -1336,7 +1205,6 @@ mod tests {
             .collect();
         assert_eq!(alpha_ids, vec![20]);
 
-        // 3) Transparent + BackToFront：仅保留 Transparent 桶且远处 31 严格先于近处 30。
         let trans_btf = filter_and_sort_instances(
             src.entries,
             Some(meta),
@@ -1352,7 +1220,6 @@ mod tests {
             .collect();
         assert_eq!(trans_ids, vec![31, 30]);
 
-        // 4) 输入反序后结果必须完全一致（输入顺序无关）。
         let rev_entries: Vec<RenderableInstanceEntry> = src.entries.iter().copied().rev().collect();
         let rev_meta: Vec<SortedInstanceMetadata> = meta.iter().copied().rev().collect();
         let trans_btf_rev = filter_and_sort_instances(
@@ -1365,7 +1232,6 @@ mod tests {
         );
         assert_eq!(trans_btf_rev, trans_btf);
 
-        // 5) DrawPrimitive::filtered_sorted_instances 序列化往返正常。
         let prim = DrawPrimitive::filtered_sorted_instances(
             RenderLayerMask::DEFAULT,
             None,

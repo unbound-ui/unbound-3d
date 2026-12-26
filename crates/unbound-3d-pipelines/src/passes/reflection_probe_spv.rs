@@ -1,9 +1,3 @@
-//! Precompiled SPIR-V bytecode for the reflection probe compute evaluation shader.
-//!
-//! Compiled directly from `unbound.gi_reflection_probe` + `unbound.bindless` using
-//! `slangc -target spirv -profile spirv_1_6 -matrix-layout-column-major`, optimized
-//! with `spirv-opt -O`, and verified with `spirv-val --target-env vulkan1.3`.
-
 #[rustfmt::skip]
 pub const REFLECTION_PROBE_EVAL_COMP_SPV: &[u32] = &[
     0x07230203, 0x00010600, 0x00280000, 0x00000b54, 0x00000000, 0x00020011, 0x000014b5, 0x00020011,

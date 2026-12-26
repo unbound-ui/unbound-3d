@@ -1,17 +1,3 @@
-//! 通用可插拔半透明排序与基础屏幕空间折射零件（[`TransparentRefractionPart`]）。
-//!
-//! 严格依赖 `unbound-3d-render` 公开契约：
-//! - 使用 [`DrawPrimitive::FilteredSortedInstances`]，固定筛选 [`RenderPassBucket::Transparent`]
-//!   并按 [`DrawSortMode::BackToFront`] 由远及近绘制，保持不透明与 AlphaTest 的深度写入语义不受影响；
-//! - 管线强制配置只读深度测试（`depth_test = true, depth_write = false`）与
-//!   [`BlendState::ALPHA_BLEND`]，颜色与深度附件均为 `LoadOp::Load` 以保留不透明场景结果；
-//! - 当材质 `transmission > 0` 时，基于表面法线、`ior` 与 `thickness` 对 `scene_color_opaque_copy`
-//!   做基础屏幕空间折射采样，并在采样深度位于当前片元前方时（Reverse-Z：`sampled_depth > frag_depth`）
-//!   自动回退原始屏幕 UV，杜绝前景渗色；
-//! - 片元输出末段预留指数高度雾积分挂点（[`TransparentHeightFogHook`]），可直接桥接
-//!   [`unbound_3d_core::HeightFogConfig`]；
-//! - 场景无半透明实例时可通过 [`TransparentRefractionPart::attach_if_needed`] 零开销跳过。
-
 use core::mem::{offset_of, size_of};
 
 use bytemuck::{Pod, Zeroable};
@@ -34,26 +20,18 @@ use crate::passes::transparent_shaders_spv::{
     TRANSPARENT_REFRACTION_FRAG_SPV, TRANSPARENT_REFRACTION_VERT_SPV,
 };
 
-/// 半透明折射 Pass Push Constants（严格 128 字节，位于 Vulkan 1.3 最小保证上限内）。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct TransparentRefractionPushConstants {
-    /// 组合视图投影与模型矩阵（列主序 `view_proj * model`）。
     pub mvp: [[f32; 4]; 4],
-    /// 基础线性 RGB 颜色乘子与 Alpha 不透明度。
     pub base_color: [f32; 4],
-    /// 折射参数：`[transmission, ior, thickness, depth_sign]`（`depth_sign >= 0` 表示 Reverse-Z）。
     pub refraction_params: [f32; 4],
-    /// 片元级高度雾颜色与基础密度：`[fog_r, fog_g, fog_b, density]`（`density == 0` 表示关闭）。
     pub fog_color_density: [f32; 4],
-    /// 片元级高度雾高度与距离参数：`[height_falloff, base_height, start_distance, max_opacity]`。
     pub fog_height_params: [f32; 4],
 }
 
 const _: () = assert!(size_of::<TransparentRefractionPushConstants>() == 128);
 
-/// 构造半透明折射 Pass 所需的 [`PbrVertex`] 顶点输入布局（`location 0 = position`，
-/// `location 1 = normal`，`location 2 = color`）。
 #[must_use]
 pub fn transparent_pbr_vertex_layout() -> VertexInputLayout {
     VertexInputLayout {
@@ -85,16 +63,11 @@ pub fn transparent_pbr_vertex_layout() -> VertexInputLayout {
     }
 }
 
-/// 半透明折射着色材质参数（可直接从 [`PbrMaterial`] 转换）。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct TransparentRefractionMaterialParams {
-    /// 基础线性 RGBA 颜色乘子（`rgb` 为表面染色，`a` 为基础不透明度）。
     pub base_color: [f32; 4],
-    /// 透射/折射强度（合法范围 `[0.0, 1.0]`，`0.0` 为纯 Alpha 混合，大于 `0` 启用折射）。
     pub transmission: f32,
-    /// 光学折射率 IOR（合法范围 `[1.0, 3.0]`，默认 `1.5`）。
     pub ior: f32,
-    /// 近似厚度（`>= 0.0`，控制屏幕空间折射 UV 偏移幅度）。
     pub thickness: f32,
 }
 
@@ -110,7 +83,6 @@ impl Default for TransparentRefractionMaterialParams {
 }
 
 impl TransparentRefractionMaterialParams {
-    /// 从标准 [`PbrMaterial`] 提取并消毒透射、折射率与厚度参数。
     #[must_use]
     pub fn from_pbr_material(material: &PbrMaterial) -> Self {
         Self {
@@ -122,7 +94,6 @@ impl TransparentRefractionMaterialParams {
         .sanitized()
     }
 
-    /// 消毒所有浮点字段，过滤非有限值并钳制到物理合法区间。
     #[must_use]
     pub fn sanitized(self) -> Self {
         let base_color = [
@@ -140,22 +111,14 @@ impl TransparentRefractionMaterialParams {
     }
 }
 
-/// 预留给半透明片元的指数高度雾积分挂点参数。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct TransparentHeightFogHook {
-    /// 是否启用片元级高度雾。
     pub enabled: bool,
-    /// 雾效线性 RGB 颜色。
     pub fog_color: [f32; 3],
-    /// 基础雾密度系数（`[0.0, 10.0]`）。
     pub density: f32,
-    /// 高度指数衰减系数（`[0.0, 10.0]`）。
     pub height_falloff: f32,
-    /// 基准世界高度。
     pub base_height: f32,
-    /// 雾效起始距离（`>= 0.0`）。
     pub start_distance: f32,
-    /// 最大雾不透明度上限（`[0.0, 1.0]`）。
     pub max_opacity: f32,
 }
 
@@ -166,7 +129,6 @@ impl Default for TransparentHeightFogHook {
 }
 
 impl TransparentHeightFogHook {
-    /// 返回关闭状态的高度雾挂点（零雾效叠加）。
     #[must_use]
     pub const fn disabled() -> Self {
         Self {
@@ -180,7 +142,6 @@ impl TransparentHeightFogHook {
         }
     }
 
-    /// 从通用 [`HeightFogConfig`] 桥接构造半透明片元高度雾参数。
     #[must_use]
     pub fn from_height_fog_config(config: &HeightFogConfig) -> Self {
         let clean = config.sanitized();
@@ -195,7 +156,6 @@ impl TransparentHeightFogHook {
         }
     }
 
-    /// 消毒并打包为着色器消费的两个 `vec4` 载荷。
     #[must_use]
     pub fn to_shader_vectors(self) -> ([f32; 4], [f32; 4]) {
         if !self.enabled {
@@ -222,26 +182,16 @@ impl TransparentHeightFogHook {
     }
 }
 
-/// [`TransparentRefractionPart`] 的显式配置参数。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransparentRefractionConfig {
-    /// Pass 唯一名称（默认 `"transparent_refraction"`）。
     pub pass_name: String,
-    /// 目标场景颜色画布格式（默认 [`CanvasFormat::Rgba16Float`]）。
     pub color_format: CanvasFormat,
-    /// 目标只读深度画布格式（默认 [`CanvasFormat::D32Float`]）。
     pub depth_format: CanvasFormat,
-    /// 按 64 位 [`RenderLayerMask`] 筛选参与半透明绘制的场景实例。
     pub layer_mask: RenderLayerMask,
-    /// 面剔除模式（默认 [`CullMode::None`] 以支持双面玻璃/薄片）。
     pub cull_mode: CullMode,
-    /// 正面绕序约定。
     pub front_face: FrontFace,
-    /// 是否使用 Reverse-Z 深度约定（`true` 时硬件比较 `GreaterOrEqual` 且前景判定 `sampled_depth > frag_depth`）。
     pub reverse_z: bool,
-    /// 是否允许该 Pass 在未被下游消费时仍保持存活。
     pub side_effect: bool,
-    /// 是否标记允许离屏抓帧导出。
     pub capture_output: bool,
 }
 
@@ -252,7 +202,6 @@ impl Default for TransparentRefractionConfig {
 }
 
 impl TransparentRefractionConfig {
-    /// 构造标准配置（Reverse-Z 只读深度 + `Rgba16Float` 目标 + `ALPHA_BLEND`）。
     #[must_use]
     pub fn standard(layer_mask: RenderLayerMask) -> Self {
         Self {
@@ -268,7 +217,6 @@ impl TransparentRefractionConfig {
         }
     }
 
-    /// 校验配置合法性（Fail-Fast 拦截空名称或错误画布格式类别）。
     pub fn validate(&self) -> RenderResult<()> {
         if self.pass_name.is_empty() {
             return Err(RenderError::InvalidInput(
@@ -291,50 +239,37 @@ impl TransparentRefractionConfig {
     }
 }
 
-/// 单个显式半透明绘制条目（用于按相机距离 Back-to-Front 排序并为各对象注入独立材质与折射参数）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TransparentDrawInput {
-    /// 选中该半透明对象的 64 位 [`RenderLayerMask`]。
     pub layer_mask: RenderLayerMask,
-    /// 实例世界空间参考中心（用于计算到相机的距离并执行由远及近排序）。
     pub world_position: [f32; 3],
-    /// 组合视图投影与模型矩阵（列主序 `view_proj * model`）。
     pub mvp: [[f32; 4]; 4],
-    /// 该半透明对象的颜色与折射材质参数。
     pub material: TransparentRefractionMaterialParams,
 }
 
-/// [`TransparentRefractionPart::attach`] 挂载后返回的输出句柄集合。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransparentRefractionOutputs {
-    /// 注入的半透明 Pass 名称。
     pub pass_name: String,
-    /// 写入的场景颜色画布句柄。
     pub color_canvas: CanvasId,
-    /// 注册的半透明折射 Graphics PSO 句柄。
     pub pipeline: ShaderPipelineHandle,
 }
 
-/// 可插拔三队列半透明排序与基础屏幕空间折射零件。
 #[derive(Debug, Clone)]
 pub struct TransparentRefractionPart {
     config: TransparentRefractionConfig,
 }
 
 impl TransparentRefractionPart {
-    /// 校验配置并创建半透明折射零件实例。
     pub fn new(config: TransparentRefractionConfig) -> RenderResult<Self> {
         config.validate()?;
         Ok(Self { config })
     }
 
-    /// 返回当前零件配置只读引用。
     #[must_use]
     pub const fn config(&self) -> &TransparentRefractionConfig {
         &self.config
     }
 
-    /// 检查给定场景实例元数据中是否存在半透明桶（[`RenderPassBucket::Transparent`]）实例。
     #[must_use]
     pub fn has_transparent_instances(&self, instances: &[SortedInstanceMetadata]) -> bool {
         instances
@@ -342,7 +277,6 @@ impl TransparentRefractionPart {
             .any(|item| item.pass_bucket == RenderPassBucket::Transparent)
     }
 
-    /// 构造标准 128 字节 Push Constants 载荷，便于策略或单测复用。
     #[must_use]
     pub fn build_push_constants(
         &self,
@@ -367,7 +301,6 @@ impl TransparentRefractionPart {
         }
     }
 
-    /// 仅当存在半透明实例时挂载半透明折射 Pass；无半透明实例时自动跳过（返回 `Ok(None)`）。
     #[expect(
         clippy::too_many_arguments,
         reason = "transparent refraction pass requires explicit color/depth/snapshot canvases, transform, material, fog hook and skip flag"
@@ -400,12 +333,6 @@ impl TransparentRefractionPart {
         .map(Some)
     }
 
-    /// 向 [`StrategyFramePlan`] 注入 Back-to-Front 半透明排序与基础折射 Pass。
-    ///
-    /// - `color_target`：不透明主颜色画布（`LoadOp::Load` + `ALPHA_BLEND`）；
-    /// - `depth_target`：不透明主深度画布（`DepthStencilRead`，硬件只读深度测试 `depth_write = false`）；
-    /// - `scene_color_copy`：[`SceneSnapshotPart`](crate::passes::SceneSnapshotPart) 产出的不透明背景 HDR 快照；
-    /// - `sampled_depth_canvas`：供片元着色器防前景渗色采样的只读深度快照或独立 Prepass 深度画布（须与 `depth_target` 不同）。
     #[expect(
         clippy::too_many_arguments,
         reason = "explicit canvas bindings keep pass wiring transparent and free of hidden global state"
@@ -572,10 +499,6 @@ impl TransparentRefractionPart {
         })
     }
 
-    /// 按相机距离确定性由远及近（Back-to-Front）排序并挂载多对象半透明折射 Pass。
-    ///
-    /// 当 `draws` 为空时自动跳过（返回 `Ok(None)`，零额外 Pass 开销）；非空时为每个对象生成独立
-    /// Push Constants（支持逐对象 `mvp`、`base_color`、`transmission`、`ior`、`thickness`）。
     #[expect(
         clippy::too_many_arguments,
         reason = "explicit canvas bindings, camera position and per-draw list keep multi-object sorting self-contained"
@@ -629,7 +552,6 @@ impl TransparentRefractionPart {
                 (idx, safe_dist, item)
             })
             .collect();
-        // Back-to-Front：距离平方降序，平局按原始索引升序保证 100% 确定性。
         indexed.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
         let depth_state = if self.config.reverse_z {
@@ -887,7 +809,6 @@ mod tests {
         ))
         .expect("transparent part");
 
-        // 同深度画布同时做 DepthStencilRead 与 SampledRead 应 Fail-Fast。
         assert!(
             part.attach(
                 &mut plan,

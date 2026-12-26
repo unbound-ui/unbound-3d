@@ -1,17 +1,3 @@
-//! Screen-Space Reflections (SSR) pass part ([`SsrPart`]) with Hi-Z / LinearBinary
-//! tracing and energy-conserving Split-Specular-IBL compositing.
-//!
-//! Design invariants:
-//! - Samples the previous-frame linear HDR TAA history mip chain (`prev_taa_hdr`, never
-//!   post-tonemap LDR or Bloom buffers) using `prev_uv = hit_uv - motion_vector` and
-//!   `lod = clamp(roughness * prev_hdr_max_mip, 0.0, prev_hdr_max_mip)`.
-//! - Enforces the `CAMERA_HISTORY_VALID == 0` guard: when history is invalid or absent,
-//!   skips history sampling and outputs `w_ssr = 0.0` (zero black flash).
-//! - Exempts Toon materials whose `SurfaceShadingFlags` omit `RECEIVE_IBL`.
-//! - Composites strictly with `BlendState::OPAQUE` via
-//!   `max(scene_hdr - spec_ibl_after_probe, 0) + lerp(spec_ibl_after_probe, ssr_radiance, w_ssr)`
-//!   so specular IBL is never double-counted.
-
 use bytemuck::{Pod, Zeroable};
 use serde::{Deserialize, Serialize};
 use unbound_3d_core::{CameraState, CullMode, FrontFace};
@@ -29,76 +15,47 @@ use unbound_3d_render::{
 use crate::passes::shaders_spv::FULLSCREEN_UV_VERT_SPV;
 use crate::passes::ssr_spv::{SSR_COMPOSITE_FRAG_SPV, SSR_TRACE_SPV};
 
-/// Compute workgroup size `[x, y, z]` for the SSR trace pass.
 pub const SSR_WORKGROUP_SIZE: [u32; 3] = [8, 8, 1];
 
-/// Default roughness start threshold where SSR begins smoothly fading to IBL.
 pub const DEFAULT_SSR_ROUGHNESS_FADE_START: f32 = 0.40;
 
-/// Default roughness cutoff where SSR reaches zero weight and fully falls back to IBL.
 pub const DEFAULT_SSR_ROUGHNESS_FADE_END: f32 = 0.60;
 
-/// Default screen-edge fade margin (within `[0.08, 0.12]`).
 pub const DEFAULT_SSR_EDGE_FADE: f32 = 0.10;
 
-/// Default depth-comparison thickness in view-space units.
 pub const DEFAULT_SSR_THICKNESS: f32 = 0.25;
 
-/// Default maximum ray-march distance in view-space units.
 pub const DEFAULT_SSR_MAX_DISTANCE: f32 = 40.0;
 
-/// Bit 0 in `view_row2_flags.w`: history color buffer is valid for sampling.
 const SSR_FLAG_HISTORY_VALID: u32 = 1 << 0;
 
-/// Bit 1 in `view_row2_flags.w`: use `LinearBinary` ray march instead of `HiZ`.
 const SSR_FLAG_LINEAR_BINARY: u32 = 1 << 1;
 
-/// Screen-space reflection ray-marching algorithm mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum SsrTraceMode {
-    /// Hierarchical Hi-Z depth pyramid ray marching (default production path).
     #[default]
     HiZ,
-    /// Uniform linear stepping with 4-step binary refinement (Lavapipe fallback / reference).
     LinearBinary,
 }
 
-/// Explicit configuration for [`SsrPart`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SsrConfig {
-    /// Master enable switch; when `false`, no canvases or passes are registered.
     pub enabled: bool,
-    /// Ray-marching traversal mode (`HiZ` or `LinearBinary`).
     pub trace_mode: SsrTraceMode,
-    /// Resolution scale for the SSR trace pass (`0.5` = half-res default, `1.0` = full-res).
     pub resolution_scale: f32,
-    /// Maximum march steps (`48` default for `HiZ`, `32` recommended for `LinearBinary`).
     pub max_steps: u32,
-    /// Perceptual roughness at which SSR fade-out begins (default `0.40`).
     pub roughness_fade_start: f32,
-    /// Perceptual roughness at which SSR weight reaches zero (default `0.60`).
     pub roughness_fade_end: f32,
-    /// Screen-edge fade margin in UV space (default `0.10`).
     pub edge_fade: f32,
-    /// Surface thickness threshold in view-space units (default `0.25`).
     pub thickness: f32,
-    /// Maximum ray travel distance in view-space units (default `40.0`).
     pub max_distance: f32,
-    /// Optional name of the previous-frame linear HDR mip-chain canvas (e.g. `"prev_taa_hdr"`).
     pub prev_hdr_canvas: Option<String>,
-    /// Maximum mip level index available in `prev_hdr_canvas` (e.g. `4.0` for 5 mip levels).
     pub prev_hdr_max_mip: f32,
-    /// Trace compute pass name (default `"ssr_trace"`).
     pub trace_pass_name: String,
-    /// Composite fragment pass name (default `"ssr_composite"`).
     pub composite_pass_name: String,
-    /// Transient SSR trace output canvas name (default `"ssr_radiance"`).
     pub ssr_canvas_name: String,
-    /// Output composited linear HDR canvas name (default `"scene_hdr_ssr"`).
     pub output_hdr_canvas_name: String,
-    /// Keep passes alive even if no downstream pass consumes the output.
     pub side_effect: bool,
-    /// Allow intermediate capture of SSR trace and composite canvases.
     pub capture_output: bool,
 }
 
@@ -109,7 +66,6 @@ impl Default for SsrConfig {
 }
 
 impl SsrConfig {
-    /// Construct the default half-resolution Hi-Z SSR configuration.
     #[must_use]
     pub fn standard() -> Self {
         Self {
@@ -133,7 +89,6 @@ impl SsrConfig {
         }
     }
 
-    /// Validate configuration parameters.
     pub fn validate(&self) -> RenderResult<()> {
         if self.trace_pass_name.is_empty() || self.composite_pass_name.is_empty() {
             return Err(RenderError::InvalidInput(
@@ -187,25 +142,17 @@ impl SsrConfig {
     }
 }
 
-/// Per-frame camera and history state passed into [`SsrPart::attach`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SsrFrameParams {
-    /// Column-major world-to-view matrix.
     pub view: [[f32; 4]; 4],
-    /// Column-major Reverse-Z projection matrix.
     pub proj: [[f32; 4]; 4],
-    /// Near clip plane distance (`> 0`).
     pub near: f32,
-    /// Far clip plane distance (`> near`).
     pub far: f32,
-    /// Number of mip levels in the bound Hi-Z pyramid (`>= 1`).
     pub hiz_mip_levels: u32,
-    /// Camera history flags (`CAMERA_HISTORY_VALID` bit 0).
     pub history_flags: u32,
 }
 
 impl SsrFrameParams {
-    /// Derive [`SsrFrameParams`] directly from a [`CameraState`] and viewport dimensions.
     #[must_use]
     pub fn from_camera(
         camera: &CameraState,
@@ -231,43 +178,27 @@ impl SsrFrameParams {
     }
 }
 
-/// Canvas handles supplied to [`SsrPart::attach`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SsrInputs {
-    /// Multi-mip `R32Float` Hi-Z depth pyramid canvas.
     pub hiz_depth: CanvasId,
-    /// `Rgba16Float` octahedral world normal + roughness + `SurfaceShadingFlags` canvas.
     pub prepass_normal: CanvasId,
-    /// `Rg16Float` screen-space motion vectors (`prev_uv = curr_uv - mv`).
     pub motion_vectors: CanvasId,
-    /// Optional previous-frame linear HDR history canvas (`None` forces `w_ssr = 0`).
     pub prev_hdr: Option<CanvasId>,
-    /// Whether `prev_hdr` is a `CanvasLifetime::History` canvas read via `HistoryPreviousRead`.
     pub prev_hdr_is_history: bool,
-    /// Current-frame linear HDR scene color before SSR compositing.
     pub scene_hdr: CanvasId,
-    /// Current-frame specular IBL after Reflection Probe / Sky / AO weighting.
     pub spec_ibl_after_probe: CanvasId,
 }
 
-/// Handles returned by [`SsrPart::attach`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SsrOutputs {
-    /// Name of the SSR trace compute pass.
     pub trace_pass_name: String,
-    /// Name of the SSR composite fragment pass.
     pub composite_pass_name: String,
-    /// Transient `Rgba16Float` canvas storing `(ssr_radiance.rgb, w_ssr)`.
     pub ssr_canvas: CanvasId,
-    /// Output `Rgba16Float` linear HDR canvas after energy-conserving SSR compositing.
     pub output_hdr_canvas: CanvasId,
-    /// Trace compute pipeline handle.
     pub trace_pipeline: ShaderPipelineHandle,
-    /// Composite graphics pipeline handle.
     pub composite_pipeline: ShaderPipelineHandle,
 }
 
-/// 128-byte push constants for `ssr_trace.comp` (fits Vulkan's 128B minimum guarantee).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 struct SsrTracePushConstants {
@@ -281,7 +212,6 @@ struct SsrTracePushConstants {
     inv_viewport_params: [f32; 4],
 }
 
-/// Pure CPU reference of the energy-conserving Split-Specular-IBL composite equation.
 #[inline]
 #[must_use]
 pub fn composite_ssr_energy_conserving_cpu(
@@ -319,28 +249,22 @@ pub fn composite_ssr_energy_conserving_cpu(
     out
 }
 
-/// Pluggable Screen-Space Reflections pass part.
 #[derive(Debug, Clone)]
 pub struct SsrPart {
     config: SsrConfig,
 }
 
 impl SsrPart {
-    /// Validate configuration and construct an [`SsrPart`].
     pub fn new(config: SsrConfig) -> RenderResult<Self> {
         config.validate()?;
         Ok(Self { config })
     }
 
-    /// Return a read-only reference to the active configuration.
     #[must_use]
     pub const fn config(&self) -> &SsrConfig {
         &self.config
     }
 
-    /// Attach the SSR trace compute pass and energy-conserving composite fragment pass to `plan`.
-    ///
-    /// When `config.enabled == false`, returns `Ok(None)` without allocating any canvases.
     pub fn attach(
         &self,
         plan: &mut StrategyFramePlan,
@@ -536,8 +460,6 @@ impl SsrPart {
             ],
         };
 
-        // When no history canvas is supplied, bind scene_hdr as a valid dummy descriptor while
-        // `SSR_FLAG_HISTORY_VALID == 0` guarantees the shader returns before sampling it.
         let (prev_hdr_canvas, prev_hdr_access) = match inputs.prev_hdr {
             Some(id) if id.is_valid() => (
                 id,
@@ -707,8 +629,6 @@ mod tests {
 
     #[test]
     fn ssr_energy_conserving_composite_never_double_counts_specular_ibl() {
-        // direct+diffuse = 0.5, spec_ibl = 0.4 -> scene_hdr = 0.9.
-        // With ssr_radiance = 0.4 (equal to IBL), any w_ssr in [0, 1] must preserve 0.9 exactly.
         for w in [0.0_f32, 0.25, 0.5, 1.0] {
             let out = composite_ssr_energy_conserving_cpu(
                 [0.9, 0.9, 0.9],
@@ -718,7 +638,6 @@ mod tests {
             );
             assert!((out[0] - 0.9).abs() < 1e-6);
         }
-        // With w_ssr = 1.0 and bright SSR = 2.0, result is 0.5 + 2.0 = 2.5 (not 0.9 + 2.0 = 2.9).
         let out = composite_ssr_energy_conserving_cpu(
             [0.9, 0.9, 0.9],
             [0.4, 0.4, 0.4],

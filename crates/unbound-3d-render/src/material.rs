@@ -1,86 +1,43 @@
-//! 256 字节静态内联 PBR 材质槽位（[`PbrMaterialSlot`]）与位标志契约。
-//!
-//! 严格对齐 `#207` 决策 2 冻结布局，直接复用 [`crate::VulkanBindlessPool`] 现已预分配的 256B 材质槽位：
-//! - `0..80`：100% 保持既有 80B `MaterialUniform` 字节偏移与语义不变；
-//! - `80..128`：Clearcoat 清漆扩展（48B）；
-//! - `128..176`：Subsurface Scattering 次表面散射扩展（48B）；
-//! - `176..224`：Anisotropy 各向异性扩展（48B）；
-//! - `224..256`：Tail 折射内联与未来保留槽位（32B）。
-//!
-//! `extra_flags.y`（经 `asuint` 读取）承载 `material_flags: u32` 位掩码；
-//! 普通 PBR 材质满足 `(material_flags & 0x07u) == 0u`，在着色器中零开销早退，
-//! 完全不读取 `80..224` 区间，也不执行任何扩展贴图采样或 BRDF ALU。
-
 use bytemuck::{Pod, Zeroable};
 use unbound_3d_core::{AlphaMode, PbrMaterial, TextureSlot};
 
 use crate::math::canonicalize_zero;
 
-/// 材质位标志 `bit 0`：启用清漆（Clearcoat）双层高光扩展。
 pub const MAT_FLAG_CLEARCOAT: u32 = 1 << 0;
-/// 材质位标志 `bit 1`：启用次表面散射（Subsurface Scattering / SSS）扩展。
 pub const MAT_FLAG_SUBSURFACE: u32 = 1 << 1;
-/// 材质位标志 `bit 2`：启用各向异性（Anisotropy）微表面高光扩展。
 pub const MAT_FLAG_ANISOTROPY: u32 = 1 << 2;
-/// 材质位标志 `bit 3`：允许接收 Clustered Forward 贴花（默认场景材质置 `1`）。
 pub const MAT_FLAG_RECEIVE_DECALS: u32 = 1 << 3;
-/// 材质位标志 `bit 4`：启用 `224..240` 内联折射参数块。
 pub const MAT_FLAG_TRANSMISSION_INLINE: u32 = 1 << 4;
 
-/// 高级 PBR 扩展早退掩码（`Clearcoat | Subsurface | Anisotropy`，即 `0x07`）。
 pub const MAT_FLAGS_PBR_EXT_MASK: u32 =
     MAT_FLAG_CLEARCOAT | MAT_FLAG_SUBSURFACE | MAT_FLAG_ANISOTROPY;
 
-/// 预留外链扩展块索引哨兵值（`0xFFFF_FFFF` 表示无外链扩展块）。
 pub const MAT_EXT_BLOCK_NONE: u32 = u32::MAX;
 
-/// 无效/未绑定扩展贴图或采样器句柄哨兵值（与 `unbound.bindless` 的 `0xFFFF_FFFF` 严格一致）。
 pub const MAT_TEX_HANDLE_NONE: u32 = u32::MAX;
 
-/// 256 字节静态内联 PBR 材质槽位（16 字节对齐，Rust 与 Slang 逐字节一致）。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct PbrMaterialSlot {
-    // --- 0..80: 100% 兼容既有 MaterialUniform ---
-    /// 线性/sRGB 基础反照率 RGBA（偏移 `0`）。
     pub base_color: [f32; 4],
-    /// `[emissive_r, emissive_g, emissive_b, emissive_strength]`（偏移 `16`）。
     pub emissive_strength: [f32; 4],
-    /// `[metallic, roughness, normal_scale, occlusion_strength]`（偏移 `32`）。
     pub pbr_params: [f32; 4],
-    /// `[alpha_cutoff, has_base_color, has_normal, has_orm]`（偏移 `48`）。
     pub alpha_flags: [f32; 4],
-    /// `[has_emissive, asfloat(material_flags), asfloat(ext_block_index), reserved]`（偏移 `64`）。
     pub extra_flags: [f32; 4],
 
-    // --- 80..128: Clearcoat (48B) ---
-    /// `[factor, roughness, ior, normal_scale]`（偏移 `80`）。
     pub clearcoat_params: [f32; 4],
-    /// `[factor_tex, roughness_tex, normal_tex, sampler_idx]`（偏移 `96`）。
     pub clearcoat_tex_handles: [u32; 4],
-    /// `[tint_r, tint_g, tint_b, reserved]`（偏移 `112`）。
     pub clearcoat_tint_pad: [f32; 4],
 
-    // --- 128..176: Subsurface Scattering (48B) ---
-    /// `[scatter_r, scatter_g, scatter_b, strength]`（偏移 `128`）。
     pub sss_color_strength: [f32; 4],
-    /// `[thickness_scale, distortion, power, ambient_scatter]`（偏移 `144`）。
     pub sss_params: [f32; 4],
-    /// `[thickness_tex, profile_lut_tex, sampler_idx, profile_id]`（偏移 `160`）。
     pub sss_tex_handles: [u32; 4],
 
-    // --- 176..224: Anisotropy (48B) ---
-    /// `[strength, rotation_cos, rotation_sin, tangent_uv_channel]`（偏移 `176`）。
     pub anisotropy_params: [f32; 4],
-    /// `[anisotropy_tex, direction_tex, sampler_idx, reserved]`（偏移 `192`）。
     pub anisotropy_tex_handles: [u32; 4],
-    /// 保留给未来双层各向异性或法线偏移使用（偏移 `208`）。
     pub anisotropy_reserved: [f32; 4],
 
-    // --- 224..256: Tail (32B) ---
-    /// `[transmission, ior, thickness, attenuation_distance]`（偏移 `224`）。
     pub transmission_ext: [f32; 4],
-    /// 保留给未来 Sheen / Iridescence 扩展（偏移 `240`）。
     pub reserved_tail: [f32; 4],
 }
 
@@ -113,11 +70,6 @@ impl Default for PbrMaterialSlot {
 }
 
 impl PbrMaterialSlot {
-    /// 纯 CPU 构造并消毒 256B PBR 材质槽位（清洗 `NaN`/`±Inf` 与 `-0.0`）。
-    ///
-    /// - 前 80B 与既有 `MaterialUniform` 保持 100% 偏移和语义兼容；
-    /// - 当未启用任何 Clearcoat / SSS / Anisotropy 扩展时，`(material_flags & 0x07) == 0`，
-    ///   着色器可直接走零开销早退路径。
     #[must_use]
     pub fn from_pbr_material(
         mat: &PbrMaterial,
@@ -279,28 +231,24 @@ impl PbrMaterialSlot {
         }
     }
 
-    /// 读取编码在 `extra_flags[1]` 中的 `material_flags: u32` 位掩码。
     #[inline]
     #[must_use]
     pub const fn material_flags(&self) -> u32 {
         self.extra_flags[1].to_bits()
     }
 
-    /// 读取编码在 `extra_flags[2]` 中的预留外链块索引（默认 [`MAT_EXT_BLOCK_NONE`]）。
     #[inline]
     #[must_use]
     pub const fn ext_block_index(&self) -> u32 {
         self.extra_flags[2].to_bits()
     }
 
-    /// 判断是否启用任意高级 PBR 材质扩展（`(material_flags & 0x07) != 0`）。
     #[inline]
     #[must_use]
     pub const fn has_pbr_extensions(&self) -> bool {
         (self.material_flags() & MAT_FLAGS_PBR_EXT_MASK) != 0
     }
 
-    /// 显式覆写 `MAT_FLAG_RECEIVE_DECALS` 标志位（角色/植被等可置为 `false`）。
     #[inline]
     #[must_use]
     pub const fn with_receive_decals(mut self, receive_decals: bool) -> Self {

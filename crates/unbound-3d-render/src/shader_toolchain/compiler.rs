@@ -1,8 +1,3 @@
-//! 基于外部 `slangc` CLI 的 Slang 离线编译与反射导出驱动。
-//!
-//! 严格采用子进程 CLI 方式调用 `slangc`（与可选 `spirv-val`），运行时消费纯 SPIR-V，
-//! 零 C++ `libslang` FFI 链接或动态库分发负担。
-
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,16 +13,11 @@ use crate::shader_toolchain::spirv::{load_spirv_module_from_bytes, spirv_words_t
 
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// `slangc` 优化等级配置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SlangOptimizationLevel {
-    /// `-O0`：关闭优化，保留最清晰调试信息（适合开发期快速迭代）。
     None,
-    /// `-O1`：基础优化。
     Default,
-    /// `-O2`：高级优化。
     High,
-    /// `-O3`：最高优化（离线发布构建推荐）。
     Maximal,
 }
 
@@ -43,38 +33,24 @@ impl SlangOptimizationLevel {
     }
 }
 
-/// 显式 `slangc` 编译请求（拒绝隐式默认值，所有关键参数必填）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlangcCompileRequest {
-    /// 源 `.slang` 文件路径。
     pub source_path: PathBuf,
-    /// 目标着色器阶段。
     pub stage: ShaderStage,
-    /// 入口函数名称（如 `"main"`、`"vs_main"`、`"cs_main"`）。
     pub entry_point: String,
-    /// 调试与缓存诊断标签（写入 [`ShaderModuleDesc::source_label`]）。
     pub source_label: String,
-    /// 可选模块搜索目录列表（如传入 [`builtin_slang_module_root`] 以启用 `import unbound.*;`；
-    /// 留空即表示从零手写独立着色器）。
     pub include_dirs: Vec<PathBuf>,
-    /// 预处理器宏定义列表 `(name, optional_value)`。
     pub defines: Vec<(String, Option<String>)>,
-    /// `slangc` 优化等级。
     pub optimization: SlangOptimizationLevel,
-    /// 是否强制通过 `spirv-val --target-env vulkan1.3` 校验产出 SPIR-V。
     pub validate_spirv: bool,
 }
 
-/// `slangc` 单次编译与反射导出产物。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlangcCompiledArtifact {
-    /// 可直接送入运行时的纯 SPIR-V 着色器模块描述符（含解析后的 `ShaderReflectionDesc`）。
     pub module: ShaderModuleDesc,
-    /// `slangc -reflection-json` 生成的原始 JSON 文本（供调试或离线审计）。
     pub raw_reflection_json: String,
 }
 
-/// `slangc` CLI 与可选 `spirv-val` 工具链封装。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlangcToolchain {
     slangc_path: PathBuf,
@@ -82,7 +58,6 @@ pub struct SlangcToolchain {
 }
 
 impl SlangcToolchain {
-    /// 使用显式二进制路径构造工具链实例。
     #[must_use]
     pub const fn new(slangc_path: PathBuf, spirv_val_path: Option<PathBuf>) -> Self {
         Self {
@@ -91,7 +66,6 @@ impl SlangcToolchain {
         }
     }
 
-    /// 按显式优先级探测本机 `slangc`（`SLANGC` 环境变量 -> `$VULKAN_SDK/bin` -> `PATH`）与可选 `spirv-val`。
     pub fn discover() -> Result<Self, ShaderToolchainError> {
         let slangc_path = find_binary("SLANGC", "slangc", "-v").ok_or_else(|| {
             ShaderToolchainError::ToolNotFound {
@@ -107,21 +81,18 @@ impl SlangcToolchain {
         })
     }
 
-    /// 返回当前工具链绑定的 `slangc` 可执行文件路径。
     #[inline]
     #[must_use]
     pub fn slangc_path(&self) -> &Path {
         &self.slangc_path
     }
 
-    /// 返回当前工具链绑定的 `spirv-val` 可执行文件路径（若可用）。
     #[inline]
     #[must_use]
     pub fn spirv_val_path(&self) -> Option<&Path> {
         self.spirv_val_path.as_deref()
     }
 
-    /// 编译单个 `.slang` 着色器并返回纯 SPIR-V [`ShaderModuleDesc`] 与原始反射 JSON。
     pub fn compile_to_module(
         &self,
         request: &SlangcCompileRequest,
@@ -226,7 +197,6 @@ impl SlangcToolchain {
         })
     }
 
-    /// 离线编译 `.slang` 并将纯 `.spv` 字节码与标准化 `.refl.json` 反射文件落盘。
     pub fn compile_to_files(
         &self,
         request: &SlangcCompileRequest,
@@ -254,11 +224,6 @@ impl SlangcToolchain {
     }
 }
 
-/// 返回仓库内置可选 `unbound.*` Slang 公共模块根目录（`<crate>/shaders/modules`）。
-///
-/// 将该路径加入 [`SlangcCompileRequest::include_dirs`] 即可在着色器中按需使用
-/// `import unbound.camera;`、`import unbound.lighting;`、`import unbound.skinning;`
-/// 与 `import unbound.bindless;`。
 #[must_use]
 pub fn builtin_slang_module_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -347,7 +312,6 @@ fn tool_available(program: &Path, probe_flag: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// 进程级唯一临时目录 RAII 守卫，退出作用域时自动清理中间文件。
 struct TempDirGuard {
     path: PathBuf,
 }

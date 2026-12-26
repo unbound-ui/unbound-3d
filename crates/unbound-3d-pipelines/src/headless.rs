@@ -1,6 +1,3 @@
-//! 无头 PBR 离屏回归渲染器（[`HeadlessPbrRenderer`]），严格基于 `unbound-3d-render`
-//! 公开的 [`HeadlessDevice`] 与 [`PbrRenderer`] 构建，供 Lavapipe 像素回归测试使用。
-
 use ash::vk;
 use unbound_3d_core::{FrameVertexUpdate, Mat3x4, MeshData};
 use unbound_3d_render::vk_helpers::{
@@ -64,20 +61,15 @@ impl OffscreenTarget {
     }
 }
 
-/// 独立无头 Vulkan 1.3 离屏 PBR 渲染器（构建于 [`HeadlessDevice`] 公开底座之上）。
 pub struct HeadlessPbrRenderer {
     device: HeadlessDevice,
     renderer: PbrRenderer,
     offscreen: Option<OffscreenTarget>,
 }
 
-/// 兼容别名：指向 [`HeadlessPbrRenderer`]。
 pub type HeadlessRenderer = HeadlessPbrRenderer;
 
 impl HeadlessPbrRenderer {
-    /// 创建独立无头 Vulkan 1.3 设备与官方 PBR 渲染器。
-    ///
-    /// 当环境变量 `UNBOUND_TEST_GPU=cpu` 时优先选择 CPU 光栅化设备（如 Mesa Lavapipe）。
     pub fn new() -> RenderResult<Self> {
         let device = HeadlessDevice::new()?;
         let renderer =
@@ -89,25 +81,21 @@ impl HeadlessPbrRenderer {
         })
     }
 
-    /// 返回当前选中的 Vulkan 物理设备名称。
     #[must_use]
     pub fn device_name(&self) -> &str {
         self.device.device_name()
     }
 
-    /// 返回已启用 Vulkan 1.3 与 Bindless 能力集的设备上下文只读引用。
     #[must_use]
     pub const fn device_context(&self) -> &DeviceContext {
         self.device.device_context()
     }
 
-    /// 返回无头设备的一次性提交命令池句柄。
     #[must_use]
     pub const fn command_pool(&self) -> vk::CommandPool {
         self.device.command_pool()
     }
 
-    /// 在无头设备上同步录制并提交单次命令缓冲（等待队列完成后返回）。
     pub fn submit_one_time<F>(&self, record: F) -> RenderResult<()>
     where
         F: FnOnce(vk::CommandBuffer) -> RenderResult<()>,
@@ -115,41 +103,34 @@ impl HeadlessPbrRenderer {
         self.device.submit_one_time(record)
     }
 
-    /// 返回内部 [`PbrRenderer`] 只读引用。
     #[must_use]
     pub const fn renderer(&self) -> &PbrRenderer {
         &self.renderer
     }
 
-    /// 返回内部 [`PbrRenderer`] 可变引用。
     #[must_use]
     pub const fn renderer_mut(&mut self) -> &mut PbrRenderer {
         &mut self.renderer
     }
 
-    /// 返回内部 GPU Compute IBL 运行时只读引用。
     #[must_use]
     pub const fn ibl_runtime(&self) -> &IblRuntime {
         self.renderer.ibl_runtime()
     }
 
-    /// 返回全局 Bindless 资源池统计信息。
     #[must_use]
     pub fn bindless_pool_stats(&self) -> BindlessPoolStats {
         self.renderer.bindless_pool_stats()
     }
 
-    /// 解码 `.hdr` / `.exr` 字节流、执行 GPU Compute IBL 烘焙并立即切换环境光。
     pub fn load_hdri_bytes(&mut self, bytes: &[u8]) -> RenderResult<HdriImage> {
         self.renderer.load_hdri_bytes(bytes)
     }
 
-    /// 从线性 [`HdriImage`] 执行 GPU Compute IBL 烘焙并立即切换环境光。
     pub fn load_hdri_image(&mut self, hdri: &HdriImage) -> RenderResult<()> {
         self.renderer.load_hdri_image(hdri)
     }
 
-    /// 从线性 [`HdriImage`] 烘焙新环境光并装入双槽位过渡槽 B（`pending`）。
     pub fn stage_pending_hdri_image(
         &mut self,
         hdri: &HdriImage,
@@ -158,58 +139,47 @@ impl HeadlessPbrRenderer {
         self.renderer.stage_pending_hdri_image(hdri, initial_blend)
     }
 
-    /// 更新双槽位环境光平滑过渡权重（`0.0..=1.0`）。
     pub fn set_ibl_blend(&mut self, blend: f32) -> RenderResult<()> {
         self.renderer.set_ibl_blend(blend)
     }
 
-    /// 晋升双槽位过渡槽 B 为主环境槽 A，并将旧环境排入 `FrameGeneration` 延迟销毁。
     pub fn commit_pending_ibl(&mut self) -> RenderResult<()> {
         self.renderer.commit_pending_ibl()
     }
 
-    /// 推进 Bindless 帧世代并立即回收已完成的延迟销毁资源。
     pub fn reclaim_bindless(&mut self) -> RenderResult<BindlessReclaimStats> {
         self.renderer.reclaim_bindless()
     }
 
-    /// 返回最近一帧的纯数据渲染诊断快照。
     #[must_use]
     pub const fn diagnostics_snapshot(&self) -> &RenderDiagnosticsSnapshot {
         self.renderer.diagnostics_snapshot()
     }
 
-    /// 上传或替换 RGBA8 纹理。
     pub fn upload_texture(&mut self, texture_id: u32, tex: &TextureRgba8) -> RenderResult<()> {
         self.renderer.upload_texture(texture_id, tex)
     }
 
-    /// 上传网格数据（初始化持久化 IBO 与 `vbo_ring`）。
     pub fn upload_mesh(&mut self, mesh: MeshData) -> RenderResult<()> {
         self.renderer.upload_mesh(mesh)
     }
 
-    /// 帧间动画顶点热更新（零重建 IBO）。
     pub fn update_frame_vertices(&mut self, update: &FrameVertexUpdate) -> RenderResult<usize> {
         self.renderer.update_frame_vertices(update)
     }
 
-    /// 向多网格资源池上传或替换指定 [`MeshId`] 的网格数据。
     pub fn upload_pool_mesh(&mut self, mesh_id: MeshId, mesh: MeshData) -> RenderResult<()> {
         self.renderer.upload_pool_mesh(mesh_id, mesh)
     }
 
-    /// 从多网格资源池移除指定 [`MeshId`] 的网格资源。
     pub fn remove_pool_mesh(&mut self, mesh_id: MeshId) -> bool {
         self.renderer.remove_pool_mesh(mesh_id)
     }
 
-    /// 清空多网格资源池中的全部网格。
     pub fn clear_pool_meshes(&mut self) {
         self.renderer.clear_pool_meshes();
     }
 
-    /// 对资源池中指定 [`MeshId`] 执行帧间动画顶点热更新。
     pub fn update_pool_mesh_vertices(
         &mut self,
         mesh_id: MeshId,
@@ -218,27 +188,22 @@ impl HeadlessPbrRenderer {
         self.renderer.update_pool_mesh_vertices(mesh_id, update)
     }
 
-    /// 设置本帧起生效的多物体场景实例列表。
     pub fn set_instances(&mut self, instances: &[SceneInstance]) {
         self.renderer.set_instances(instances);
     }
 
-    /// 清空多物体场景实例列表。
     pub fn clear_instances(&mut self) {
         self.renderer.clear_instances();
     }
 
-    /// 设置本帧全局 SSBO 48B [`Mat3x4`] 骨骼矩阵池内容。
     pub fn set_skin_matrices(&mut self, matrices: &[Mat3x4]) {
         self.renderer.set_skin_matrices(matrices);
     }
 
-    /// 清空全局骨骼矩阵池。
     pub fn clear_skin_matrices(&mut self) {
         self.renderer.clear_skin_matrices();
     }
 
-    /// 执行完整 PBR + 阴影 + 调试/辅助几何 + ACES Tonemap 离屏渲染并回读 `R8G8B8A8_UNORM` 像素数组。
     pub fn render_rgba8(&mut self, input: &RenderPassInput) -> RenderResult<Vec<u8>> {
         let w = input.target_width;
         let h = input.target_height;
@@ -352,8 +317,6 @@ impl HeadlessPbrRenderer {
             .read_bytes(&ctx.device, byte_len)
     }
 
-    /// 执行前向 PBR 主通道并直接回读未 Tonemap 的线性 HDR 像素（`R16G16B16A16_SFLOAT` 解码为 `[f32; 4]`），
-    /// 供白炉能量守恒测试直接校验精确线性辐射度与零 NaN / Inf。
     pub fn render_hdr_linear_f32(
         &mut self,
         input: &RenderPassInput,
@@ -463,7 +426,6 @@ impl HeadlessPbrRenderer {
     }
 }
 
-/// IEEE 754 binary16（`R16G16B16A16_SFLOAT`）按位解码为 `f32`（保留 NaN / Inf 以供白炉零异常校验）。
 fn f16_bits_to_f32(bits: u16) -> f32 {
     let sign = u32::from(bits >> 15) << 31;
     let exp = u32::from((bits >> 10) & 0x1F);
@@ -472,7 +434,6 @@ fn f16_bits_to_f32(bits: u16) -> f32 {
         if mant == 0 {
             sign
         } else {
-            // 次正规数归一化。
             let mut m = mant;
             let mut e: i32 = -14;
             while (m & 0x0400) == 0 {
@@ -483,7 +444,6 @@ fn f16_bits_to_f32(bits: u16) -> f32 {
             sign | (((e + 127) as u32) << 23) | (m << 13)
         }
     } else if exp == 31 {
-        // Inf 或 NaN。
         sign | (0xFF << 23) | (mant << 13)
     } else {
         sign | ((exp + 112) << 23) | (mant << 13)

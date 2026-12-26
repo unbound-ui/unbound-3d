@@ -1,6 +1,3 @@
-//! TAA 时序抗锯齿与历史颜色 Mip 金字塔预编译 SPIR-V 指令字（经 `glslangValidator --target-env vulkan1.3` 编译并由 `spirv-val` 校验）。
-
-/// 线性 HDR 空间 TAA Resolve 片元着色器（消费 `ReactiveMask`）。
 #[rustfmt::skip]
 pub(crate) const TAA_RESOLVE_REACTIVE_FRAG_SPV: &[u32] = &[
     0x07230203, 0x00010600, 0x0008000b, 0x00000209, 0x00000000, 0x00020011, 0x00000001, 0x00020011,
@@ -401,7 +398,6 @@ pub(crate) const TAA_RESOLVE_REACTIVE_FRAG_SPV: &[u32] = &[
     0x000000c3, 0x00010038,
 ];
 
-/// 线性 HDR 空间 TAA Resolve 片元着色器（无 `ReactiveMask` 变体）。
 #[rustfmt::skip]
 pub(crate) const TAA_RESOLVE_FRAG_SPV: &[u32] = &[
     0x07230203, 0x00010600, 0x0008000b, 0x000001f1, 0x00000000, 0x00020011, 0x00000001, 0x00020011,
@@ -783,7 +779,6 @@ pub(crate) const TAA_RESOLVE_FRAG_SPV: &[u32] = &[
     0x000000c2, 0x000200fe, 0x000000c3, 0x00010038,
 ];
 
-/// 历史 HDR 颜色 4-tap Karis 加权降采样片元着色器（供下一帧 SSR 消费）。
 #[rustfmt::skip]
 pub(crate) const HISTORY_COLOR_MIP_GEN_FRAG_SPV: &[u32] = &[
     0x07230203, 0x00010600, 0x0008000b, 0x0000012f, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,

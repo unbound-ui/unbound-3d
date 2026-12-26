@@ -1,13 +1,3 @@
-//! 通用 `AppEvent` 驱动的 3D 视口交互控制器（[`Viewport3DController`]）与布局挂载助手。
-//!
-//! 本模块不依赖任何已废弃的 `AppEvent::Viewport3D` 硬编码分支，而是直接消费 `unbound-app`
-//! 通用 [`AppEvent`] 并读取 `ctx.modifiers()` 完成：
-//! - 轨道旋转 / 视图平面平移 / 滚轮缩放（支持 Standard / Blender / Maya 三套 DCC 导航预设）；
-//! - 跨边界指针捕获（`ctx.request_capture` / `ctx.release_capture`）与中键/滚轮冒泡抑制；
-//! - `OrientationGizmo3D` 六向轴端点击、`Viewport3DToolbar` 按钮点击与统计叠层折叠切换；
-//! - 聚焦视口时的键盘快捷键（`F` 聚焦、`R` 重置、`5` 投影切换、`1`/`3`/`7` 及 `Ctrl+1/3/7` 六向视图）；
-//! - 通过 [`ViewBuilder::custom_viewport_with_overlay`] 与 [`ViewBuilder::custom_layout_widget`] 完成声明式挂载。
-
 use unbound_3d_core::ViewPreset;
 use unbound_app::prelude::{CustomLayoutEmitContext, NodeId, RawNodeDesc};
 use unbound_app::{AppContext, AppEvent, AppKey, KeyDiscriminator, Modifiers, ViewBuilder};
@@ -24,21 +14,15 @@ use crate::viewport_3d_toolbar::{
     Viewport3DToolbarAction, cycle_shading_mode, cycle_shading_mode_prev, toolbar_action_to_event,
 };
 
-/// 单个 3D 视口及其内置 HUD 子控件在场景树中的节点键绑定表。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Viewport3DNodeBindings {
-    /// 主视口表面节点键。
     pub viewport_node: u64,
-    /// 可选 `OrientationGizmo3D` 基节点键（默认与 `viewport_node` 共用或独立节点）。
     pub gizmo_node: Option<u64>,
-    /// 可选 `Viewport3DToolbar` 基节点键（默认与 `viewport_node` 共用或独立节点）。
     pub toolbar_node: Option<u64>,
-    /// 可选 `Viewport3DStatsOverlay` 基节点键（默认与 `viewport_node` 共用或独立节点）。
     pub stats_node: Option<u64>,
 }
 
 impl Viewport3DNodeBindings {
-    /// 创建单节点统一绑定（主视口与内嵌 HUD 共用同一个基节点键）。
     #[must_use]
     pub const fn single_node(viewport_node: u64) -> Self {
         Self {
@@ -49,7 +33,6 @@ impl Viewport3DNodeBindings {
         }
     }
 
-    /// 分别指定独立覆盖层子控件的节点键。
     #[must_use]
     pub const fn with_overlay_nodes(
         viewport_node: u64,
@@ -66,10 +49,8 @@ impl Viewport3DNodeBindings {
     }
 }
 
-/// 裸 `PointerMove` 路径触发有效拖拽的逻辑像素阈值（与宿主默认 `drag_slop` 对齐）。
 const DRAG_SLOP_LOGICAL_PX: f32 = 4.0;
 
-/// 用于对同一渲染帧内多次高频事件去重的性能快照指纹。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PerfSnapshotFingerprint {
     frame_ms_bits: u32,
@@ -109,7 +90,6 @@ impl PerfSnapshotFingerprint {
     }
 }
 
-/// 消费通用 [`AppEvent`] 与 `ctx.modifiers()` 的 3D 视口事件控制器。
 #[derive(Debug, Clone)]
 pub struct Viewport3DController {
     viewport_id: ViewportId,
@@ -122,7 +102,6 @@ pub struct Viewport3DController {
 }
 
 impl Viewport3DController {
-    /// 为指定 [`ViewportId`] 与主视口节点键创建事件控制器。
     #[must_use]
     pub fn new(viewport_id: ViewportId, viewport_node: u64) -> Self {
         Self {
@@ -136,7 +115,6 @@ impl Viewport3DController {
         }
     }
 
-    /// 使用显式子控件节点绑定创建控制器（适用于 `custom_viewport_with_overlay` 多子控件布局）。
     #[must_use]
     pub fn with_bindings(viewport_id: ViewportId, bindings: Viewport3DNodeBindings) -> Self {
         Self {
@@ -150,37 +128,31 @@ impl Viewport3DController {
         }
     }
 
-    /// 返回关联视口标识。
     #[must_use]
     pub const fn viewport_id(&self) -> ViewportId {
         self.viewport_id
     }
 
-    /// 返回当前节点键绑定表。
     #[must_use]
     pub const fn bindings(&self) -> Viewport3DNodeBindings {
         self.bindings
     }
 
-    /// 更新当前节点键绑定表。
     pub fn set_bindings(&mut self, bindings: Viewport3DNodeBindings) {
         self.bindings = bindings;
     }
 
-    /// 更新当前有效 DPI 缩放系数（非有限或非正值忽略，极端正值钳制至安全区间）。
     pub fn set_dpi_scale(&mut self, dpi_scale: f32) {
         if dpi_scale.is_finite() && dpi_scale > 0.0 {
             self.dpi_scale = normalize_dpi_scale(dpi_scale);
         }
     }
 
-    /// 返回当前生效的 DPI 缩放系数。
     #[must_use]
     pub const fn dpi_scale(&self) -> f32 {
         self.dpi_scale
     }
 
-    /// 重置控制器内部瞬态交互状态（拖拽捕获、按下锚点与性能快照去重指纹），确保手势序列可确定性重放。
     pub fn reset_interaction(&mut self) {
         self.tracker.on_capture_lost();
         self.drag_started = false;
@@ -188,19 +160,15 @@ impl Viewport3DController {
         self.last_perf_fingerprint = None;
     }
 
-    /// 返回底层独立指针追踪器的只读引用。
     #[must_use]
     pub const fn tracker(&self) -> &Viewport3DPointerTracker {
         &self.tracker
     }
 
-    /// 返回底层独立指针追踪器的可变引用。
     pub fn tracker_mut(&mut self) -> &mut Viewport3DPointerTracker {
         &mut self.tracker
     }
 
-    /// 将通用 [`AppEvent`] 结合当前 [`Viewport3DState`] 与 [`AppContext`]（含 `ctx.modifiers()`）
-    /// 转换为零或多条 [`Viewport3DEvent`]，同时处理跨边界指针捕获与冒泡抑制。
     pub fn translate_app_event(
         &mut self,
         event: &AppEvent,
@@ -212,7 +180,6 @@ impl Viewport3DController {
         out
     }
 
-    /// 零堆分配事件分发核心：将通用 [`AppEvent`] 翻译后逐条回调至 `emit`。
     pub fn dispatch_app_event<F>(
         &mut self,
         event: &AppEvent,
@@ -249,7 +216,6 @@ impl Viewport3DController {
                         self.press_pos = Some(*pos);
                         ctx.request_capture(self.bindings.viewport_node);
                         ctx.stop_pointer_propagation();
-                        // 按下仅建立捕获并按需停止自动转台，待越过 drag_slop 产生实际位移后再发射 DragStart。
                         if state.turntable_enabled {
                             emit(Viewport3DEvent::SetTurntable(false));
                         }
@@ -290,7 +256,6 @@ impl Viewport3DController {
             }
             AppEvent::DragStart { node, pos, button } => {
                 if self.tracker.active_viewport() == Some(self.viewport_id) {
-                    // 此前已通过 PointerDown 建立捕获：越过 drag_slop 产生有效位移时首次发射 DragStart 与手势增量。
                     if self.tracker.active_button() == Some(*button) {
                         self.tracker.set_config(state.navigation);
                         ctx.stop_pointer_propagation();
@@ -306,7 +271,6 @@ impl Viewport3DController {
                         }
                     }
                 } else if *node == self.bindings.viewport_node {
-                    // 未经前置 PointerDown 直接进入拖拽时，按当前导航预设与修饰符启动拖拽追踪。
                     self.tracker.set_config(state.navigation);
                     if let Some(mode) = self.tracker.on_pointer_down_with_modifiers(
                         self.viewport_id,
@@ -399,7 +363,6 @@ impl Viewport3DController {
                 pressed: true,
                 modifiers: key_mods,
             } => {
-                // Esc 第 1 优先级：拖曳/连续编辑中途按下时立即释放捕获并无损回滚。
                 if *key == AppKey::Escape && (self.drag_started || state.is_editing()) {
                     if self.tracker.active_viewport() == Some(self.viewport_id) {
                         self.tracker.on_capture_lost();
@@ -423,10 +386,6 @@ impl Viewport3DController {
         }
     }
 
-    /// 从 [`PerformanceSnapshot`] 提取帧耗时并进行同帧去重，驱动 [`Viewport3DState`] 的 DRS 状态机。
-    ///
-    /// 同一渲染帧内多次高频指针移动事件会命中相同快照指纹并被去重跳过；
-    /// 空闲休眠唤醒帧（`is_idle == true`）及非正/非有限耗时样本将被直接忽略。
     pub fn sample_performance_snapshot(
         &mut self,
         snapshot: &PerformanceSnapshot,
@@ -448,10 +407,6 @@ impl Viewport3DController {
         state.record_frame_timing(snapshot.frame_ms, snapshot.budget_ms, snapshot.is_idle)
     }
 
-    /// 托管式事件处理入口：路由通用 [`AppEvent`]、驱动 [`Viewport3DState`]（含 `AppEvent::Tick`
-    /// 与统计叠层折叠按钮），并在持续渲染事件上采样 `AppContext::performance_snapshot()` 驱动 DRS。
-    ///
-    /// 返回 `true` 表示视口状态发生变更，需要触发重绘。
     pub fn handle_app_event(
         &mut self,
         event: &AppEvent,
@@ -460,7 +415,6 @@ impl Viewport3DController {
     ) -> bool {
         let mut changed = false;
 
-        // 处理统计叠层折叠切换点击。
         if let AppEvent::Click { node, .. } = event
             && let Some(stats_base) = self.bindings.stats_node
             && *node == stats_base.wrapping_add(VIEWPORT_3D_STATS_TOGGLE_SUB_OFFSET)
@@ -478,8 +432,6 @@ impl Viewport3DController {
             }
         } else {
             state.set_motion_policy(motion_policy);
-            // 单次 AppEvent 最多翻译为 2 条 Viewport3DEvent（如 DragStart + Gesture 或 Gizmo + Toolbar），
-            // 使用定长栈缓冲避免高频 PointerMove/Drag 路径每次触发堆分配。
             let mut inline_events: [Option<Viewport3DEvent>; 2] = [None, None];
             let mut inline_len = 0usize;
             let mut overflow_events: Vec<Viewport3DEvent> = Vec::new();
@@ -518,16 +470,12 @@ impl Viewport3DController {
     }
 }
 
-/// 当前视口快捷键作用域状态（BG-09）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShortcutScope {
-    /// 非输入聚焦态：视口与全局单键快捷键正常生效。
     Active,
-    /// 输入框或 IME 激活态：单键视口快捷键与全局撤销/重做自动暂停。
     SuspendedInputFocused,
 }
 
-/// 根据 [`AppContext`] 焦点文本输入状态推导当前快捷键作用域。
 #[must_use]
 pub fn shortcut_scope(ctx: &AppContext) -> ShortcutScope {
     if ctx.is_text_input_active() {
@@ -537,7 +485,6 @@ pub fn shortcut_scope(ctx: &AppContext) -> ShortcutScope {
     }
 }
 
-/// 将聚焦视口时的标准 3D 快捷键（`F`/`R`/`5`/`1`/`3`/`7` 与 `Ctrl+1/3/7`）映射为 [`Viewport3DEvent`]。
 #[must_use]
 pub fn translate_viewport_shortcut(key: AppKey, modifiers: Modifiers) -> Option<Viewport3DEvent> {
     if modifiers.alt || modifiers.meta {
@@ -569,7 +516,6 @@ pub fn translate_viewport_shortcut(key: AppKey, modifiers: Modifiers) -> Option<
     }
 }
 
-/// 带输入聚焦守卫的统一视口快捷键翻译（不依赖当前着色模式）。
 #[must_use]
 pub fn translate_viewport_shortcut_with_scope(
     key: AppKey,
@@ -584,7 +530,6 @@ pub fn translate_viewport_shortcut_with_scope(
     )
 }
 
-/// 带输入聚焦守卫的完整分层快捷键翻译（支持 `Ctrl+Z`/`Ctrl+Y`/`[`/`]`/`G`/`B`/`T`/`P` 与正交预设）。
 #[must_use]
 pub fn translate_viewport_shortcut_with_state(
     key: AppKey,
@@ -637,7 +582,6 @@ pub fn translate_viewport_shortcut_with_state(
     }
 }
 
-/// 通过 `unbound-app` 的 [`ViewBuilder::custom_viewport_with_overlay`] 挂载 3D 视口及其自定义覆盖层。
 #[track_caller]
 pub fn mount_viewport_3d_with_overlay(
     ui: &mut ViewBuilder<'_>,
@@ -649,8 +593,6 @@ pub fn mount_viewport_3d_with_overlay(
     ui.custom_viewport_with_overlay(key, node_desc, desc.to_custom_viewport_desc(), overlay)
 }
 
-/// 通过 `unbound-app` 的 [`ViewBuilder::custom_layout_widget`] 挂载任意自绘 3D 控件
-/// （如 `OrientationGizmo3D`、`Viewport3DToolbar`、`Viewport3DCameraInspector`、`LightDirectionPad3D`）。
 #[track_caller]
 pub fn mount_custom_3d_widget(
     ui: &mut ViewBuilder<'_>,

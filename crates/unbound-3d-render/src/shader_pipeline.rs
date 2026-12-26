@@ -1,14 +1,3 @@
-//! 完整 Graphics 与 Compute [`ShaderPipelineDesc`] 的 Vulkan 1.3 状态翻译、PSO 构建与稳定缓存。
-//!
-//! 本模块将画风中立的 [`GraphicsPipelineDesc`] 与 [`ComputePipelineDesc`] 显式翻译为
-//! Vulkan 1.3 Dynamic Rendering 图形管线与计算管线：
-//! - 完整支持 Depth、8 位硬件 Stencil（正背面独立配置）、Blend、ColorWriteMask、Cull、
-//!   FrontFace、Topology、PolygonMode、MRT 颜色附件格式与可选顶点输入布局（空布局即无顶点绘制或 Vertex Pulling）；
-//! - 基于确定性 [`ShaderPipelineCacheKey`] 与 `vk::PipelineLayout` 组合键提供稳定 PSO 缓存，
-//!   并在底层复用共享 `vk::PipelineCache`；
-//! - 所有非法配置（如启用 Stencil 但缺少含模板分量附件、SPIR-V 魔数异常、未启用非实心填充特性等）
-//!   均遵循 Fail-Fast 原则显式返回 [`RenderError::InvalidInput`]，绝不静默降级。
-
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::CString;
 use std::fmt;
@@ -28,10 +17,8 @@ use crate::contract::shader_pipeline::{
 use crate::error::{RenderError, RenderResult};
 use crate::vk_helpers::DeviceContext;
 
-/// SPIR-V 二进制流标准魔数（小端序 `0x07230203`）。
 pub const SPIRV_MAGIC_NUMBER: u32 = 0x0723_0203;
 
-/// 将画风中立的 [`CanvasFormat`] 显式映射为 Vulkan 像素格式。
 #[inline]
 #[must_use]
 pub const fn canvas_format_to_vk(format: CanvasFormat) -> vk::Format {
@@ -54,7 +41,6 @@ pub const fn canvas_format_to_vk(format: CanvasFormat) -> vk::Format {
     }
 }
 
-/// 将深度/模板比较算子 [`CompareOp`] 映射为 `vk::CompareOp`。
 #[inline]
 #[must_use]
 pub const fn compare_op_to_vk(op: CompareOp) -> vk::CompareOp {
@@ -70,7 +56,6 @@ pub const fn compare_op_to_vk(op: CompareOp) -> vk::CompareOp {
     }
 }
 
-/// 将 8 位硬件模板操作 [`StencilOp`] 映射为 `vk::StencilOp`。
 #[inline]
 #[must_use]
 pub const fn stencil_op_to_vk(op: StencilOp) -> vk::StencilOp {
@@ -86,7 +71,6 @@ pub const fn stencil_op_to_vk(op: StencilOp) -> vk::StencilOp {
     }
 }
 
-/// 将单面模板状态 [`StencilFaceState`] 完整翻译为 `vk::StencilOpState`。
 #[inline]
 pub fn stencil_face_to_vk(face: StencilFaceState) -> vk::StencilOpState {
     vk::StencilOpState::default()
@@ -99,7 +83,6 @@ pub fn stencil_face_to_vk(face: StencilFaceState) -> vk::StencilOpState {
         .reference(u32::from(face.reference))
 }
 
-/// 将 [`DepthState`] 与 [`StencilState`] 完整翻译为 `vk::PipelineDepthStencilStateCreateInfo`。
 #[inline]
 pub fn depth_stencil_state_to_vk(
     depth: DepthState,
@@ -115,7 +98,6 @@ pub fn depth_stencil_state_to_vk(
         .back(stencil_face_to_vk(stencil.back))
 }
 
-/// 将混合因子 [`BlendFactor`] 映射为 `vk::BlendFactor`。
 #[inline]
 #[must_use]
 pub const fn blend_factor_to_vk(factor: BlendFactor) -> vk::BlendFactor {
@@ -133,7 +115,6 @@ pub const fn blend_factor_to_vk(factor: BlendFactor) -> vk::BlendFactor {
     }
 }
 
-/// 将混合算子 [`BlendOp`] 映射为 `vk::BlendOp`。
 #[inline]
 #[must_use]
 pub const fn blend_op_to_vk(op: BlendOp) -> vk::BlendOp {
@@ -146,7 +127,6 @@ pub const fn blend_op_to_vk(op: BlendOp) -> vk::BlendOp {
     }
 }
 
-/// 将颜色通道写入掩码 [`ColorWriteMask`] 映射为 `vk::ColorComponentFlags`。
 #[inline]
 #[must_use]
 pub fn color_write_mask_to_vk(mask: ColorWriteMask) -> vk::ColorComponentFlags {
@@ -166,7 +146,6 @@ pub fn color_write_mask_to_vk(mask: ColorWriteMask) -> vk::ColorComponentFlags {
     flags
 }
 
-/// 将单个颜色附件混合状态 [`BlendState`] 完整翻译为 `vk::PipelineColorBlendAttachmentState`。
 #[inline]
 pub fn blend_state_to_vk(blend: BlendState) -> vk::PipelineColorBlendAttachmentState {
     vk::PipelineColorBlendAttachmentState::default()
@@ -180,7 +159,6 @@ pub fn blend_state_to_vk(blend: BlendState) -> vk::PipelineColorBlendAttachmentS
         .color_write_mask(color_write_mask_to_vk(blend.write_mask))
 }
 
-/// 将面剔除模式 [`CullMode`] 映射为 `vk::CullModeFlags`。
 #[inline]
 #[must_use]
 pub const fn cull_mode_to_vk(cull: CullMode) -> vk::CullModeFlags {
@@ -191,7 +169,6 @@ pub const fn cull_mode_to_vk(cull: CullMode) -> vk::CullModeFlags {
     }
 }
 
-/// 将正面绕序 [`FrontFace`] 映射为 `vk::FrontFace`。
 #[inline]
 #[must_use]
 pub const fn front_face_to_vk(front_face: FrontFace) -> vk::FrontFace {
@@ -201,7 +178,6 @@ pub const fn front_face_to_vk(front_face: FrontFace) -> vk::FrontFace {
     }
 }
 
-/// 将图元拓扑 [`PrimitiveTopology`] 映射为 `vk::PrimitiveTopology`。
 #[inline]
 #[must_use]
 pub const fn primitive_topology_to_vk(topology: PrimitiveTopology) -> vk::PrimitiveTopology {
@@ -214,7 +190,6 @@ pub const fn primitive_topology_to_vk(topology: PrimitiveTopology) -> vk::Primit
     }
 }
 
-/// 将多边形填充模式 [`PolygonMode`] 映射为 `vk::PolygonMode`。
 #[inline]
 #[must_use]
 pub const fn polygon_mode_to_vk(mode: PolygonMode) -> vk::PolygonMode {
@@ -225,7 +200,6 @@ pub const fn polygon_mode_to_vk(mode: PolygonMode) -> vk::PolygonMode {
     }
 }
 
-/// 将顶点属性格式 [`VertexAttributeFormat`] 映射为 `vk::Format`。
 #[inline]
 #[must_use]
 pub const fn vertex_attribute_format_to_vk(format: VertexAttributeFormat) -> vk::Format {
@@ -239,7 +213,6 @@ pub const fn vertex_attribute_format_to_vk(format: VertexAttributeFormat) -> vk:
     }
 }
 
-/// 将 [`VertexInputLayout`] 翻译为 Vulkan 顶点绑定与属性描述列表（空布局输出空列表，支持无顶点绘制与 Vertex Pulling）。
 #[must_use]
 pub fn vertex_input_layout_to_vk(
     layout: &VertexInputLayout,
@@ -277,7 +250,6 @@ pub fn vertex_input_layout_to_vk(
     (bindings, attributes)
 }
 
-/// 将 MSAA 采样数（`1` / `2` / `4` / `8`）映射为 `vk::SampleCountFlags`，非法值显式返回错误。
 pub fn msaa_samples_to_vk(samples: u8) -> RenderResult<vk::SampleCountFlags> {
     match samples {
         1 => Ok(vk::SampleCountFlags::TYPE_1),
@@ -290,7 +262,6 @@ pub fn msaa_samples_to_vk(samples: u8) -> RenderResult<vk::SampleCountFlags> {
     }
 }
 
-/// 将着色器阶段 [`ShaderStage`] 映射为 `vk::ShaderStageFlags`。
 #[inline]
 #[must_use]
 pub const fn shader_stage_to_vk(stage: ShaderStage) -> vk::ShaderStageFlags {
@@ -301,7 +272,6 @@ pub const fn shader_stage_to_vk(stage: ShaderStage) -> vk::ShaderStageFlags {
     }
 }
 
-/// 将着色器反射绑定类别 [`ShaderBindingKind`] 映射为 `vk::DescriptorType`。
 #[inline]
 #[must_use]
 pub const fn shader_binding_kind_to_vk(kind: ShaderBindingKind) -> vk::DescriptorType {
@@ -314,7 +284,6 @@ pub const fn shader_binding_kind_to_vk(kind: ShaderBindingKind) -> vk::Descripto
     }
 }
 
-/// 校验单个 [`ShaderModuleDesc`] 的 SPIR-V 字序列与入口函数名，返回可用于 Vulkan 的 C 字符串。
 fn validate_shader_module_desc(module: &ShaderModuleDesc) -> RenderResult<CString> {
     if module.spirv_words.len() < 5 {
         return Err(RenderError::InvalidInput(format!(
@@ -343,7 +312,6 @@ fn validate_shader_module_desc(module: &ShaderModuleDesc) -> RenderResult<CStrin
     })
 }
 
-/// 校验 Graphics 管线状态与附件格式之间的一致性不变量（纯 CPU，可在创建 Vulkan 对象前独立调用）。
 pub fn validate_graphics_pipeline_runtime_invariants(
     desc: &GraphicsPipelineDesc,
     fill_mode_non_solid_supported: bool,
@@ -383,7 +351,6 @@ pub fn validate_graphics_pipeline_runtime_invariants(
     Ok(())
 }
 
-/// 校验 Compute 管线的运行时不变量（纯 CPU）。
 pub fn validate_compute_pipeline_runtime_invariants(
     desc: &ComputePipelineDesc,
 ) -> RenderResult<()> {
@@ -396,7 +363,6 @@ pub fn validate_compute_pipeline_runtime_invariants(
     Ok(())
 }
 
-/// 根据给定的 Descriptor Set Layouts 与 Push Constant 字节大小创建 `vk::PipelineLayout`。
 pub fn build_pipeline_layout(
     device: &ash::Device,
     set_layouts: &[vk::DescriptorSetLayout],
@@ -420,61 +386,38 @@ pub fn build_pipeline_layout(
     Ok(layout)
 }
 
-/// 已编译的 `ShaderPipeline`（Graphics 或 Compute PSO）句柄与绑定元数据。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompiledPipelineInfo {
-    /// 已编译的 Vulkan 管线句柄。
     pub pipeline: vk::Pipeline,
-    /// 与该管线绑定的 `vk::PipelineLayout`。
     pub layout: vk::PipelineLayout,
-    /// 管线绑定点（`GRAPHICS` 或 `COMPUTE`）。
     pub bind_point: vk::PipelineBindPoint,
-    /// 确定性描述符缓存键。
     pub cache_key: ShaderPipelineCacheKey,
-    /// 管线声明的 Push Constant 最大字节大小。
     pub push_constant_size: u32,
-    /// Push Constant 生效的着色器阶段标志。
     pub push_constant_stages: vk::ShaderStageFlags,
 }
 
-/// [`ShaderPipelineCache`] 运行期命中与编译诊断统计。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ShaderPipelineCacheStats {
-    /// 当前缓存中的 PSO 总数。
     pub entries: usize,
-    /// 累计缓存命中次数。
     pub hits: u64,
-    /// 累计缓存未命中（触发编译）次数。
     pub misses: u64,
-    /// 当前缓存中的 Graphics PSO 数量。
     pub graphics_count: usize,
-    /// 当前缓存中的 Compute PSO 数量。
     pub compute_count: usize,
 }
 
-/// [`ShaderPipelineCache::try_hot_swap_pipeline`] 失败时的结构化错误。
 #[derive(Debug)]
 pub enum PipelineHotSwapError {
-    /// 目标旧管线在缓存中不存在，无法执行热替换。
     TargetPipelineNotFound {
-        /// 查询的旧管线缓存键。
         cache_key: ShaderPipelineCacheKey,
     },
-    /// 新旧管线类型不匹配（例如尝试用 Compute 替换 Graphics）。
     PipelineKindMismatch {
-        /// 旧管线绑定点。
         expected: vk::PipelineBindPoint,
-        /// 新管线绑定点。
         actual: vk::PipelineBindPoint,
     },
-    /// 新旧着色器反射布局不兼容（Descriptor 绑定变更、阶段扩展或 Push Constant 超限）。
     IncompatibleReflectionLayout {
-        /// 详细的不兼容原因列表。
         reasons: Vec<String>,
     },
-    /// 新管线描述符校验或 Vulkan PSO 编译失败（旧管线已完好保留）。
     CompilationFailed {
-        /// 底层渲染/Vulkan 错误。
         source: RenderError,
     },
 }
@@ -517,22 +460,13 @@ impl std::error::Error for PipelineHotSwapError {
     }
 }
 
-/// [`ShaderPipelineCache::try_hot_swap_pipeline`] 成功热替换后的结构化回执。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HotSwapPipelineResult {
-    /// 替换后当前生效的新管线句柄与元数据。
     pub active: CompiledPipelineInfo,
-    /// 已移入 Fence 延迟释放队列的旧 `vk::Pipeline` 句柄。
     pub retired_pipeline: vk::Pipeline,
-    /// 当前延迟释放队列中等待回收的旧管线总数。
     pub pending_retired_count: usize,
 }
 
-/// 校验新旧 [`ShaderPipelineDesc`] 的反射布局兼容性（纯 CPU）。
-///
-/// 当新着色器引入现有 `vk::PipelineLayout` 未声明的新 `(set, binding)`、改变绑定类别或
-/// 描述符数组长度、扩展阶段掩码、改变 Push Constant 尺寸、或切换 Graphics/Compute 管线类型时，
-/// 显式返回 [`PipelineHotSwapError`]，确保旧管线不受影响且无 VVL 布局越界风险。
 pub fn validate_reflection_layout_compatibility(
     old_desc: &ShaderPipelineDesc,
     new_desc: &ShaderPipelineDesc,
@@ -696,26 +630,18 @@ fn compare_binding_maps(
     }
 }
 
-/// 缓存条目（同时保存原始描述符以防范极端哈希碰撞）。
 struct CacheEntry {
     desc: ShaderPipelineDesc,
     info: CompiledPipelineInfo,
 }
 
-/// 等待 GPU Fence 完成后再销毁的旧管线条目。
 struct RetiredPipeline {
     pipeline: vk::Pipeline,
     retire_fence: Option<vk::Fence>,
 }
 
-/// 组合缓存键：确定性描述符哈希 + `vk::PipelineLayout` 原始句柄。
 type FullPipelineCacheKey = (ShaderPipelineCacheKey, u64);
 
-/// Graphics / Compute `ShaderPipeline` 稳定 PSO 缓存。
-///
-/// 内部持有共享 `vk::PipelineCache` 与确定性哈希表，确保相同 [`ShaderPipelineDesc`] 与
-/// `vk::PipelineLayout` 二次查询零重复编译，任意 Depth/Stencil/Blend/Cull/MRT/Shader 状态变动
-/// 均自动隔离为独立 PSO；同时支持反射布局兼容性校验与 Fence 延迟销毁的安全 PSO 热替换。
 pub struct ShaderPipelineCache {
     vk_cache: vk::PipelineCache,
     entries: HashMap<FullPipelineCacheKey, Vec<CacheEntry>>,
@@ -727,7 +653,6 @@ pub struct ShaderPipelineCache {
 }
 
 impl ShaderPipelineCache {
-    /// 创建带底层 `vk::PipelineCache` 的空 PSO 缓存。
     pub fn new(device: &ash::Device) -> RenderResult<Self> {
         let vk_cache =
             unsafe { device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)? };
@@ -742,14 +667,12 @@ impl ShaderPipelineCache {
         })
     }
 
-    /// 返回底层 Vulkan `vk::PipelineCache` 句柄（供需要复用驱动缓存的组件只读访问）。
     #[inline]
     #[must_use]
     pub const fn vk_pipeline_cache(&self) -> vk::PipelineCache {
         self.vk_cache
     }
 
-    /// 返回当前缓存命中率与条目数统计。
     #[must_use]
     pub fn stats(&self) -> ShaderPipelineCacheStats {
         let entries = self.entries.values().map(Vec::len).sum();
@@ -762,7 +685,6 @@ impl ShaderPipelineCache {
         }
     }
 
-    /// 按确定性缓存键与 `vk::PipelineLayout` 只读查询当前缓存中的已编译管线（不触发编译）。
     #[must_use]
     pub fn lookup(
         &self,
@@ -776,17 +698,12 @@ impl ShaderPipelineCache {
             .map(|entry| entry.info)
     }
 
-    /// 返回当前在 Fence 延迟释放队列中等待回收的旧 `vk::Pipeline` 数量。
     #[inline]
     #[must_use]
     pub fn pending_retired_pipeline_count(&self) -> usize {
         self.retired_pipelines.len()
     }
 
-    /// 按确定性缓存键查找或编译 Graphics / Compute `ShaderPipeline`。
-    ///
-    /// 调用方须保证传入的 `layout` 在缓存条目存活期间保持有效；若需销毁并重建
-    /// `vk::PipelineLayout`，请先调用 [`Self::clear_pipelines`] 以避免句柄复用冲突。
     pub fn get_or_create(
         &mut self,
         ctx: &DeviceContext,
@@ -832,10 +749,6 @@ impl ShaderPipelineCache {
         Ok(compiled)
     }
 
-    /// 安全热替换缓存中的已有 PSO，校验反射布局兼容性并将旧 `vk::Pipeline` 移入 Fence 延迟释放队列。
-    ///
-    /// 失败时（旧管线不存在、反射布局破坏性变更、或新 SPIR-V / Vulkan 编译失败）绝不破坏
-    /// 缓存中已有的有效 `vk::Pipeline`，调用方可继续使用旧管线渲染实现零黑屏回退。
     pub fn try_hot_swap_pipeline(
         &mut self,
         ctx: &DeviceContext,
@@ -860,10 +773,8 @@ impl ShaderPipelineCache {
                 cache_key: old_cache_key,
             })?;
 
-        // 1. 先校验新旧反射布局与管线类型兼容性，破坏性布局变更直接拒绝并保留旧 PSO。
         validate_reflection_layout_compatibility(&old_desc_snapshot, new_desc)?;
 
-        // 2. 在触碰缓存条目之前编译新 PSO；任何校验或 Vulkan 编译失败均不污染旧状态。
         new_desc
             .validate()
             .map_err(|source| PipelineHotSwapError::CompilationFailed { source })?;
@@ -878,7 +789,6 @@ impl ShaderPipelineCache {
         }
         .map_err(|source| PipelineHotSwapError::CompilationFailed { source })?;
 
-        // 3. 新 PSO 已创建成功：原子移除旧条目、将旧 `vk::Pipeline` 推入 Fence 延迟释放队列并写入新条目。
         let old_entry = self
             .entries
             .get_mut(&old_full_key)
@@ -906,7 +816,6 @@ impl ShaderPipelineCache {
         let new_full_key: FullPipelineCacheKey = (new_cache_key, layout.as_raw());
         let new_bucket = self.entries.entry(new_full_key).or_default();
         if let Some(existing_same) = new_bucket.iter_mut().find(|e| e.desc == *new_desc) {
-            // 若新缓存键下已存在同描述符条目，也将其旧句柄安全移入延迟释放队列。
             if existing_same.info.pipeline != vk::Pipeline::null() {
                 self.retired_pipelines.push_back(RetiredPipeline {
                     pipeline: existing_same.info.pipeline,
@@ -936,10 +845,6 @@ impl ShaderPipelineCache {
         })
     }
 
-    /// 轮询 Fence 延迟释放队列，安全销毁所有已完成 GPU 执行（或未绑定 Fence）的旧 `vk::Pipeline`。
-    ///
-    /// 尚未触发（`VK_NOT_READY`）的 Fence 对应管线将保留在队列中，等待下一帧再次检查，
-    /// 保证在飞 CommandBuffer 绝不访问已销毁管线。
     pub fn reclaim_retired_pipelines(&mut self, device: &ash::Device) -> RenderResult<usize> {
         let mut destroyed = 0usize;
         let mut still_pending = VecDeque::with_capacity(self.retired_pipelines.len());
@@ -966,7 +871,6 @@ impl ShaderPipelineCache {
         Ok(destroyed)
     }
 
-    /// 销毁缓存中的所有已编译 `vk::Pipeline` 与延迟释放队列中的待销毁管线（保留底层 `vk::PipelineCache` 以便重建复用）。
     pub fn clear_pipelines(&mut self, device: &ash::Device) {
         for bucket in self.entries.values_mut() {
             for entry in bucket.drain(..) {
@@ -989,7 +893,6 @@ impl ShaderPipelineCache {
         self.compute_count = 0;
     }
 
-    /// 显式销毁所有已编译管线、延迟释放队列与底层 `vk::PipelineCache`。
     pub fn destroy(&mut self, device: &ash::Device) {
         self.clear_pipelines(device);
         if self.vk_cache != vk::PipelineCache::null() {
@@ -1001,7 +904,6 @@ impl ShaderPipelineCache {
     }
 }
 
-/// 从 [`ShaderModuleDesc`] 创建临时 `vk::ShaderModule`。
 fn create_shader_module_from_words(
     device: &ash::Device,
     words: &[u32],
@@ -1011,7 +913,6 @@ fn create_shader_module_from_words(
     Ok(module)
 }
 
-/// 构建完整状态配置的 Vulkan 1.3 Dynamic Rendering Graphics PSO。
 fn build_graphics_shader_pipeline(
     ctx: &DeviceContext,
     vk_cache: vk::PipelineCache,
@@ -1162,7 +1063,6 @@ fn build_graphics_shader_pipeline(
     })
 }
 
-/// 构建 Vulkan 1.3 Compute PSO。
 fn build_compute_shader_pipeline(
     ctx: &DeviceContext,
     vk_cache: vk::PipelineCache,
@@ -1476,28 +1376,23 @@ mod tests {
         };
         assert!(validate_graphics_pipeline_runtime_invariants(&base, false).is_ok());
 
-        // 启用模板测试但附件仅有 D32Float（无 Stencil 分量）必须 Fail-Fast 拒绝。
         let mut bad_stencil = base.clone();
         bad_stencil.stencil_state.enabled = true;
         bad_stencil.depth_stencil_format = Some(CanvasFormat::D32Float);
         assert!(validate_graphics_pipeline_runtime_invariants(&bad_stencil, true).is_err());
 
-        // 替换为 D32FloatS8Uint 后通过校验。
         bad_stencil.depth_stencil_format = Some(CanvasFormat::D32FloatS8Uint);
         assert!(validate_graphics_pipeline_runtime_invariants(&bad_stencil, true).is_ok());
 
-        // 启用深度测试但无深度附件必须拒绝。
         let mut bad_depth = base.clone();
         bad_depth.depth_state = DepthState::REVERSE_Z_READ_WRITE;
         assert!(validate_graphics_pipeline_runtime_invariants(&bad_depth, true).is_err());
 
-        // 设备不支持 fill_mode_non_solid 时请求 Line 填充模式必须拒绝。
         let mut bad_poly = base;
         bad_poly.polygon_mode = PolygonMode::Line;
         assert!(validate_graphics_pipeline_runtime_invariants(&bad_poly, false).is_err());
         assert!(validate_graphics_pipeline_runtime_invariants(&bad_poly, true).is_ok());
 
-        // Compute Push Constant 未 4 字节对齐必须拒绝。
         let bad_compute = ComputePipelineDesc {
             compute_shader: dummy_module(ShaderStage::Compute),
             workgroup_size: [8, 8, 1],
@@ -1542,7 +1437,6 @@ mod tests {
         };
         let old_desc = ShaderPipelineDesc::graphics(base_gfx.clone());
 
-        // 同布局仅改动 SPIR-V 内容应完全兼容。
         let mut compatible_gfx = base_gfx.clone();
         if let Some(frag) = compatible_gfx.fragment_shader.as_mut() {
             frag.spirv_words.push(0x0001_0038);
@@ -1555,7 +1449,6 @@ mod tests {
             .is_ok()
         );
 
-        // 新增未声明绑定必须被拒绝。
         let mut added_binding_gfx = base_gfx.clone();
         if let Some(frag) = added_binding_gfx.fragment_shader.as_mut() {
             frag.reflection.bindings.push(ShaderBindingDesc {
@@ -1574,7 +1467,6 @@ mod tests {
             Err(PipelineHotSwapError::IncompatibleReflectionLayout { .. })
         ));
 
-        // 绑定类别从 UniformBuffer 变为 StorageBuffer 必须被拒绝。
         let mut changed_kind_gfx = base_gfx.clone();
         if let Some(frag) = changed_kind_gfx.fragment_shader.as_mut() {
             frag.reflection.bindings[0].kind = ShaderBindingKind::StorageBuffer;
@@ -1587,7 +1479,6 @@ mod tests {
             Err(PipelineHotSwapError::IncompatibleReflectionLayout { .. })
         ));
 
-        // Push Constant 尺寸超出必须被拒绝。
         let mut bigger_pc_gfx = base_gfx;
         if let Some(frag) = bigger_pc_gfx.fragment_shader.as_mut() {
             frag.reflection.push_constant_size = 32;
@@ -1600,7 +1491,6 @@ mod tests {
             Err(PipelineHotSwapError::IncompatibleReflectionLayout { .. })
         ));
 
-        // Graphics 与 Compute 互换必须返回 PipelineKindMismatch。
         let compute_desc = ShaderPipelineDesc::Compute(ComputePipelineDesc {
             compute_shader: dummy_module(ShaderStage::Compute),
             workgroup_size: [8, 8, 1],

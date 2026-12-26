@@ -1,13 +1,3 @@
-//! Mesa Lavapipe（`UNBOUND_TEST_GPU=cpu`）`RenderGraph` 零回读中间 Pass 实时检视与生命周期保护集成测试。
-//!
-//! 覆盖工单 #212 全部验收项：
-//! - 任意 `RenderStrategy` 的 `StrategyFramePlan` 画风中立自动枚举可检视中间画布（无 PBR 硬编码）；
-//! - 启用实时检视时瞬态画布生命周期强制延长至帧尾，防止内存别名槽位覆写；
-//! - 纯 GPU `debug_inspect_blit` 零 CPU 回读输出 `OutputColorContract::SrgbEncodedUnorm8`；
-//! - `D32Float` / `D32FloatS8Uint`（含 `StoreOp::DontCare` 自动升级）深度线性化、世界法线解码、
-//!   `D2Array` CSM 级联切片、单通道 AO 灰度与 HDR 伪彩色可视化；
-//! - 关闭实时检视后主输出零像素漂移，且既有 `execute_plan_and_capture` 回归兼容。
-
 use ash::vk;
 use unbound_3d_render::render_graph::{
     CompiledRenderGraph, PassChannelRemap, PassInspectionTarget, ResolvedCanvas,
@@ -22,7 +12,6 @@ use unbound_3d_render::{
     RenderGraphExecutor, StoreOp, StrategyFramePlan,
 };
 
-/// 测试专用的外部托管 `Rgba8Unorm` 输出画布（支持 ColorAttachment + TransferSrc 回读校验）。
 struct TestExternalOutput {
     device: ash::Device,
     image: vk::Image,
@@ -115,7 +104,6 @@ impl TestExternalOutput {
         }
     }
 
-    /// 将当前处于 `COLOR_ATTACHMENT_OPTIMAL` 的外部输出画布回读为 RGBA8 字节数组用于测试断言。
     fn readback_rgba8(&self, ctx: &DeviceContext, pool: vk::CommandPool) -> Vec<u8> {
         let byte_len = u64::from(self.width) * u64::from(self.height) * 4;
         let mut staging = GpuBuffer::new(
@@ -269,7 +257,6 @@ fn strategy_agnostic_enumeration_lists_all_intermediate_canvases_without_pbr_har
         usage: CanvasUsage::COLOR_ATTACHMENT,
     });
 
-    // 逆序注册自定义非 PBR 风格化 Pass，验证自动枚举按拓扑顺序输出且不依赖任何 PBR Pass 命名。
     plan.add_pass(PassDesc {
         name: "final_paper_composite".to_owned(),
         kind: PassKind::Graphics,
@@ -433,10 +420,6 @@ fn transient_lifetime_extension_prevents_aliasing_overwrite_and_zero_drift_when_
     let mut executor = RenderGraphExecutor::new(ctx.clone());
     let ext_out = TestExternalOutput::new(&ctx, 32, 32);
 
-    // 构造 3 阶段图：early_color (Rgba8Unorm) 在 stage_a 写入、stage_b 读取后死亡；
-    // late_scratch (同尺寸同格式 Rgba8Unorm) 在 stage_c 写入红底 [1, 0, 0, 1]。
-    // 未检视时 early_color 与 late_scratch 必然共享同一物理别名槽位；
-    // 检视 early_color 时其生命周期被延长至帧尾，禁止与 late_scratch 共享槽位，内容免遭覆写。
     let mut plan = StrategyFramePlan::new(CanvasDesc {
         name: "output_color".to_owned(),
         format: CanvasFormat::Rgba8Unorm,
@@ -558,8 +541,6 @@ fn transient_lifetime_extension_prevents_aliasing_overwrite_and_zero_drift_when_
         commands: Vec::new(),
     });
 
-    // 1. 纯 CPU 编译期验证：关闭检视时 early_color 与 late_scratch 共享别名槽位；
-    //    开启检视时 early_color 生命周期延至帧尾并分配独立物理槽位。
     let compiled_normal = executor
         .compile_plan(&plan, 32, 32)
         .expect("normal plan must compile");
@@ -590,7 +571,6 @@ fn transient_lifetime_extension_prevents_aliasing_overwrite_and_zero_drift_when_
         Some((0, compiled_inspected.execution_order().len() as u32))
     );
 
-    // 2. GPU 实测基线帧（关闭检视）。
     let ext_binding = [(out_id, ext_out.as_resolved())];
     submit_one_time(&ctx, pool, |cmd| {
         executor.execute_plan(cmd, &plan, 32, 32, &ext_binding, |_ctx| {
@@ -606,7 +586,6 @@ fn transient_lifetime_extension_prevents_aliasing_overwrite_and_zero_drift_when_
         "baseline output should be blue-ish clear, got {base_px:?}"
     );
 
-    // 3. 启用零回读实时检视 early_color（RGB 模式），验证未被 late_scratch 的纯红覆写且按 sRGB 输出。
     executor
         .set_active_inspection(Some(PassInspectionTarget::pass_canvas(
             "stage_a",
@@ -636,7 +615,6 @@ fn transient_lifetime_extension_prevents_aliasing_overwrite_and_zero_drift_when_
         );
     }
 
-    // 4. 关闭实时检视后再次执行，主输出必须与基线帧逐字节零漂移。
     executor.clear_active_inspection();
     submit_one_time(&ctx, pool, |cmd| {
         executor.execute_plan(cmd, &plan, 32, 32, &ext_binding, |_ctx| {
@@ -683,7 +661,6 @@ fn lavapipe_depth_linearization_for_d32_and_d32s8_with_dont_care_store_upgrade()
                 msaa_samples: 1,
                 mip_levels: 1,
                 lifetime: CanvasLifetime::Transient,
-                // 故意省略 CanvasUsage::SAMPLED，验证执行器自动补齐采样用途。
                 usage: CanvasUsage::DEPTH_STENCIL_ATTACHMENT,
             });
             plan.add_pass(PassDesc {
@@ -708,7 +685,6 @@ fn lavapipe_depth_linearization_for_d32_and_d32s8_with_dont_care_store_upgrade()
                 depth_stencil_attachment: Some(DepthStencilAttachmentDesc {
                     canvas: depth_id,
                     depth_load_op: LoadOp::Clear(clear_depth),
-                    // 故意声明 DontCare，验证实时检视期间自动升级为 Store。
                     depth_store_op: StoreOp::DontCare,
                     stencil_load_op: LoadOp::Clear(0),
                     stencil_store_op: StoreOp::DontCare,
@@ -954,7 +930,6 @@ fn lavapipe_world_normal_ao_grayscale_hdr_false_color_and_csm_d2array_slices() {
             center_pixel(&pixels, 16, 16)
         };
 
-    // 1. 世界空间法线解码：(-1, 0, 1) 归一化后映射至 [0, 1] -> R < G < B。
     let normal_px = run_inspect(
         &mut executor,
         PassInspectionTarget::pass_canvas(
@@ -968,7 +943,6 @@ fn lavapipe_world_normal_ao_grayscale_hdr_false_color_and_csm_d2array_slices() {
         "decoded world normal (-1,0,1) should satisfy R < G < B, got {normal_px:?}"
     );
 
-    // 2. 单通道 AO 灰度：R=0.5 经 sRGB 编码后三通道相等且约等于 188。
     let ao_px = run_inspect(
         &mut executor,
         PassInspectionTarget::pass_canvas(
@@ -985,7 +959,6 @@ fn lavapipe_world_normal_ao_grayscale_hdr_false_color_and_csm_d2array_slices() {
         "AO grayscale mismatch: actual={ao_px:?} expected~={expected_ao}"
     );
 
-    // 3. HDR 伪彩色热力图：低亮度偏冷色（B > R），高亮度偏暖色（R > B）。
     let hdr_low_px = run_inspect(
         &mut executor,
         PassInspectionTarget::pass_canvas(
@@ -1013,7 +986,6 @@ fn lavapipe_world_normal_ao_grayscale_hdr_false_color_and_csm_d2array_slices() {
         "high HDR luminance should map to warm color (R > B), got {hdr_high_px:?}"
     );
 
-    // 4. D2Array 4 层 CSM 级联切片可视化：layer 3 (0.9) 必须显著亮于 layer 0 (0.1)。
     let csm_l0 = run_inspect(
         &mut executor,
         PassInspectionTarget::pass_canvas(
@@ -1037,7 +1009,6 @@ fn lavapipe_world_normal_ao_grayscale_hdr_false_color_and_csm_d2array_slices() {
         "CSM layer 3 ({csm_l3:?}) must be clearly brighter than layer 0 ({csm_l0:?})"
     );
 
-    // 5. 关闭实时检视后，既有 `execute_plan_and_capture` 回归保持 100% 兼容。
     executor.clear_active_inspection();
     let report = executor
         .execute_plan_and_capture(

@@ -1,32 +1,15 @@
-//! 轨道相机交互模型、世界坐标系上轴约定、裁剪面模式、预设视角与平滑过渡（纯 CPU 单一事实源）。
-//!
-//! 本模块统一提供 3D 渲染与 3D UI 控件共享的交互相机契约：
-//! - [`UpAxis`]：世界坐标系上轴约定（`YUp` / `ZUp`）；
-//! - [`ProjectionMode`]：透视与正交投影切换枚举；
-//! - [`ClipPlaneMode`]：近/远裁剪面计算模式（`Auto` 自动推导 / `Manual` 手动覆写）；
-//! - [`ViewPreset`]：六向标准预设视角；
-//! - [`CameraConstraints`]：带非有限值与倒置区间消毒的俯仰角/距离约束；
-//! - [`OrbitCamera`]：轨道旋转、视图平面平移、缩放、包围盒聚焦与 [`OrbitCamera::to_camera_state`] 快照转换；
-//! - [`Ray3`]：带零宽/零高视口与平行奇异点防护的拾取射线与射线-平面求交工具（基于 `glam 0.33`）；
-//! - [`CameraPresetTransition`]：基于指数衰减的帧率无关预设视角平滑过渡控制器。
-
 use glam::{Vec2, Vec3};
 
 use crate::config::{CameraProjection, CameraState};
 
-/// 轨道相机全链路尺度下限（覆盖微米级至公里级资产的统一安全地板）。
 const MIN_SCALE_FLOOR: f32 = 1e-6;
 
-/// 轨道相机近裁剪面安全上限（避免远裁剪面推导时发生 `f32` 溢出）。
 const MAX_CLIP_NEAR: f32 = 1.0e35;
 
-/// 轨道相机远裁剪面安全上限（避免极端尺度场景下溢出为 `+Inf`）。
 const MAX_CLIP_FAR: f32 = 1.0e37;
 
-/// 轨道相机非有限或非正距离时的默认回退视距。
 const FALLBACK_DISTANCE: f32 = 3.5;
 
-/// 射线与平面求交的平行奇异点判定阈值（`|dot(dir, normal)| <= eps` 视为平行无交点）。
 pub const RAY_PLANE_PARALLEL_EPSILON: f32 = 1e-6;
 
 #[inline]
@@ -105,17 +88,13 @@ fn safe_normalize_glam_vec3(v: Vec3) -> Option<Vec3> {
     out.is_finite().then_some(out)
 }
 
-/// 三维空间拾取射线（基于 `glam::Vec3`，保证原点有限且方向为单位向量）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Ray3 {
-    /// 射线世界空间原点。
     pub origin: Vec3,
-    /// 射线世界空间单位方向向量。
     pub direction: Vec3,
 }
 
 impl Ray3 {
-    /// 构造并归一化三维射线；原点非有限或方向退化/非有限时返回 `None`。
     #[must_use]
     pub fn new(origin: Vec3, direction: Vec3) -> Option<Self> {
         if !origin.is_finite() {
@@ -128,7 +107,6 @@ impl Ray3 {
         })
     }
 
-    /// 计算射线上参数 `t` 处的世界空间坐标；`t` 或结果非有限时返回 `None`。
     #[must_use]
     pub fn point_at(&self, t: f32) -> Option<Vec3> {
         if !t.is_finite() || !self.origin.is_finite() || !self.direction.is_finite() {
@@ -138,10 +116,6 @@ impl Ray3 {
         point.is_finite().then_some(point)
     }
 
-    /// 计算射线与平面的有符号交点参数 `t`（`point = origin + direction * t`）。
-    ///
-    /// 当射线与平面近似平行（`|dot(dir, normal)| <= RAY_PLANE_PARALLEL_EPSILON`）、
-    /// 法线退化或任意输入包含 `NaN`/`±Inf` 时，零 panic 返回 `None`。
     #[must_use]
     pub fn intersect_plane(&self, plane_point: Vec3, plane_normal: Vec3) -> Option<f32> {
         if !self.origin.is_finite() || !plane_point.is_finite() {
@@ -161,7 +135,6 @@ impl Ray3 {
         t.is_finite().then_some(t)
     }
 
-    /// 计算射线正向（`t >= 0.0`）与平面的交点世界坐标；平行、反向、退化或溢出时返回 `None`。
     #[must_use]
     pub fn intersect_plane_point(&self, plane_point: Vec3, plane_normal: Vec3) -> Option<Vec3> {
         let t = self.intersect_plane(plane_point, plane_normal)?;
@@ -172,18 +145,14 @@ impl Ray3 {
     }
 }
 
-/// 世界坐标系上轴约定（用于轨道相机、预设视角、方向球与地面网格平面）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum UpAxis {
-    /// 标准右手 Y-Up 坐标系（`+Y` 朝上，地面网格位于 `XZ` 平面）。
     #[default]
     YUp,
-    /// 工程 / CAD 右手 Z-Up 坐标系（`+Z` 朝上，地面网格位于 `XY` 平面）。
     ZUp,
 }
 
 impl UpAxis {
-    /// 返回世界上轴单位向量。
     #[must_use]
     pub const fn world_up_vec(self) -> [f32; 3] {
         match self {
@@ -192,7 +161,6 @@ impl UpAxis {
         }
     }
 
-    /// 返回适合 UI 展示的简短英文标签。
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -202,59 +170,39 @@ impl UpAxis {
     }
 }
 
-/// 3D 视口轨道相机投影模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ProjectionMode {
-    /// 透视投影（默认）。
     #[default]
     Perspective,
-    /// 正交投影。
     Orthographic,
 }
 
-/// 3D 轨道相机近/远裁剪面计算模式。
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum ClipPlaneMode {
-    /// 自动模式（默认）：结合当前观察距离与场景包围球半径实时推导安全裁剪面。
     #[default]
     Auto,
-    /// 手动模式：使用显式指定的近/远裁剪面（求值时执行非有限值与防倒置消毒）。
     Manual {
-        /// 手动指定的近裁剪面距离。
         near: f32,
-        /// 手动指定的远裁剪面距离。
         far: f32,
     },
 }
 
-/// 3D 视口六向标准预设视角。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ViewPreset {
-    /// 正视图（`YUp` 下沿 `+Z` 看向原点；`ZUp` 下沿 `-Y` 看向原点）。
     Front,
-    /// 背视图。
     Back,
-    /// 左视图（沿 `-X` 看向原点）。
     Left,
-    /// 右视图（沿 `+X` 看向原点）。
     Right,
-    /// 俯视图（沿世界上轴正向看向原点）。
     Top,
-    /// 仰视图（沿世界上轴负向看向原点）。
     Bottom,
 }
 
 impl ViewPreset {
-    /// 返回默认 `YUp` 坐标系下的 `(orbit_yaw, orbit_pitch)`（弧度）。
     #[must_use]
     pub const fn yaw_pitch(self) -> (f32, f32) {
         self.yaw_pitch_for_axis(UpAxis::YUp)
     }
 
-    /// 返回指定 [`UpAxis`] 下的标准 `(orbit_yaw, orbit_pitch)`（弧度）。
-    ///
-    /// `YUp` 与 `ZUp` 共享同一套规范偏航/俯仰参数化，因为 [`OrbitCamera::basis_vectors`]
-    /// 会根据 `up_axis` 自动映射至对应的右手正交基。
     #[must_use]
     pub const fn yaw_pitch_for_axis(self, axis: UpAxis) -> (f32, f32) {
         let _ = axis;
@@ -270,16 +218,11 @@ impl ViewPreset {
     }
 }
 
-/// 3D 轨道相机的俯仰角与观察距离约束。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CameraConstraints {
-    /// 允许的最小俯仰角（弧度）。
     pub min_pitch_rad: f32,
-    /// 允许的最大俯仰角（弧度）。
     pub max_pitch_rad: f32,
-    /// 允许的最小相机距离。
     pub min_distance: f32,
-    /// 允许的最大相机距离。
     pub max_distance: f32,
 }
 
@@ -296,9 +239,6 @@ impl Default for CameraConstraints {
 }
 
 impl CameraConstraints {
-    /// 按场景包围球半径与最小/最大距离倍率推导轨道相机约束。
-    ///
-    /// 当 `radius`、`min_factor` 或 `max_factor` 非正或非有限值时自动回退至安全正值。
     #[must_use]
     pub fn for_bounding_radius(radius: f32, min_factor: f32, max_factor: f32) -> Self {
         let safe_radius = if radius.is_finite() && radius > 0.0 {
@@ -325,7 +265,6 @@ impl CameraConstraints {
         }
     }
 
-    /// 消毒俯仰角与距离上下界：过滤 `NaN`/非有限值/非正距离并修正倒置区间，防止 `f32::clamp` 触发 panic。
     #[must_use]
     pub fn sanitized(&self) -> Self {
         let defaults = Self::default();
@@ -363,7 +302,6 @@ impl CameraConstraints {
         }
     }
 
-    /// 按消毒后的俯仰约束安全钳制角度（自动处理 `NaN` 与上下界倒置）。
     #[must_use]
     pub fn clamp_pitch(self, pitch: f32) -> f32 {
         let safe = self.sanitized();
@@ -373,7 +311,6 @@ impl CameraConstraints {
         pitch.clamp(safe.min_pitch_rad, safe.max_pitch_rad)
     }
 
-    /// 按消毒后的距离约束安全钳制观察距离（自动处理 `NaN` 与上下界倒置）。
     #[must_use]
     pub fn clamp_distance(self, distance: f32) -> f32 {
         let safe = self.sanitized();
@@ -384,28 +321,17 @@ impl CameraConstraints {
     }
 }
 
-/// 3D 视口轨道相机交互模型（单一事实源，纯 CPU、零 Vulkan 依赖）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OrbitCamera {
-    /// 水平旋转角（弧度）。
     pub orbit_yaw: f32,
-    /// 俯仰角（弧度，受 [`Self::constraints`] 钳制）。
     pub orbit_pitch: f32,
-    /// 相机到目标点的距离（受 [`Self::constraints`] 钳制）。
     pub distance: f32,
-    /// 观察目标中心点。
     pub target: [f32; 3],
-    /// 垂直视场角（弧度）。
     pub fov_y_rad: f32,
-    /// 近/远裁剪面计算模式（默认 [`ClipPlaneMode::Auto`]）。
     pub clip_mode: ClipPlaneMode,
-    /// 场景包围球半径（默认 `None`，由 [`Self::focus_bounds`] 自动刷新）。
     pub scene_radius: Option<f32>,
-    /// 投影模式（透视或正交）。
     pub projection: ProjectionMode,
-    /// 世界坐标系上轴约定（默认 `YUp`）。
     pub up_axis: UpAxis,
-    /// 俯仰角与距离约束。
     pub constraints: CameraConstraints,
 }
 
@@ -427,48 +353,38 @@ impl Default for OrbitCamera {
 }
 
 impl OrbitCamera {
-    /// 以链式风格绑定自定义约束并立即重钳制俯仰角与距离。
     #[must_use]
     pub fn with_constraints(mut self, constraints: CameraConstraints) -> Self {
         self.set_constraints(constraints);
         self
     }
 
-    /// 更新轨道相机约束（先执行非有限值与倒置区间消毒），并立即重新钳制 `orbit_pitch` 与 `distance`。
     pub fn set_constraints(&mut self, constraints: CameraConstraints) {
         self.constraints = constraints.sanitized();
         self.orbit_pitch = self.constraints.clamp_pitch(self.orbit_pitch);
         self.distance = self.constraints.clamp_distance(self.distance);
     }
 
-    /// 以链式风格设置世界坐标系上轴约定。
     #[must_use]
     pub const fn with_up_axis(mut self, up_axis: UpAxis) -> Self {
         self.up_axis = up_axis;
         self
     }
 
-    /// 原地更新世界坐标系上轴约定。
     pub fn set_up_axis(&mut self, up_axis: UpAxis) {
         self.up_axis = up_axis;
     }
 
-    /// 以链式风格设置裁剪面计算模式。
     #[must_use]
     pub const fn with_clip_mode(mut self, clip_mode: ClipPlaneMode) -> Self {
         self.clip_mode = clip_mode;
         self
     }
 
-    /// 原地更新裁剪面计算模式。
     pub fn set_clip_mode(&mut self, clip_mode: ClipPlaneMode) {
         self.clip_mode = clip_mode;
     }
 
-    /// 实时计算当前生效的 `(near, far)` 裁剪面距离。
-    ///
-    /// - [`ClipPlaneMode::Auto`]：按当前视距与 `scene_radius` 自动推导，保证 `near >= 1e-6` 且 `far > near`；
-    /// - [`ClipPlaneMode::Manual`]：消毒非有限值、非正值与倒置区间，不再在 `<= 1e-4` 时静默回弹。
     #[must_use]
     pub fn effective_clip_planes(&self) -> (f32, f32) {
         match self.clip_mode {
@@ -512,7 +428,6 @@ impl OrbitCamera {
         }
     }
 
-    /// 根据二维指针位移增量 `[dx, dy]` 与灵敏度旋转轨道相机（俯仰角按约束钳制）。
     pub fn orbit(&mut self, delta: [f32; 2], sensitivity: f32) {
         if !delta[0].is_finite() || !delta[1].is_finite() || !sensitivity.is_finite() {
             return;
@@ -528,7 +443,6 @@ impl OrbitCamera {
             .clamp_pitch(base_pitch + delta[1] * sensitivity);
     }
 
-    /// 沿当前相机视图平面的右向量与上向量平移观察目标点。
     pub fn pan(&mut self, dx: f32, dy: f32) {
         if !dx.is_finite() || !dy.is_finite() {
             return;
@@ -551,7 +465,6 @@ impl OrbitCamera {
         }
     }
 
-    /// 按倍率 `zoom_factor` 缩放相机距离（自动按约束钳制）。
     pub fn dolly(&mut self, zoom_factor: f32) {
         if !zoom_factor.is_finite() || zoom_factor <= 0.0 {
             return;
@@ -560,7 +473,6 @@ impl OrbitCamera {
         self.distance = self.constraints.clamp_distance(base_dist * zoom_factor);
     }
 
-    /// 计算相机在世界空间中的眼点位置（自动遵循 `self.up_axis`）。
     #[must_use]
     pub fn eye_position(&self) -> [f32; 3] {
         let (_, _, forward) = self.basis_vectors();
@@ -569,7 +481,6 @@ impl OrbitCamera {
         safe_eye_from_basis(target, forward, distance)
     }
 
-    /// 切换透视/正交投影模式并返回切换后的模式。
     pub fn toggle_projection(&mut self) -> ProjectionMode {
         self.projection = match self.projection {
             ProjectionMode::Perspective => ProjectionMode::Orthographic,
@@ -578,12 +489,10 @@ impl OrbitCamera {
         self.projection
     }
 
-    /// 显式设置投影模式。
     pub fn set_projection(&mut self, mode: ProjectionMode) {
         self.projection = mode;
     }
 
-    /// 按包围盒最小/最大角点计算包围球，自动居中目标点、记录 `scene_radius` 并同步刷新距离约束与观察距离。
     pub fn focus_bounds(&mut self, min: [f32; 3], max: [f32; 3]) {
         let valid = min.iter().all(|v| v.is_finite()) && max.iter().all(|v| v.is_finite());
         if !valid {
@@ -596,7 +505,6 @@ impl OrbitCamera {
             lo[1] * 0.5 + hi[1] * 0.5,
             lo[2] * 0.5 + hi[2] * 0.5,
         ];
-        // 使用缩放欧氏范数计算半对角线长度，避免极大有限包围盒平方溢出为 Inf。
         let hx = (hi[0] * 0.5 - lo[0] * 0.5).max(0.0);
         let hy = (hi[1] * 0.5 - lo[1] * 0.5).max(0.0);
         let hz = (hi[2] * 0.5 - lo[2] * 0.5).max(0.0);
@@ -638,19 +546,15 @@ impl OrbitCamera {
         };
     }
 
-    /// 立即对齐至指定的六向预设视角。
     pub fn snap_to_preset(&mut self, preset: ViewPreset) {
         let (yaw, pitch) = preset.yaw_pitch_for_axis(self.up_axis);
         self.orbit_yaw = yaw;
         self.orbit_pitch = self.constraints.clamp_pitch(pitch);
     }
 
-    /// 按插值系数 `t`（`[0.0, 1.0]`）沿最短角路径平滑逼近目标预设视角；
-    /// 若尚未收敛返回 `true`，收敛并精准对齐后返回 `false`。
     pub fn interpolate_preset(&mut self, preset: ViewPreset, t: f32) -> bool {
         let (target_yaw, raw_target_pitch) = preset.yaw_pitch_for_axis(self.up_axis);
         let target_pitch = self.constraints.clamp_pitch(raw_target_pitch);
-        // 若当前角度已被非有限值污染，直接对齐目标预设避免插值永不收敛。
         if !self.orbit_yaw.is_finite() || !self.orbit_pitch.is_finite() {
             self.orbit_yaw = target_yaw;
             self.orbit_pitch = target_pitch;
@@ -684,7 +588,6 @@ impl OrbitCamera {
         true
     }
 
-    /// 返回相机在世界空间中的右手正交基 `(right, up, forward)`。
     #[must_use]
     pub fn basis_vectors(&self) -> ([f32; 3], [f32; 3], [f32; 3]) {
         let pitch = sanitize_finite(self.orbit_pitch, 0.0);
@@ -707,10 +610,8 @@ impl OrbitCamera {
         }
     }
 
-    /// 计算列主序右手系视图矩阵（`mat4`）。
     #[must_use]
     pub fn view_matrix(&self) -> [[f32; 4]; 4] {
-        // 单次计算正交基并直接推导眼点，消除重复三角函数求值。
         let (s, u, f) = self.basis_vectors();
         let target = sanitize_vec3(self.target, [0.0, 0.0, 0.0]);
         let distance = sanitize_positive_distance(self.distance);
@@ -728,10 +629,6 @@ impl OrbitCamera {
         ]
     }
 
-    /// 将屏幕像素坐标转换为世界空间拾取射线（同时支持透视与正交投影）。
-    ///
-    /// 屏幕原点位于视口左上角 `(0, 0)`、`+X` 向右、`+Y` 向下；
-    /// 当视口为零宽/零高/负尺寸，或输入坐标包含 `NaN`/`±Inf` 时，零 panic 返回 `None`。
     #[must_use]
     pub fn screen_point_to_ray(&self, screen_pos: Vec2, viewport_size: Vec2) -> Option<Ray3> {
         if !screen_pos.is_finite()
@@ -786,10 +683,8 @@ impl OrbitCamera {
         }
     }
 
-    /// 转换为供 `unbound-3d-render` 消费的渲染相机快照 [`CameraState`]（唯一权威转换入口）。
     #[must_use]
     pub fn to_camera_state(&self) -> CameraState {
-        // 单次计算正交基并复用于 `position` 与 `up`，避免重复调用 `basis_vectors`。
         let (_, up, forward) = self.basis_vectors();
         let target = sanitize_vec3(self.target, [0.0, 0.0, 0.0]);
         let safe_dist = sanitize_positive_distance(self.distance);
@@ -823,14 +718,10 @@ impl OrbitCamera {
     }
 }
 
-/// 预设视角平滑插值控制器（按帧步进 `dt_seconds` 驱动 [`OrbitCamera`]）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CameraPresetTransition {
-    /// 目标预设视角。
     pub target: ViewPreset,
-    /// 指数衰减速率（1/秒，默认 `12.0`）。
     pub speed: f32,
-    /// 是否正在过渡中。
     pub active: bool,
 }
 
@@ -845,19 +736,16 @@ impl Default for CameraPresetTransition {
 }
 
 impl CameraPresetTransition {
-    /// 返回当前是否处于预设视角过渡动画中。
     #[must_use]
     pub const fn is_active(&self) -> bool {
         self.active
     }
 
-    /// 启动向指定预设视角的平滑过渡。
     pub fn start(&mut self, preset: ViewPreset) {
         self.target = preset;
         self.active = true;
     }
 
-    /// 推进一帧过渡动画；若仍在过渡中返回 `true`，收敛后自动停止并返回 `false`。
     pub fn step(&mut self, camera: &mut OrbitCamera, dt_seconds: f32) -> bool {
         if !self.active {
             return false;
@@ -961,7 +849,6 @@ mod tests {
             assert!(dot3(right, up).abs() < 1e-5);
             assert!(dot3(right, forward).abs() < 1e-5);
             assert!(dot3(up, forward).abs() < 1e-5);
-            // 右手系检验：right × up = -forward（因 forward 指向屏幕内）。
             let r_cross_u = cross3(right, up);
             assert!((r_cross_u[0] + forward[0]).abs() < 1e-5);
             assert!((r_cross_u[1] + forward[1]).abs() < 1e-5);
@@ -1051,7 +938,6 @@ mod tests {
 
     #[test]
     fn extreme_scales_focus_bounds_dolly_and_projection_preserve_visibility_invariants() {
-        // 覆盖微模型（1e-4）、原致盲复现点（0.01）、标准尺度（1.0）与超大场景（1e5）四档极端尺度。
         const SCALES: [f32; 4] = [1e-4, 0.01, 1.0, 1e5];
 
         for radius in SCALES {
@@ -1075,7 +961,6 @@ mod tests {
             assert!((cam.constraints.min_distance - expected_min_d).abs() <= expected_min_d * 1e-5);
             assert!((cam.constraints.max_distance - expected_max_d).abs() <= expected_max_d * 1e-5);
 
-            // 首帧对焦透视模式：整个包围球必须完整落在 [near, far] 区间内。
             let (eff_near, eff_far) = cam.effective_clip_planes();
             let persp = cam.to_camera_state();
             assert_eq!(persp.near, eff_near);
@@ -1091,7 +976,6 @@ mod tests {
                 "far plane must enclose model back surface"
             );
 
-            // 切换正交投影：裁剪面一致，且 half_height 遵循 1e-6 地板而非旧 1e-3 / 3.5 回退。
             cam.set_projection(ProjectionMode::Orthographic);
             let ortho = cam.to_camera_state();
             assert_eq!(ortho.near, eff_near);
@@ -1106,7 +990,6 @@ mod tests {
             ));
             cam.set_projection(ProjectionMode::Perspective);
 
-            // 极限拉近 dolly：钳制至 min_distance，且裁剪面实时跟随视距收缩。
             cam.dolly(1e-6);
             assert!(
                 (cam.distance - cam.constraints.min_distance).abs()
@@ -1118,7 +1001,6 @@ mod tests {
             assert!(close_state.near < cam.distance);
             assert!(close_state.far > cam.distance + recorded_r);
 
-            // 极限拉远 dolly：钳制至 max_distance，且远裁剪面持续覆盖完整模型。
             cam.dolly(1e9);
             assert!(
                 (cam.distance - cam.constraints.max_distance).abs()
@@ -1142,7 +1024,6 @@ mod tests {
             ..OrbitCamera::default()
         };
         cam.pan(1.0, 0.0);
-        // 平移缩放步长应为 2e-6 而非旧 1e-3 硬地板。
         assert!((cam.target[0] - 2e-6).abs() < 1e-9);
 
         let ortho = cam.to_camera_state();
@@ -1155,7 +1036,6 @@ mod tests {
 
     #[test]
     fn manual_clip_mode_sanitizes_invalid_values_without_legacy_bounce() {
-        // 原致盲陷阱：<= 1e-4 时绝不能回弹到 0.05。
         let micro_manual = OrbitCamera::default().with_clip_mode(ClipPlaneMode::Manual {
             near: 5e-5,
             far: 1.0,
@@ -1164,7 +1044,6 @@ mod tests {
         assert!((micro_state.near - 5e-5).abs() < 1e-9);
         assert!((micro_state.far - 1.0).abs() < 1e-6);
 
-        // 非有限值、负值与倒置区间消毒不变量。
         let cases = [
             (f32::NAN, f32::NAN),
             (f32::INFINITY, 10.0),
@@ -1191,7 +1070,6 @@ mod tests {
             assert!(far > near);
         }
 
-        // 校验 NaN 双端时的确定性回退：safe_near = 1e-6，safe_far = 1e-3。
         let nan_cam = OrbitCamera::default().with_clip_mode(ClipPlaneMode::Manual {
             near: f32::NAN,
             far: f32::NAN,
@@ -1200,7 +1078,6 @@ mod tests {
         assert!((nan_near - 1e-6).abs() < 1e-12);
         assert!((nan_far - 1e-3).abs() < 1e-9);
 
-        // 校验倒置区间（near = 10.0, far = 5.0）：safe_far 钳制至 near * 1.01 + 1e-6。
         let inv_cam = OrbitCamera::default().with_clip_mode(ClipPlaneMode::Manual {
             near: 10.0,
             far: 5.0,
@@ -1275,7 +1152,6 @@ mod tests {
         cam.target = [0.0, 0.0, 0.0];
         cam.distance = 5.0;
 
-        // 零宽、零高、负尺寸及 NaN/±Inf 视口或屏幕坐标均必须零 panic 返回 None。
         let degenerate_cases = [
             (Vec2::new(100.0, 100.0), Vec2::new(0.0, 0.0)),
             (Vec2::new(100.0, 100.0), Vec2::new(0.0, 600.0)),
@@ -1293,7 +1169,6 @@ mod tests {
             assert!(cam.screen_point_to_ray(pos, vp).is_none());
         }
 
-        // 透视中心点拾取射线应从眼点出发并沿相机前向直达目标点。
         cam.projection = ProjectionMode::Perspective;
         let persp_ray = cam
             .screen_point_to_ray(Vec2::new(400.0, 300.0), Vec2::new(800.0, 600.0))
@@ -1301,7 +1176,6 @@ mod tests {
         assert!((persp_ray.origin - Vec3::new(0.0, 0.0, 5.0)).length() < 1e-5);
         assert!((persp_ray.direction - Vec3::new(0.0, 0.0, -1.0)).length() < 1e-5);
 
-        // 正交模式右上角拾取射线应保持平行前向且原点向 +X/+Y 偏移。
         cam.projection = ProjectionMode::Orthographic;
         let ortho_ray = cam
             .screen_point_to_ray(Vec2::new(800.0, 0.0), Vec2::new(800.0, 600.0))
@@ -1309,7 +1183,6 @@ mod tests {
         assert!((ortho_ray.direction - Vec3::new(0.0, 0.0, -1.0)).length() < 1e-5);
         assert!(ortho_ray.origin.x > 0.0 && ortho_ray.origin.y > 0.0);
 
-        // 含 NaN/±Inf 相机字段在有效视口下仍产出有限单位射线。
         let dirty_cam = OrbitCamera {
             orbit_yaw: f32::NAN,
             orbit_pitch: f32::INFINITY,
@@ -1331,12 +1204,10 @@ mod tests {
         use super::{RAY_PLANE_PARALLEL_EPSILON, Ray3};
         use glam::Vec3;
 
-        // 退化/非有限射线构造均返回 None。
         assert!(Ray3::new(Vec3::ZERO, Vec3::ZERO).is_none());
         assert!(Ray3::new(Vec3::new(f32::NAN, 0.0, 0.0), Vec3::NEG_Z).is_none());
         assert!(Ray3::new(Vec3::ZERO, Vec3::new(f32::INFINITY, 0.0, 0.0)).is_none());
 
-        // 标准垂直相交。
         let ray = Ray3::new(Vec3::new(1.0, 2.0, 5.0), Vec3::NEG_Z).expect("valid ray");
         let hit_t = ray
             .intersect_plane(Vec3::ZERO, Vec3::Z)
@@ -1347,7 +1218,6 @@ mod tests {
             .expect("forward hit point");
         assert!((hit_pt - Vec3::new(1.0, 2.0, 0.0)).length() < 1e-5);
 
-        // 反向相交：`intersect_plane` 返回负 t，`intersect_plane_point` 返回 None。
         let back_ray = Ray3::new(Vec3::new(0.0, 0.0, 5.0), Vec3::Z).expect("valid ray");
         assert!(
             back_ray
@@ -1360,7 +1230,6 @@ mod tests {
                 .is_none()
         );
 
-        // 精确平行与阈值内近平行奇异点均必须返回 None。
         let parallel = Ray3::new(Vec3::new(0.0, 1.0, 0.0), Vec3::X).expect("parallel ray");
         assert!(parallel.intersect_plane(Vec3::ZERO, Vec3::Y).is_none());
         let near_parallel = Ray3::new(
@@ -1370,7 +1239,6 @@ mod tests {
         .expect("near parallel ray");
         assert!(near_parallel.intersect_plane(Vec3::ZERO, Vec3::Y).is_none());
 
-        // 退化法线与 NaN/±Inf 平面参数均返回 None。
         assert!(ray.intersect_plane(Vec3::ZERO, Vec3::ZERO).is_none());
         assert!(
             ray.intersect_plane(Vec3::splat(f32::NAN), Vec3::Z)

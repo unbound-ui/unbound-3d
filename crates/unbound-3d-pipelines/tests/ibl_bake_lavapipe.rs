@@ -1,6 +1,3 @@
-//! R4 Wave 2 (`#215`) HDRI/EXR 解码、GPU Compute IBL 预过滤烘焙、白炉能量守恒与动态热切换
-//! Lavapipe + VVL 端到端集成测试。
-
 use glam::Vec3;
 use unbound_3d_core::{
     Aabb, CameraState, CullMode, DebugShadingMode, EnvironmentSource, LightingConfig, MeshData,
@@ -12,7 +9,6 @@ use unbound_3d_pipelines::{
 };
 
 fn build_front_quad_mesh(material: PbrMaterial) -> MeshData {
-    // 面向 +Z 的单位正交面片，完整覆盖相机中心视口，供白炉能量守恒精确采样。
     let vertices = vec![
         PbrVertex {
             position: [-1.5, -1.5, 0.0],
@@ -72,7 +68,6 @@ fn white_furnace_pass_input(width: u32, height: u32) -> RenderPassInput {
         ..CameraState::default()
     };
 
-    // 关闭直接光，仅评估纯 IBL 环境光能量守恒（L_i = (1, 1, 1)）。
     let lighting = LightingConfig {
         key_light_intensity: 0.0,
         environment: EnvironmentSource::ProceduralStudio {
@@ -97,7 +92,6 @@ fn white_furnace_pass_input(width: u32, height: u32) -> RenderPassInput {
 
 #[test]
 fn hdri_hdr_and_exr_decode_clamp_and_sanitize() {
-    // 1. Radiance .hdr 编解码往返校验。
     let hdr_pixels = vec![[1.25_f32, 0.75, 0.50]; 32 * 16];
     let hdr_bytes = encode_hdr_bytes(32, 16, &hdr_pixels);
     assert_eq!(
@@ -112,7 +106,6 @@ fn hdri_hdr_and_exr_decode_clamp_and_sanitize() {
     assert!((px[1] - 0.75).abs() < 0.03, "hdr g mismatch: {}", px[1]);
     assert!((px[2] - 0.50).abs() < 0.03, "hdr b mismatch: {}", px[2]);
 
-    // 2. OpenEXR (.exr half-float) 编解码往返校验。
     let exr_pixels = vec![[2.5_f32, 1.5, 0.25]; 32 * 16];
     let exr_bytes = encode_exr_f16_bytes(32, 16, &exr_pixels).expect("encode .exr");
     assert_eq!(detect_hdri_format(&exr_bytes), Some(HdriFormat::OpenExr));
@@ -124,7 +117,6 @@ fn hdri_hdr_and_exr_decode_clamp_and_sanitize() {
     assert!((epx[1] - 1.5).abs() < 0.02, "exr g mismatch: {}", epx[1]);
     assert!((epx[2] - 0.25).abs() < 0.02, "exr b mismatch: {}", epx[2]);
 
-    // 3. 超大尺寸（4096x2048）自动钳制降采样至 2048x1024 并清洗 NaN / Inf / 负值。
     let mut big = vec![[1.0_f32, 2.0, 3.0, 1.0]; 4096 * 2048];
     big[0] = [f32::NAN, f32::INFINITY, -5.0, 1.0];
     let clamped = HdriImage::from_rgba_f32(4096, 2048, big).expect("clamp 4096x2048");
@@ -148,7 +140,6 @@ fn sh9_probe_layout_and_directional_accuracy_lavapipe() {
 
     let mut headless = HeadlessPbrRenderer::new().expect("create HeadlessPbrRenderer");
 
-    // 1. 均匀白炉 L_i = (1, 1, 1) -> SH9 辐照度在六轴方向均应等于 pi。
     let white_hdri = HdriImage::uniform(64, 32, [1.0, 1.0, 1.0]);
     headless
         .load_hdri_image(&white_hdri)
@@ -180,7 +171,6 @@ fn sh9_probe_layout_and_directional_accuracy_lavapipe() {
         );
     }
 
-    // 2. 上半球（+Y）极亮且含尖峰 firefly（10000.0） -> 主导方向指向 +Y 且经 max_radiance 钳制无 NaN/Inf。
     let (w, h) = (64usize, 32usize);
     let mut pixels = vec![[0.05_f32, 0.05, 0.05, 1.0]; w * h];
     for y in 0..(h / 4) {
@@ -213,7 +203,6 @@ fn sh9_probe_layout_and_directional_accuracy_lavapipe() {
 fn white_furnace_energy_conservation_lavapipe() {
     let mut headless = HeadlessPbrRenderer::new().expect("create HeadlessPbrRenderer");
 
-    // 通过 .exr 编码加载均匀白炉 L_i = (1, 1, 1)（同步覆盖 EXR 解码 + GPU Compute 1/2/3 烘焙）。
     let exr_white = encode_exr_f16_bytes(64, 32, &vec![[1.0_f32, 1.0, 1.0]; 64 * 32])
         .expect("encode white exr");
     headless
@@ -242,7 +231,6 @@ fn white_furnace_energy_conservation_lavapipe() {
                 .render_hdr_linear_f32(&input)
                 .expect("render linear HDR");
 
-            // 1. 全帧 0 NaN / 0 Inf。
             for (idx, px) in linear_pixels.iter().enumerate() {
                 assert!(
                     px.iter().all(|v| v.is_finite()),
@@ -250,7 +238,6 @@ fn white_furnace_energy_conservation_lavapipe() {
                 );
             }
 
-            // 2. 中心像素能量守恒严格落在 [0.95, 1.02] 区间内。
             let center = linear_pixels[center_idx];
             for (ch_name, val) in [("R", center[0]), ("G", center[1]), ("B", center[2])] {
                 assert!(
@@ -278,7 +265,6 @@ fn dynamic_hdri_hot_swap_dual_slot_blend_and_zero_leak_lavapipe() {
     let input = white_furnace_pass_input(32, 32);
     let center_idx = (16 * 32 + 16) as usize;
 
-    // 1. 载入暖色 .hdr 环境。
     let warm_hdr = encode_hdr_bytes(32, 16, &vec![[2.0_f32, 0.6, 0.2]; 32 * 16]);
     headless.load_hdri_bytes(&warm_hdr).expect("load warm .hdr");
     let warm_px = headless.render_hdr_linear_f32(&input).expect("render warm")[center_idx];
@@ -287,7 +273,6 @@ fn dynamic_hdri_hot_swap_dual_slot_blend_and_zero_leak_lavapipe() {
         "warm HDRI should be red-dominant, got {warm_px:?}"
     );
 
-    // 2. 双槽位（current = warm, pending = cool）50% 过渡混合校验。
     let cool_hdri = HdriImage::uniform(32, 16, [0.2, 0.6, 2.0]);
     headless
         .stage_pending_hdri_image(&cool_hdri, 0.5)
@@ -300,7 +285,6 @@ fn dynamic_hdri_hot_swap_dual_slot_blend_and_zero_leak_lavapipe() {
         "50% warm/cool blend should balance R & B, got {blend_px:?}"
     );
 
-    // 3. 提交 pending 槽位并验证切换为冷色环境。
     headless.commit_pending_ibl().expect("commit pending IBL");
     let cool_px = headless.render_hdr_linear_f32(&input).expect("render cool")[center_idx];
     assert!(
@@ -308,7 +292,6 @@ fn dynamic_hdri_hot_swap_dual_slot_blend_and_zero_leak_lavapipe() {
         "cool HDRI should be blue-dominant, got {cool_px:?}"
     );
 
-    // 4. 连续多次 .hdr / .exr 动态热切换，验证 BRDF LUT 单例永不重建且零槽位/显存泄漏。
     let cool_exr =
         encode_exr_f16_bytes(32, 16, &vec![[0.2_f32, 0.8, 1.8]; 32 * 16]).expect("encode cool exr");
     for iter in 0..5 {

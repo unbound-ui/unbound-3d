@@ -1,12 +1,3 @@
-//! Mesa Lavapipe 无头端到端量化回归测试：验证多级 HDR Bloom 降升采样链与 ACES Filmic Tonemap 后处理（Issue #200）。
-//!
-//! 全程仅依赖 `unbound-3d-core`、`unbound-3d-render` 公开原语与 `unbound-3d-pipelines`，
-//! 零 `ash` 依赖，在 Lavapipe 上定量验证：
-//! 1. 强发光点光源在暗背景上的光晕扩散半径、径向衰减、多级金字塔扩散宽度、`intensity` 线性缩放与暗角无污染；
-//! 2. Soft Knee 软膝阈值在 `[threshold - knee, threshold]` 过渡带平滑提取亮部能量；
-//! 3. `bloom_enabled = false` 时跳过所有 Bloom Pass、与 `intensity = 0.0` 逐像素零偏移一致，并精确满足 `SrgbEncodedUnorm8` 契约；
-//! 4. 运行时 `set_config` 动态切换、`NaN`/`±Inf` 极端输入清洗与跨帧逐字节确定性（零闪烁）。
-
 use bytemuck::{Pod, Zeroable};
 use unbound_3d_core::{CullMode, FrontFace};
 use unbound_3d_pipelines::{
@@ -91,7 +82,6 @@ fn build_hdr_pattern_pipeline() -> ShaderPipelineDesc {
     })
 }
 
-/// 使用程序化全屏 HDR 图样驱动 `BloomTonemapPart` 的独立测试策略。
 struct HdrPatternBloomStrategy {
     pattern: PatternPushConstants,
     part: BloomTonemapPart,
@@ -166,7 +156,6 @@ impl RenderStrategy for HdrPatternBloomStrategy {
     }
 }
 
-/// 计算指定归一化半径环带内 RGBA8 图像的平均感知亮度（0..=255）。
 fn ring_mean_luma(rgba: &[u8], width: u32, height: u32, r_min: f32, r_max: f32) -> f32 {
     let mut sum = 0.0_f64;
     let mut count = 0_u64;
@@ -189,7 +178,6 @@ fn ring_mean_luma(rgba: &[u8], width: u32, height: u32, r_min: f32, r_max: f32) 
     (sum / count as f64) as f32
 }
 
-/// 计算左上角暗区（`10x10`）的平均感知亮度。
 fn corner_mean_luma(rgba: &[u8], width: u32, patch_size: u32) -> f32 {
     let mut sum = 0.0_f64;
     let mut count = 0_u64;
@@ -206,7 +194,6 @@ fn corner_mean_luma(rgba: &[u8], width: u32, patch_size: u32) -> f32 {
     (sum / count as f64) as f32
 }
 
-/// CPU 侧 ACES Filmic + sRGB 编码参考实现，用于校验 `SrgbEncodedUnorm8` 契约精度。
 fn cpu_aces_srgb_u8(hdr: [f32; 3], exposure: f32) -> [u8; 3] {
     let mut out = [0_u8; 3];
     for (i, &c) in hdr.iter().enumerate() {
@@ -279,7 +266,6 @@ fn bloom_point_source_halo_diffusion_intensity_scaling_and_dark_corner_preservat
         .capture_strategy(&mut strat_mip1, &input, &req_final)
         .expect("capture bloom mip1");
 
-    // 校验多级金字塔中间画布尺寸与有限性（半分辨率 64x64、四分之一分辨率 32x32）。
     let bright_cap = rep_high
         .find_capture("post_bloom_extract", Some("post_bloom_bright"))
         .expect("bloom bright capture");
@@ -319,7 +305,6 @@ fn bloom_point_source_halo_diffusion_intensity_scaling_and_dark_corner_preservat
         .find_capture("post_tonemap", Some("output_color"))
         .expect("mip1 output");
 
-    // 1. 光晕扩散与强度缩放：点光源外围近环带 [0.06, 0.14] 满足 high > low > off。
     let ring_off = ring_mean_luma(&img_off.raw_bytes, width, height, 0.06, 0.14);
     let ring_low = ring_mean_luma(&img_low.raw_bytes, width, height, 0.06, 0.14);
     let ring_high = ring_mean_luma(&img_high.raw_bytes, width, height, 0.06, 0.14);
@@ -332,7 +317,6 @@ fn bloom_point_source_halo_diffusion_intensity_scaling_and_dark_corner_preservat
         "bloom high ({ring_high}) must scale halo ring above bloom low ({ring_low})"
     );
 
-    // 2. 径向自然衰减：内环 > 外环 > 暗角。
     let inner_high = ring_mean_luma(&img_high.raw_bytes, width, height, 0.06, 0.11);
     let outer_high = ring_mean_luma(&img_high.raw_bytes, width, height, 0.16, 0.24);
     let corner_high = corner_mean_luma(&img_high.raw_bytes, width, 10);
@@ -341,7 +325,6 @@ fn bloom_point_source_halo_diffusion_intensity_scaling_and_dark_corner_preservat
         "halo must decay radially: inner={inner_high}, outer={outer_high}, corner={corner_high}"
     );
 
-    // 3. 多级降升采样金字塔扩散半径：4 级金字塔在远环 [0.12, 0.24] 的扩散能量显著高于单级模糊。
     let far_mip4 = ring_mean_luma(&img_high.raw_bytes, width, height, 0.12, 0.24);
     let far_mip1 = ring_mean_luma(&img_mip1.raw_bytes, width, height, 0.12, 0.24);
     assert!(
@@ -349,7 +332,6 @@ fn bloom_point_source_halo_diffusion_intensity_scaling_and_dark_corner_preservat
         "4-level bloom pyramid ({far_mip4}) must diffuse wider than 1-level blur ({far_mip1})"
     );
 
-    // 4. 暗区无污染：远离点光源的左上暗角与关闭 Bloom 基线偏差 <= 2.0 u8。
     let corner_off = corner_mean_luma(&img_off.raw_bytes, width, 10);
     assert!(
         (corner_high - corner_off).abs() <= 2.0,
@@ -363,7 +345,6 @@ fn bloom_soft_knee_threshold_transitions_smoothly_below_threshold() {
         .expect("Mesa Lavapipe headless inspector must initialize");
 
     let input = StrategyFrameInput::new(64, 64);
-    // 亮度 0.85 位于硬阈值 1.0 以下，但落在 soft knee 过渡带 [0.5, 1.5] 内。
     let pattern = PatternPushConstants::uniform_hdr([0.85, 0.85, 0.85]);
 
     let mut hard_knee = HdrPatternBloomStrategy {
@@ -459,7 +440,6 @@ fn bloom_disabled_matches_zero_intensity_and_cpu_aces_srgb_contract() {
         .capture_strategy(&mut zero_intensity, &input, &reqs)
         .expect("capture zero-intensity bloom");
 
-    // 确认关闭 Bloom 时未调度任何 Bloom Pass。
     let pass_names: Vec<&str> = rep_disabled
         .diagnostics
         .passes
@@ -471,7 +451,6 @@ fn bloom_disabled_matches_zero_intensity_and_cpu_aces_srgb_contract() {
         "bloom_enabled=false must skip all bloom passes, got {pass_names:?}"
     );
 
-    // 确认逐像素零偏移。
     let out_disabled = rep_disabled
         .find_capture("post_tonemap", Some("output_color"))
         .expect("disabled output");
@@ -490,7 +469,6 @@ fn bloom_disabled_matches_zero_intensity_and_cpu_aces_srgb_contract() {
         "bloom_enabled=false must match bloom_intensity=0.0 with zero pixel drift"
     );
 
-    // 校验 `OutputColorContract::SrgbEncodedUnorm8` ACES + sRGB 精度（误差 <= 1 u8）。
     let expected = cpu_aces_srgb_u8(hdr_rgb, exposure);
     for ch in 0..3 {
         let actual = out_disabled.raw_bytes[ch];
@@ -521,7 +499,6 @@ fn bloom_runtime_toggle_and_nan_inf_sanitization_and_frame_determinism() {
         .with_canvas("post_bloom_blur", "post_bloom_blurred")
         .with_primary("post_tonemap");
 
-    // 第 1 帧：关闭 Bloom（含 NaN/Inf 毒化输入，验证清洗与基线）。
     let rep_off_1 = inspector
         .capture_strategy(&mut strategy, &input, &req_final)
         .expect("capture off frame 1");
@@ -531,7 +508,6 @@ fn bloom_runtime_toggle_and_nan_inf_sanitization_and_frame_determinism() {
         .raw_bytes
         .clone();
 
-    // 运行时切换开启 4 级 Bloom：验证连续两帧逐字节一致且所有中间画布零 NaN/Inf。
     strategy
         .part
         .set_config(BloomTonemapConfig::with_bloom_pyramid(
@@ -579,7 +555,6 @@ fn bloom_runtime_toggle_and_nan_inf_sanitization_and_frame_determinism() {
         "enabling bloom at runtime must alter bright point-source output"
     );
 
-    // 运行时再次关闭 Bloom：必须逐字节还原基线。
     strategy
         .part
         .set_config(BloomTonemapConfig::tonemap_only(1.0))
@@ -597,7 +572,6 @@ fn bloom_runtime_toggle_and_nan_inf_sanitization_and_frame_determinism() {
     );
 }
 
-/// 测试用全屏三角形顶点着色器 SPIR-V。
 const TEST_FULLSCREEN_VERT_SPV: &[u32] = &[
     0x07230203, 0x00010600, 0x0008000b, 0x00000032, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
     0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
@@ -640,7 +614,6 @@ const TEST_FULLSCREEN_VERT_SPV: &[u32] = &[
     0x00000028, 0x0003003e, 0x00000030, 0x0000002e, 0x000100fd, 0x00010038,
 ];
 
-/// 测试用 HDR 点光源与异常值图样片元着色器 SPIR-V。
 const TEST_HDR_PATTERN_FRAG_SPV: &[u32] = &[
     0x07230203, 0x00010600, 0x0008000b, 0x00000093, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
     0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,

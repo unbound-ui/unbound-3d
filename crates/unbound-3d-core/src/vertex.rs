@@ -1,32 +1,15 @@
-//! 64 字节对齐的 PBR 顶点布局与逐帧动画顶点热更新数据结构。
-
 use bytemuck::{Pod, Zeroable};
 
 use crate::geometry::{GeometryError, canonicalize_f32, normalize3, sanitize_tangent_for_normal};
 
-/// 标准 64 字节对齐 PBR 顶点（`#[repr(C)]`，可直接零拷贝上传至 Vulkan VBO）。
-///
-/// 字段布局（总长 64 字节，4 字节对齐）：
-/// - `position`：偏移 `0..12`，模型或世界空间位置 `[x, y, z]`；
-/// - `normal`：偏移 `12..24`，单位表面法线 `[nx, ny, nz]`；
-/// - `tangent`：偏移 `24..40`，单位切线 `[tx, ty, tz]` 与副切线手性 `w`（`+1.0` 或 `-1.0`）；
-/// - `uv0`：偏移 `40..48`，主纹理坐标 `[u, v]`；
-/// - `color`：偏移 `48..60`，顶点色乘子 `[r, g, b]`；
-/// - `pad`：偏移 `60..64`，对齐填充字，确保顶点步长严格为 64 字节。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct PbrVertex {
-    /// 顶点空间位置 `[x, y, z]`。
     pub position: [f32; 3],
-    /// 顶点法线 `[nx, ny, nz]`。
     pub normal: [f32; 3],
-    /// 顶点切线 `[tx, ty, tz, handedness]`，`w` 为 `+1.0` 或 `-1.0`。
     pub tangent: [f32; 4],
-    /// 主 UV 纹理坐标 `[u, v]`。
     pub uv0: [f32; 2],
-    /// 顶点 RGB 颜色乘子。
     pub color: [f32; 3],
-    /// 64 字节步长对齐填充字。
     pub pad: f32,
 }
 
@@ -53,7 +36,6 @@ impl Default for PbrVertex {
 }
 
 impl PbrVertex {
-    /// 以给定位置和法线构造默认白色、零 UV、默认正交切线的顶点。
     #[must_use]
     pub const fn new(position: [f32; 3], normal: [f32; 3]) -> Self {
         Self {
@@ -66,28 +48,24 @@ impl PbrVertex {
         }
     }
 
-    /// 设置切线向量与副切线手性分量 `w`。
     #[must_use]
     pub const fn with_tangent(mut self, tangent: [f32; 4]) -> Self {
         self.tangent = tangent;
         self
     }
 
-    /// 设置主 UV 坐标。
     #[must_use]
     pub const fn with_uv0(mut self, uv0: [f32; 2]) -> Self {
         self.uv0 = uv0;
         self
     }
 
-    /// 设置顶点 RGB 颜色乘子。
     #[must_use]
     pub const fn with_color(mut self, color: [f32; 3]) -> Self {
         self.color = color;
         self
     }
 
-    /// 判断顶点全部标量属性（位置、法线、切线、UV、颜色与填充字）是否均为有限浮点值。
     #[must_use]
     pub fn is_finite(&self) -> bool {
         self.position.iter().all(|v| v.is_finite())
@@ -98,7 +76,6 @@ impl PbrVertex {
             && self.pad.is_finite()
     }
 
-    /// 确定性消毒顶点全部属性，保证零 `NaN`/`±Inf`、单位法线、单位正交切线与规范零填充字。
     #[must_use]
     pub fn sanitized(self) -> Self {
         let position = sanitize_position(self.position);
@@ -162,19 +139,14 @@ fn sanitize_color_channel(c: f32) -> f32 {
     }
 }
 
-/// 面向 `vbo_ring` 的逐帧动画顶点热更新载荷（无需重建 IBO）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct FrameVertexUpdate {
-    /// 更新后的顶点位置数组。
     pub positions: Vec<[f32; 3]>,
-    /// 可选的更新后法线数组（长度需与 `positions` 一致）。
     pub normals: Option<Vec<[f32; 3]>>,
-    /// 可选的更新后切线数组（长度需与 `positions` 一致）。
     pub tangents: Option<Vec<[f32; 4]>>,
 }
 
 impl FrameVertexUpdate {
-    /// 创建仅更新顶点位置的帧热更新载荷。
     #[must_use]
     pub const fn new(positions: Vec<[f32; 3]>) -> Self {
         Self {
@@ -184,29 +156,23 @@ impl FrameVertexUpdate {
         }
     }
 
-    /// 附加逐帧法线更新数组。
     #[must_use]
     pub fn with_normals(mut self, normals: Vec<[f32; 3]>) -> Self {
         self.normals = Some(normals);
         self
     }
 
-    /// 附加逐帧切线更新数组。
     #[must_use]
     pub fn with_tangents(mut self, tangents: Vec<[f32; 4]>) -> Self {
         self.tangents = Some(tangents);
         self
     }
 
-    /// 返回本帧热更新携带的顶点数。
     #[must_use]
     pub fn vertex_count(&self) -> usize {
         self.positions.len()
     }
 
-    /// 将位置、可选法线与可选切线原地消毒并写入目标顶点切片。
-    ///
-    /// 若任意数组长度与 `vertices.len()` 不一致，则返回 [`GeometryError::VertexCountMismatch`]。
     pub fn apply_to_vertices(&self, vertices: &mut [PbrVertex]) -> Result<(), GeometryError> {
         let expected = vertices.len();
         if self.positions.len() != expected {

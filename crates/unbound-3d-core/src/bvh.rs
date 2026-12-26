@@ -1,11 +1,3 @@
-//! 基于 SAH（表面积启发式）与中位划分回退的静态/动态精细 BVH 加速结构（纯 CPU、100% 确定性）。
-//!
-//! 特性：
-//! - 批量构建采用 12 桶分箱 SAH（退化或小规模区间自动回退中位划分），兼顾构建速度与查询剪枝效率；
-//! - 支持 O(log N) 增量 `insert`、`update`、`remove`、`refit` 与全量 `rebuild`；
-//! - 严禁遍历 `HashMap`，所有映射使用 `BTreeMap` 与平铺数组，保证跨平台 100% 确定性；
-//! - `query_frustum` 利用 [`FrustumIntersection::Inside`] 对完全可见子树免检快路径收录。
-
 use std::collections::BTreeMap;
 
 use crate::culling::{Frustum, FrustumIntersection};
@@ -14,17 +6,13 @@ use crate::mesh::Aabb;
 const INVALID_NODE: u32 = u32::MAX;
 const SAH_BUCKETS: usize = 12;
 
-/// BVH 构建输入条目（关联稳定外部实例标识与世界空间包围盒）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BvhItem {
-    /// 外部稳定实例标识（由调用方保证唯一）。
     pub id: u32,
-    /// 实例当前的世界空间轴对齐包围盒。
     pub bounds: Aabb,
 }
 
 impl BvhItem {
-    /// 构造单个 BVH 条目。
     #[inline]
     #[must_use]
     pub const fn new(id: u32, bounds: Aabb) -> Self {
@@ -56,7 +44,6 @@ impl BvhNode {
     }
 }
 
-/// 静态/动态精细层次包围盒树（Bounding Volume Hierarchy）。
 #[derive(Debug, Clone, Default)]
 pub struct Bvh {
     nodes: Vec<BvhNode>,
@@ -66,18 +53,13 @@ pub struct Bvh {
 }
 
 impl Bvh {
-    /// 创建空 BVH。
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 通过 SAH（表面积启发式）与中位划分回退批量构建 BVH。
-    ///
-    /// 非法包围盒（含 `NaN`/`Inf` 或 `min > max`）会被自动跳过；若存在重复 `id`，保留最后出现条目。
     #[must_use]
     pub fn build(items: &[BvhItem]) -> Self {
-        // 用 BTreeMap 去重并保证确定性输入顺序。
         let mut dedup = BTreeMap::new();
         for &item in items {
             if item.bounds.is_valid() {
@@ -105,35 +87,30 @@ impl Bvh {
         bvh
     }
 
-    /// 返回当前已收录的有效条目数。
     #[inline]
     #[must_use]
     pub fn len(&self) -> usize {
         self.item_to_leaf.len()
     }
 
-    /// 若树中无任何条目则返回 `true`。
     #[inline]
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.item_to_leaf.is_empty()
     }
 
-    /// 返回当前存活节点数（叶子 + 内部节点）。
     #[inline]
     #[must_use]
     pub fn node_count(&self) -> usize {
         self.nodes.len().saturating_sub(self.free_list.len())
     }
 
-    /// 返回根节点的世界空间总包围盒（空树返回 `None`）。
     #[inline]
     #[must_use]
     pub fn root_bounds(&self) -> Option<Aabb> {
         self.root.map(|r| self.nodes[r as usize].bounds)
     }
 
-    /// 查询指定 `id` 当前在 BVH 中记录的包围盒。
     #[inline]
     #[must_use]
     pub fn bounds_of(&self, id: u32) -> Option<Aabb> {
@@ -142,7 +119,6 @@ impl Bvh {
             .map(|&leaf_idx| self.nodes[leaf_idx as usize].bounds)
     }
 
-    /// 清空全部节点与索引。
     pub fn clear(&mut self) {
         self.nodes.clear();
         self.free_list.clear();
@@ -150,9 +126,6 @@ impl Bvh {
         self.item_to_leaf.clear();
     }
 
-    /// 增量插入条目（若 `id` 已存在则退化为原地更新并向上 refit）。
-    ///
-    /// 无效包围盒返回 `false` 且不修改树结构。
     pub fn insert(&mut self, id: u32, bounds: Aabb) -> bool {
         if !bounds.is_valid() {
             return false;
@@ -173,7 +146,6 @@ impl Bvh {
             return true;
         };
 
-        // 按 SAH 表面积增量最小原则自顶向下选择最佳兄弟节点。
         let sibling_idx = self.find_best_sibling(root_idx, bounds);
         let old_parent = self.nodes[sibling_idx as usize].parent;
         let combined = self.nodes[sibling_idx as usize].bounds.union(bounds);
@@ -205,9 +177,6 @@ impl Bvh {
         true
     }
 
-    /// 增量更新既有条目的包围盒并沿祖先链向上 refit。
-    ///
-    /// 若 `id` 不存在或 `new_bounds` 非法返回 `false`。
     pub fn update(&mut self, id: u32, new_bounds: Aabb) -> bool {
         if !new_bounds.is_valid() {
             return false;
@@ -227,7 +196,6 @@ impl Bvh {
         true
     }
 
-    /// 增量移除指定 `id` 并回收节点槽位，同时向上 refit 祖先包围盒。
     pub fn remove(&mut self, id: u32) -> bool {
         let Some(leaf_idx) = self.item_to_leaf.remove(&id) else {
             return false;
@@ -271,7 +239,6 @@ impl Bvh {
         true
     }
 
-    /// 全量自底向上重算所有内部节点包围盒（不改变拓扑）。
     pub fn refit(&mut self) {
         let Some(root_idx) = self.root else {
             return;
@@ -294,7 +261,6 @@ impl Bvh {
         }
     }
 
-    /// 收集当前全部有效叶子并以 SAH 全量重建平衡 BVH，消除频繁动态更新后的树退化。
     pub fn rebuild(&mut self) {
         let items: Vec<BvhItem> = self
             .item_to_leaf
@@ -304,9 +270,6 @@ impl Bvh {
         *self = Self::build(&items);
     }
 
-    /// 视锥剔除查询：将所有与 `frustum` 相交或被包含的实例 `id` 追加至 `out`。
-    ///
-    /// 使用非递归栈遍历，在内部节点判定为 [`FrustumIntersection::Inside`] 时直接免检收集整棵子树。
     pub fn query_frustum(&self, frustum: &Frustum, out: &mut Vec<u32>) {
         let Some(root_idx) = self.root else {
             return;
@@ -337,7 +300,6 @@ impl Bvh {
         }
     }
 
-    /// 轴对齐包围盒相交查询：将所有与 `query` 重叠的实例 `id` 追加至 `out`。
     pub fn query_aabb(&self, query: Aabb, out: &mut Vec<u32>) {
         if !query.is_valid() {
             return;
@@ -484,7 +446,6 @@ impl Bvh {
     }
 }
 
-/// 判断两个有效 AABB 是否存在重叠。
 #[inline]
 #[must_use]
 pub fn aabb_intersects(a: Aabb, b: Aabb) -> bool {
@@ -496,7 +457,6 @@ pub fn aabb_intersects(a: Aabb, b: Aabb) -> bool {
         && a.max[2] >= b.min[2]
 }
 
-/// 计算 AABB 的半表面积（用于 SAH 代价评估）。
 #[inline]
 fn aabb_surface_area(aabb: Aabb) -> f32 {
     let e = aabb.extents();
@@ -529,7 +489,6 @@ impl SahBucket {
     }
 }
 
-/// 优先采用 12 桶分箱 SAH 选择最优切分位置，小集合或退化质心分布自动回退中位划分。
 fn choose_split_index(items: &mut [BvhItem], total_bounds: Aabb, centroid_bounds: Aabb) -> usize {
     let n = items.len();
     let mid = n / 2;
@@ -542,7 +501,6 @@ fn choose_split_index(items: &mut [BvhItem], total_bounds: Aabb, centroid_bounds
         2
     };
 
-    // 所有质心几乎重合或数量极少时，按确定性中位划分切分。
     if n <= 4 || c_extents[best_axis] <= 1e-6 {
         items.select_nth_unstable_by(mid, |a, b| {
             let ca = a.bounds.center()[best_axis];
@@ -629,7 +587,6 @@ fn choose_split_index(items: &mut [BvhItem], total_bounds: Aabb, centroid_bounds
         }
     }
 
-    // SAH 切分退化为空侧时回退至最长质心轴的中位划分。
     items.select_nth_unstable_by(mid, |a, b| {
         let ca = a.bounds.center()[best_axis];
         let cb = b.bounds.center()[best_axis];
@@ -661,7 +618,6 @@ mod tests {
     use crate::culling::Frustum;
     use crate::mesh::Aabb;
 
-    /// 确定性 XorShift64* 伪随机数生成器（纯 CPU、无全局状态）。
     struct TestRng(u64);
 
     impl TestRng {
@@ -786,7 +742,6 @@ mod tests {
 
         let mut bvh = Bvh::build(&items);
 
-        // 增量更新 64 个物体到全新位置。
         for item in items.iter_mut().take(64) {
             let cx = rng.range_f32(-50.0, 50.0);
             let cy = rng.range_f32(-15.0, 15.0);
@@ -798,13 +753,11 @@ mod tests {
             assert!(bvh.update(item.id, item.bounds));
         }
 
-        // 增量删除 40 个物体。
         for id in 64..104_u32 {
             assert!(bvh.remove(id));
         }
         items.retain(|item| !(64..104).contains(&item.id));
 
-        // 增量插入 48 个新物体（覆盖旧槽位复用）。
         for id in 300..348_u32 {
             let cx = rng.range_f32(-40.0, 40.0);
             let cy = rng.range_f32(-10.0, 10.0);
@@ -825,7 +778,6 @@ mod tests {
         );
         assert_frustum_matches_bruteforce(&bvh, &items, &frustum);
 
-        // AABB 查询与暴力遍历 100% 一致。
         let query_box = Aabb::new([-12.0, -5.0, -12.0], [12.0, 5.0, 12.0]);
         let mut bvh_aabb_hits = Vec::new();
         bvh.query_aabb(query_box, &mut bvh_aabb_hits);
@@ -838,7 +790,6 @@ mod tests {
         brute_aabb_hits.sort_unstable();
         assert_eq!(bvh_aabb_hits, brute_aabb_hits);
 
-        // refit 与 rebuild 后仍与暴力遍历 100% 一致。
         bvh.refit();
         assert_frustum_matches_bruteforce(&bvh, &items, &frustum);
         bvh.rebuild();
@@ -848,7 +799,6 @@ mod tests {
 
     #[test]
     fn bvh_handles_degenerate_coincident_centroids_and_edge_cases() {
-        // 32 个完全重合质心的包围盒（强制触发中位划分回退）。
         let coincident: Vec<BvhItem> = (0..32_u32)
             .map(|id| BvhItem::new(id, Aabb::new([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0])))
             .collect();
@@ -861,7 +811,6 @@ mod tests {
         );
         assert_frustum_matches_bruteforce(&bvh, &coincident, &frustum);
 
-        // 无效包围盒与空树边界。
         let mut empty = Bvh::new();
         assert!(empty.is_empty());
         assert!(!empty.insert(1, Aabb::new([f32::NAN, 0.0, 0.0], [1.0, 1.0, 1.0])));
@@ -885,7 +834,6 @@ mod tests {
                 let cy = rng.range_f32(-40.0, 40.0);
                 let cz = rng.range_f32(-120.0, 120.0);
                 let bounds = if id % 16 == 0 {
-                    // 周期性混入退化零体积点包围盒，验证 SAH 构建与剔除均无 NaN/除零。
                     Aabb::new([cx, cy, cz], [cx, cy, cz])
                 } else {
                     let hx = rng.range_f32(0.1, 2.0);
@@ -899,7 +847,6 @@ mod tests {
             let mut bvh = Bvh::build(&items);
             assert_eq!(bvh.len(), COUNT as usize);
 
-            // 增量更新 500 个节点并触发一次 refit，验证大规模动态维护。
             for item in items.iter_mut().take(500) {
                 let cx = rng.range_f32(-100.0, 100.0);
                 let cy = rng.range_f32(-30.0, 30.0);

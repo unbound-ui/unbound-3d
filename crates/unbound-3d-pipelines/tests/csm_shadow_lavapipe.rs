@@ -1,12 +1,3 @@
-//! 独立 Mesa Lavapipe 无头 CSM 级联阴影回归测试（Issue #198）。
-//!
-//! 覆盖验收项：
-//! 1. 1..=4 级联深度 Pass 在 Lavapipe 下稳定渲染，验证近/远级联深度覆盖与确定性摘要哈希；
-//! 2. 结合 [`CsmShadowUniform`] 投影与 3x3/5x5 PCF 阴影深度对比，验证遮挡区（阴影）与未遮挡区（受光）的显著对比；
-//! 3. 验证 `unbound/csm_shadow.slang` 画风中立且 Compute 友好（严禁 `ddx`/`ddy`/`fwidth`/隐式 `Sample`），
-//!    并在环境存在 `slangc` 时实机编译 Fragment（PBR/Toon）与 Compute（R5 体积雾/动态 GI）消费者以及
-//!    `shadow.vert.slang` / `shadow_skinned.vert.slang` 的 `main` 与 `main_csm` 入口。
-
 use std::fs;
 use std::path::PathBuf;
 
@@ -27,7 +18,6 @@ use unbound_3d_render::{
     StrategyFramePlan, builtin_slang_module_root,
 };
 
-/// 构造位于水平面 `y = height`、边长 `2 * half_extent` 的水平正方形网格（法线 `+Y`）。
 fn horizontal_quad(half_extent: f32, y_height: f32, z_center: f32) -> (Vec<PbrVertex>, Vec<u32>) {
     let normal = [0.0, 1.0, 0.0];
     let tangent = [1.0, 0.0, 0.0, 1.0];
@@ -69,7 +59,6 @@ fn horizontal_quad(half_extent: f32, y_height: f32, z_center: f32) -> (Vec<PbrVe
     (vertices, indices)
 }
 
-/// 合并两个网格以便通过单实例渲染包含近处与远处遮挡体的测试场景。
 fn merge_meshes(
     a: (Vec<PbrVertex>, Vec<u32>),
     b: (Vec<PbrVertex>, Vec<u32>),
@@ -81,7 +70,6 @@ fn merge_meshes(
     (verts, indices)
 }
 
-/// 最小非 PBR 独立 CSM 渲染策略，在构建帧计划时记录最近一次 [`CsmShadowOutputs`]。
 struct StandaloneCsmStrategy {
     part: CsmShadowPart,
     last_outputs: Option<CsmShadowOutputs>,
@@ -140,8 +128,6 @@ impl RenderStrategy for StandaloneCsmStrategy {
     }
 }
 
-/// 在 CPU 侧复现 `unbound.csm_shadow::csm_sample_cascade_pcf_array` 采样数学，
-/// 直接校验 Lavapipe 抓回的 `D32Float` 深度缓冲中的遮挡与受光对比。
 fn evaluate_csm_pcf_on_captured_depth(
     ubo: &CsmShadowUniform,
     cascade_idx: usize,
@@ -206,8 +192,6 @@ fn csm_multi_cascade_lavapipe_renders_near_and_far_depth_and_occlusion_contrast(
     let mut inspector = IntermediateCaptureInspector::new()
         .expect("Mesa Lavapipe headless inspector must initialize");
 
-    // 构造双层场景：近处遮挡顶板（z = -4, y = 4）与远处遮挡顶板（z = -24, y = 4），
-    // 方向光垂直向下（[0, -1, 0]），验证近/远级联深度覆盖以及阴影遮挡区 vs 受光区对比。
     let near_occluder = horizontal_quad(2.0, 4.0, -4.0);
     let far_occluder = horizontal_quad(4.0, 4.0, -24.0);
     let (vertices, indices) = merge_meshes(near_occluder, far_occluder);
@@ -271,7 +255,6 @@ fn csm_multi_cascade_lavapipe_renders_near_and_far_depth_and_occlusion_contrast(
         .capture_strategy(&mut strategy, &input, &requests)
         .expect("execute 4-cascade csm strategy frame B");
 
-    // 连续两帧确定性校验。
     assert_eq!(
         report_a.deterministic_summary(),
         report_b.deterministic_summary(),
@@ -285,7 +268,6 @@ fn csm_multi_cascade_lavapipe_renders_near_and_far_depth_and_occlusion_contrast(
     assert_eq!(outputs.cascade_plan.cascades.len(), 4);
     assert_eq!(outputs.shadow_canvases.len(), 4);
 
-    // 验证近级联（cascade 0）与远级联（cascade 2/3）均写入有效深度像素。
     let c0_cap = report_a
         .find_capture("csm_shadow_cascade_0", Some("csm_shadow_depth_cascade_0"))
         .expect("cascade 0 capture");
@@ -315,9 +297,6 @@ fn csm_multi_cascade_lavapipe_renders_near_and_far_depth_and_occlusion_contrast(
         "far cascades (1..3) must capture distant occluder depth"
     );
 
-    // 验证近级联阴影遮挡对比：
-    // - (0, 0, -4) 位于近处遮挡顶板 (y=4) 正下方 -> 应处于阴影区（visibility < 0.2）；
-    // - (3.5, 0, -4) 位于遮挡顶板外侧 -> 应完全受光（visibility > 0.8）。
     let ubo = &outputs.shadow_uniform;
     let vis_shadowed = evaluate_csm_pcf_on_captured_depth(
         ubo,
@@ -350,7 +329,6 @@ fn csm_multi_cascade_lavapipe_renders_near_and_far_depth_and_occlusion_contrast(
         "shadow contrast must be clear: lit={vis_lit}, shadowed={vis_shadowed}"
     );
 
-    // 验证视锥剔除过滤与 2x2 Atlas 布局契约。
     let casters = [
         CsmCasterBounds {
             instance_id: 1,
@@ -387,8 +365,6 @@ fn csm_multi_cascade_lavapipe_renders_near_and_far_depth_and_occlusion_contrast(
 
 #[test]
 fn csm_slang_module_and_shadow_shaders_are_style_neutral_and_compute_friendly() {
-    // 优先相对于当前 crate 定位 `unbound-3d-render/shaders/modules`，避免多 worktree 共享
-    // `CARGO_TARGET_DIR` 时 `builtin_slang_module_root()` 缓存的 `CARGO_MANIFEST_DIR` 指向旧目录。
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let workspace_module_root = manifest_dir
         .join("..")
@@ -408,7 +384,6 @@ fn csm_slang_module_and_shadow_shaders_are_style_neutral_and_compute_friendly() 
     let csm_src =
         fs::read_to_string(&csm_module_path).expect("unbound/csm_shadow.slang must exist");
 
-    // 1. 静态源码红线校验：画风中立（不绑定 PBR BRDF）且 Compute 友好（严禁隐式导数与隐式 LOD 采样）。
     for forbidden in [
         "ddx(",
         "ddy(",
@@ -428,7 +403,6 @@ fn csm_slang_module_and_shadow_shaders_are_style_neutral_and_compute_friendly() 
     assert!(csm_src.contains("csm_sample_visibility_array"));
     assert!(csm_src.contains("csm_sample_visibility_atlas"));
 
-    // 2. 验证 shadow.vert.slang 与 shadow_skinned.vert.slang 同时提供向后兼容 `main` 与多级联 `main_csm`。
     let shadow_vert = manifest_dir.join("shaders").join("shadow.vert.slang");
     let shadow_skinned_vert = manifest_dir
         .join("shaders")
@@ -441,8 +415,6 @@ fn csm_slang_module_and_shadow_shaders_are_style_neutral_and_compute_friendly() 
     assert!(shadow_skinned_src.contains("VsOutput main("));
     assert!(shadow_skinned_src.contains("VsOutput main_csm("));
 
-    // 3. 若环境存在 `slangc`，实机编译 Fragment（Toon/PBR 消费者）、Compute（R5 体积雾/GI 消费者）
-    //    以及 shadow*.vert.slang 的 `main` / `main_csm` 入口并通过 `spirv-val`。
     let Ok(compiler) = SlangcToolchain::discover() else {
         return;
     };
@@ -452,7 +424,6 @@ fn csm_slang_module_and_shadow_shaders_are_style_neutral_and_compute_friendly() 
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(&tmp_dir).expect("create temp dir for slang compile test");
 
-    // Fragment 消费者（模拟画风中立 Toon 着色器直接 import unbound.csm_shadow）
     let frag_path = tmp_dir.join("toon_csm_consumer.frag.slang");
     fs::write(
         &frag_path,
@@ -493,7 +464,6 @@ float4 fs_main(
         .expect("fragment consumer importing unbound.csm_shadow must compile");
     assert!(!frag_art.module.spirv_words.is_empty());
 
-    // Compute 消费者（模拟 R5 体积雾 / 动态 GI 在 Compute Shader 中直接采样 CSM）
     let comp_path = tmp_dir.join("volumetric_csm_consumer.comp.slang");
     fs::write(
         &comp_path,
@@ -532,7 +502,6 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         .expect("compute consumer importing unbound.csm_shadow must compile without ddx/ddy");
     assert!(!comp_art.module.spirv_words.is_empty());
 
-    // 验证 shadow.vert.slang 与 shadow_skinned.vert.slang 的 main / main_csm 四个入口全部编译通过。
     for (path, label) in [
         (shadow_vert, "shadow.vert"),
         (shadow_skinned_vert, "shadow_skinned.vert"),

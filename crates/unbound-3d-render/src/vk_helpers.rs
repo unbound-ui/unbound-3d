@@ -1,15 +1,8 @@
-//! Vulkan 1.3 设备上下文抽象与底层缓冲、图像、同步屏障辅助工具。
-//!
-//! [`DeviceContext`] 支持两种工作模式：
-//! 1. 由宿主框架（例如未来的 `unbound-3d-host`）注入既有 `ash::Device`、物理设备与图形队列；
-//! 2. 由 [`crate::HeadlessRenderer`] 独立创建无头 Vulkan 1.3 设备进行离屏渲染与回归测试。
-
 use ash::vk;
 
 use crate::bindless::{BindlessDeviceCapabilities, probe_bindless_capabilities};
 use crate::error::{RenderError, RenderResult};
 
-/// 纯 CPU 解析实际可用的 MSAA 采样数（最高 4x，颜色或深度附件不支持时确定性回退 1x）。
 #[must_use]
 pub fn resolve_msaa_sample_count(
     requested: u32,
@@ -27,32 +20,19 @@ pub fn resolve_msaa_sample_count(
     }
 }
 
-/// 渲染内核所需的最小外部 Vulkan 1.3 设备上下文句柄。
 #[derive(Clone)]
 pub struct DeviceContext {
-    /// 已启用 Vulkan 1.3（`dynamic_rendering` + `synchronization2`）的逻辑设备句柄。
     pub device: ash::Device,
-    /// 物理设备内存属性缓存。
     pub memory_properties: vk::PhysicalDeviceMemoryProperties,
-    /// 物理设备属性缓存（用于探测 MSAA 采样上限）。
     pub device_properties: vk::PhysicalDeviceProperties,
-    /// 物理设备基础特性缓存（用于探测 `fill_mode_non_solid` / `large_points`）。
     pub device_features: vk::PhysicalDeviceFeatures,
-    /// 逻辑设备是否实际启用了 `samplerAnisotropy` 特性（未显式声明时保守为 `false`，规避 VVL `01070`）。
     pub sampler_anisotropy_enabled: bool,
-    /// 单轨 Vulkan 1.3 Bindless Descriptor Indexing 能力快照。
     pub bindless_caps: BindlessDeviceCapabilities,
-    /// 图形与传输队列句柄。
     pub graphics_queue: vk::Queue,
-    /// 图形队列族索引。
     pub graphics_queue_family: u32,
 }
 
 impl DeviceContext {
-    /// 从已创建的 `ash::Instance`、`vk::PhysicalDevice`、`ash::Device` 与图形队列构建上下文。
-    ///
-    /// # Safety
-    /// 调用方必须保证 `instance`、`physical_device`、`device` 与 `graphics_queue` 彼此匹配且在上下文存活期间有效。
     #[must_use]
     pub unsafe fn from_vulkan(
         instance: &ash::Instance,
@@ -78,7 +58,6 @@ impl DeviceContext {
         }
     }
 
-    /// 显式声明逻辑设备是否已启用 `samplerAnisotropy` 特性（仅当物理设备同时支持时生效）。
     #[must_use]
     pub const fn with_sampler_anisotropy_enabled(mut self, enabled: bool) -> Self {
         self.sampler_anisotropy_enabled =
@@ -86,10 +65,6 @@ impl DeviceContext {
         self
     }
 
-    /// 从宿主受控上下文构建外部设备句柄（不持有裸图形队列句柄，所有一次性提交由宿主加锁代理）。
-    ///
-    /// # Safety
-    /// 调用方必须保证 `instance`、`physical_device` 与 `device` 彼此匹配且在上下文存活期间有效。
     #[must_use]
     pub unsafe fn from_external(
         instance: &ash::Instance,
@@ -108,7 +83,6 @@ impl DeviceContext {
         }
     }
 
-    /// 探测设备同时支持颜色与深度附件的最大受控 MSAA 采样数（最高 4x，不支持时平滑回退至 1x）。
     #[must_use]
     pub fn resolve_msaa_samples(&self, requested: u32) -> vk::SampleCountFlags {
         let limits = &self.device_properties.limits;
@@ -119,7 +93,6 @@ impl DeviceContext {
         )
     }
 
-    /// 查找满足 `type_bits` 与 `properties` 的设备内存类型索引。
     pub fn find_memory_type(
         &self,
         type_bits: u32,
@@ -140,7 +113,6 @@ impl DeviceContext {
     }
 }
 
-/// 跨线程安全的持久映射主机可见指针包装。
 #[derive(Clone, Copy)]
 struct MappedPtr(std::ptr::NonNull<u8>);
 
@@ -150,20 +122,14 @@ unsafe impl Send for MappedPtr {}
 // SAFETY: 同上。
 unsafe impl Sync for MappedPtr {}
 
-/// 带显存占用统计与持久映射支持的 Vulkan 缓冲区封装。
 pub struct GpuBuffer {
-    /// Vulkan 缓冲句柄。
     pub buffer: vk::Buffer,
-    /// 绑定的设备内存句柄。
     pub memory: vk::DeviceMemory,
-    /// 实际分配字节数。
     pub size: vk::DeviceSize,
-    /// `HOST_VISIBLE` 缓冲创建时建立的持久映射指针，消除逐帧 `map_memory`/`unmap_memory` 开销。
     mapped: Option<MappedPtr>,
 }
 
 impl GpuBuffer {
-    /// 创建并分配 Vulkan 缓冲区；当包含 `HOST_VISIBLE` 标志时自动建立持久映射。
     pub fn new(
         ctx: &DeviceContext,
         size: vk::DeviceSize,
@@ -231,18 +197,15 @@ impl GpuBuffer {
         })
     }
 
-    /// 返回当前缓冲是否处于持久映射状态。
     #[must_use]
     pub const fn is_persistently_mapped(&self) -> bool {
         self.mapped.is_some()
     }
 
-    /// 将字节切片写入 `HOST_VISIBLE | HOST_COHERENT` 缓冲区（优先复用持久映射指针）。
     pub fn write_bytes(&self, device: &ash::Device, data: &[u8]) -> RenderResult<()> {
         self.write_bytes_at(device, 0, data)
     }
 
-    /// 按指定字节偏移将字节切片写入 `HOST_VISIBLE | HOST_COHERENT` 缓冲区（优先复用持久映射指针）。
     pub fn write_bytes_at(
         &self,
         device: &ash::Device,
@@ -281,7 +244,6 @@ impl GpuBuffer {
         Ok(())
     }
 
-    /// 从 `HOST_VISIBLE | HOST_COHERENT` 缓冲区读回指定字节数（优先复用持久映射指针）。
     pub fn read_bytes(&self, device: &ash::Device, len: usize) -> RenderResult<Vec<u8>> {
         let byte_len = len as vk::DeviceSize;
         if byte_len > self.size {
@@ -308,7 +270,6 @@ impl GpuBuffer {
         Ok(out)
     }
 
-    /// 显式释放缓冲与设备内存（若存在持久映射则先解除映射）。
     pub fn destroy(&mut self, device: &ash::Device) {
         unsafe {
             if self.mapped.take().is_some() && self.memory != vk::DeviceMemory::null() {
@@ -327,55 +288,33 @@ impl GpuBuffer {
     }
 }
 
-/// 带显存占用统计的 Vulkan 图像与视图封装。
 pub struct GpuImage {
-    /// Vulkan 图像句柄。
     pub image: vk::Image,
-    /// 绑定的设备内存句柄。
     pub memory: vk::DeviceMemory,
-    /// 默认完整视图句柄。
     pub view: vk::ImageView,
-    /// 图像像素宽度。
     pub width: u32,
-    /// 图像像素高度。
     pub height: u32,
-    /// Mip 级数。
     pub mip_levels: u32,
-    /// 数组层数（Cubemap 为 6）。
     pub array_layers: u32,
-    /// 像素格式。
     pub format: vk::Format,
-    /// 实际分配字节数。
     pub size: vk::DeviceSize,
 }
 
-/// 创建 [`GpuImage`] 的配置参数。
 #[derive(Clone, Copy)]
 pub struct ImageDesc {
-    /// 像素宽度。
     pub width: u32,
-    /// 像素高度。
     pub height: u32,
-    /// Mip 级数。
     pub mip_levels: u32,
-    /// 数组层数（Cubemap 为 6）。
     pub array_layers: u32,
-    /// MSAA 采样数。
     pub samples: vk::SampleCountFlags,
-    /// 像素格式。
     pub format: vk::Format,
-    /// 图像用途。
     pub usage: vk::ImageUsageFlags,
-    /// 视图类型（`TYPE_2D` 或 `CUBE`）。
     pub view_type: vk::ImageViewType,
-    /// 图像创建标志（Cubemap 需设 `CUBE_COMPATIBLE`）。
     pub flags: vk::ImageCreateFlags,
-    /// 子资源方面（`COLOR` 或 `DEPTH`）。
     pub aspect: vk::ImageAspectFlags,
 }
 
 impl GpuImage {
-    /// 创建图像、分配设备本地显存并建立视图。
     pub fn new(ctx: &DeviceContext, desc: ImageDesc) -> RenderResult<Self> {
         let image_info = vk::ImageCreateInfo::default()
             .flags(desc.flags)
@@ -461,7 +400,6 @@ impl GpuImage {
         })
     }
 
-    /// 显式释放图像视图、图像与显存。
     pub fn destroy(&mut self, device: &ash::Device) {
         unsafe {
             if self.view != vk::ImageView::null() {
@@ -481,28 +419,17 @@ impl GpuImage {
     }
 }
 
-/// 图像布局转换参数（基于 Vulkan 1.3 `Synchronization2`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageBarrierDesc {
-    /// 目标图像句柄。
     pub image: vk::Image,
-    /// 子资源方面。
     pub aspect: vk::ImageAspectFlags,
-    /// 源管线阶段。
     pub src_stage: vk::PipelineStageFlags2,
-    /// 源访问掩码。
     pub src_access: vk::AccessFlags2,
-    /// 目标管线阶段。
     pub dst_stage: vk::PipelineStageFlags2,
-    /// 目标访问掩码。
     pub dst_access: vk::AccessFlags2,
-    /// 旧布局。
     pub old_layout: vk::ImageLayout,
-    /// 新布局。
     pub new_layout: vk::ImageLayout,
-    /// Mip 级数。
     pub mip_levels: u32,
-    /// 数组层数。
     pub array_layers: u32,
 }
 
@@ -527,7 +454,6 @@ fn build_image_memory_barrier2(desc: ImageBarrierDesc) -> vk::ImageMemoryBarrier
         })
 }
 
-/// 录制单条 Vulkan 1.3 `cmd_pipeline_barrier2` 图像布局转换屏障。
 pub fn cmd_transition_image(device: &ash::Device, cmd: vk::CommandBuffer, desc: ImageBarrierDesc) {
     let barrier = build_image_memory_barrier2(desc);
     let dep_info =
@@ -537,7 +463,6 @@ pub fn cmd_transition_image(device: &ash::Device, cmd: vk::CommandBuffer, desc: 
     }
 }
 
-/// 合批录制多条 Vulkan 1.3 `cmd_pipeline_barrier2` 图像布局转换屏障（`<= 4` 条时零堆分配）。
 pub fn cmd_transition_images(
     device: &ash::Device,
     cmd: vk::CommandBuffer,
@@ -568,37 +493,23 @@ pub fn cmd_transition_images(
     }
 }
 
-/// 精细子资源范围（支持单 Mip / 任意 Mip 区间与数组层切片）的 Vulkan 1.3 `Synchronization2` 图像屏障描述符。
 #[derive(Debug, Clone, Copy)]
 pub struct ImageSubresourceBarrierDesc {
-    /// 目标 Vulkan 图像句柄。
     pub image: vk::Image,
-    /// 子资源方面掩码。
     pub aspect: vk::ImageAspectFlags,
-    /// 源管线阶段掩码。
     pub src_stage: vk::PipelineStageFlags2,
-    /// 源内存访问掩码。
     pub src_access: vk::AccessFlags2,
-    /// 目标管线阶段掩码。
     pub dst_stage: vk::PipelineStageFlags2,
-    /// 目标内存访问掩码。
     pub dst_access: vk::AccessFlags2,
-    /// 转换前图像布局。
     pub old_layout: vk::ImageLayout,
-    /// 转换后图像布局。
     pub new_layout: vk::ImageLayout,
-    /// 起始 Mip 级别。
     pub base_mip_level: u32,
-    /// 覆盖的 Mip 层数。
     pub level_count: u32,
-    /// 起始数组层索引。
     pub base_array_layer: u32,
-    /// 覆盖的数组层数。
     pub layer_count: u32,
 }
 
 impl ImageSubresourceBarrierDesc {
-    /// 构造面向单个 Mip 级别（`base_mip_level = mip_level, level_count = 1`）的图像屏障描述符。
     #[expect(
         clippy::too_many_arguments,
         reason = "mirrors explicit Vulkan Synchronization2 subresource barrier fields"
@@ -633,7 +544,6 @@ impl ImageSubresourceBarrierDesc {
     }
 }
 
-/// 录制单条精细子资源范围（支持 per-mip）Vulkan 1.3 `cmd_pipeline_barrier2` 图像布局转换屏障。
 pub fn cmd_transition_image_subresource(
     device: &ash::Device,
     cmd: vk::CommandBuffer,
@@ -661,7 +571,6 @@ pub fn cmd_transition_image_subresource(
     }
 }
 
-/// 将 SPIR-V 字节流安全解码为 `Vec<u32>` 并创建着色器模块。
 pub fn create_shader_module(
     device: &ash::Device,
     spv_bytes: &[u8],
@@ -683,7 +592,6 @@ pub fn create_shader_module(
     Ok(module)
 }
 
-/// 同步提交单次命令缓冲并等待队列完成（用于一次性贴图/IBL 上传与无头渲染）。
 pub fn submit_one_time<F>(
     ctx: &DeviceContext,
     command_pool: vk::CommandPool,

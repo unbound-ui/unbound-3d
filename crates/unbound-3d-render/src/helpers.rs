@@ -1,5 +1,3 @@
-//! 场景辅助几何生成（Y-Up / Z-Up 地面网格与 AABB 包围盒框线）与内置程序化 MatCap 纹理。
-
 use bytemuck::{Pod, Zeroable};
 use unbound_3d_core::Aabb;
 pub use unbound_3d_core::UpAxis;
@@ -8,16 +6,12 @@ use crate::error::{RenderError, RenderResult};
 use crate::math::canonicalize_zero;
 use crate::texture::TextureRgba8;
 
-/// 程序化 MatCap 纹理尺寸安全上限（防止恶意或误传超大尺寸导致整数溢出或 OOM）。
 const MAX_PROCEDURAL_MATCAP_SIZE: u32 = 4096;
 
-/// 辅助线框渲染顶点（位置 + 线性 RGBA 颜色）。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct LineVertex {
-    /// 世界空间顶点坐标（偏移 `0`）。
     pub position: [f32; 3],
-    /// 线性 HDR RGBA 颜色（偏移 `12`）。
     pub color: [f32; 4],
 }
 
@@ -29,13 +23,11 @@ const _: () = {
 };
 
 impl LineVertex {
-    /// 构造辅助线框顶点。
     #[must_use]
     pub const fn new(position: [f32; 3], color: [f32; 4]) -> Self {
         Self { position, color }
     }
 
-    /// 清洗非有限坐标/颜色并将 `-0.0` 规范化为 `+0.0`。
     #[must_use]
     pub fn sanitized(self) -> Self {
         let sanitize_pos = |v: f32| {
@@ -72,16 +64,11 @@ impl LineVertex {
     }
 }
 
-/// 世界坐标地面网格生成参数。
 #[derive(Debug, Clone, Copy)]
 pub struct GroundGridConfig {
-    /// 上轴方向（`YUp` 在 XZ 平面生成，`ZUp` 在 XY 平面生成）。
     pub up_axis: UpAxis,
-    /// 半边网格格数（总跨度为 `[-half_extent * step, half_extent * step]`）。
     pub half_extent: i32,
-    /// 单格世界单位间距。
     pub step: f32,
-    /// 地面平面沿上轴的高程偏移。
     pub elevation: f32,
 }
 
@@ -96,7 +83,6 @@ impl Default for GroundGridConfig {
     }
 }
 
-/// 向顶点缓冲追加世界坐标地面网格线段（含红/蓝或红/绿主轴标识）。
 pub fn append_ground_grid(out: &mut Vec<LineVertex>, cfg: &GroundGridConfig) {
     let n = cfg.half_extent.clamp(1, 64);
     let step = if cfg.step.is_finite() {
@@ -120,7 +106,6 @@ pub fn append_ground_grid(out: &mut Vec<LineVertex>, cfg: &GroundGridConfig) {
         UpAxis::ZUp => [0.20, 0.80, 0.30, 1.0],
     };
 
-    // 预分配全部线段顶点容量，消除循环增长导致的多次重分配。
     out.reserve(((2 * n + 1) as usize) * 4);
 
     for i in -n..=n {
@@ -150,7 +135,6 @@ pub fn append_ground_grid(out: &mut Vec<LineVertex>, cfg: &GroundGridConfig) {
     }
 }
 
-/// 向顶点缓冲追加 [`Aabb`] 包围盒的 12 条边界框线段。
 pub fn append_aabb_wireframe(out: &mut Vec<LineVertex>, aabb: Aabb, color: [f32; 4]) {
     if !aabb.is_valid() {
         return;
@@ -218,7 +202,6 @@ pub fn append_aabb_wireframe(out: &mut Vec<LineVertex>, aabb: Aabb, color: [f32;
     }
 }
 
-/// 生成内置陶瓷球面程序化 MatCap 纹理（无需外部贴图即可开箱使用 `MatCap` 模式）。
 pub fn generate_default_matcap_rgba8(size: u32) -> RenderResult<TextureRgba8> {
     if size > MAX_PROCEDURAL_MATCAP_SIZE {
         return Err(RenderError::InvalidInput(format!(

@@ -1,5 +1,3 @@
-//! `unbound-3d-host` 纯 CPU 无头确定性与极端边界零 panic 集成测试。
-
 use unbound_3d_core::{
     CameraProjection, CameraState, CullMode, DebugShadingMode, EnvironmentSource,
     FrameVertexUpdate, FrontFace, LightingConfig, Mat3x4, Mat4, MeshData, OrbitCamera, PbrMaterial,
@@ -377,7 +375,6 @@ fn replay_high_frequency_host_commands(controller: &Viewport3DHostController) {
             FrontFace::CounterClockwise
         });
 
-        // Out-of-order texture and pool mesh IDs to verify deterministic BTreeMap ordering.
         let tex_id = ((step.wrapping_mul(37)) % 19) + 1;
         controller.upload_texture(tex_id, tex_2x2.clone());
         let pool_id = MeshId::new((step.wrapping_mul(13) % 7) + 1);
@@ -458,7 +455,6 @@ fn high_frequency_host_command_batch_is_bit_identical_across_double_runs_and_res
     let snap_b = run_b.scene_snapshot();
     assert_scene_state_bit_identical(&snap_a, &snap_b, true);
 
-    // Dirty controller -> reset_scene_state -> verify zero residual -> replay -> bit-identical.
     run_a.set_mesh(dummy_triangle_mesh(2.5));
     run_a.set_aabb_bounds(true);
     run_a.set_matcap_texture_id(Some(99));

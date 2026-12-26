@@ -1,14 +1,3 @@
-//! Mesa Lavapipe 无头端到端量化回归测试：验证 `AntiAliasingPart`（Off/FXAA/SMAA）与
-//! `MotionVectorsPart`（R4 前置 `Rg16Float` 速度图，Issue #226）。
-//!
-//! 全程仅依赖 `unbound-3d-core`、`unbound-3d-render` 公开原语与 `unbound-3d-pipelines`，
-//! 零 `ash` 依赖，在 Lavapipe 上定量验证：
-//! 1. `AntiAliasingPart` 的 `Off` / `Fxaa` / `Smaa` 运行时切换，对高对比细斜线的锯齿平滑收敛，
-//!    `OutputColorContract::SrgbEncodedUnorm8` 契约遵守与四象限 Alpha 通道逐像素零破坏；
-//! 2. `MotionVectorsPart` 在首帧（无历史）与静止帧输出误差 `< 1e-5` 的零速度图；
-//! 3. 相机平移、相机旋转与动态移动物体在 `Rg16Float` 抓图中的速度方向与幅度严格对齐
-//!    `mv = curr_uv - prev_uv`（`prev_uv = curr_uv - mv`）跨阶段冻结契约。
-
 use glam::{Mat4, Vec3};
 use unbound_3d_core::{
     AntiAliasingConfig, AntiAliasingMode, CameraProjection, CameraState, CullMode, FrontFace,
@@ -29,7 +18,6 @@ use unbound_3d_render::{
     look_at_rh_glam, perspective_rh_zo_reverse_z_glam,
 };
 
-/// 将 IEEE-754 half-float（`u16`）解码为 `f32`，用于校验 `Rg16Float` 速度图原始字节。
 fn f16_to_f32(bits: u16) -> f32 {
     let sign = u32::from((bits >> 15) & 1);
     let exp = u32::from((bits >> 10) & 0x1f);
@@ -55,7 +43,6 @@ fn f16_to_f32(bits: u16) -> f32 {
     f32::from_bits(f32_bits)
 }
 
-/// 从 `Rg16Float` 抓图原始字节中读取指定像素 `(x, y)` 的 `[mv_x, mv_y]`。
 fn read_rg16f_pixel(raw: &[u8], width: u32, x: u32, y: u32) -> [f32; 2] {
     let idx = ((y * width + x) as usize) * 4;
     let x_bits = u16::from_le_bytes([raw[idx], raw[idx + 1]]);
@@ -185,7 +172,6 @@ fn aa_fxaa_and_smaa_smooth_high_contrast_diagonal_and_preserve_alpha() {
     };
     let input = StrategyFrameInput::new(128, 128);
 
-    // 1. Off 模式基线
     let off_exec = inspector
         .capture_strategy(
             &mut strategy,
@@ -200,7 +186,6 @@ fn aa_fxaa_and_smaa_smooth_high_contrast_diagonal_and_preserve_alpha() {
         "binary diagonal input under Off mode should have zero intermediate gray pixels"
     );
 
-    // 2. 运行时切换至 FXAA
     strategy
         .aa_part
         .set_aa_config(AntiAliasingConfig {
@@ -222,7 +207,6 @@ fn aa_fxaa_and_smaa_smooth_high_contrast_diagonal_and_preserve_alpha() {
         fxaa_mid >= 120,
         "FXAA should produce substantial smooth anti-aliased edge pixels along diagonals, got {fxaa_mid}"
     );
-    // 严格验证 Alpha 通道逐像素零破坏
     for (i, (off_px, fxaa_px)) in off_rgba
         .as_chunks::<4>()
         .0
@@ -236,14 +220,12 @@ fn aa_fxaa_and_smaa_smooth_high_contrast_diagonal_and_preserve_alpha() {
             off_px[3], fxaa_px[3]
         );
     }
-    // 远离斜线的平坦背景角点保持原值
     assert_eq!(
         &fxaa_rgba[0..4],
         &off_rgba[0..4],
         "FXAA must not blur flat background corner"
     );
 
-    // 3. 运行时切换至 SMAA
     strategy
         .aa_part
         .set_aa_config(AntiAliasingConfig {
@@ -269,7 +251,6 @@ fn aa_fxaa_and_smaa_smooth_high_contrast_diagonal_and_preserve_alpha() {
         smaa_mid >= 80,
         "SMAA should produce substantial smooth anti-aliased edge pixels along diagonals, got {smaa_mid}"
     );
-    // 严格验证 Alpha 通道逐像素零破坏
     for (i, (off_px, smaa_px)) in off_rgba
         .as_chunks::<4>()
         .0
@@ -289,7 +270,6 @@ fn aa_fxaa_and_smaa_smooth_high_contrast_diagonal_and_preserve_alpha() {
         "SMAA must not blur flat background corner"
     );
 
-    // 4. 运行时切回 Off，输出与初始 Off 逐字节完全一致
     strategy
         .aa_part
         .set_aa_config(AntiAliasingConfig {
@@ -403,7 +383,6 @@ impl RenderStrategy for MotionVectorsTestStrategy {
             .prepass
             .attach(&mut plan, self.curr_vp, self.static_model)?;
 
-        // 若场景中存在不同模型矩阵的动态前景物体，补充写入同一深度缓冲以便只读深度测试精确匹配。
         if !self.extra_prepass_draws.is_empty() {
             let mut cmds = Vec::with_capacity(self.extra_prepass_draws.len());
             for &(mask, model) in &self.extra_prepass_draws {
@@ -461,7 +440,6 @@ impl RenderStrategy for MotionVectorsTestStrategy {
             &self.dynamic_draws,
         )?;
 
-        // 最小清屏写入最终输出画布以满足 StrategyFramePlan 契约。
         let output_canvas = plan.output_canvas;
         plan.add_pass(PassDesc {
             name: "clear_output".to_owned(),
@@ -525,7 +503,6 @@ fn motion_vectors_first_frame_and_stationary_are_zero_within_1e_5() {
     let input = StrategyFrameInput::new(w, h);
     let req = PassCaptureRequestSet::new().with_canvas("motion_vectors_camera", "motion_vectors");
 
-    // 1. 首帧无历史矩阵 -> 全屏严格零速度 (< 1e-5)
     let first_exec = inspector
         .capture_strategy(&mut strategy, &input, &req)
         .expect("first frame mv");
@@ -541,7 +518,6 @@ fn motion_vectors_first_frame_and_stationary_are_zero_within_1e_5() {
         }
     }
 
-    // 2. 静止帧（curr_vp == prev_vp）-> 全屏严格零速度 (< 1e-5)
     strategy.prev_vp = Some(vp);
     let still_exec = inspector
         .capture_strategy(&mut strategy, &input, &req)
@@ -583,7 +559,6 @@ fn motion_vectors_camera_translation_and_rotation_match_cpu_contract() {
     mv_cfg.side_effect = true;
     mv_cfg.cull_mode = CullMode::None;
 
-    // 子用例 A：相机向右(+X)向下(-Y)平移
     let prev_vp = camera_vp(Vec3::new(0.0, 0.0, 5.0), Vec3::new(0.0, 0.0, 0.0), w, h);
     let curr_vp = camera_vp(Vec3::new(0.4, -0.2, 5.0), Vec3::new(0.4, -0.2, 0.0), w, h);
 
@@ -604,7 +579,6 @@ fn motion_vectors_camera_translation_and_rotation_match_cpu_contract() {
         .capture_strategy(&mut strategy, &input, &req)
         .expect("camera translation mv");
     let cap = &trans_exec.captures[0];
-    // 屏幕中心像素 (32, 32) 在 z=0 平面上对应的世界点位于当前相机视线中心 (0.4, -0.2, 0.0)
     let gpu_mv = read_rg16f_pixel(&cap.raw_bytes, w, 32, 32);
     let expected_mv =
         compute_motion_vector_cpu(curr_vp, prev_vp, [0.4, -0.2, 0.0], [0.4, -0.2, 0.0]);
@@ -617,7 +591,6 @@ fn motion_vectors_camera_translation_and_rotation_match_cpu_contract() {
         "camera translation mv mismatch: gpu={gpu_mv:?}, expected={expected_mv:?}"
     );
 
-    // 子用例 B：相机绕 Y 轴向右偏航旋转（look target 从 x=0 偏至 x=+0.5）
     let rot_curr_vp = camera_vp(Vec3::new(0.0, 0.0, 5.0), Vec3::new(0.5, 0.0, 0.0), w, h);
     strategy.curr_vp = rot_curr_vp;
     let rot_exec = inspector
@@ -675,7 +648,6 @@ fn motion_vectors_dynamic_object_overrides_static_background_accurately() {
     let h = 64_u32;
     let vp = camera_vp(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, w, h);
 
-    // 静止相机；前景动态物体从 (-0.4, 0.0, 1.0) 移动到 (+0.2, 0.0, 1.0)
     let prev_model = Mat4::from_translation(Vec3::new(-0.4, 0.0, 1.0)).to_cols_array_2d();
     let curr_model = Mat4::from_translation(Vec3::new(0.2, 0.0, 1.0)).to_cols_array_2d();
 
@@ -703,15 +675,12 @@ fn motion_vectors_dynamic_object_overrides_static_background_accurately() {
         .expect("dynamic object mv");
     let cap = &exec.captures[0];
 
-    // 1. 静态背景角落像素 (4, 4) 保持严格零速度 (< 1e-5)
     let bg_mv = read_rg16f_pixel(&cap.raw_bytes, w, 4, 4);
     assert!(
         bg_mv[0].abs() < 1e-5 && bg_mv[1].abs() < 1e-5,
         "static background must remain zero velocity, got {bg_mv:?}"
     );
 
-    // 2. 动态前景物体中心在世界坐标 (0.2, 0.0, 1.0)，对应屏幕中心偏右像素
-    //    物体向右(+X)移动 -> curr_uv.x > prev_uv.x -> mv.x > 0
     let fg_mv = read_rg16f_pixel(&cap.raw_bytes, w, 34, 32);
     let expected_fg_mv = compute_motion_vector_cpu(vp, vp, [0.2, 0.0, 1.0], [-0.4, 0.0, 1.0]);
     assert!(

@@ -1,7 +1,3 @@
-//! Precompiled Vulkan 1.3 SPIR-V binaries for Hi-Z min-depth pyramid passes
-//! (compiled with `glslangValidator -V --target-env vulkan1.3` and verified with `spirv-val`).
-
-/// Compute shader copying Reverse-Z D32Float depth into R32Float Hi-Z mip 0.
 #[rustfmt::skip]
 pub(crate) const HIZ_COPY_MIP0_SPV: &[u32] = &[
     0x07230203, 0x00010600, 0x0008000b, 0x00000061, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
@@ -87,7 +83,6 @@ pub(crate) const HIZ_COPY_MIP0_SPV: &[u32] = &[
     0x00040063, 0x0000005a, 0x0000005c, 0x0000005e, 0x000100fd, 0x00010038,
 ];
 
-/// Compute shader performing conservative Reverse-Z min-depth downsampling (odd-dimension 3-tap).
 #[rustfmt::skip]
 pub(crate) const HIZ_DOWNSAMPLE_SPV: &[u32] = &[
     0x07230203, 0x00010600, 0x0008000b, 0x000000fd, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,

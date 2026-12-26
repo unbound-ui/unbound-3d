@@ -17,3 +17,6 @@ unbound-3d-render = { path = "../unbound-3d-render" }
 
 [build-dependencies]
 serde_json.workspace = true
+
+[lints]
+workspace = true

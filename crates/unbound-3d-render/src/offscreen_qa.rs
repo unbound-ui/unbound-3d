@@ -1,8 +1,3 @@
-//! 无头关键帧像素比对与离屏 QA 参考帧光栅化工具。
-//!
-//! 提供纯 CPU 确定性 RGBA8 帧缓冲校验、基于容差的逐像素差异报告，
-//! 以及面向无头回归测试的轻量软件线框参考帧光栅化器。
-
 use core::fmt;
 
 use unbound_3d_core::{CameraProjection, CameraState, Mat4, Vec3, Vec4, linear_channel_to_srgb};
@@ -10,33 +5,21 @@ use unbound_3d_core::{CameraProjection, CameraState, Mat4, Vec3, Vec4, linear_ch
 use crate::debug_draw::DebugWireframeQueue;
 use crate::helpers::LineVertex;
 
-/// 离屏 QA 帧缓冲校验与关键帧比对错误。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OffscreenQaError {
-    /// 宽度或高度为零，或所需字节长度溢出 `usize`。
     InvalidDimensions {
-        /// 帧缓冲宽度（像素）。
         width: u32,
-        /// 帧缓冲高度（像素）。
         height: u32,
     },
-    /// 帧缓冲字节切片长度与 `width * height * 4` 不匹配。
     BufferLengthMismatch {
-        /// 期望字节数。
         expected: usize,
-        /// 实际字节数。
         actual: usize,
     },
-    /// 参与比对的两帧尺寸 `(width, height)` 不一致。
     DimensionMismatch {
-        /// 基准帧尺寸。
         expected: (u32, u32),
-        /// 实际帧尺寸。
         actual: (u32, u32),
     },
-    /// 像素差异容差配置包含非有限或越界值。
     InvalidDiffConfig,
-    /// 关键帧采样契约包含非法尺寸或越界插值系数。
     InvalidKeyframeContract,
 }
 
@@ -77,19 +60,14 @@ impl fmt::Display for OffscreenQaError {
 
 impl std::error::Error for OffscreenQaError {}
 
-/// 紧密打包的 8-bit sRGB RGBA 帧缓冲（用于无头 QA 与关键帧像素比对）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RgbaFrameBuffer {
-    /// 图像宽度（像素）。
     pub width: u32,
-    /// 图像高度（像素）。
     pub height: u32,
-    /// 行优先排列的 RGBA8 像素字节（`width * height * 4`）。
     pub pixels: Vec<u8>,
 }
 
 impl RgbaFrameBuffer {
-    /// 分配并以固定 `rgba` 颜色填充的新帧缓冲。
     pub fn new_filled(width: u32, height: u32, rgba: [u8; 4]) -> Result<Self, OffscreenQaError> {
         let byte_len = checked_rgba_byte_len(width, height)?;
         let pixel_count = byte_len / 4;
@@ -104,7 +82,6 @@ impl RgbaFrameBuffer {
         })
     }
 
-    /// 校验字节长度后从现有 RGBA8 缓冲构造帧缓冲。
     pub fn from_pixels(width: u32, height: u32, pixels: Vec<u8>) -> Result<Self, OffscreenQaError> {
         let expected = checked_rgba_byte_len(width, height)?;
         if pixels.len() != expected {
@@ -120,7 +97,6 @@ impl RgbaFrameBuffer {
         })
     }
 
-    /// 校验尺寸非零且 `pixels.len() == width * height * 4`。
     pub fn validate(&self) -> Result<(), OffscreenQaError> {
         let expected = checked_rgba_byte_len(self.width, self.height)?;
         if self.pixels.len() != expected {
@@ -132,14 +108,12 @@ impl RgbaFrameBuffer {
         Ok(())
     }
 
-    /// 返回总像素数（`width * height`）。
     #[inline]
     #[must_use]
     pub fn pixel_count(&self) -> usize {
         (self.width as usize).saturating_mul(self.height as usize)
     }
 
-    /// 在 `(x, y)` 写入一个 RGBA 像素；越界返回 `false`。
     pub fn set_pixel(&mut self, x: u32, y: u32, rgba: [u8; 4]) -> bool {
         let Some(offset) = self.pixel_byte_offset(x, y) else {
             return false;
@@ -151,7 +125,6 @@ impl RgbaFrameBuffer {
         true
     }
 
-    /// 读取 `(x, y)` 处的 RGBA 像素；越界返回 `None`。
     #[must_use]
     pub fn get_pixel(&self, x: u32, y: u32) -> Option<[u8; 4]> {
         let offset = self.pixel_byte_offset(x, y)?;
@@ -159,7 +132,6 @@ impl RgbaFrameBuffer {
         Some([slice[0], slice[1], slice[2], slice[3]])
     }
 
-    /// 返回与 `background` 不同的像素占比（`[0.0, 1.0]`）。
     #[must_use]
     pub fn non_empty_pixel_ratio(&self, background: [u8; 4]) -> f32 {
         let total = self.pixel_count();
@@ -177,14 +149,12 @@ impl RgbaFrameBuffer {
         non_empty as f32 / total as f32
     }
 
-    /// 若存在至少一个与 `background` 不同的像素则返回 `true`。
     #[inline]
     #[must_use]
     pub fn is_non_empty(&self, background: [u8; 4]) -> bool {
         self.non_empty_pixel_ratio(background) > 0.0
     }
 
-    /// 计算涵盖尺寸与全部 RGBA 像素字节的确定性 64 位 FNV-1a 摘要。
     #[must_use]
     pub fn fnv1a_64_hash(&self) -> u64 {
         const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
@@ -207,7 +177,6 @@ impl RgbaFrameBuffer {
         hash
     }
 
-    /// 将确定性 FNV-1a 摘要格式化为 16 位小写十六进制字符串。
     #[must_use]
     pub fn digest_hex(&self) -> String {
         format!("{:016x}", self.fnv1a_64_hash())
@@ -223,16 +192,11 @@ impl RgbaFrameBuffer {
     }
 }
 
-/// 面向确定性离屏 QA 抓帧的固定步长关键帧采样契约。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KeyframeSampleContract {
-    /// 采样关键帧对应的固定仿真步号。
     pub tick: u64,
-    /// 渲染插值系数（默认 `0.0` 以消除子步长漂移）。
     pub interpolation_alpha: f32,
-    /// 目标抓帧宽度（像素）。
     pub width: u32,
-    /// 目标抓帧高度（像素）。
     pub height: u32,
 }
 
@@ -248,7 +212,6 @@ impl Default for KeyframeSampleContract {
 }
 
 impl KeyframeSampleContract {
-    /// 创建 `interpolation_alpha == 0.0` 的确定性关键帧采样契约。
     #[must_use]
     pub const fn new(tick: u64, width: u32, height: u32) -> Self {
         Self {
@@ -259,14 +222,12 @@ impl KeyframeSampleContract {
         }
     }
 
-    /// 覆写采样契约的 `interpolation_alpha`。
     #[must_use]
     pub const fn with_alpha(mut self, interpolation_alpha: f32) -> Self {
         self.interpolation_alpha = interpolation_alpha;
         self
     }
 
-    /// 校验尺寸为正且 `interpolation_alpha` 位于 `[0.0, 1.0]`。
     pub fn validate(&self) -> Result<(), OffscreenQaError> {
         let _ = checked_rgba_byte_len(self.width, self.height)?;
         if !self.interpolation_alpha.is_finite() || !(0.0..=1.0).contains(&self.interpolation_alpha)
@@ -277,12 +238,9 @@ impl KeyframeSampleContract {
     }
 }
 
-/// [`compare_rgba_frames`] 的像素比对容差配置。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FrameDiffConfig {
-    /// 单通道允许的最大绝对差值（`0..=255`），超出则计为差异像素。
     pub channel_tolerance: u8,
-    /// 允许的最大差异像素占比（`[0.0, 1.0]`）。
     pub max_diff_ratio: f32,
 }
 
@@ -296,7 +254,6 @@ impl Default for FrameDiffConfig {
 }
 
 impl FrameDiffConfig {
-    /// 构造自定义容差配置。
     #[must_use]
     pub const fn new(channel_tolerance: u8, max_diff_ratio: f32) -> Self {
         Self {
@@ -305,7 +262,6 @@ impl FrameDiffConfig {
         }
     }
 
-    /// 构造零容差严格精确匹配配置。
     #[must_use]
     pub const fn strict() -> Self {
         Self {
@@ -315,22 +271,15 @@ impl FrameDiffConfig {
     }
 }
 
-/// [`compare_rgba_frames`] 输出的像素比对摘要报告。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FrameDiffReport {
-    /// 参与比对的总像素数（`width * height`）。
     pub total_pixels: usize,
-    /// 单通道最大绝对差值严格大于 `channel_tolerance` 的像素数量。
     pub diff_pixels: usize,
-    /// 差异像素占比（`diff_pixels / total_pixels`）。
     pub diff_ratio: f32,
-    /// 全图观测到的最大单通道绝对差值。
     pub max_channel_delta: u8,
-    /// 是否满足 `diff_ratio <= config.max_diff_ratio`。
     pub passed: bool,
 }
 
-/// 按 [`FrameDiffConfig`] 逐像素比对两帧 RGBA 帧缓冲。
 pub fn compare_rgba_frames(
     expected: &RgbaFrameBuffer,
     actual: &RgbaFrameBuffer,
@@ -386,7 +335,6 @@ pub fn compare_rgba_frames(
     })
 }
 
-/// 通过 `camera` 将三维线框线段投影光栅化至 `contract` 指定分辨率，生成确定性软件参考 RGBA 帧。
 pub fn render_wireframe_reference_frame(
     contract: KeyframeSampleContract,
     camera: &CameraState,
@@ -440,7 +388,6 @@ pub fn render_wireframe_reference_frame(
     Ok(frame)
 }
 
-/// 便捷封装：将 [`DebugWireframeQueue`] 光栅化为确定性软件参考关键帧。
 pub fn render_debug_queue_reference_frame(
     contract: KeyframeSampleContract,
     camera: &CameraState,

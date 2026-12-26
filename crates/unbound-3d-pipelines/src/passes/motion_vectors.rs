@@ -1,15 +1,3 @@
-//! 通用可插拔 R4 前置速度缓冲零件（[`MotionVectorsPart`]）。
-//!
-//! 严格对齐 `unbound.camera` 在 `#209` 冻结的跨阶段符号契约：
-//! **`mv = curr_uv - prev_uv`**（即 `prev_uv = curr_uv - mv`，未抖动 `CanvasFormat::Rg16Float`），
-//! 确保 R4 TAA 零返工直接复用：
-//! 1. **阶段 1（全屏深度重投影 Pass `motion_vectors_camera`）**：仅凭 80B PushConstant
-//!    （`curr_clip_to_prev_clip = prev_vp * inv(curr_vp)` + 未抖动标志）覆盖全部静态几何与相机平移/旋转；
-//!    首帧/无历史（`prev_view_proj == None`）或静止帧恒为 `(0.0, 0.0)`；
-//! 2. **阶段 2（动态实例覆盖 Pass `motion_vectors_dynamic`）**：独立 Pass 与 128B PushConstant
-//!    （`curr_mvp` + `prev_mvp`，不挤占 Prepass PushConstant 预算），在只读深度测试保护下仅覆盖可见的运动物体表面；
-//!    同步提供 std430 128B [`MotionVectorDynamicInstanceGpu`] 打包原语，便于后续直接接入 UBO/SSBO 批渲染。
-
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
 use serde::{Deserialize, Serialize};
@@ -31,35 +19,25 @@ use crate::passes::shaders_spv::FULLSCREEN_UV_VERT_SPV;
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 struct CameraMotionPushConstants {
     curr_clip_to_prev_clip: [[f32; 4]; 4],
-    /// `[curr_jitter_ndc.x, curr_jitter_ndc.y, has_history (0/1), reverse_z (1/0)]`
     jitter_and_flags: [f32; 4],
 }
 
-/// 动态实例速度图 GPU 实例数据与 PushConstant 布局（128 字节，std430 对齐，符合 Vulkan 1.3 最小下限）。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct MotionVectorDynamicInstanceGpu {
-    /// 未抖动当前帧模型-视图-投影矩阵（列主序）。
     pub curr_mvp: [[f32; 4]; 4],
-    /// 未抖动上一帧模型-视图-投影矩阵（列主序）。
     pub prev_mvp: [[f32; 4]; 4],
 }
 
-/// 单条动态运动物体绘制描述（供 `motion_vectors_dynamic` Pass 覆盖写入速度图）。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DynamicMotionDraw {
-    /// 匹配动态实例的 64 位 [`RenderLayerMask`]。
     pub layer_mask: RenderLayerMask,
-    /// 可选材质覆盖句柄。
     pub material_override: Option<MaterialHandle>,
-    /// 当前帧世界模型变换矩阵（列主序）。
     pub curr_model: [[f32; 4]; 4],
-    /// 上一帧世界模型变换矩阵（列主序）。
     pub prev_model: [[f32; 4]; 4],
 }
 
 impl DynamicMotionDraw {
-    /// 构造基于图层掩码与前后帧模型矩阵的动态物体绘制项。
     #[must_use]
     pub const fn new(
         layer_mask: RenderLayerMask,
@@ -74,13 +52,11 @@ impl DynamicMotionDraw {
         }
     }
 
-    /// 判断前后帧模型矩阵是否存在有效位移或旋转（阈值 `1e-7`）。
     #[must_use]
     pub fn is_moving(&self) -> bool {
         !matrices_approx_equal(&self.curr_model, &self.prev_model, 1e-7)
     }
 
-    /// 校验矩阵元素全部为有限数。
     pub fn validate(&self) -> RenderResult<()> {
         if !matrix_is_finite(&self.curr_model) || !matrix_is_finite(&self.prev_model) {
             return Err(RenderError::InvalidInput(
@@ -91,19 +67,14 @@ impl DynamicMotionDraw {
     }
 }
 
-/// [`MotionVectorsPart::attach`] 所需的每帧未抖动相机历史参数。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct MotionVectorsFrameParams {
-    /// 当前帧未抖动（unjittered）视图投影矩阵（列主序）。
     pub curr_view_proj: [[f32; 4]; 4],
-    /// 上一帧未抖动（unjittered）视图投影矩阵（`None` 表示首帧或切镜，输出恒为零速度）。
     pub prev_view_proj: Option<[[f32; 4]; 4]>,
-    /// 当前帧亚像素相机抖动偏移（NDC 空间 `[x, y]`，未启用 TAA 时为 `[0.0, 0.0]`）。
     pub curr_jitter_ndc: [f32; 2],
 }
 
 impl MotionVectorsFrameParams {
-    /// 显式构造单帧速度图相机参数。
     #[must_use]
     pub const fn new(curr_view_proj: [[f32; 4]; 4], prev_view_proj: Option<[[f32; 4]; 4]>) -> Self {
         Self {
@@ -113,7 +84,6 @@ impl MotionVectorsFrameParams {
         }
     }
 
-    /// 直接从 [`StrategyFrameInput`] 继承上一帧历史矩阵与当前抖动偏移。
     #[must_use]
     pub const fn from_frame_input(
         curr_view_proj: [[f32; 4]; 4],
@@ -126,21 +96,18 @@ impl MotionVectorsFrameParams {
         }
     }
 
-    /// 设置当前帧 NDC 亚像素抖动偏移。
     #[must_use]
     pub const fn with_jitter_ndc(mut self, curr_jitter_ndc: [f32; 2]) -> Self {
         self.curr_jitter_ndc = curr_jitter_ndc;
         self
     }
 
-    /// 返回当前帧是否携带有效有限的上一帧相机历史矩阵。
     #[must_use]
     pub fn has_valid_history(&self) -> bool {
         self.prev_view_proj
             .is_some_and(|prev| matrix_is_finite(&prev))
     }
 
-    /// Fail-Fast 校验相机矩阵与抖动偏移是否均为有限数。
     pub fn validate(&self) -> RenderResult<()> {
         if !matrix_is_finite(&self.curr_view_proj) {
             return Err(RenderError::InvalidInput(
@@ -163,29 +130,19 @@ impl MotionVectorsFrameParams {
     }
 }
 
-/// [`MotionVectorsPart`] 的显式配置参数。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MotionVectorsConfig {
-    /// 全屏相机深度重投影 Pass 名称。
     pub camera_pass_name: String,
-    /// 动态运动实例覆盖 Pass 名称。
     pub dynamic_pass_name: String,
-    /// 输出 `Rg16Float` 速度图画布名称。
     pub motion_canvas_name: String,
-    /// 深度缓冲是否采用 Reverse-Z 约定（与 `DepthNormalPrepassPart` 一致，默认 `true`）。
     pub reverse_z: bool,
-    /// 动态实例覆盖 Pass 面剔除模式。
     pub cull_mode: CullMode,
-    /// 动态实例覆盖 Pass 正面绕序约定。
     pub front_face: FrontFace,
-    /// 是否标记速度图 Pass 具有外部输出副作用（独立抓图或调试时设为 `true`）。
     pub side_effect: bool,
-    /// 是否允许离屏抓帧导出 `motion_vectors` 画布。
     pub capture_output: bool,
 }
 
 impl MotionVectorsConfig {
-    /// 构造标准配置（Reverse-Z、`Rg16Float` 画布 `motion_vectors`、开启离屏抓帧）。
     #[must_use]
     pub fn standard() -> Self {
         Self {
@@ -200,7 +157,6 @@ impl MotionVectorsConfig {
         }
     }
 
-    /// Fail-Fast 校验 Pass 与画布命名。
     pub fn validate(&self) -> RenderResult<()> {
         if self.camera_pass_name.is_empty()
             || self.dynamic_pass_name.is_empty()
@@ -219,54 +175,38 @@ impl MotionVectorsConfig {
     }
 }
 
-/// [`MotionVectorsPart::attach`] 挂载后返回的输出句柄集合。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MotionVectorsOutputs {
-    /// 标准 `CanvasFormat::Rg16Float` 速度图画布句柄（`mv = curr_uv - prev_uv`）。
     pub motion_canvas: CanvasId,
-    /// 按执行顺序注入的 Pass 名称列表。
     pub pass_names: Vec<String>,
-    /// 全屏相机深度重投影 PSO 句柄。
     pub camera_pipeline: ShaderPipelineHandle,
-    /// 动态实例覆盖 PSO 句柄（仅在有有效历史且存在动态绘制项时注册）。
     pub dynamic_pipeline: Option<ShaderPipelineHandle>,
-    /// 本帧是否具备有效相机历史矩阵。
     pub has_history: bool,
-    /// 本帧实际注入的动态实例绘制条数。
     pub dynamic_draw_count: usize,
 }
 
-/// 可插拔画风中立 R4 前置速度缓冲零件。
 #[derive(Debug, Clone)]
 pub struct MotionVectorsPart {
     config: MotionVectorsConfig,
 }
 
 impl MotionVectorsPart {
-    /// 校验配置并创建速度缓冲零件实例。
     pub fn new(config: MotionVectorsConfig) -> RenderResult<Self> {
         config.validate()?;
         Ok(Self { config })
     }
 
-    /// 返回当前配置的只读引用。
     #[must_use]
     pub const fn config(&self) -> &MotionVectorsConfig {
         &self.config
     }
 
-    /// 运行时更新配置（校验失败时保持原状态不变）。
     pub fn set_config(&mut self, config: MotionVectorsConfig) -> RenderResult<()> {
         config.validate()?;
         self.config = config;
         Ok(())
     }
 
-    /// 向 [`StrategyFramePlan`] 注入 `Rg16Float` 速度图画布与重投影/动态覆盖 Pass。
-    ///
-    /// - `depth_canvas`：上游场景深度画布句柄（必须为深度格式且包含 `SAMPLED` 与 `DEPTH_STENCIL_ATTACHMENT`）；
-    /// - `params`：当前帧与历史帧未抖动相机矩阵及抖动偏移；
-    /// - `dynamic_draws`：需要独立覆盖速度图的动态运动实例列表（可为空）。
     pub fn attach(
         &self,
         plan: &mut StrategyFramePlan,
@@ -299,7 +239,6 @@ impl MotionVectorsPart {
         let curr_vp = Mat4::from_cols_array_2d(&params.curr_view_proj);
         let curr_clip_to_prev_clip = if let Some(prev_raw) = params.prev_view_proj {
             if matrices_approx_equal(&params.curr_view_proj, &prev_raw, 0.0) {
-                // 静止帧短路为单位矩阵，确保零浮点逆矩阵漂移。
                 Mat4::IDENTITY
             } else {
                 let det = curr_vp.determinant();
@@ -330,7 +269,6 @@ impl MotionVectorsPart {
         let has_dynamic_pass = has_history && !dynamic_draws.is_empty();
         let mut pass_names = Vec::new();
 
-        // 阶段 1：全屏相机深度重投影 Pass。
         let cam_push_size = core::mem::size_of::<CameraMotionPushConstants>() as u32;
         let camera_pipeline =
             plan.add_pipeline(ShaderPipelineDesc::graphics(GraphicsPipelineDesc {
@@ -421,7 +359,6 @@ impl MotionVectorsPart {
         });
         pass_names.push(self.config.camera_pass_name.clone());
 
-        // 阶段 2：动态运动实例覆盖 Pass（在只读深度测试保护下覆盖运动物体速度）。
         let mut dynamic_pipeline = None;
         let mut dynamic_draw_count = 0_usize;
 
@@ -540,9 +477,6 @@ impl MotionVectorsPart {
     }
 }
 
-/// 纯 CPU 参考实现：按 `unbound.camera` 冻结符号契约计算屏幕 UV 运动矢量 `mv = curr_uv - prev_uv`。
-///
-/// 任一帧裁剪坐标 `w` 退化或出现非有限值时安全返回 `[0.0, 0.0]`。
 #[must_use]
 pub fn compute_motion_vector_cpu(
     unjittered_curr_vp: [[f32; 4]; 4],
@@ -570,8 +504,6 @@ pub fn compute_motion_vector_cpu(
     }
 }
 
-/// 从 [`SceneInstance`] 切片筛选可见且发生位移/旋转的动态实例，打包为 UBO/SSBO 友好的
-/// [`MotionVectorDynamicInstanceGpu`] 数组。
 #[must_use]
 pub fn pack_dynamic_motion_instances(
     instances: &[SceneInstance],
@@ -925,7 +857,6 @@ mod tests {
     #[test]
     fn cpu_motion_vector_follows_curr_minus_prev_contract() {
         let vp = Mat4::IDENTITY.to_cols_array_2d();
-        // 物体在 NDC X 从 0.0 移动到 +0.4 -> UV 从 0.5 移动到 0.7 -> mv = (+0.2, 0.0)
         let mv = compute_motion_vector_cpu(vp, vp, [0.4, 0.0, 0.5], [0.0, 0.0, 0.5]);
         assert!((mv[0] - 0.2).abs() < 1e-6, "expected +0.2, got {}", mv[0]);
         assert!(mv[1].abs() < 1e-6, "expected 0.0, got {}", mv[1]);
@@ -966,7 +897,6 @@ mod tests {
         let id = Mat4::IDENTITY.to_cols_array_2d();
         let zero = [[0.0; 4]; 4];
 
-        // 颜色画布不可充当深度输入
         let out_canvas = plan.output_canvas;
         assert!(
             part.attach(
@@ -977,7 +907,6 @@ mod tests {
             )
             .is_err()
         );
-        // 奇异当前 VP 矩阵必须被拒绝
         assert!(
             part.attach(
                 &mut plan,

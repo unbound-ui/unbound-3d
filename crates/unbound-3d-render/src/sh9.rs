@@ -1,11 +1,3 @@
-//! Canonical L2 Spherical Harmonics (SH9) irradiance probe and 3D Uniform Grid volume ABI.
-//!
-//! This module is the single source of truth for:
-//! - [`GpuSh9Probe`] (112 bytes, 16-byte aligned, matching `unbound.gi::GpuSh9Probe`),
-//! - [`GpuSh9VolumeDesc`] (64 bytes, 16-byte aligned, matching `unbound.gi_sh9_volume::GpuSh9VolumeDesc`),
-//! - Fail-Fast volume descriptor and probe buffer validation,
-//! - CPU reference SH9 evaluation (irradiance, L0 ambient, dominant direction, and deringing).
-
 use std::fmt;
 
 use bytemuck::{Pod, Zeroable};
@@ -13,48 +5,26 @@ use glam::Vec3;
 
 const PI: f32 = core::f32::consts::PI;
 
-/// Real SH L0 basis normalization constant: `1 / (2 * sqrt(pi))`.
 pub const SH_C0: f32 = 0.282_094_8;
-/// Real SH L1 basis normalization constant: `sqrt(3 / (4 * pi))`.
 pub const SH_C1: f32 = 0.488_602_52;
-/// Real SH L2 (`xy`, `yz`, `xz`) basis normalization constant: `sqrt(15 / (4 * pi))`.
 pub const SH_C2_XY: f32 = 1.092_548_4;
-/// Real SH L2 (`3*z^2 - 1`) basis normalization constant: `sqrt(5 / (16 * pi))`.
 pub const SH_C2_ZZ: f32 = 0.315_391_57;
-/// Real SH L2 (`x^2 - y^2`) basis normalization constant: `sqrt(15 / (16 * pi))`.
 pub const SH_C2_XX: f32 = 0.546_274_24;
 
-/// Maximum probe count allowed in a single SH9 3D Uniform Grid volume (65,536 probes <= 7 MiB).
 pub const MAX_SH9_VOLUME_PROBES: usize = 65_536;
 
-/// Volume flag bit 0: volume is active and participates in sampling.
 pub const SH9_VOLUME_FLAG_ENABLED: u32 = 1 << 0;
-/// Volume flag bit 1: smoothly blend to global sky SH9 outside or near the volume boundary.
 pub const SH9_VOLUME_FLAG_WRAP_FALLBACK_SKY: u32 = 1 << 1;
 
-/// 112-byte channel-planar L2 SH9 irradiance probe (100% byte-aligned with `unbound.gi::GpuSh9Probe`).
-///
-/// Coefficients are pre-convolved with the Ramamoorthi-Hanrahan cosine kernel
-/// `(A0 = pi, A1 = 2*pi/3, A2 = pi/4)`. Evaluating [`Self::eval_irradiance`] directly returns
-/// physical hemispherical diffuse irradiance `E(n)` (for a uniform white furnace `L_i = 1`,
-/// `E(n) = pi`, so PBR Lambertian diffuse must divide by `PI`).
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct GpuSh9Probe {
-    /// Red channel L0 + L1 coefficients `(R0, R1, R2, R3)` for `(1, y, z, x)`.
     pub r_l0_l1: [f32; 4],
-    /// Red channel L2 first 4 coefficients `(R4, R5, R6, R7)` for `(xy, yz, 3z^2-1, xz)`.
     pub r_l2_a: [f32; 4],
-    /// Green channel L0 + L1 coefficients `(G0, G1, G2, G3)` for `(1, y, z, x)`.
     pub g_l0_l1: [f32; 4],
-    /// Green channel L2 first 4 coefficients `(G4, G5, G6, G7)` for `(xy, yz, 3z^2-1, xz)`.
     pub g_l2_a: [f32; 4],
-    /// Blue channel L0 + L1 coefficients `(B0, B1, B2, B3)` for `(1, y, z, x)`.
     pub b_l0_l1: [f32; 4],
-    /// Blue channel L2 first 4 coefficients `(B4, B5, B6, B7)` for `(xy, yz, 3z^2-1, xz)`.
     pub b_l2_a: [f32; 4],
-    /// RGB L2_8 (`x^2 - y^2`) coefficients and probe validity `(R8, G8, B8, validity)`.
-    /// `validity == 0.0` marks an invalid probe (e.g. inside solid geometry) to prevent light leaking.
     pub rgb_l2_8_validity: [f32; 4],
 }
 
@@ -71,7 +41,6 @@ const _: () = {
 };
 
 impl GpuSh9Probe {
-    /// Constructs an analytical SH9 irradiance probe for a constant isotropic radiance field `L(w) = rgb`.
     #[must_use]
     pub fn uniform_radiance(rgb: [f32; 3]) -> Self {
         let scale = PI / SH_C0;
@@ -86,7 +55,6 @@ impl GpuSh9Probe {
         }
     }
 
-    /// Constructs a zeroed invalid probe (`validity = 0.0`).
     #[must_use]
     pub const fn invalid() -> Self {
         Self {
@@ -100,7 +68,6 @@ impl GpuSh9Probe {
         }
     }
 
-    /// Returns a copy of this probe with its validity weight set (clamped to `[0.0, 1.0]`).
     #[must_use]
     pub fn with_validity(mut self, validity: f32) -> Self {
         self.rgb_l2_8_validity[3] = if validity.is_finite() {
@@ -111,9 +78,6 @@ impl GpuSh9Probe {
         self
     }
 
-    /// Evaluates physical hemispherical diffuse irradiance `E(n)` (clamped non-negative to prevent Gibbs ringing).
-    ///
-    /// Matches `unbound.gi::eval_sh9_irradiance` identically.
     #[must_use]
     pub fn eval_irradiance(&self, normal: Vec3) -> Vec3 {
         let n = if normal.length_squared() > 1e-12 {
@@ -136,9 +100,6 @@ impl GpuSh9Probe {
         Vec3::new(r.max(0.0), g.max(0.0), b.max(0.0))
     }
 
-    /// Returns the isotropic L0 ambient radiance (`E_0 / pi`, equal to `1.0` for a uniform white furnace `L_i = 1`).
-    ///
-    /// Designed for Toon shadow floor ambient so flat cel bands remain free of ringing blotches.
     #[must_use]
     pub fn eval_ambient_l0(&self) -> Vec3 {
         let factor = SH_C0 / PI;
@@ -149,13 +110,11 @@ impl GpuSh9Probe {
         )
     }
 
-    /// Extracts the dominant indirect light direction from the L1 luminance dipole (falls back to `+Y`).
     #[must_use]
     pub fn eval_dominant_direction(&self) -> Vec3 {
         self.eval_dominant_direction_with_fallback(Vec3::Y)
     }
 
-    /// Extracts the dominant indirect light direction from the L1 luminance dipole with an explicit fallback direction.
     #[must_use]
     pub fn eval_dominant_direction_with_fallback(&self, fallback_dir: Vec3) -> Vec3 {
         let dy = 0.2126 * self.r_l0_l1[1] + 0.7152 * self.g_l0_l1[1] + 0.0722 * self.b_l0_l1[1];
@@ -173,7 +132,6 @@ impl GpuSh9Probe {
         }
     }
 
-    /// Extracts dominant indirect direction and bounce radiance color (`E(dir) / pi`) for Toon shading.
     #[must_use]
     pub fn eval_dominant_direction_and_color(&self, fallback_dir: Vec3) -> (Vec3, Vec3) {
         let dir = self.eval_dominant_direction_with_fallback(fallback_dir);
@@ -181,7 +139,6 @@ impl GpuSh9Probe {
         (dir, color)
     }
 
-    /// Applies an optional Hanning deringing window to attenuate L1/L2 Gibbs ringing on sharp HDR lights.
     #[must_use]
     pub fn apply_hanning_deringing(&self, window_width: f32) -> Self {
         let w = window_width.max(2.0);
@@ -218,7 +175,6 @@ impl GpuSh9Probe {
         }
     }
 
-    /// Scales all 28 components by `factor`.
     #[must_use]
     pub fn scale(&self, factor: f32) -> Self {
         Self {
@@ -232,7 +188,6 @@ impl GpuSh9Probe {
         }
     }
 
-    /// Component-wise sum of two probes.
     #[must_use]
     pub fn add(&self, other: &Self) -> Self {
         Self {
@@ -246,7 +201,6 @@ impl GpuSh9Probe {
         }
     }
 
-    /// Linearly interpolates between `self` and `other` with `t` clamped to `[0.0, 1.0]`.
     #[must_use]
     pub fn lerp(&self, other: &Self, t: f32) -> Self {
         let k = t.clamp(0.0, 1.0);
@@ -261,13 +215,11 @@ impl GpuSh9Probe {
         }
     }
 
-    /// Returns the validity weight (`1.0` = fully valid, `0.0` = invalid / inside solid geometry).
     #[must_use]
     pub const fn validity(&self) -> f32 {
         self.rgb_l2_8_validity[3]
     }
 
-    /// Checks that all 28 float components are finite (no `NaN` or `Inf`).
     #[must_use]
     pub fn is_finite(&self) -> bool {
         let all = [
@@ -282,7 +234,6 @@ impl GpuSh9Probe {
         all.iter().flatten().all(|v| v.is_finite())
     }
 
-    /// Flattens the 7 `float4` vectors into a 28-element array in memory order.
     #[must_use]
     pub const fn to_raw_array(&self) -> [f32; 28] {
         [
@@ -317,7 +268,6 @@ impl GpuSh9Probe {
         ]
     }
 
-    /// Reconstructs a probe from 28 raw `f32` values in memory order.
     #[must_use]
     pub const fn from_raw_array(v: [f32; 28]) -> Self {
         Self {
@@ -332,27 +282,17 @@ impl GpuSh9Probe {
     }
 }
 
-/// 64-byte SH9 3D Uniform Grid probe volume descriptor (100% byte-aligned with `unbound.gi_sh9_volume::GpuSh9VolumeDesc`).
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct GpuSh9VolumeDesc {
-    /// World-space minimum corner of the probe grid AABB.
     pub aabb_min: [f32; 3],
-    /// Interior edge fade distance in meters (`>= 0.0`).
     pub blend_distance: f32,
-    /// Reciprocal cell size `(grid_dims - 1) / (aabb_max - aabb_min)`, with `0.0` for single-slice axes (`grid_dim == 1`).
     pub inv_cell_size: [f32; 3],
-    /// Multi-volume blending priority (higher values take precedence).
     pub priority: i32,
-    /// Probe grid dimensions `(nx, ny, nz)`, each `>= 1`.
     pub grid_dims: [u32; 3],
-    /// Starting probe index inside the storage buffer referenced by `probe_buffer_handle`.
     pub probe_offset: u32,
-    /// Bindless `set=0, binding=2` `STORAGE_BUFFER[]` handle.
     pub probe_buffer_handle: u32,
-    /// Volume feature flags (`SH9_VOLUME_FLAG_*`).
     pub flags: u32,
-    /// Reserved zero-initialized padding for 64-byte alignment.
     pub reserved: [u32; 2],
 }
 
@@ -370,69 +310,42 @@ const _: () = {
     assert!(core::mem::offset_of!(GpuSh9VolumeDesc, reserved) == 0x38);
 };
 
-/// Explicit, Fail-Fast input specification for constructing a [`GpuSh9VolumeDesc`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sh9VolumeDescInput {
-    /// World-space minimum corner of the volume AABB.
     pub aabb_min: [f32; 3],
-    /// World-space maximum corner of the volume AABB (must be strictly greater than `aabb_min` per axis).
     pub aabb_max: [f32; 3],
-    /// Probe grid resolution `(nx, ny, nz)` (each axis `>= 1`, total `<= MAX_SH9_VOLUME_PROBES`).
     pub grid_dims: [u32; 3],
-    /// Interior edge fade distance in meters (`>= 0.0`).
     pub blend_distance: f32,
-    /// Multi-volume blending priority (higher values take precedence).
     pub priority: i32,
-    /// Starting probe index inside the storage buffer.
     pub probe_offset: u32,
-    /// Bindless `STORAGE_BUFFER[]` handle.
     pub probe_buffer_handle: u32,
-    /// Volume flags (`SH9_VOLUME_FLAG_*`).
     pub flags: u32,
 }
 
-/// Fail-Fast validation errors for SH9 Light Probe volumes and probe buffers.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Sh9VolumeValidationError {
-    /// One or more grid dimensions are zero.
     ZeroGridDimension {
-        /// The offending `(nx, ny, nz)` dimensions.
         grid_dims: [u32; 3],
     },
-    /// Total probe count overflowed `usize` or exceeded [`MAX_SH9_VOLUME_PROBES`].
     ProbeCountExceedsLimit {
-        /// Requested grid dimensions.
         grid_dims: [u32; 3],
-        /// Maximum allowed probe count.
         max_probes: usize,
     },
-    /// `aabb_min` or `aabb_max` contains non-finite values or `aabb_max <= aabb_min` on an axis.
     InvalidAabb {
-        /// Minimum corner.
         aabb_min: [f32; 3],
-        /// Maximum corner.
         aabb_max: [f32; 3],
     },
-    /// `blend_distance` is negative or non-finite.
     InvalidBlendDistance {
-        /// The invalid blend distance.
         blend_distance: f32,
     },
-    /// Provided probe slice is too short for `probe_offset + probe_count`.
     ProbeSliceTooShort {
-        /// Minimum required length.
         required: usize,
-        /// Actual slice length.
         actual: usize,
     },
-    /// A probe contains `NaN` or `Inf` in one or more components.
     NonFiniteProbe {
-        /// Index of the invalid probe.
         index: usize,
     },
-    /// Cubemap face size or slice length is invalid for SH9 projection.
     InvalidCubemapInput {
-        /// Human-readable reason.
         reason: &'static str,
     },
 }
@@ -478,7 +391,6 @@ impl fmt::Display for Sh9VolumeValidationError {
 impl std::error::Error for Sh9VolumeValidationError {}
 
 impl GpuSh9VolumeDesc {
-    /// Validates `input` with Fail-Fast checks and builds a 64-byte [`GpuSh9VolumeDesc`].
     pub fn try_from_input(input: &Sh9VolumeDescInput) -> Result<Self, Sh9VolumeValidationError> {
         let [nx, ny, nz] = input.grid_dims;
         if nx == 0 || ny == 0 || nz == 0 {
@@ -534,7 +446,6 @@ impl GpuSh9VolumeDesc {
         })
     }
 
-    /// Returns total number of probes in this volume (`nx * ny * nz`).
     #[must_use]
     pub const fn probe_count(&self) -> usize {
         (self.grid_dims[0] as usize)
@@ -542,7 +453,6 @@ impl GpuSh9VolumeDesc {
             .saturating_mul(self.grid_dims[2] as usize)
     }
 
-    /// Computes the flat X-major, row-minor probe index `probe_offset + ix + iy * nx + iz * (nx * ny)`.
     #[must_use]
     pub const fn probe_index(&self, ix: u32, iy: u32, iz: u32) -> Option<usize> {
         if ix >= self.grid_dims[0] || iy >= self.grid_dims[1] || iz >= self.grid_dims[2] {
@@ -554,7 +464,6 @@ impl GpuSh9VolumeDesc {
         Some(offset + (ix as usize) + (iy as usize) * nx + (iz as usize) * nx * ny)
     }
 
-    /// Computes the world-space position of probe `(ix, iy, iz)`.
     #[must_use]
     pub fn probe_world_position(&self, ix: u32, iy: u32, iz: u32) -> Vec3 {
         let cell_size = Vec3::new(
@@ -577,7 +486,6 @@ impl GpuSh9VolumeDesc {
         Vec3::from_array(self.aabb_min) + Vec3::new(ix as f32, iy as f32, iz as f32) * cell_size
     }
 
-    /// Validates that `probes` covers `probe_offset..probe_offset + probe_count` and every probe is finite.
     pub fn validate_probes(&self, probes: &[GpuSh9Probe]) -> Result<(), Sh9VolumeValidationError> {
         let start = self.probe_offset as usize;
         let required = start.saturating_add(self.probe_count());

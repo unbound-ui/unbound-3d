@@ -1,6 +1,3 @@
-//! 独立无头 Vulkan 1.3 + Bindless 离屏设备（[`HeadlessDevice`]），
-//! 遵循 `UNBOUND_TEST_GPU=cpu` 自动选择 Mesa Lavapipe 软件光栅器，零 PBR 特权逻辑。
-
 use std::ffi::CStr;
 
 use ash::vk;
@@ -9,7 +6,6 @@ use crate::bindless::{required_bindless_vulkan12_features, validate_bindless_vul
 use crate::error::{RenderError, RenderResult};
 use crate::vk_helpers::{DeviceContext, submit_one_time};
 
-/// 独立无头 Vulkan 1.3 + Bindless 设备封装（画风中立，供底座与外部策略离屏执行/测试使用）。
 pub struct HeadlessDevice {
     _entry: ash::Entry,
     instance: ash::Instance,
@@ -19,9 +15,6 @@ pub struct HeadlessDevice {
 }
 
 impl HeadlessDevice {
-    /// 创建独立无头 Vulkan 1.3 + Bindless 设备。
-    ///
-    /// 当环境变量 `UNBOUND_TEST_GPU=cpu` 时优先选择 CPU 光栅化设备（如 Mesa Lavapipe）。
     pub fn new() -> RenderResult<Self> {
         let entry = unsafe { ash::Entry::load() }
             .map_err(|err| RenderError::VulkanLoad(err.to_string()))?;
@@ -106,25 +99,21 @@ impl HeadlessDevice {
         })
     }
 
-    /// 返回当前选中的 Vulkan 物理设备名称。
     #[must_use]
     pub fn device_name(&self) -> &str {
         &self.device_name
     }
 
-    /// 返回已启用 Vulkan 1.3 与 Bindless 能力集的设备上下文只读引用。
     #[must_use]
     pub const fn device_context(&self) -> &DeviceContext {
         &self.ctx
     }
 
-    /// 返回无头设备内部的一次性提交命令池句柄。
     #[must_use]
     pub const fn command_pool(&self) -> vk::CommandPool {
         self.command_pool
     }
 
-    /// 在无头设备上同步录制并提交单次命令缓冲（等待队列完成后返回）。
     pub fn submit_one_time<F>(&self, record: F) -> RenderResult<()>
     where
         F: FnOnce(vk::CommandBuffer) -> RenderResult<()>,

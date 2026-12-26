@@ -1,17 +1,3 @@
-//! 通用可插拔 HDR Bloom 降升采样链 + ACES Filmic Tonemap 后处理零件（[`BloomTonemapPart`]）。
-//!
-//! 支持两种按需组合模式：
-//! - `bloom_enabled = true`：
-//!   1. 半分辨率软膝亮部提取（`post_bloom_extract` -> `post_bloom_bright`）；
-//!   2. 当有效降采样级数 `>= 2` 时，依次构建 13-tap 降采样金字塔（`post_bloom_extract_downsample_1..`）
-//!      与 9-tap 3x3 Tent 升采样能量融合链（末级升采样固定命名为 `bloom_blur_pass_name`，写入
-//!      `bloom_blurred_canvas_name`）；当有效级数 `== 1` 时，直接执行半分辨率 9-tap 模糊；
-//!   3. Bloom 能量叠加 + 曝光缩放 + ACES Filmic 色调映射与可选 `linear_to_srgb` 编码（`post_tonemap`）；
-//! - `bloom_enabled = false`：跳过所有 Bloom 瞬态画布与模糊 Pass，仅挂载单 Pass ACES Filmic 色调映射，
-//!   输出与直通 Tonemap 逐像素一致（零画质偏移）。
-//!
-//! 最终输出满足 ADR-0001 / ADR-0003 的 `SrgbEncodedUnorm8` 宿主合成契约。
-
 use bytemuck::{Pod, Zeroable};
 use serde::{Deserialize, Serialize};
 use unbound_3d_core::{CullMode, FrontFace};
@@ -30,19 +16,14 @@ use crate::passes::shaders_spv::{
     TONEMAP_ONLY_FRAG_SPV,
 };
 
-/// Bloom 降升采样金字塔允许的最大级数上限。
 pub const MAX_BLOOM_MIP_LEVELS: u32 = 8;
 
-/// 默认软膝（Soft Knee）过渡带宽。
 pub const DEFAULT_BLOOM_KNEE: f32 = 0.5;
 
-/// 默认 Bloom 金字塔降采样级数（半分辨率起算，共 4 级：1/2、1/4、1/8、1/16）。
 pub const DEFAULT_BLOOM_MIP_LEVELS: u32 = 4;
 
-/// 升采样阶段 3x3 Tent 滤波器默认采样半径（单位：源 Mip 纹素）。
 const DEFAULT_UPSAMPLE_FILTER_RADIUS: f32 = 1.0;
 
-/// 升采样阶段能量守恒混合权重（`0.5` 保证均匀亮面在任意 Mip 级数下不发生能量膨胀）。
 const DEFAULT_UPSAMPLE_BLEND_WEIGHT: f32 = 0.5;
 
 #[repr(C)]
@@ -84,41 +65,25 @@ struct TonemapPushConstants {
     has_bloom: f32,
 }
 
-/// [`BloomTonemapPart`] 的显式配置参数。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BloomTonemapConfig {
-    /// 是否启用 HDR Bloom 降升采样链；为 `false` 时仅执行单 Pass Tonemap。
     pub bloom_enabled: bool,
-    /// 亮部提取亮度阈值（必须为有限数且 `>= 0.0`）。
     pub bloom_threshold: f32,
-    /// 亮部提取软膝（Soft Knee）过渡带宽（必须为有限数且 `>= 0.0`；`0.0` 表示硬阈值）。
     pub bloom_knee: f32,
-    /// Bloom 叠加权重（必须为有限数且 `>= 0.0`）。
     pub bloom_intensity: f32,
-    /// Bloom 金字塔级数（必须位于 `1..=MAX_BLOOM_MIP_LEVELS`；半分辨率为第 0 级）。
     pub mip_levels: u32,
-    /// 曝光缩放系数（必须为有限数且 `> 0.0`）。
     pub exposure: f32,
-    /// 是否执行 `linear_to_srgb` 编码（输出至 `Rgba8Unorm` 满足 `SrgbEncodedUnorm8` 契约时为 `true`）。
     pub apply_srgb_encoding: bool,
-    /// 亮部提取 Pass 名称（降采样链前缀亦基于此名称派生）。
     pub bloom_extract_pass_name: String,
-    /// 末级 Bloom 融合/模糊 Pass 名称（中间升采样 Pass 前缀亦基于此名称派生）。
     pub bloom_blur_pass_name: String,
-    /// 最终色调映射 Pass 名称。
     pub tonemap_pass_name: String,
-    /// 亮部提取画布名称（金字塔第 0 级，半分辨率）。
     pub bloom_bright_canvas_name: String,
-    /// 末级 Bloom 输出画布名称（供 Tonemap 采样合成，半分辨率）。
     pub bloom_blurred_canvas_name: String,
-    /// 是否标记最终 Tonemap Pass 具有外部输出副作用（避免被死 Pass 剔除）。
     pub side_effect: bool,
-    /// 是否允许中间与最终 Pass 离屏抓帧导出。
     pub capture_output: bool,
 }
 
 impl BloomTonemapConfig {
-    /// 构造标准开启多级 Bloom 的后处理配置（满足 `SrgbEncodedUnorm8` 出口契约）。
     #[must_use]
     pub fn with_bloom(threshold: f32, intensity: f32, exposure: f32) -> Self {
         Self::with_bloom_pyramid(
@@ -130,7 +95,6 @@ impl BloomTonemapConfig {
         )
     }
 
-    /// 构造可显式指定软膝宽度与降升采样级数的 Bloom + ACES Filmic Tonemap 配置。
     #[must_use]
     pub fn with_bloom_pyramid(
         threshold: f32,
@@ -157,7 +121,6 @@ impl BloomTonemapConfig {
         }
     }
 
-    /// 构造仅执行 ACES Filmic Tonemap（关闭 Bloom）的轻量配置。
     #[must_use]
     pub fn tonemap_only(exposure: f32) -> Self {
         let mut cfg = Self::with_bloom(1.0, 0.0, exposure);
@@ -165,7 +128,6 @@ impl BloomTonemapConfig {
         cfg
     }
 
-    /// 校验配置合法性（Fail-Fast 拦截负数阈值/软膝/强度、非法级数、非正曝光与空名称）。
     pub fn validate(&self) -> RenderResult<()> {
         if self.tonemap_pass_name.is_empty() {
             return Err(RenderError::InvalidInput(
@@ -217,52 +179,39 @@ impl BloomTonemapConfig {
     }
 }
 
-/// [`BloomTonemapPart::attach`] 挂载后向调用方策略返回的输出句柄集合。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BloomTonemapOutputs {
-    /// 若开启 Bloom，则为半分辨率亮部提取画布句柄（金字塔第 0 级）。
     pub bloom_bright_canvas: Option<CanvasId>,
-    /// 若开启 Bloom，则为末级 Bloom 模糊/升采样输出画布句柄（半分辨率）。
     pub bloom_blurred_canvas: Option<CanvasId>,
-    /// 降采样金字塔各级画布句柄（含第 0 级 `bloom_bright_canvas`；关闭 Bloom 时为空）。
     pub downsample_mip_canvases: Vec<CanvasId>,
-    /// 升采样融合链各级画布句柄（末项等于 `bloom_blurred_canvas`；关闭 Bloom 时为空）。
     pub upsample_mip_canvases: Vec<CanvasId>,
-    /// 按执行顺序注入的 Pass 名称列表。
     pub pass_names: Vec<String>,
-    /// 最终 Tonemap PSO 句柄。
     pub tonemap_pipeline: ShaderPipelineHandle,
-    /// 当前视口尺寸下实际生效的 Bloom 金字塔级数（关闭 Bloom 时为 `0`）。
     pub effective_mip_levels: u32,
 }
 
-/// 可插拔通用 HDR Bloom 降升采样链 + ACES Filmic Tonemap 后处理零件。
 #[derive(Debug, Clone)]
 pub struct BloomTonemapPart {
     config: BloomTonemapConfig,
 }
 
 impl BloomTonemapPart {
-    /// 校验配置并创建 Bloom/Tonemap 后处理零件实例。
     pub fn new(config: BloomTonemapConfig) -> RenderResult<Self> {
         config.validate()?;
         Ok(Self { config })
     }
 
-    /// 返回当前配置只读引用。
     #[must_use]
     pub const fn config(&self) -> &BloomTonemapConfig {
         &self.config
     }
 
-    /// 运行时动态更新后处理配置（支持零重建切换 `bloom_enabled`、阈值、软膝、强度、级数与曝光）。
     pub fn set_config(&mut self, config: BloomTonemapConfig) -> RenderResult<()> {
         config.validate()?;
         self.config = config;
         Ok(())
     }
 
-    /// 计算在指定视口尺寸下实际构建的 Bloom 金字塔分辨率列表（半分辨率起算，逐级减半，避免重复的 1x1 级）。
     #[must_use]
     pub fn compute_mip_extents(
         viewport_width: u32,
@@ -287,11 +236,6 @@ impl BloomTonemapPart {
         extents
     }
 
-    /// 向调用方的 [`StrategyFramePlan`] 注入 Bloom（可选多级降升采样金字塔）与 Tonemap 后处理 Pass。
-    ///
-    /// - `hdr_input_canvas`：上游 HDR 颜色画布句柄（需包含 `CanvasUsage::SAMPLED`）；
-    /// - `output_canvas`：最终输出颜色画布句柄（通常为 `plan.output_canvas`，需包含 `CanvasUsage::COLOR_ATTACHMENT`）；
-    /// - `viewport_width` / `viewport_height`：当前视口像素尺寸（用于计算各级联精确纹素步长）。
     pub fn attach(
         &self,
         plan: &mut StrategyFramePlan,
@@ -336,7 +280,6 @@ impl BloomTonemapPart {
             let level_count = mip_extents.len();
             effective_mip_levels = level_count as u32;
 
-            // 阶段 1：半分辨率软膝亮部提取（Mip 0 -> `bloom_bright_canvas_name`）。
             let bright_id = plan.add_canvas(CanvasDesc {
                 name: self.config.bloom_bright_canvas_name.clone(),
                 format: CanvasFormat::Rgba16Float,
@@ -398,7 +341,6 @@ impl BloomTonemapPart {
             bloom_bright_canvas = Some(bright_id);
 
             if level_count == 1 {
-                // 单级模式：直接在半分辨率亮部画布上执行 9-tap 3x3 Tent 模糊。
                 let blurred_id = plan.add_canvas(CanvasDesc {
                     name: self.config.bloom_blurred_canvas_name.clone(),
                     format: CanvasFormat::Rgba16Float,
@@ -456,7 +398,6 @@ impl BloomTonemapPart {
                 upsample_mip_canvases.push(blurred_id);
                 bloom_blurred_canvas = Some(blurred_id);
             } else {
-                // 多级降升采样金字塔（Jimenez 2014 13-tap 降采样 + 9-tap Tent 升采样能量守恒融合）。
                 let ds_push_size = core::mem::size_of::<BloomDownsamplePushConstants>() as u32;
                 let ds_pso = plan.add_pipeline(build_fullscreen_post_pipeline(
                     BLOOM_DOWNSAMPLE_FRAG_SPV,
@@ -474,7 +415,6 @@ impl BloomTonemapPart {
                     dual_sampled_bindings(),
                 ));
 
-                // 阶段 2：逐级 13-tap 降采样（level 1..level_count）。
                 for level in 1..level_count {
                     let (dst_w, dst_h) = mip_extents[level];
                     let (src_w, src_h) = mip_extents[level - 1];
@@ -532,9 +472,6 @@ impl BloomTonemapPart {
                     downsample_mip_canvases.push(dst_canvas);
                 }
 
-                // 阶段 3：逐级 9-tap Tent 升采样并融合同级降采样画布（level = level_count - 2 ..= 0）。
-                // 纯 SSA 画布命名（每个瞬态画布只写一次），末级（level == 0）固定复用
-                // `bloom_blur_pass_name` 与 `bloom_blurred_canvas_name` 以保持既有抓图契约兼容。
                 let mut lower_canvas = *downsample_mip_canvases
                     .last()
                     .expect("downsample pyramid has at least two levels");
@@ -627,7 +564,6 @@ impl BloomTonemapPart {
             }
         }
 
-        // 最终阶段：ACES Filmic Tonemap (+ 可选 Bloom 合成 + 可选 sRGB 编码)。
         let tonemap_push_size = core::mem::size_of::<TonemapPushConstants>() as u32;
         let (tonemap_pso, tonemap_accesses) = if let Some(blurred_id) = bloom_blurred_canvas {
             let pso = plan.add_pipeline(build_fullscreen_post_pipeline(
@@ -853,7 +789,6 @@ mod tests {
             out.upsample_mip_canvases.last().copied(),
             out.bloom_blurred_canvas
         );
-        // extract(1) + downsample(3) + upsample(3) + tonemap(1) = 8
         assert_eq!(out.pass_names.len(), 8);
         assert!(out.bloom_bright_canvas.is_some());
         assert!(out.bloom_blurred_canvas.is_some());

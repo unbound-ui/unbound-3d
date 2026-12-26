@@ -1,8 +1,3 @@
-//! 画风中立的多光源核心数据契约、确定性参数清洗与 std140/std430 对齐 GPU 缓冲布局。
-//!
-//! 本模块纯 CPU、零 Vulkan 依赖，作为 `unbound-3d` 光源描述与 GPU 打包的单一真源，
-//! 内存布局与 `crates/unbound-3d-render/shaders/modules/unbound/lighting.slang` 字节级一致。
-
 use core::f32::consts::FRAC_PI_2;
 use core::fmt;
 
@@ -11,44 +6,26 @@ use serde::{Deserialize, Serialize};
 
 use crate::material::sanitize_linear_color;
 
-/// 允许的最大发光强度上限（防止极端值引发半精度浮点溢出）。
 pub const MAX_LIGHT_INTENSITY: f32 = 1_000_000.0;
-/// 允许的最大局部光源衰减半径上限（世界单位）。
 pub const MAX_LIGHT_RANGE: f32 = 100_000.0;
-/// 聚光灯外锥半角最小有效值（弧度）。
 pub const MIN_SPOT_CONE_ANGLE_RAD: f32 = 1e-4;
-/// 聚光灯外锥半角最大有效值（`PI / 2` 弧度，即半球）。
 pub const MAX_SPOT_CONE_ANGLE_RAD: f32 = FRAC_PI_2;
-/// 方向向量归一化所需的最小平方长度阈值。
 pub const MIN_LIGHT_DIRECTION_LEN_SQ: f32 = 1e-10;
-/// 聚光灯内外锥余弦差最小分母，避免除零。
 const MIN_CONE_COS_DELTA: f32 = 1e-4;
 
-/// GPU 光源缓冲中方向光固定容量（与 `lighting.slang` 中 `MAX_DIRECTIONAL_LIGHTS` 对齐）。
 pub const MAX_GPU_DIRECTIONAL_LIGHTS: usize = 4;
-/// GPU 光源缓冲中点光源固定容量（与 `lighting.slang` 中 `MAX_POINT_LIGHTS` 对齐）。
 pub const MAX_GPU_POINT_LIGHTS: usize = 64;
-/// GPU 光源缓冲中聚光灯固定容量（与 `lighting.slang` 中 `MAX_SPOT_LIGHTS` 对齐）。
 pub const MAX_GPU_SPOT_LIGHTS: usize = 64;
 
-/// 光源参数显式校验错误（Fail-Fast 诊断）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LightValidationError {
-    /// 世界空间位置包含 `NaN` 或无穷大。
     NonFinitePosition,
-    /// 世界空间方向包含 `NaN` 或无穷大。
     NonFiniteDirection,
-    /// 世界空间方向向量长度接近零，无法归一化。
     ZeroLengthDirection,
-    /// 线性 RGB 颜色包含 `NaN` 或无穷大，或存在负分量。
     InvalidColor,
-    /// 发光强度为非有限值或小于等于零。
     InvalidIntensity,
-    /// 作用半径为非有限值或小于等于零。
     InvalidRange,
-    /// 聚光灯内/外锥角为非有限值、负值或超出有效区间。
     InvalidConeAngle,
-    /// 聚光灯内锥角大于外锥角（锥角反转）。
     InvertedConeAngles,
 }
 
@@ -71,20 +48,13 @@ impl fmt::Display for LightValidationError {
 
 impl std::error::Error for LightValidationError {}
 
-/// 全向局部点光源描述（画风中立，支持 PBR / Toon / 体积雾复用）。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PointLightDesc {
-    /// 世界空间光源位置。
     pub position: [f32; 3],
-    /// 线性 RGB 光色（有效区间 `[0.0, 1.0]`）。
     pub color: [f32; 3],
-    /// 发光强度倍率（需为有限正数）。
     pub intensity: f32,
-    /// 有效衰减半径（世界单位，需为有限正数）。
     pub range: f32,
-    /// 是否投射阴影。
     pub cast_shadows: bool,
-    /// 是否启用该光源。
     pub enabled: bool,
 }
 
@@ -102,7 +72,6 @@ impl Default for PointLightDesc {
 }
 
 impl PointLightDesc {
-    /// 构造默认启用的点光源描述。
     #[must_use]
     pub const fn new(position: [f32; 3], color: [f32; 3], intensity: f32, range: f32) -> Self {
         Self {
@@ -115,21 +84,18 @@ impl PointLightDesc {
         }
     }
 
-    /// 设置是否投射阴影。
     #[must_use]
     pub const fn with_cast_shadows(mut self, cast_shadows: bool) -> Self {
         self.cast_shadows = cast_shadows;
         self
     }
 
-    /// 设置启用开关。
     #[must_use]
     pub const fn with_enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
         self
     }
 
-    /// 严格校验点光源参数，发现非法值立即返回具体错误。
     pub fn validate(&self) -> Result<(), LightValidationError> {
         if !vec3_is_finite(self.position) {
             return Err(LightValidationError::NonFinitePosition);
@@ -146,13 +112,11 @@ impl PointLightDesc {
         Ok(())
     }
 
-    /// 判断点光源参数是否满足严格校验条件。
     #[must_use]
     pub fn is_valid(&self) -> bool {
         self.validate().is_ok()
     }
 
-    /// 执行确定性参数清洗：禁用或不可恢复的退化输入返回 `None`，其余钳制至安全物理区间。
     #[must_use]
     pub fn sanitized(&self) -> Option<Self> {
         if !self.enabled {
@@ -178,7 +142,6 @@ impl PointLightDesc {
         })
     }
 
-    /// 将清洗后的点光源直接打包为 GPU 布局结构体（非法或禁用时返回 `None`）。
     #[must_use]
     pub fn to_gpu(&self) -> Option<GpuPointLight> {
         let clean = self.sanitized()?;
@@ -191,26 +154,16 @@ impl PointLightDesc {
     }
 }
 
-/// 锥形局部聚光灯描述（画风中立，支持内外锥角平滑衰减与防反转清洗）。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SpotLightDesc {
-    /// 世界空间光源位置（圆锥顶点）。
     pub position: [f32; 3],
-    /// 世界空间光线传播方向（从光源指向被照场景）。
     pub direction: [f32; 3],
-    /// 线性 RGB 光色（有效区间 `[0.0, 1.0]`）。
     pub color: [f32; 3],
-    /// 发光强度倍率（需为有限正数）。
     pub intensity: f32,
-    /// 有效衰减半径（世界单位，需为有限正数）。
     pub range: f32,
-    /// 内锥半角（弧度，`[0.0, outer_cone_angle_rad]`）。
     pub inner_cone_angle_rad: f32,
-    /// 外锥半角（弧度，`(MIN_SPOT_CONE_ANGLE_RAD, PI / 2]`）。
     pub outer_cone_angle_rad: f32,
-    /// 是否投射阴影。
     pub cast_shadows: bool,
-    /// 是否启用该光源。
     pub enabled: bool,
 }
 
@@ -231,7 +184,6 @@ impl Default for SpotLightDesc {
 }
 
 impl SpotLightDesc {
-    /// 构造默认启用的聚光灯描述。
     #[must_use]
     pub const fn new(
         position: [f32; 3],
@@ -255,21 +207,18 @@ impl SpotLightDesc {
         }
     }
 
-    /// 设置是否投射阴影。
     #[must_use]
     pub const fn with_cast_shadows(mut self, cast_shadows: bool) -> Self {
         self.cast_shadows = cast_shadows;
         self
     }
 
-    /// 设置启用开关。
     #[must_use]
     pub const fn with_enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
         self
     }
 
-    /// 严格校验聚光灯参数（含方向非零、内外锥角范围与防反转校验）。
     pub fn validate(&self) -> Result<(), LightValidationError> {
         if !vec3_is_finite(self.position) {
             return Err(LightValidationError::NonFinitePosition);
@@ -304,16 +253,11 @@ impl SpotLightDesc {
         Ok(())
     }
 
-    /// 判断聚光灯参数是否满足严格校验条件。
     #[must_use]
     pub fn is_valid(&self) -> bool {
         self.validate().is_ok()
     }
 
-    /// 执行确定性参数清洗：自动归一化方向、钳制半径与强度，并对内外锥角反转做确定性防护。
-    ///
-    /// 当 `inner_cone_angle_rad > outer_cone_angle_rad` 时，将内锥角钳制至外锥角以保证
-    /// `0.0 <= inner <= outer <= PI / 2` 且 `cos(inner) >= cos(outer)`。
     #[must_use]
     pub fn sanitized(&self) -> Option<Self> {
         if !self.enabled {
@@ -356,7 +300,6 @@ impl SpotLightDesc {
         })
     }
 
-    /// 返回清洗后的 `(cos_inner, cos_outer)`，保证 `cos_inner >= cos_outer`。
     #[must_use]
     pub fn cone_cosines(&self) -> (f32, f32) {
         let outer = if self.outer_cone_angle_rad.is_finite() {
@@ -373,7 +316,6 @@ impl SpotLightDesc {
         (inner.cos(), outer.cos())
     }
 
-    /// 将清洗后的聚光灯直接打包为 GPU 布局结构体（非法或禁用时返回 `None`）。
     #[must_use]
     pub fn to_gpu(&self) -> Option<GpuSpotLight> {
         let clean = self.sanitized()?;
@@ -390,20 +332,14 @@ impl SpotLightDesc {
     }
 }
 
-/// GPU 平行光参数块（std140/std430 字节一致，32 字节，16 字节对齐）。
-///
-/// 对应 `unbound/lighting.slang` 中的 `DirectionalLight`。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Default, Pod, Zeroable)]
 pub struct GpuDirectionalLight {
-    /// `xyz` 为指向光源的归一化方向，`w` 为发光强度。
     pub dir_intensity: [f32; 4],
-    /// `xyz` 为线性光色，`w` 为环境光补光权重。
     pub color_ambient: [f32; 4],
 }
 
 impl GpuDirectionalLight {
-    /// 由已清洗的方向（指向光源）、颜色、强度与环境光补光权重构造 GPU 方向光。
     #[must_use]
     pub const fn new(
         dir_to_light: [f32; 3],
@@ -418,20 +354,14 @@ impl GpuDirectionalLight {
     }
 }
 
-/// GPU 点光源参数块（std140/std430 字节一致，32 字节，16 字节对齐）。
-///
-/// 对应 `unbound/lighting.slang` 中的 `PointLight`。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Default, Pod, Zeroable)]
 pub struct GpuPointLight {
-    /// `xyz` 为世界空间光源位置，`w` 为有效衰减半径。
     pub pos_radius: [f32; 4],
-    /// `xyz` 为线性光色，`w` 为发光强度。
     pub color_intensity: [f32; 4],
 }
 
 impl GpuPointLight {
-    /// 由已清洗参数构造 GPU 点光源。
     #[must_use]
     pub const fn from_sanitized(
         position: [f32; 3],
@@ -446,25 +376,16 @@ impl GpuPointLight {
     }
 }
 
-/// GPU 聚光灯参数块（std140/std430 字节一致，64 字节，16 字节对齐）。
-///
-/// 对应 `unbound/lighting.slang` 中的 `SpotLight`。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Default, Pod, Zeroable)]
 pub struct GpuSpotLight {
-    /// `xyz` 为世界空间光源位置，`w` 为有效衰减半径。
     pub pos_radius: [f32; 4],
-    /// `xyz` 为世界空间光线传播单位方向（从光源指向场景），`w` 为内锥半角余弦 `cos(inner)`。
     pub dir_inner_cos: [f32; 4],
-    /// `xyz` 为线性光色，`w` 为发光强度。
     pub color_intensity: [f32; 4],
-    /// `x` 为外锥半角余弦 `cos(outer)`，`y` 为预计算角度缩放 `1 / max(cos(inner) - cos(outer), 1e-4)`，
-    /// `z` 为预计算角度偏移 `-cos(outer) * y`，`w` 为标志位（`1.0` 表示投射阴影，`0.0` 表示关闭）。
     pub cone_params: [f32; 4],
 }
 
 impl GpuSpotLight {
-    /// 由已清洗参数构造 GPU 聚光灯，预计算 Frostbite/glTF 风格圆锥衰减缩放与偏移。
     #[must_use]
     #[expect(clippy::too_many_arguments)]
     pub fn from_sanitized(
@@ -502,35 +423,21 @@ impl GpuSpotLight {
     }
 }
 
-/// GPU 多光源缓冲头部计数块（std140/std430 字节一致，16 字节，16 字节对齐）。
-///
-/// 对应 `unbound/lighting.slang` 中的 `LightBufferHeader`。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Pod, Zeroable)]
 pub struct GpuLightBufferHeader {
-    /// 活跃方向光数量（`<= MAX_GPU_DIRECTIONAL_LIGHTS`）。
     pub directional_count: u32,
-    /// 活跃点光源数量（`<= MAX_GPU_POINT_LIGHTS`）。
     pub point_count: u32,
-    /// 活跃聚光灯数量（`<= MAX_GPU_SPOT_LIGHTS`）。
     pub spot_count: u32,
-    /// 预留标志位（当前固定为 `0`）。
     pub flags: u32,
 }
 
-/// std140/std430 双兼容的固定容量 GPU 多光源缓冲（总计 6288 字节，可直接作为 UBO 或 SSBO 上传）。
-///
-/// 对应 `unbound/lighting.slang` 中的 `LightBuffer`。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct GpuLightBuffer {
-    /// 活跃光源计数与标志头部（偏移 0，16 字节）。
     pub header: GpuLightBufferHeader,
-    /// 方向光数组（偏移 16，128 字节）。
     pub directional_lights: [GpuDirectionalLight; MAX_GPU_DIRECTIONAL_LIGHTS],
-    /// 点光源数组（偏移 144，2048 字节）。
     pub point_lights: [GpuPointLight; MAX_GPU_POINT_LIGHTS],
-    /// 聚光灯数组（偏移 2192，4096 字节）。
     pub spot_lights: [GpuSpotLight; MAX_GPU_SPOT_LIGHTS],
 }
 
@@ -541,7 +448,6 @@ impl Default for GpuLightBuffer {
 }
 
 impl GpuLightBuffer {
-    /// 构造零光源空缓冲（确定性全零，零光场景下安全退化）。
     #[must_use]
     pub const fn empty() -> Self {
         Self {
@@ -568,7 +474,6 @@ impl GpuLightBuffer {
         }
     }
 
-    /// 尝试追加一盏方向光；超出固定容量时返回 `false`。
     pub fn push_directional(&mut self, light: GpuDirectionalLight) -> bool {
         let idx = self.header.directional_count as usize;
         if idx >= MAX_GPU_DIRECTIONAL_LIGHTS {
@@ -579,7 +484,6 @@ impl GpuLightBuffer {
         true
     }
 
-    /// 尝试追加一盏点光源；超出固定容量时返回 `false`。
     pub fn push_point(&mut self, light: GpuPointLight) -> bool {
         let idx = self.header.point_count as usize;
         if idx >= MAX_GPU_POINT_LIGHTS {
@@ -590,7 +494,6 @@ impl GpuLightBuffer {
         true
     }
 
-    /// 尝试追加一盏聚光灯；超出固定容量时返回 `false`。
     pub fn push_spot(&mut self, light: GpuSpotLight) -> bool {
         let idx = self.header.spot_count as usize;
         if idx >= MAX_GPU_SPOT_LIGHTS {
@@ -601,28 +504,24 @@ impl GpuLightBuffer {
         true
     }
 
-    /// 返回当前活跃方向光切片。
     #[must_use]
     pub fn directional_lights(&self) -> &[GpuDirectionalLight] {
         let count = (self.header.directional_count as usize).min(MAX_GPU_DIRECTIONAL_LIGHTS);
         &self.directional_lights[..count]
     }
 
-    /// 返回当前活跃点光源切片。
     #[must_use]
     pub fn point_lights(&self) -> &[GpuPointLight] {
         let count = (self.header.point_count as usize).min(MAX_GPU_POINT_LIGHTS);
         &self.point_lights[..count]
     }
 
-    /// 返回当前活跃聚光灯切片。
     #[must_use]
     pub fn spot_lights(&self) -> &[GpuSpotLight] {
         let count = (self.header.spot_count as usize).min(MAX_GPU_SPOT_LIGHTS);
         &self.spot_lights[..count]
     }
 
-    /// 返回活跃光源总数（方向光 + 点光源 + 聚光灯）。
     #[must_use]
     pub const fn total_active_lights(&self) -> usize {
         self.header.directional_count as usize
@@ -630,14 +529,12 @@ impl GpuLightBuffer {
             + self.header.spot_count as usize
     }
 
-    /// 以只读字节切片视图导出缓冲（零拷贝上传至 Vulkan UBO/SSBO）。
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         bytemuck::bytes_of(self)
     }
 }
 
-/// CPU 侧与 `unbound/lighting.slang` 同构的平滑窗函数距离衰减参考实现。
 #[inline]
 #[must_use]
 pub fn smooth_distance_attenuation(dist_sq: f32, radius: f32) -> f32 {
@@ -650,7 +547,6 @@ pub fn smooth_distance_attenuation(dist_sq: f32, radius: f32) -> f32 {
     (window * window) / dist_sq.max(1e-4)
 }
 
-/// CPU 侧与 `unbound/lighting.slang` 同构的点光源衰减参考实现。
 #[inline]
 #[must_use]
 pub fn point_light_attenuation(light: &GpuPointLight, world_pos: [f32; 3]) -> f32 {
@@ -661,7 +557,6 @@ pub fn point_light_attenuation(light: &GpuPointLight, world_pos: [f32; 3]) -> f3
     smooth_distance_attenuation(dist_sq, light.pos_radius[3])
 }
 
-/// CPU 侧与 `unbound/lighting.slang` 同构的聚光灯圆锥角度衰减参考实现。
 #[inline]
 #[must_use]
 pub fn spot_cone_attenuation(light: &GpuSpotLight, light_to_point_dir: [f32; 3]) -> f32 {
@@ -679,7 +574,6 @@ pub fn spot_cone_attenuation(light: &GpuSpotLight, light_to_point_dir: [f32; 3])
     t * t
 }
 
-/// CPU 侧与 `unbound/lighting.slang` 同构的聚光灯综合衰减（距离窗 × 圆锥衰减）参考实现。
 #[inline]
 #[must_use]
 pub fn spot_light_attenuation(light: &GpuSpotLight, world_pos: [f32; 3]) -> f32 {

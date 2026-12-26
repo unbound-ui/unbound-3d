@@ -1,20 +1,3 @@
-//! Mesa Lavapipe 无头端到端量化回归测试：验证线性 HDR 空间 `TaaPart`（Issue #223）。
-//!
-//! 全程仅依赖 `unbound-3d-core`、`unbound-3d-render` 公开原语与 `unbound-3d-pipelines`，
-//! 零 `ash` 依赖，在 Lavapipe + Vulkan Validation Layers 下定量验证：
-//! 1. **16 帧确定性 Halton(2,3) 抖动收敛 + 静止相机零速度契约 + 5 级历史 Mip 金字塔 + 后置 AA 跳过**：
-//!    - 静止相机渲染倾斜高对比 HDR 几何体，验证 `MotionVectorsPart` 输出全屏最大绝对值 `< 1e-5`；
-//!    - 首帧（`HISTORY_VALID == 0`）严格直通输出 `curr_hdr`，无黑闪；
-//!    - 16 帧积累后 `RMSE(frame_16, gt) < 0.75 * RMSE(frame_1, gt)`，且末两帧差异显著小于前两帧差异；
-//!    - `HistoryColorMipGen` 生成的 5 级 `curr_taa_hdr` Mip 链尺寸严格对齐且数值有限、能量守恒；
-//!    - `AntiAliasingMode::Taa` 自动跳过后置 FXAA/SMAA Pass；
-//! 2. **`CAMERA_CUT` 历史失效契约**：
-//!    - 连续积累高亮红 HDR 场景 A 后，于第 5 帧调用 `invalidate_history(HistoryResetReason::CAMERA_CUT)`
-//!      切换至高亮绿 HDR 场景 B，验证当帧即刻无黑闪、无场景 A 残影，且后续帧平滑恢复积累；
-//! 3. **`ReactiveMask`（`R8Unorm`）防半透明 / Toon 描边拖影契约**：
-//!    - 在暗背景稳定积累 4 帧后，于第 5 帧以 `mv = (0, 0)` 注入两条 1px 高亮竖线（`x=16` 标记
-//!      `reactive=0.9`，`x=48` 标记 `reactive=0.0`），验证标记区域即刻收敛至高亮度而未标记区域存在明显历史拖影。
-
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use unbound_3d_core::{
@@ -52,7 +35,6 @@ struct PatternPush {
     params: [f32; 4],
 }
 
-/// 将 IEEE-754 half-float（`u16`）解码为 `f32`。
 fn f16_to_f32(bits: u16) -> f32 {
     let sign = u32::from((bits >> 15) & 1);
     let exp = u32::from((bits >> 10) & 0x1f);
@@ -78,7 +60,6 @@ fn f16_to_f32(bits: u16) -> f32 {
     f32::from_bits(f32_bits)
 }
 
-/// 读取 `Rg16Float` 原始字节中 `(x, y)` 像素的 `[mv_x, mv_y]`。
 fn read_rg16f_pixel(raw: &[u8], width: u32, x: u32, y: u32) -> [f32; 2] {
     let idx = ((y * width + x) as usize) * 4;
     let x_bits = u16::from_le_bytes([raw[idx], raw[idx + 1]]);
@@ -86,7 +67,6 @@ fn read_rg16f_pixel(raw: &[u8], width: u32, x: u32, y: u32) -> [f32; 2] {
     [f16_to_f32(x_bits), f16_to_f32(y_bits)]
 }
 
-/// 读取 `Rgba16Float` 原始字节中 `(x, y)` 像素的线性 HDR `[r, g, b, a]`。
 fn read_rgba16f_pixel(raw: &[u8], width: u32, x: u32, y: u32) -> [f32; 4] {
     let idx = ((y * width + x) as usize) * 8;
     let r = u16::from_le_bytes([raw[idx], raw[idx + 1]]);
@@ -96,7 +76,6 @@ fn read_rgba16f_pixel(raw: &[u8], width: u32, x: u32, y: u32) -> [f32; 4] {
     [f16_to_f32(r), f16_to_f32(g), f16_to_f32(b), f16_to_f32(a)]
 }
 
-/// 将整幅 `Rgba16Float` 抓图解码为线性 RGB 数组。
 fn decode_rgba16f_rgb(raw: &[u8]) -> Vec<[f32; 3]> {
     let pixel_count = raw.len() / 8;
     let mut out = Vec::with_capacity(pixel_count);
@@ -110,7 +89,6 @@ fn decode_rgba16f_rgb(raw: &[u8]) -> Vec<[f32; 3]> {
     out
 }
 
-/// 计算两幅线性 HDR RGB 图像之间的均方根误差（RMSE）。
 fn rgb_rmse(a: &[[f32; 3]], b: &[[f32; 3]]) -> f32 {
     assert_eq!(a.len(), b.len());
     let mut sum_sq = 0.0_f64;
@@ -143,7 +121,6 @@ fn camera_vp(eye: Vec3, target: Vec3, width: u32, height: u32) -> [[f32; 4]; 4] 
     (proj * view).to_cols_array_2d()
 }
 
-/// 构造高对比度旋转矩形（倾斜约 21 度，四条边均产生亚像素锯齿）。
 fn tilted_quad_mesh(half_extent: f32) -> (Vec<PbrVertex>, Vec<u32>) {
     let normal = [0.0, 0.0, 1.0];
     let tangent = [1.0, 0.0, 0.0, 1.0];
@@ -250,7 +227,6 @@ fn build_pattern_pipeline(color_format: CanvasFormat) -> ShaderPipelineDesc {
     })
 }
 
-/// 端到端 3D HDR + MotionVectors + TAA + HistoryColorMipGen + Tonemap + AA(Taa) 测试策略。
 struct TaaConvergenceStrategy {
     prepass: DepthNormalPrepassPart,
     mv_part: MotionVectorsPart,
@@ -289,12 +265,10 @@ impl RenderStrategy for TaaConvergenceStrategy {
             usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::SAMPLED | CanvasUsage::TRANSFER_SRC,
         });
 
-        // 1. Jittered Depth/Normal Prepass
         let prepass_out =
             self.prepass
                 .attach(&mut plan, matrices.jittered_view_proj, self.model)?;
 
-        // 2. Jittered Linear HDR Scene Pass（与 Prepass 共享完全一致的 jittered_vp）
         let curr_hdr_canvas = plan.add_canvas(CanvasDesc {
             name: "curr_hdr".to_owned(),
             format: CanvasFormat::Rgba16Float,
@@ -339,13 +313,11 @@ impl RenderStrategy for TaaConvergenceStrategy {
             })],
         });
 
-        // 3. Motion Vectors（使用未抖动 curr/prev 矩阵 + curr_jitter_ndc 解抖动）
         let mv_params = matrices.to_motion_vectors_params();
         let mv_out = self
             .mv_part
             .attach(&mut plan, prepass_out.depth_canvas, &mv_params, &[])?;
 
-        // 4. Linear HDR TAA Resolve + 5 级 HistoryColorMipGen
         let taa_out = self.taa_part.attach(
             &mut plan,
             curr_hdr_canvas,
@@ -357,7 +329,6 @@ impl RenderStrategy for TaaConvergenceStrategy {
         )?;
         self.last_history_mip_levels = taa_out.effective_mip_levels;
 
-        // 5. Bloom / Tonemap（在线性 HDR TAA 之后）直接输出至最终 LDR 画布
         let output_canvas = plan.output_canvas;
         self.tonemap_part.attach(
             &mut plan,
@@ -367,7 +338,6 @@ impl RenderStrategy for TaaConvergenceStrategy {
             input.viewport_height,
         )?;
 
-        // 6. AntiAliasingMode::Taa -> 自动跳过后置 FXAA/SMAA（同画布 0 Pass）
         let aa_out = self.aa_part.attach(
             &mut plan,
             output_canvas,
@@ -469,7 +439,6 @@ fn taa_static_camera_motion_vectors_exact_zero_and_halton_16frame_convergence() 
             .capture_strategy(&mut strategy, &input, &req)
             .expect("taa frame execution");
 
-        // 验证 AntiAliasingMode::Taa 自动跳过后置 FXAA/SMAA
         assert_eq!(strategy.aa_part.config().aa.mode, AntiAliasingMode::Taa);
         assert!(
             strategy.last_aa_pass_names.is_empty(),
@@ -478,7 +447,6 @@ fn taa_static_camera_motion_vectors_exact_zero_and_halton_16frame_convergence() 
         );
         assert_eq!(strategy.last_history_mip_levels, 5);
 
-        // 验证静止相机下静止物体 Motion Vector 全屏精确为 (0, 0)（误差 < 1e-5）
         let mv_cap = &exec.captures[1];
         assert_eq!(mv_cap.format, CanvasFormat::Rg16Float);
         let mut max_mv = 0.0_f32;
@@ -496,7 +464,6 @@ fn taa_static_camera_motion_vectors_exact_zero_and_halton_16frame_convergence() 
         let curr_rgb = decode_rgba16f_rgb(&exec.captures[0].raw_bytes);
         let taa_rgb = decode_rgba16f_rgb(&exec.captures[2].raw_bytes);
 
-        // 首帧（HISTORY_VALID == 0）必须直通 curr_hdr，杜绝黑闪
         if frame == 0 {
             let f0_diff = rgb_rmse(&curr_rgb, &taa_rgb);
             assert!(
@@ -505,7 +472,6 @@ fn taa_static_camera_motion_vectors_exact_zero_and_halton_16frame_convergence() 
             );
         }
 
-        // 末帧额外校验 5 级 HistoryColorMipGen 金字塔尺寸与 HDR 能量有限性
         if frame == 15 {
             let expected_dims = [(32_u32, 32_u32), (16, 16), (8, 8), (4, 4)];
             for (i, &(ew, eh)) in expected_dims.iter().enumerate() {
@@ -537,7 +503,6 @@ fn taa_static_camera_motion_vectors_exact_zero_and_halton_16frame_convergence() 
         taa_hdr_frames.push(taa_rgb);
     }
 
-    // 构造 16 样本 Halton 精确超采样线性 HDR 真值（16 帧 jittered curr_hdr 的均值）
     let pixel_count = (w * h) as usize;
     let mut gt = vec![[0.0_f32; 3]; pixel_count];
     for frame_rgb in &curr_hdr_frames {
@@ -553,7 +518,6 @@ fn taa_static_camera_motion_vectors_exact_zero_and_halton_16frame_convergence() 
     let diff_early = rgb_rmse(&taa_hdr_frames[1], &taa_hdr_frames[0]);
     let diff_late = rgb_rmse(&taa_hdr_frames[15], &taa_hdr_frames[14]);
 
-    // 验证线性 HDR 值（> 1.0）在 TAA 后完整保留（未提前被钳制到 [0, 1]）
     let center_hdr = taa_hdr_frames[15][((h / 2) * w + (w / 2)) as usize];
     assert!(
         center_hdr[0] > 1.8 && center_hdr[1] > 1.3,
@@ -575,7 +539,6 @@ fn taa_static_camera_motion_vectors_exact_zero_and_halton_16frame_convergence() 
     );
 }
 
-/// 模式化线性 HDR + 零速度 + 可选 ReactiveMask 的纯 TAA 契约测试策略（用于 CAMERA_CUT 与 ReactiveMask 验证）。
 struct SyntheticTaaStrategy {
     taa_part: TaaPart,
     hdr_push: PatternPush,
@@ -774,7 +737,6 @@ fn taa_camera_cut_invalidation_prevents_black_flash_and_ghosting() {
     let input = StrategyFrameInput::new(w, h);
     let req = PassCaptureRequestSet::new().with_canvas("taa_resolve", "curr_taa_hdr");
 
-    // 帧 0..3：积累高亮红 HDR 场景 A
     for frame in 0..4 {
         let m = temporal.begin_frame(vp, w, h, true);
         strategy.history_flags = m.history_flags;
@@ -789,7 +751,6 @@ fn taa_camera_cut_invalidation_prevents_black_flash_and_ghosting() {
         );
     }
 
-    // 帧 4：触发 CAMERA_CUT 历史失效并瞬间切至高亮绿 HDR 场景 B
     temporal.invalidate_history(HistoryResetReason::CAMERA_CUT);
     let m_cut = temporal.begin_frame(vp, w, h, true);
     assert!(!m_cut.is_history_valid());
@@ -809,7 +770,6 @@ fn taa_camera_cut_invalidation_prevents_black_flash_and_ghosting() {
         "CAMERA_CUT frame must immediately match scene B with zero black flash and zero scene A ghosting, got {cut_px:?}"
     );
 
-    // 帧 5：历史恢复有效，继续稳定输出场景 B
     let m_next = temporal.begin_frame(vp, w, h, true);
     assert!(m_next.is_history_valid());
     strategy.history_flags = m_next.history_flags;
@@ -856,7 +816,6 @@ fn taa_reactive_mask_suppresses_ghosting_for_translucent_and_toon_outline() {
     let input = StrategyFrameInput::new(w, h);
     let req = PassCaptureRequestSet::new().with_canvas("taa_resolve", "curr_taa_hdr");
 
-    // 帧 0..3：积累暗背景
     for _ in 0..4 {
         let m = temporal.begin_frame(vp, w, h, true);
         strategy.history_flags = m.history_flags;
@@ -866,7 +825,6 @@ fn taa_reactive_mask_suppresses_ghosting_for_translucent_and_toon_outline() {
             .expect("dark background warm-up");
     }
 
-    // 帧 4：在 x=16（reactive=0.9）与 x=48（reactive=0.0）同时出现 1px 亮色线条（1.5, 0.2, 0.8），mv=(0,0)
     let m4 = temporal.begin_frame(vp, w, h, true);
     assert!(m4.is_history_valid());
     strategy.hdr_push.params[0] = 1.0;

@@ -1,14 +1,3 @@
-//! 官方 3D Showcase Lavapipe L3 离屏像素回归测试（#14）。
-//!
-//! 基于 `OffscreenTestHarness` 驱动真实 Vulkan / Lavapipe 离屏合成管线，端到端验证：
-//! 1. UI + 3D 全栈合成：主舞台 `CustomViewport` 成功绑定并渲染出非纯色 PBR 展品像素，上报真实 VRAM；
-//! 2. 模式与预设切换像素差分：切换 `DebugShadingMode`（`SolidLit` -> `Normals`）后，
-//!    视口区域像素产生显著差分；
-//! 3. `OrientationGizmo3D` 交互：点击方向球轴端触发相机预设过渡，由 `AppEvent::Tick` 驱动收敛并改变画面；
-//! 4. 0-FPS 休眠契约：静止态下 `Tick` 返回 `DirtyFlags::NONE`，开启顶点动画后推进相位，关闭后恢复休眠；
-//! 5. `DeviceLost` 恢复：触发 `simulate_device_lost_recovery()` 后由动态工厂自动重建 Pass 并完整重放场景，
-//!    恢复前后视口像素保持一致。
-
 use unbound_3d_core::{DebugShadingMode, UpAxis};
 use unbound_3d_sandbox::scenes::GeometryPreset;
 use unbound_3d_sandbox::{ActiveView, SHOWCASE_VIEWPORT_ID, ShowcaseApp};
@@ -18,7 +7,6 @@ use unbound_app::prelude::{
     RgbaImage,
 };
 
-/// 创建官方 3D Showcase 离屏测试宿主；若环境无可用 Vulkan / Lavapipe 设备则跳过。
 fn init_showcase_harness() -> Option<OffscreenTestHarness<ShowcaseApp>> {
     match OffscreenTestHarness::try_new(ShowcaseApp::new(), 1120, 720) {
         Ok(harness) => Some(harness),
@@ -30,7 +18,6 @@ fn init_showcase_harness() -> Option<OffscreenTestHarness<ShowcaseApp>> {
     }
 }
 
-/// 驱动离屏宿主直至主 3D 视口 Bindless 槽位提交就绪，返回最新合成帧与视口逻辑矩形。
 fn render_until_showcase_ready(
     harness: &mut OffscreenTestHarness<ShowcaseApp>,
 ) -> (RgbaImage, Rect) {
@@ -59,7 +46,6 @@ fn render_until_showcase_ready(
     (frame, vp_rect)
 }
 
-/// 裁取视口中心区域（避开四角 HUD 叠层）。
 fn center_sample_rect(vp_rect: Rect) -> Rect {
     let inset_x = (vp_rect.width() * 0.22).max(24.0);
     let inset_y = (vp_rect.height() * 0.20).max(24.0);
@@ -107,7 +93,6 @@ fn showcase_full_stack_ui_and_3d_composite_and_zero_fps_sleep() {
         "expected rich PBR pixel variance in showcase viewport"
     );
 
-    // 验证 0-FPS 休眠契约：默认静止态 Tick 不应触发重绘。
     assert!(harness.runtime().state().is_idle());
     let idle_dirty = harness.runtime_mut().tick(1.0 / 60.0);
     assert_eq!(
@@ -116,7 +101,6 @@ fn showcase_full_stack_ui_and_3d_composite_and_zero_fps_sleep() {
         "idle showcase must obey 0-FPS sleep contract"
     );
 
-    // 开启顶点动画后 Tick 推进相位，关闭后再次恢复 0-FPS 休眠。
     let phase_before = harness.runtime().state().anim_phase;
     harness.runtime_mut().state_mut().animate_vertices = true;
     let active_dirty = harness.runtime_mut().tick(0.1);
@@ -137,7 +121,6 @@ fn showcase_shading_mode_switch_and_gizmo_click_produce_pixel_diffs() {
     let (solid_frame, vp_rect) = render_until_showcase_ready(&mut harness);
     let sample = center_sample_rect(vp_rect);
 
-    // 1. 切换着色模式 SolidLit -> Normals，验证显著像素差分。
     {
         let host = harness.runtime().app().host().clone();
         let state = harness.runtime_mut().state_mut();
@@ -156,7 +139,6 @@ fn showcase_shading_mode_switch_and_gizmo_click_produce_pixel_diffs() {
         "Normals mode must differ visually from SolidLit (ratio={mode_diff:.4}, max_delta={mode_max_delta})"
     );
 
-    // 2. 切回 SolidLit 并点击 OrientationGizmo3D 的 +X 轴端，验证相机平滑过渡与像素变化。
     {
         let host = harness.runtime().app().host().clone();
         let state = harness.runtime_mut().state_mut();
@@ -192,7 +174,6 @@ fn showcase_shading_mode_switch_and_gizmo_click_produce_pixel_diffs() {
         "clicking OrientationGizmo3D axis must start camera preset transition"
     );
 
-    // 通过 Tick 推进相机平滑过渡直至收敛。
     for _ in 0..30 {
         let _ = harness.render_frame(1.0 / 30.0).expect("step gizmo tick");
     }
@@ -220,7 +201,6 @@ fn showcase_device_lost_recovery_preserves_scene_pixels_and_reattaches() {
         return;
     };
 
-    // 切换至 BeveledCube + ZUp 以验证非默认配置也能在 DeviceLost 后完整重放。
     {
         let host = harness.runtime().app().host().clone();
         let state = harness.runtime_mut().state_mut();
@@ -260,7 +240,6 @@ fn showcase_title_bar_and_settings_center_roundtrip() {
         return;
     };
 
-    // 确认自定义无边框标题栏占据顶部区域，3D 视口从标题栏下方开始布局。
     let (viewport_frame, vp_rect) = render_until_showcase_ready(&mut harness);
     assert!(
         vp_rect.origin.y >= 30.0,
@@ -269,7 +248,6 @@ fn showcase_title_bar_and_settings_center_roundtrip() {
     );
     assert_eq!(harness.runtime().state().active_view, ActiveView::Viewport);
 
-    // 按下 Ctrl+, 切换至统一设置中心，应渲染完整设置页面并与 3D 视口画面显著不同。
     let ctrl_comma = Modifiers {
         ctrl: true,
         ..Modifiers::default()
@@ -289,7 +267,6 @@ fn showcase_title_bar_and_settings_center_roundtrip() {
         "settings center should replace viewport surface with declarative settings UI (diff={full_diff:.4})"
     );
 
-    // 按下 Esc 返回 3D 视口，且保持静止 0-FPS 休眠契约。
     let _ = harness
         .runtime_mut()
         .key(AppKey::Escape, true, Modifiers::default());

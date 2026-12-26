@@ -44,3 +44,6 @@ unbound-i18n-codegen.workspace = true
 [dev-dependencies]
 ash.workspace = true
 unbound-app = { workspace = true, features = ["offscreen"] }
+
+[lints]
+workspace = true

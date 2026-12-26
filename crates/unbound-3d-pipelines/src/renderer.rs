@@ -1,11 +1,3 @@
-//! 核心 Vulkan 1.3 PBR 渲染器（[`PbrRenderer`]）：
-//! - 前置单向主光阴影贴图 Pass（按 [`RenderQualityTier`] 控制 0 / 1024² / 2048² 与 PCF 软阴影）；
-//! - 内部线性 HDR（`R16G16B16A16_SFLOAT`）+ 4x MSAA（不支持时回退 1x）+ `D32_SFLOAT` Reverse-Z 深度缓冲（清屏 `0.0`、`GREATER_OR_EQUAL`）；
-//! - 全套 11 种 [`DebugShadingMode`] 调试着色模式 + 单槽 `MatCap`；
-//! - 动态光栅化状态（[`CullMode`] + [`FrontFace`]）；
-//! - Y-Up / Z-Up 世界地面网格与 AABB 包围盒框线叠加；
-//! - 独立 ACES Filmic Tonemap + `linear_to_srgb()` 全屏后处理 Pass。
-
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -68,55 +60,32 @@ const LINE_FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/line.frag
 const TONEMAP_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tonemap.vert.spv"));
 const TONEMAP_FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tonemap.frag.spv"));
 
-/// 每帧渲染输入参数。
 #[derive(Debug, Clone)]
 pub struct RenderPassInput {
-    /// 当前帧相机状态快照。
     pub camera: CameraState,
-    /// 当前帧光照、环境与曝光配置。
     pub lighting: LightingConfig,
-    /// 渲染画质档位（控制阴影开关、阴影分辨率与默认抗锯齿档位）。
     pub quality_tier: RenderQualityTier,
-    /// 是否允许渲染主光阴影贴图（与 `quality_tier` 共同决定实际阴影状态）。
     pub shadows_enabled: bool,
-    /// 当前调试着色模式（全 11 种诊断模式 + `MatCap`）。
     pub debug_mode: DebugShadingMode,
-    /// 动态面剔除模式（材质 `double_sided = true` 时强制不剔除）。
     pub cull_mode: CullMode,
-    /// 动态正面绕序约定。
     pub front_face: FrontFace,
-    /// 单槽 `MatCap` 纹理逻辑 ID（`None` 时使用内置程序化陶瓷球面 MatCap）。
     pub matcap_texture_id: Option<u32>,
-    /// 是否叠加世界坐标地面网格。
     pub show_ground_grid: bool,
-    /// 是否叠加模型 AABB 包围盒框线。
     pub show_aabb_bounds: bool,
-    /// 地面网格对齐的世界坐标系上轴（Y-Up 或 Z-Up）。
     pub up_axis: UpAxis,
-    /// 地面网格沿上轴的高程坐标。
     pub ground_elevation: f32,
-    /// HDR 离屏背景清屏颜色（线性 RGBA）。
     pub clear_color: [f32; 4],
-    /// 最终输出目标宽度（像素）。
     pub target_width: u32,
-    /// 最终输出目标高度（像素）。
     pub target_height: u32,
-    /// 动态渲染分辨率缩放系数（范围 `[0.25, 2.0]`）。
     pub render_scale: f32,
-    /// 期望的 MSAA 采样数（`1` 或 `4`，不支持 4x 时自动回退 `1`）。
     pub requested_msaa: u32,
-    /// 可选全局 PBR 粗糙度调试覆盖（`None` 保留网格原生材质；`Some(r)` 钳制至 `[0.04, 1.0]`）。
     pub roughness_override: Option<f32>,
-    /// 可选全局 PBR 金属度调试覆盖（`None` 保留网格原生材质；`Some(m)` 钳制至 `[0.0, 1.0]`）。
     pub metallic_override: Option<f32>,
-    /// 线框着色颜色（线性 RGBA，用于 `Wireframe` 与 `SolidWithWireframe` 模式）。
     pub wireframe_color: [f32; 4],
-    /// 线框叠加不透明度（`0.0..=1.0`，与 `wireframe_color[3]` 相乘生效）。
     pub wireframe_opacity: f32,
 }
 
 impl RenderPassInput {
-    /// 创建给定输出分辨率的默认渲染输入（`Studio` 档位、4x MSAA、`render_scale = 1.0`）。
     #[must_use]
     pub fn new(target_width: u32, target_height: u32) -> Self {
         Self {
@@ -145,31 +114,19 @@ impl RenderPassInput {
     }
 }
 
-/// 帧级 Uniform 缓冲结构（严格 std140 320 字节、16 字节对齐、零隐式填充）。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct FrameUniform {
-    /// 相机 Reverse-Z 视图投影矩阵（偏移 `0`）。
     pub view_proj: [[f32; 4]; 4],
-    /// 相机视图矩阵（偏移 `64`）。
     pub view: [[f32; 4]; 4],
-    /// 定向光标准 `[0, 1]` 阴影视图投影矩阵（偏移 `128`）。
     pub light_view_proj: [[f32; 4]; 4],
-    /// `[camera_x, camera_y, camera_z, exposure]`（偏移 `192`）。
     pub camera_pos_exposure: [f32; 4],
-    /// `[light_dir_x, light_dir_y, light_dir_z, key_light_intensity]`（偏移 `208`）。
     pub light_dir_intensity: [f32; 4],
-    /// `[light_r, light_g, light_b, env_intensity]`（偏移 `224`）。
     pub light_color_env_intensity: [f32; 4],
-    /// `[env_rotation_rad, debug_mode_id, safe_near, safe_far]`（偏移 `240`）。
     pub env_params: [f32; 4],
-    /// `[shadow_active, pcf_texel_step, depth_bias, normal_bias]`（偏移 `256`）。
     pub shadow_params: [f32; 4],
-    /// `[point_size, reserved, is_ortho, reserved]`（偏移 `272`）。
     pub debug_params: [f32; 4],
-    /// `[wire_r, wire_g, wire_b, wire_alpha]`（偏移 `288`）。
     pub wireframe_color_opacity: [f32; 4],
-    /// `[roughness_override, metallic_override, reserved, reserved]`（偏移 `304`）。
     pub material_override_params: [f32; 4],
 }
 
@@ -191,7 +148,6 @@ const _: () = {
 };
 
 impl FrameUniform {
-    /// 纯 CPU 构造并消毒帧级 Uniform（清洗 `NaN`/`±Inf` 并规范化 `-0.0 -> +0.0`）。
     #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn from_render_input(
@@ -299,19 +255,13 @@ impl FrameUniform {
     }
 }
 
-/// 材质级 Uniform 缓冲结构（严格 std140 80 字节、16 字节对齐、零隐式填充）。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct MaterialUniform {
-    /// 线性空间基础色 RGBA（偏移 `0`）。
     pub base_color: [f32; 4],
-    /// `[emissive_r, emissive_g, emissive_b, emissive_strength]`（偏移 `16`）。
     pub emissive_strength: [f32; 4],
-    /// `[metallic, roughness, normal_scale, occlusion_strength]`（偏移 `32`）。
     pub pbr_params: [f32; 4],
-    /// `[alpha_cutoff, has_base_color, has_normal, has_orm]`（偏移 `48`）。
     pub alpha_flags: [f32; 4],
-    /// `[has_emissive, reserved, reserved, reserved]`（偏移 `64`）。
     pub extra_flags: [f32; 4],
 }
 
@@ -327,7 +277,6 @@ const _: () = {
 };
 
 impl MaterialUniform {
-    /// 纯 CPU 构造并消毒材质级 Uniform（清洗 `NaN`/`±Inf` 并规范化 `-0.0 -> +0.0`）。
     #[must_use]
     pub fn from_pbr_material(
         mat: &PbrMaterial,
@@ -370,11 +319,9 @@ impl MaterialUniform {
     }
 }
 
-/// PBR 主通道 Push Constant（4 字节 `#[repr(C)]`，与 `pbr.vert.slang` / `pbr.frag.slang` 严格对齐）。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
 pub struct PbrPushConstants {
-    /// 着色器调试模式编号（来自 [`DebugShadingMode::shader_mode_id`]）。
     pub debug_mode: u32,
 }
 
@@ -385,7 +332,6 @@ const _: () = {
 };
 
 impl PbrPushConstants {
-    /// 构造 PBR 通道 Push Constant。
     #[inline]
     #[must_use]
     pub const fn new(debug_mode: u32) -> Self {
@@ -393,11 +339,9 @@ impl PbrPushConstants {
     }
 }
 
-/// 全屏 Tonemap 通道 Push Constant（4 字节 `#[repr(C)]`，与 `tonemap.frag.slang` 严格对齐）。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct TonemapPushConstants {
-    /// 线性曝光增益（非负有限值，`-0.0` 规范化为 `+0.0`）。
     pub exposure: f32,
 }
 
@@ -408,7 +352,6 @@ const _: () = {
 };
 
 impl TonemapPushConstants {
-    /// 从原始曝光值构造并消毒 Tonemap Push Constant（非有限回退 `1.0`，负值钳制 `0.0`，`-0.0` 规范化为 `+0.0`）。
     #[inline]
     #[must_use]
     pub fn from_exposure(exposure: f32) -> Self {
@@ -548,25 +491,16 @@ impl ShadowTarget {
     }
 }
 
-/// 辅助线框缓存键（仅当网格、包围盒或上轴/高程变化时才重新生成并上传 `line_vbo`）。
-///
-/// 对高程与包围盒坐标自动执行非有限过滤与 `-0.0 -> +0.0` 规范化，避免等价浮点位型导致缓存伪失效。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HelperLinesKey {
-    /// 是否显示世界地面网格。
     pub show_ground_grid: bool,
-    /// 是否显示模型 AABB 包围盒框线。
     pub show_aabb_bounds: bool,
-    /// 地面网格对齐的上轴编码（`0 = YUp`, `1 = ZUp`）。
     pub up_axis_code: u8,
-    /// 经规范化后的地面高程 IEEE 754 位型。
     pub ground_elevation_bits: u32,
-    /// 经有效性校验与 `-0.0` 规范化后的包围盒位型。
     pub bounds_bits: Option<([u32; 3], [u32; 3])>,
 }
 
 impl HelperLinesKey {
-    /// 从 [`RenderPassInput`] 与可选场景包围盒构造规范化辅助线框缓存键。
     #[must_use]
     pub fn from_input(input: &RenderPassInput, bounds: Option<Aabb>) -> Self {
         let bounds_bits = if input.show_aabb_bounds {
@@ -696,8 +630,8 @@ impl BloomTargets {
             )?);
         }
 
-        let single_sets_count = level_count; // 1 extract + (level_count - 1) downsample
-        let dual_sets_count = up_count + 1; // up_count upsample + 1 composite
+        let single_sets_count = level_count;
+        let dual_sets_count = up_count + 1;
         let total_sets = (single_sets_count + dual_sets_count) as u32;
         let total_sampled_images = (single_sets_count + dual_sets_count * 2) as u32;
 
@@ -894,7 +828,6 @@ struct PendingGraphFrame {
     culling: CullingDiagnostics,
 }
 
-/// 独立或宿主可嵌入的 Vulkan 1.3 PBR 渲染器。
 pub struct PbrRenderer {
     ctx: DeviceContext,
     upload_pool: vk::CommandPool,
@@ -968,7 +901,6 @@ pub struct PbrRenderer {
     pbr_vert_module: vk::ShaderModule,
     pbr_skinned_vert_module: vk::ShaderModule,
     pbr_frag_module: vk::ShaderModule,
-    /// 按 MSAA 采样数缓存的 PBR 管线集合（1x / 4x 共存，切换画质档位零重建）。
     pbr_pipelines: Vec<PbrPipelineSet>,
 
     tonemap_pipeline_layout: vk::PipelineLayout,
@@ -977,27 +909,21 @@ pub struct PbrRenderer {
     tonemap_pipeline: vk::Pipeline,
     tonemap_pipelines: Vec<(TonemapPipelineKey, vk::Pipeline)>,
 
-    /// 逐帧复用的透明子网格排序暂存缓冲，避免每帧堆分配。
     submesh_order_scratch: Vec<usize>,
     material_table: Option<MaterialGpuTable>,
     materials_dirty: bool,
-    /// 多网格资源池（按确定性 `MeshId` 有序存储，支持多物体 GPU Instancing）。
     mesh_pool: BTreeMap<MeshId, PoolMeshEntry>,
     scene_instances: Vec<SceneInstance>,
     resolved_instances: Vec<ResolvedInstance>,
     unbounded_instance_slots: Vec<u32>,
     scene_bvh: Bvh,
     bvh_dirty: bool,
-    /// 每帧环形全局 SSBO 48B 骨骼矩阵池。
     skin_palette_pool: SkinningPalettePool,
     skin_matrices_cpu: Vec<Mat3x4>,
     skin_matrices_dirty: bool,
     bound_skin_buffer: vk::Buffer,
-    /// 单物体向后兼容路径使用的恒等实例缓冲（1 项单位矩阵 + 默认参数）。
     identity_instance_buffer: GpuBuffer,
-    /// 主视口可见实例动态扩容 GPU 缓冲。
     main_instance_buffer: Option<GpuBuffer>,
-    /// 阴影视口可见实例动态扩容 GPU 缓冲。
     shadow_instance_buffer: Option<GpuBuffer>,
     cull_slot_scratch: Vec<u32>,
     main_gpu_instances_scratch: Vec<GpuInstanceData>,
@@ -1010,7 +936,6 @@ pub struct PbrRenderer {
 }
 
 impl PbrRenderer {
-    /// 使用无头或自持队列的 [`DeviceContext`] 构造 PBR 渲染器。
     pub fn new(ctx: DeviceContext, output_format: vk::Format) -> RenderResult<Self> {
         let pool_info = vk::CommandPoolCreateInfo::default()
             .queue_family_index(ctx.graphics_queue_family)
@@ -1027,7 +952,6 @@ impl PbrRenderer {
         })
     }
 
-    /// 通过外部加锁一次性命令提交器构造 PBR 渲染器（供宿主集成零队列冲突调用）。
     pub fn new_with_submit<F>(
         ctx: DeviceContext,
         output_format: vk::Format,
@@ -1378,7 +1302,6 @@ impl PbrRenderer {
             vk::SampleCountFlags::TYPE_1,
         )?;
 
-        // 从画风中立零件（SkyAtmospherePart / BloomTonemapPart）提取官方预编译 SPIR-V，零重复维护。
         let (
             sky_vert_words,
             sky_frag_words,
@@ -1622,7 +1545,6 @@ impl PbrRenderer {
         })
     }
 
-    /// 推进宿主帧代数并安全回收 GPU 已执行完毕的延迟销毁资源。
     pub fn set_frame_generation(&mut self, current_generation: u64, completed_generation: u64) {
         self.current_generation = current_generation;
         let device = &self.ctx.device;
@@ -1645,7 +1567,6 @@ impl PbrRenderer {
         }
     }
 
-    /// 解码 `.hdr` / `.exr` 字节流、执行 GPU Compute IBL 预过滤烘焙并立即切换运行时环境光。
     pub fn load_hdri_bytes(&mut self, bytes: &[u8]) -> RenderResult<HdriImage> {
         let hdri = self
             .ibl
@@ -1654,14 +1575,12 @@ impl PbrRenderer {
         Ok(hdri)
     }
 
-    /// 从线性 [`HdriImage`] 执行 GPU Compute IBL 预过滤烘焙并立即切换运行时环境光。
     pub fn load_hdri_image(&mut self, hdri: &HdriImage) -> RenderResult<()> {
         self.ibl
             .bake_and_switch_hdri(&mut self.bindless_pool, hdri)?;
         self.sync_env_ubo()
     }
 
-    /// 从线性 [`HdriImage`] 烘焙新环境光并装入双槽位过渡槽 B（`pending`），支持平滑淡入切换。
     pub fn stage_pending_hdri_image(
         &mut self,
         hdri: &HdriImage,
@@ -1673,37 +1592,31 @@ impl PbrRenderer {
         self.sync_env_ubo()
     }
 
-    /// 更新双槽位环境光平滑过渡权重（`0.0..=1.0`）。
     pub fn set_ibl_blend(&mut self, blend: f32) -> RenderResult<()> {
         self.ibl.set_blend(blend);
         self.sync_env_ubo()
     }
 
-    /// 将双槽位过渡槽 B 正式晋升为主环境槽 A，并将旧环境安全排入 `FrameGeneration` 延迟销毁队列。
     pub fn commit_pending_ibl(&mut self) -> RenderResult<()> {
         self.ibl.commit_pending(&mut self.bindless_pool)?;
         self.sync_env_ubo()
     }
 
-    /// 推进 Bindless 帧世代并立即回收已完成的延迟销毁资源（适用于无头/同步提交后的显式回收）。
     pub fn reclaim_bindless(&mut self) -> RenderResult<BindlessReclaimStats> {
         let next_gen = self.bindless_pool.advance_generation();
         self.bindless_pool.reclaim(next_gen)
     }
 
-    /// 返回内部 GPU Compute IBL 运行时只读引用。
     #[must_use]
     pub const fn ibl_runtime(&self) -> &IblRuntime {
         &self.ibl
     }
 
-    /// 返回全局 Bindless 资源池当前槽位与回收统计快照。
     #[must_use]
     pub fn bindless_pool_stats(&self) -> BindlessPoolStats {
         self.bindless_pool.stats()
     }
 
-    /// 返回当前线性 HDR 解析色缓冲图像句柄及分辨率（供无头线性 HDR 回读使用）。
     #[must_use]
     pub fn hdr_resolved_color_image(&self) -> Option<(vk::Image, u32, u32)> {
         self.hdr_targets
@@ -1717,13 +1630,11 @@ impl PbrRenderer {
             .write_bytes(&self.ctx.device, bytemuck::bytes_of(&constants))
     }
 
-    /// 返回当前 CSM 级联阴影配置。
     #[must_use]
     pub const fn csm_config(&self) -> &CsmShadowConfig {
         &self.csm_config
     }
 
-    /// 更新 CSM 级联阴影配置（Fail-Fast 校验，强制启用 2D Atlas 布局以匹配单贴图多象限采样）。
     pub fn set_csm_config(&mut self, mut config: CsmShadowConfig) -> RenderResult<()> {
         config.validate()?;
         config.atlas_layout = true;
@@ -1731,18 +1642,15 @@ impl PbrRenderer {
         Ok(())
     }
 
-    /// 返回当前多光源 GPU 光源缓冲快照。
     #[must_use]
     pub const fn light_buffer(&self) -> &GpuLightBuffer {
         &self.light_buffer
     }
 
-    /// 直接设置完整多光源 [`GpuLightBuffer`]（零额外校验，适合上游已通过 `LightCullingPipeline` 打包的结果）。
     pub fn set_light_buffer(&mut self, light_buffer: GpuLightBuffer) {
         self.light_buffer = light_buffer;
     }
 
-    /// 便捷上传场景局部点光源与聚光灯列表（Fail-Fast 校验并打包至 [`GpuLightBuffer`]）。
     pub fn set_local_lights(
         &mut self,
         point_lights: &[PointLightDesc],
@@ -1777,18 +1685,15 @@ impl PbrRenderer {
         Ok(())
     }
 
-    /// 清空全部局部点光与聚光灯。
     pub fn clear_local_lights(&mut self) {
         self.light_buffer = GpuLightBuffer::default();
     }
 
-    /// 返回当前程序化大气天空盒配置（`None` 表示关闭天空盒，回退纯色清屏）。
     #[must_use]
     pub const fn sky_atmosphere(&self) -> Option<&SkyAtmosphereConfig> {
         self.sky_config.as_ref()
     }
 
-    /// 设置或关闭程序化大气天空盒，并在持有一键上传命令池时自动联动更新预滤波 IBL 环境光。
     pub fn set_sky_atmosphere(&mut self, config: Option<SkyAtmosphereConfig>) -> RenderResult<()> {
         if let Some(cfg) = &config {
             cfg.validate()?;
@@ -1803,13 +1708,11 @@ impl PbrRenderer {
         Ok(())
     }
 
-    /// 返回当前 HDR Bloom + ACES Tonemap 后处理配置。
     #[must_use]
     pub const fn bloom_config(&self) -> &BloomTonemapConfig {
         &self.bloom_config
     }
 
-    /// 更新 HDR Bloom + ACES Tonemap 后处理配置（Fail-Fast 校验）。
     pub fn set_bloom_config(&mut self, config: BloomTonemapConfig) -> RenderResult<()> {
         config.validate()?;
         self.bloom_config = config;
@@ -1831,7 +1734,6 @@ impl PbrRenderer {
         }
     }
 
-    /// 上传或更新指定逻辑 ID 的 RGBA8 纹理（可用于 PBR 贴图槽或单槽 `MatCap`）。
     pub fn upload_texture(&mut self, texture_id: u32, tex: &TextureRgba8) -> RenderResult<()> {
         self.textures
             .upload_rgba8(&self.ctx, self.upload_pool, texture_id, tex)?;
@@ -1842,7 +1744,6 @@ impl PbrRenderer {
         Ok(())
     }
 
-    /// 通过外部加锁一次性命令提交器上传或更新 RGBA8 纹理（适用于宿主 `on_attach` 阶段）。
     pub fn upload_texture_with_submit<F>(
         &mut self,
         texture_id: u32,
@@ -1861,7 +1762,6 @@ impl PbrRenderer {
         Ok(())
     }
 
-    /// 在已有帧命令缓冲上录制 RGBA8 纹理上传，暂存缓冲与被替换旧纹理交由帧代数延迟回收。
     pub fn upload_texture_on_cmd(
         &mut self,
         cmd: vk::CommandBuffer,
@@ -1883,7 +1783,6 @@ impl PbrRenderer {
         Ok(())
     }
 
-    /// 上传网格数据（初始化持久化 IBO 与多帧 `vbo_ring`）。
     pub fn upload_mesh(&mut self, mesh: MeshData) -> RenderResult<()> {
         let gpu_mesh = GpuMesh::upload(&self.ctx, mesh)?;
         if let Some(old) = self.mesh.replace(gpu_mesh) {
@@ -1893,7 +1792,6 @@ impl PbrRenderer {
         Ok(())
     }
 
-    /// 清空当前已上传的网格。
     pub fn clear_mesh(&mut self) {
         if let Some(old) = self.mesh.take() {
             self.retire_or_destroy(RetiredGpuResource::Mesh(old));
@@ -1901,7 +1799,6 @@ impl PbrRenderer {
         self.materials_dirty = true;
     }
 
-    /// 帧间动画顶点热更新：轮转 `vbo_ring` 槽位并写入新顶点，零重建 IBO。
     pub fn update_frame_vertices(&mut self, update: &FrameVertexUpdate) -> RenderResult<usize> {
         let mesh = self
             .mesh
@@ -1910,7 +1807,6 @@ impl PbrRenderer {
         mesh.update_frame_vertices(&self.ctx.device, update)
     }
 
-    /// 返回 `(ibo_rebuild_count, vbo_hot_update_count, active_vbo_slot)` 诊断信息。
     #[must_use]
     pub fn mesh_ring_stats(&self) -> Option<(u64, u64, usize)> {
         self.mesh.as_ref().map(|m| {
@@ -1922,7 +1818,6 @@ impl PbrRenderer {
         })
     }
 
-    /// 向多网格资源池上传或替换指定 [`MeshId`] 的网格数据（支持多物体 GPU Instancing）。
     pub fn upload_pool_mesh(&mut self, mesh_id: MeshId, mesh: MeshData) -> RenderResult<()> {
         let gpu_mesh = GpuMesh::upload(&self.ctx, mesh)?;
         let new_entry = PoolMeshEntry {
@@ -1940,7 +1835,6 @@ impl PbrRenderer {
         Ok(())
     }
 
-    /// 从多网格资源池移除指定 [`MeshId`] 的网格资源（延迟安全回收）。
     pub fn remove_pool_mesh(&mut self, mesh_id: MeshId) -> bool {
         let Some(old) = self.mesh_pool.remove(&mesh_id) else {
             return false;
@@ -1953,7 +1847,6 @@ impl PbrRenderer {
         true
     }
 
-    /// 清空多网格资源池中的全部网格资源。
     pub fn clear_pool_meshes(&mut self) {
         let entries: Vec<_> = core::mem::take(&mut self.mesh_pool).into_values().collect();
         for old in entries {
@@ -1965,7 +1858,6 @@ impl PbrRenderer {
         self.bvh_dirty = true;
     }
 
-    /// 对资源池中指定 [`MeshId`] 执行帧间动画顶点热更新（零重建 IBO，并标记 BVH 待同步）。
     pub fn update_pool_mesh_vertices(
         &mut self,
         mesh_id: MeshId,
@@ -1981,20 +1873,17 @@ impl PbrRenderer {
         Ok(slot)
     }
 
-    /// 返回多网格资源池中当前已注册的网格数量。
     #[must_use]
     pub fn pool_mesh_count(&self) -> usize {
         self.mesh_pool.len()
     }
 
-    /// 提交多物体场景实例表（非空时启用 GPU Instancing 与 Per-View/Per-Shadow BVH 剔除）。
     pub fn set_instances(&mut self, instances: &[SceneInstance]) {
         self.scene_instances.clear();
         self.scene_instances.extend_from_slice(instances);
         self.bvh_dirty = true;
     }
 
-    /// 清空多物体场景实例表（恢复至单物体兼容路径或空场景）。
     pub fn clear_instances(&mut self) {
         self.scene_instances.clear();
         self.resolved_instances.clear();
@@ -2003,13 +1892,11 @@ impl PbrRenderer {
         self.bvh_dirty = false;
     }
 
-    /// 返回当前已提交的多物体场景实例总数。
     #[must_use]
     pub fn instance_count(&self) -> usize {
         self.scene_instances.len()
     }
 
-    /// 更新本帧全局 SSBO 48B [`Mat3x4`] 骨骼矩阵池（将在 `pre_render` 轮转至下一环形槽位并上传）。
     pub fn set_skin_matrices(&mut self, matrices: &[Mat3x4]) {
         self.skin_matrices_cpu.clear();
         self.skin_matrices_cpu
@@ -2017,25 +1904,21 @@ impl PbrRenderer {
         self.skin_matrices_dirty = true;
     }
 
-    /// 清空全局骨骼矩阵池（回退至单槽单位矩阵兜底）。
     pub fn clear_skin_matrices(&mut self) {
         self.skin_matrices_cpu.clear();
         self.skin_matrices_dirty = true;
     }
 
-    /// 返回当前 CPU 侧提交的骨骼矩阵总数。
     #[must_use]
     pub fn skin_matrix_count(&self) -> usize {
         self.skin_matrices_cpu.len()
     }
 
-    /// 返回环形全局骨骼 SSBO 池占用的显存字节数。
     #[must_use]
     pub fn skin_palette_vram_bytes(&self) -> u64 {
         self.skin_palette_pool.vram_bytes()
     }
 
-    /// 返回当前实际生效的 HDR MSAA 采样数（`1` 或 `4`）。
     #[must_use]
     pub fn effective_msaa_samples(&self) -> u32 {
         match self.hdr_targets.as_ref().map(|t| t.samples) {
@@ -2044,37 +1927,31 @@ impl PbrRenderer {
         }
     }
 
-    /// 返回当前内部 HDR 渲染缓冲的实际分辨率 `(width, height)`。
     #[must_use]
     pub fn hdr_extent(&self) -> Option<(u32, u32)> {
         self.hdr_targets.as_ref().map(|t| (t.width, t.height))
     }
 
-    /// 返回最近一帧实际生效的主光阴影贴图分辨率（关闭时为 `0`，`Studio` 为 `1024`，`Ultra` 为 `2048`）。
     #[must_use]
     pub const fn shadow_map_resolution(&self) -> u32 {
         self.shadow_active_resolution
     }
 
-    /// 返回累计触发的辅助线框（地面网格/AABB）VBO 上传次数（稳态帧命中缓存时保持不变）。
     #[must_use]
     pub const fn helper_lines_upload_count(&self) -> u64 {
         self.helper_lines_upload_count
     }
 
-    /// 返回当前已缓存的 PBR MSAA 管线集合数量（最多为 2：1x 与 4x）。
     #[must_use]
     pub fn cached_pbr_pipeline_set_count(&self) -> usize {
         self.pbr_pipelines.len()
     }
 
-    /// 返回最近一帧由单线程 Render Graph 生成的纯数据可序列化渲染诊断快照。
     #[must_use]
     pub const fn diagnostics_snapshot(&self) -> &RenderDiagnosticsSnapshot {
         &self.last_diagnostics
     }
 
-    /// 录制前置主光阴影深度 Pass + 离屏线性 HDR PBR/调试/辅助几何 Pass（供宿主 `pre_render` 或无头管线调用）。
     pub fn pre_render(
         &mut self,
         cmd: vk::CommandBuffer,
@@ -2135,10 +2012,8 @@ impl PbrRenderer {
             self.sync_scene_bvh();
         }
 
-        // 仅在辅助线框配置或场景包围盒变化时重新生成并上传 line_vbo（稳态帧零分配、零上传）。
         let line_vertex_count = self.ensure_helper_lines(input)?;
 
-        // 单次构建主相机 view/view_proj，并按主视口与阴影视口独立执行视锥/BVH 剔除与合批。
         let aspect = (hdr_w as f32) / (hdr_h as f32);
         let (view, view_proj) = camera_view_and_proj(&input.camera, aspect);
         let main_frustum = Frustum::from_cols_array_2d_reverse_z(&view_proj);
@@ -2244,7 +2119,6 @@ impl PbrRenderer {
         self.frame_ubo
             .write_bytes(&self.ctx.device, bytemuck::bytes_of(&frame_ubo_data))?;
 
-        // 打包并上传 CSM 级联阴影 Uniform（binding 6）与每级联阴影 FrameUniform，以及多光源 UBO（binding 7）。
         self.csm_atlas_tiles_this_frame.clear();
         let csm_uniform = if shadow_active {
             if matches!(
@@ -2259,7 +2133,6 @@ impl PbrRenderer {
                     }
                 };
                 effective_csm.cascade_count = cascade_count;
-                // 2x2 图集模式下 `effective_csm.resolution` 表示单级联 tile 边长，总图集尺寸不超过 `shadow_cfg.resolution`。
                 effective_csm.resolution = if cascade_count > 1 {
                     (shadow_cfg.resolution / 2).max(1)
                 } else {
@@ -2297,7 +2170,6 @@ impl PbrRenderer {
                 self.csm_atlas_tiles_this_frame = tiles;
                 uniform
             } else {
-                // 正交相机向后兼容单级联阴影。
                 let mut staging = vec![0_u8; self.csm_shadow_frame_stride * 4];
                 let bytes = bytemuck::bytes_of(&frame_ubo_data);
                 staging[..bytes.len()].copy_from_slice(bytes);
@@ -2331,7 +2203,6 @@ impl PbrRenderer {
             self.ensure_bloom_targets(hdr_w, hdr_h, requested_mips)?;
         }
 
-        // 构建并编译单线程声明式 Render Graph（Shadow -> PBR -> Tonemap）。
         let need_shadow_pass = shadow_active || !self.shadow_target.initialized;
         let has_msaa = self
             .hdr_targets
@@ -2377,7 +2248,6 @@ impl PbrRenderer {
                 .write(shadow_res, ResourceState::DepthAttachmentWrite)
                 .build()
         } else {
-            // 阴影关闭且占位深度贴图已初始化时，声明未被引用的阴影节点交由死 Pass 剔除器跳过。
             let unused_shadow =
                 graph.create_transient_image("shadow_depth_unused", vk::ImageAspectFlags::DEPTH);
             graph
@@ -2405,7 +2275,6 @@ impl PbrRenderer {
 
         let compiled = graph.compile()?;
 
-        // 绑定内部物理图像句柄（外部 output_color 布局由宿主或 HeadlessRenderer 独立管理）。
         let (hdr_resolved_img, hdr_depth_img, hdr_msaa_img) = {
             let targets = self.hdr_targets.as_ref().ok_or_else(|| {
                 RenderError::InvalidInput("HDR render targets failed to initialize".to_owned())
@@ -2476,8 +2345,6 @@ impl PbrRenderer {
                     },
                 ));
             } else if pass_id == tonemap_pass_id {
-                // 在 pre_render 结束前发射 Tonemap 读依赖 Barrier（hdr_color -> SHADER_READ_ONLY_OPTIMAL），
-                // 确保在宿主开启 Dynamic Rendering Pass 之前完成布局转换；若启用 Bloom 则紧接录制降升采样链。
                 compiled.emit_barriers_for_pass(&self.ctx.device, cmd, pass_id, &bindings)?;
                 if self.bloom_active_this_frame {
                     self.record_bloom_passes(cmd);
@@ -2506,7 +2373,6 @@ impl PbrRenderer {
         Ok(())
     }
 
-    /// 录制全屏 ACES Filmic Tonemap + `linear_to_srgb()` 后处理 Pass 至目标颜色附件。
     pub fn record_tonemap_pass(
         &mut self,
         cmd: vk::CommandBuffer,
@@ -2620,10 +2486,6 @@ impl PbrRenderer {
         Ok(())
     }
 
-    /// 在宿主已开启的 Dynamic Rendering Pass 内录制全屏 ACES Filmic Tonemap + `linear_to_srgb()` 绘制。
-    ///
-    /// 供 `RenderTargetMode::HostManaged` 宿主桥接路径调用：不调用 `cmd_begin_rendering` / `cmd_end_rendering`，
-    /// 并按 `(color_format, depth_format, samples)` 懒创建与缓存兼容的图形管线。
     pub fn record_tonemap_draw_in_active_pass(
         &mut self,
         cmd: vk::CommandBuffer,
@@ -2773,7 +2635,6 @@ impl PbrRenderer {
         Ok(pipe)
     }
 
-    /// 返回当前渲染器持有的显存占用总字节数（IBL + 纹理 + 网格 + 阴影 + HDR/Depth + 辅助线框 + UBO）。
     #[must_use]
     pub fn vram_bytes(&self) -> u64 {
         if self.destroyed {
@@ -2821,7 +2682,6 @@ impl PbrRenderer {
             + mat_bytes
     }
 
-    /// 显式销毁渲染器全部 GPU 资源（幂等）。
     pub fn destroy(&mut self) {
         if self.destroyed {
             return;
@@ -3231,7 +3091,6 @@ impl PbrRenderer {
         unsafe {
             let pipelines = &self.pbr_pipelines[pipeline_set_idx];
             self.ctx.device.cmd_begin_rendering(cmd, &rendering_info);
-            // 负视口高度：世界 +Y 朝向图像顶部且保持逆时针正面绕序。
             let viewport = vk::Viewport {
                 x: 0.0,
                 y: targets.height as f32,
@@ -3402,7 +3261,6 @@ impl PbrRenderer {
                 draw_calls = draw_calls.saturating_add(dc1);
                 triangles = triangles.saturating_add(tri1);
 
-                // SolidWithWireframe 第二遍：叠加线框。
                 if input.debug_mode == DebugShadingMode::SolidWithWireframe {
                     let (dc2, tri2) = draw_submeshes(
                         &self.ctx.device,
@@ -3423,7 +3281,6 @@ impl PbrRenderer {
                 }
             }
 
-            // 程序化大气天空盒（Reverse-Z 远平面 GREATER_OR_EQUAL 只读深度测试，仅绘制背景像素）。
             if input.debug_mode == DebugShadingMode::SolidLit
                 && let Some(sky_cfg) = &self.sky_config
                 && let Some((_, sky_pipe)) = self
@@ -3459,11 +3316,9 @@ impl PbrRenderer {
                 self.ctx.device.cmd_draw(cmd, 3, 1, 0, 0);
                 draw_calls = draw_calls.saturating_add(1);
                 triangles = triangles.saturating_add(1);
-                // 恢复负高度视口供后续辅助线框绘制。
                 self.ctx.device.cmd_set_viewport(cmd, 0, &[viewport]);
             }
 
-            // 辅助线框叠加（世界地面网格 + 模型 AABB 包围盒），与主场景深度缓冲交互。
             if line_vertex_count > 0
                 && let Some(line_vbo) = &self.line_vbo
             {
@@ -3683,7 +3538,6 @@ impl PbrRenderer {
             None => true,
         };
         if !needs_rebuild {
-            // 若仅重建了 HDR 贴图（如 MSAA 切换但尺寸未变），刷新绑定 hdr_view 的描述符。
             if let Some(bt) = &self.bloom_targets {
                 let hdr_info = vk::DescriptorImageInfo::default()
                     .image_view(hdr_view)
@@ -3809,7 +3663,6 @@ impl PbrRenderer {
             );
         };
 
-        // 1. 软膝亮部提取（hdr_resolved -> down_mips[0]）。
         let (w0, h0) = bt.extents[0];
         run_fullscreen(
             bt.down_mips[0].image,
@@ -3827,7 +3680,6 @@ impl PbrRenderer {
             ],
         );
 
-        // 2. 13-tap 降采样金字塔（down_mips[i-1] -> down_mips[i]）。
         for i in 1..level_count {
             let (pw, ph) = bt.extents[i - 1];
             let (w, h) = bt.extents[i];
@@ -3843,7 +3695,6 @@ impl PbrRenderer {
             );
         }
 
-        // 3. 9-tap 3x3 Tent 升采样能量融合链（自底向上写入 up_mips[0]）。
         let up_count = bt.up_mips.len();
         for i in (0..up_count).rev() {
             let (lw, lh) = bt.extents[i + 1];
@@ -4264,7 +4115,6 @@ type R1PartSpirvBundle = (
     Vec<u32>,
 );
 
-/// 通过零侵入公开 `attach` 契约一次性提取 `SkyAtmospherePart` 与 `BloomTonemapPart` 的官方预编译 SPIR-V。
 fn extract_r1_part_spirv_words() -> RenderResult<R1PartSpirvBundle> {
     let out_desc = CanvasDesc {
         name: "scratch_out".to_owned(),
@@ -4530,7 +4380,6 @@ fn sanitize_render_scale(scale: f32) -> f32 {
     }
 }
 
-/// 消毒清屏 RGBA 线性颜色（RGB 非负有限、Alpha 钳制 `[0.0, 1.0]`，并规范化 `-0.0 -> +0.0`）。
 #[must_use]
 pub fn sanitize_clear_color(color: [f32; 4]) -> [f32; 4] {
     [
@@ -4541,9 +4390,6 @@ pub fn sanitize_clear_color(color: [f32; 4]) -> [f32; 4] {
     ]
 }
 
-/// 根据目标输出尺寸、动态渲染缩放系数与设备最大 2D 纹理边长解析内部 HDR 渲染缓冲尺寸。
-///
-/// 当 `target_width == 0` 或 `target_height == 0` 时返回 `None`；非有限缩放系数回退 `1.0`。
 #[must_use]
 pub fn resolve_hdr_extent(
     target_width: u32,
@@ -4561,9 +4407,6 @@ pub fn resolve_hdr_extent(
     Some((hdr_w, hdr_h))
 }
 
-/// 构造主 PBR 通道的负高度视口与剪裁矩形（世界 `+Y` 朝向图像顶部且保持逆时针正面绕序）。
-///
-/// 零尺寸输入安全钳制至 `1x1`，避免生成退化或非有限视口参数。
 pub fn build_main_viewport_and_scissor(width: u32, height: u32) -> (vk::Viewport, vk::Rect2D) {
     let w = width.max(1);
     let h = height.max(1);
@@ -4585,7 +4428,6 @@ pub fn build_main_viewport_and_scissor(width: u32, height: u32) -> (vk::Viewport
     (viewport, scissor)
 }
 
-/// 构造阴影深度与全屏 Tonemap 通道的标准正向视口与剪裁矩形（零尺寸安全钳制至 `1x1`）。
 pub fn build_standard_viewport_and_scissor(width: u32, height: u32) -> (vk::Viewport, vk::Rect2D) {
     let w = width.max(1);
     let h = height.max(1);
@@ -4607,7 +4449,6 @@ pub fn build_standard_viewport_and_scissor(width: u32, height: u32) -> (vk::View
     (viewport, scissor)
 }
 
-/// 按场景包围球半径动态计算定向光阴影法线偏移，避免微尺度模型偏移超过自身尺寸。
 #[must_use]
 pub fn compute_shadow_normal_bias(bounds: Aabb) -> f32 {
     let raw_radius = if bounds.is_valid() {
@@ -4619,7 +4460,6 @@ pub fn compute_shadow_normal_bias(bounds: Aabb) -> f32 {
     canonicalize_zero((radius * 0.008).clamp(1e-6, 0.05))
 }
 
-/// 构建定向光标准 `[0, 1]` 正交阴影视图投影矩阵（解除大尺度半径与近平面硬地板）。
 #[must_use]
 pub fn compute_light_view_proj(bounds: Aabb, light_dir: [f32; 3]) -> Mat4Array {
     let safe_bounds = if bounds.is_valid() {

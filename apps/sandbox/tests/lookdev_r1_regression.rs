@@ -1,14 +1,3 @@
-//! 独立 LookDev R1 渲染验收展厅 Lavapipe 无头多视角回归测试（零 `unbound-engine` 依赖）。
-//!
-//! 量化验证 `unbound-ui/unbound-3d#202` 全部 R1 装配验收指标：
-//! 1. CSM 级联阴影：柱廊投影在哑光地面形成可量化明暗对比，无 NaN/黑屏退化；
-//! 2. 多光源缓冲与着色：暖橙/冷青/洋红点光 + 翠绿聚光分别在对应地面区域产生显著色彩通道增益；
-//! 3. 程序化天空盒与 IBL 太阳角联动：正午冷蓝晴空 vs 日落暖橙地平线色比显著漂移且不遮挡前景几何体；
-//! 4. HDR Bloom + ACES Tonemap：强自发光灯带周边暗区在 Bloom 开启后产生可量化光晕亮度提升；
-//! 5. `Preview` / `Studio` / `Ultra` 三档画质切换与全部 12 种 `DebugShadingMode` 完整出图，
-//!    `DefaultPbrStrategy` 严格遵守 `OutputColorContract::SrgbEncodedUnorm8`；
-//! 6. `apps/sandbox` 集成 `GeometryPreset::LookDevR1` 且全量清单零 `unbound-engine` 依赖。
-
 use ash::vk;
 use unbound_3d_core::{DebugShadingMode, LightingConfig, RenderQualityTier};
 use unbound_3d_pipelines::{BloomTonemapConfig, DefaultPbrStrategy, PbrRenderer, RenderPassInput};
@@ -61,8 +50,6 @@ impl LookDevHarness {
         })
     }
 
-    /// 创建无头渲染测试宿主；当宿主机未安装 Vulkan 驱动（如无头 Windows CI）且未通过
-    /// `UNBOUND_TEST_GPU` 强制要求时优雅跳过，Linux Lavapipe CI 下仍强断言初始化成功。
     #[track_caller]
     fn try_new() -> Option<Self> {
         match Self::new() {
@@ -244,7 +231,6 @@ fn lookdev_r1_csm_shadow_contrast_and_zero_nan() {
     scene
         .apply_to_renderer(harness.renderer_mut())
         .expect("apply LookDev R1 scene");
-    // 关闭局部光与 Bloom，纯化 CSM 柱廊阴影对比。
     harness.renderer_mut().clear_local_lights();
     harness
         .renderer_mut()
@@ -442,7 +428,6 @@ fn lookdev_r1_hdr_bloom_halo_contrast_on_emissive_strips() {
         .expect("bloom on");
     let bloom_on = harness.render_rgba8(&input).expect("render bloom ON");
 
-    // 统计灯带外部原本暗区像素（bloom_off 亮度 < 15）在开启 Bloom 后亮度显著抬升的数量。
     let mut halo_pixels = 0_u32;
     let mut max_halo_gain = 0.0_f32;
     for y in 10..110 {
@@ -477,7 +462,6 @@ fn lookdev_r1_quality_tiers_and_all_12_debug_modes() {
     );
     let plan_input = StrategyFrameInput::new(320, 240);
 
-    // 先在纯 CPU 侧校验全部三档画质与 12 种调试模式的帧计划契约，确保无 Vulkan 环境也覆盖。
     for tier in [
         RenderQualityTier::Preview,
         RenderQualityTier::Studio,
@@ -534,7 +518,6 @@ fn lookdev_r1_quality_tiers_and_all_12_debug_modes() {
         );
     }
 
-    // 全部 12 种 DebugShadingMode 在 R1 展厅中均正常渲染且不破坏输出契约。
     input.quality_tier = RenderQualityTier::Studio;
     for mode in DebugShadingMode::ALL {
         input.debug_mode = mode;
@@ -547,14 +530,12 @@ fn lookdev_r1_quality_tiers_and_all_12_debug_modes() {
 
 #[test]
 fn lookdev_r1_sandbox_app_preset_integration_and_zero_engine_dep() {
-    // 1. 静态断言 apps/sandbox/Cargo.toml 零 unbound-engine 依赖。
     let manifest = include_str!("../Cargo.toml");
     assert!(
         !manifest.contains("unbound-engine"),
         "apps/sandbox must remain zero unbound-engine dependency"
     );
 
-    // 2. 验证 ShowcaseApp 可直接切换至 GeometryPreset::LookDevR1 并完成离屏首帧渲染。
     let mut harness = match OffscreenTestHarness::try_new(ShowcaseApp::new(), 1024, 640) {
         Ok(harness) => harness,
         Err(OffscreenInitError::NoVulkanDevice(reason)) => {

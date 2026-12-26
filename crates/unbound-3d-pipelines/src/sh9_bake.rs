@@ -1,6 +1,3 @@
-//! CPU analytical/cubemap SH9 Light Probe baker, 3D Uniform Grid trilinear reference sampler,
-//! and Bindless SSBO upload helper (`create_storage_buffer_from_slice`).
-
 use glam::Vec3;
 use unbound_3d_render::sh9::{
     GpuSh9Probe, GpuSh9VolumeDesc, SH_C0, SH_C1, SH_C2_XX, SH_C2_XY, SH_C2_ZZ,
@@ -10,23 +7,19 @@ use unbound_3d_render::{BindlessBufferHandle, RenderError, RenderResult, VulkanB
 
 const PI: f32 = core::f32::consts::PI;
 
-// Ramamoorthi-Hanrahan Lambertian cosine convolution factors.
 const COS_A0: f32 = PI;
 const COS_A1: f32 = 2.0 * PI / 3.0;
 const COS_A2: f32 = PI / 4.0;
 
-/// Maps cubemap `(face, u, v)` (`u, v in [-1, 1]`) to a right-handed Y-up unit direction.
-///
-/// Strictly aligned with `ibl.rs::cubemap_face_dir` and `ibl_sh9_reduce.comp.slang`.
 #[must_use]
 pub fn cubemap_face_dir(face: u32, u: f32, v: f32) -> Vec3 {
     let dir = match face {
-        0 => Vec3::new(1.0, -v, -u),  // +X
-        1 => Vec3::new(-1.0, -v, u),  // -X
-        2 => Vec3::new(u, 1.0, v),    // +Y
-        3 => Vec3::new(u, -1.0, -v),  // -Y
-        4 => Vec3::new(u, -v, 1.0),   // +Z
-        _ => Vec3::new(-u, -v, -1.0), // -Z
+        0 => Vec3::new(1.0, -v, -u),
+        1 => Vec3::new(-1.0, -v, u),
+        2 => Vec3::new(u, 1.0, v),
+        3 => Vec3::new(u, -1.0, -v),
+        4 => Vec3::new(u, -v, 1.0),
+        _ => Vec3::new(-u, -v, -1.0),
     };
     if dir.length_squared() > 1e-12 {
         dir.normalize()
@@ -35,10 +28,6 @@ pub fn cubemap_face_dir(face: u32, u: f32, v: f32) -> Vec3 {
     }
 }
 
-/// Projects an analytical directional radiance field `sample_radiance(dir) -> [r, g, b]`
-/// onto L2 SH9 irradiance coefficients using solid-angle weighted cubemap integration.
-///
-/// Output coefficients are pre-convolved with `(A0, A1, A2)` and match `ibl_sh9_reduce.comp.slang`.
 #[must_use]
 pub fn bake_sh9_probe_from_radiance_fn<F>(face_size: u32, sample_radiance: F) -> GpuSh9Probe
 where
@@ -162,8 +151,6 @@ where
     }
 }
 
-/// Projects 6 pre-rendered RGB cubemap faces (`+X, -X, +Y, -Y, +Z, -Z`) of resolution `face_size x face_size`
-/// into a 112-byte [`GpuSh9Probe`].
 pub fn bake_sh9_probe_from_cubemap_faces(
     face_size: u32,
     faces: &[&[[f32; 3]]; 6],
@@ -304,7 +291,6 @@ pub fn bake_sh9_probe_from_cubemap_faces(
     })
 }
 
-/// Bakes a complete 3D Uniform Grid volume on the CPU in X-major, row-minor order.
 pub fn bake_sh9_volume_cpu<F>(
     input: &Sh9VolumeDescInput,
     bake_at: F,
@@ -332,9 +318,6 @@ where
     Ok((desc, probes))
 }
 
-/// Computes the smooth `[0.0, 1.0]` inclusion and edge-fade weight of `world_pos` inside a volume AABB.
-///
-/// Matches `unbound.gi_sh9_volume::sh9_volume_edge_weight` identically.
 #[must_use]
 pub fn sh9_volume_edge_weight_cpu(desc: &GpuSh9VolumeDesc, world_pos: Vec3) -> f32 {
     if (desc.flags & SH9_VOLUME_FLAG_ENABLED) == 0 {
@@ -369,9 +352,6 @@ pub fn sh9_volume_edge_weight_cpu(desc: &GpuSh9VolumeDesc, world_pos: Vec3) -> f
     (min_dist / desc.blend_distance).clamp(0.0, 1.0)
 }
 
-/// CPU reference implementation of O(1) 3D Grid trilinear + validity + backface anti-leak SH9 sampling.
-///
-/// Mirrors `unbound.gi_sh9_volume::sample_sh9_volume` identically for deterministic verification.
 #[must_use]
 pub fn sample_sh9_volume_cpu(
     desc: &GpuSh9VolumeDesc,
@@ -482,8 +462,6 @@ pub fn sample_sh9_volume_cpu(
     }
 }
 
-/// Blends multiple overlapping SH9 volumes sorted by `(priority DESC, edge_fade)`,
-/// filling any remaining weight with `sky_fallback`.
 #[must_use]
 pub fn sample_sh9_volumes_multi_cpu(
     volumes: &[(&GpuSh9VolumeDesc, &[GpuSh9Probe])],
@@ -521,26 +499,19 @@ pub fn sample_sh9_volumes_multi_cpu(
     accum.with_validity(1.0)
 }
 
-/// Handle to a baked SH9 Light Probe volume uploaded into [`VulkanBindlessPool`] `STORAGE_BUFFER[]`.
 #[derive(Clone, Copy, Debug)]
 pub struct UploadedSh9Volume {
-    /// GPU descriptor with `probe_buffer_handle` populated.
     pub desc: GpuSh9VolumeDesc,
-    /// Bindless storage buffer handle holding the packed `GpuSh9Probe` array.
     pub probe_buffer: BindlessBufferHandle,
-    /// Number of probes uploaded in the buffer.
     pub probe_count: usize,
 }
 
 impl UploadedSh9Volume {
-    /// Schedules deferred destruction of the underlying Bindless storage buffer.
     pub fn destroy(self, pool: &mut VulkanBindlessPool) -> RenderResult<()> {
         pool.destroy_storage_buffer(self.probe_buffer)
     }
 }
 
-/// Validates and uploads an SH9 probe volume into the Bindless `STORAGE_BUFFER[]` pool
-/// via [`VulkanBindlessPool::create_storage_buffer_from_slice`].
 pub fn upload_sh9_volume(
     pool: &mut VulkanBindlessPool,
     input: &Sh9VolumeDescInput,

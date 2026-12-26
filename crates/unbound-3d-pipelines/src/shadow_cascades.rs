@@ -1,9 +1,3 @@
-//! 确定性 CPU 级联阴影贴图（CSM）视锥分割与纹素对齐光空间正交投影矩阵计算。
-//!
-//! 与 [`crate::passes::csm_shadow`] 共享 [`MAX_CSM_CASCADES`] 及 PSSM（Practical Split Scheme）
-//! 分割数学作为单一真源，提供精确 8 顶点视锥切片包覆、世界锚定纹素对齐（texel snapping）、
-//! 每级联阴影投射体视锥平面提取，以及向 [`CsmCascadePlan`] / [`CsmShadowPart`] 的无缝转换。
-
 use core::f32::consts::{FRAC_PI_4, PI};
 
 use unbound_3d_core::{
@@ -17,7 +11,6 @@ use crate::passes::{
     CsmCascadeInfo, CsmCascadePlan, CsmShadowConfig, CsmShadowPart, compute_csm_cascades,
 };
 
-/// 最大支持的阴影级联数量（与 [`MAX_CSM_CASCADES`] 单一真源严格对齐）。
 pub const MAX_SHADOW_CASCADES: usize = MAX_CSM_CASCADES as usize;
 
 const MIN_NEAR_PLANE: f32 = 0.01;
@@ -32,20 +25,13 @@ const MAX_SHADOW_RESOLUTION: u32 = 16_384;
 const DEFAULT_LIGHT_DIR: Vec3 = Vec3::new(-0.353_553_38, -0.866_025_4, -0.353_553_38);
 const RADIUS_QUANTUM_INV: f32 = 16.0;
 
-/// 级联阴影贴图（CSM）分割与纹素稳定配置。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CsmConfig {
-    /// 级联数量（`[1, MAX_SHADOW_CASCADES]`，默认 `4`）。
     pub cascade_count: usize,
-    /// Practical Split Scheme 混合系数（`0.0` 均匀分割，`1.0` 对数分割）。
     pub lambda: f32,
-    /// 单张阴影贴图边长分辨率（纹素，钳制至 `[64, 16384]`）。
     pub shadow_map_resolution: u32,
-    /// 距相机的最大阴影绘制距离；小于相机远裁剪面时截断阴影视距。
     pub max_shadow_distance: f32,
-    /// 沿 `-light_dir` 向后拉回的额外距离，用于捕获视锥外上游阴影投射体。
     pub z_extension_back: f32,
-    /// 是否启用光空间纹素网格对齐以消除相机平移时的阴影边缘抖动。
     pub stabilize_texels: bool,
 }
 
@@ -63,49 +49,42 @@ impl Default for CsmConfig {
 }
 
 impl CsmConfig {
-    /// 设置级联数量（自动清洗至 `[1, MAX_SHADOW_CASCADES]`）。
     #[must_use]
     pub const fn with_cascade_count(mut self, count: usize) -> Self {
         self.cascade_count = count;
         self
     }
 
-    /// 设置 Practical Split Scheme 混合系数（`[0.0, 1.0]`）。
     #[must_use]
     pub const fn with_lambda(mut self, lambda: f32) -> Self {
         self.lambda = lambda;
         self
     }
 
-    /// 设置阴影贴图边长分辨率（纹素）。
     #[must_use]
     pub const fn with_resolution(mut self, resolution: u32) -> Self {
         self.shadow_map_resolution = resolution;
         self
     }
 
-    /// 设置距相机的最大阴影覆盖距离。
     #[must_use]
     pub const fn with_max_shadow_distance(mut self, distance: f32) -> Self {
         self.max_shadow_distance = distance;
         self
     }
 
-    /// 设置沿 `-light_dir` 方向向后延伸的阴影投射体捕获距离。
     #[must_use]
     pub const fn with_z_extension_back(mut self, extension: f32) -> Self {
         self.z_extension_back = extension;
         self
     }
 
-    /// 开启或关闭纹素对齐稳定化。
     #[must_use]
     pub const fn with_stabilize_texels(mut self, stabilize: bool) -> Self {
         self.stabilize_texels = stabilize;
         self
     }
 
-    /// 返回将全部字段清洗至有限合法区间的安全副本。
     #[must_use]
     pub fn sanitized(self) -> Self {
         let cascade_count = self.cascade_count.clamp(1, MAX_SHADOW_CASCADES);
@@ -139,7 +118,6 @@ impl CsmConfig {
         }
     }
 
-    /// 转换为可插拔阴影 Pass 零件配置 [`CsmShadowConfig`]。
     #[must_use]
     pub fn to_upstream_shadow_config(
         &self,
@@ -160,7 +138,6 @@ impl CsmConfig {
         upstream
     }
 
-    /// 从 [`CsmShadowConfig`] 反向构造 [`CsmConfig`]。
     #[must_use]
     pub fn from_upstream_shadow_config(config: &CsmShadowConfig) -> Self {
         Self {
@@ -174,24 +151,15 @@ impl CsmConfig {
     }
 }
 
-/// 供 CSM 级联计算消费的相机描述。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CsmCameraInput {
-    /// 相机世界空间位置。
     pub position: Vec3,
-    /// 相机世界空间前向方向。
     pub forward: Vec3,
-    /// 相机世界空间上轴参考向量。
     pub up: Vec3,
-    /// 垂直视场角（弧度，用于透视相机）。
     pub fov_y_rad: f32,
-    /// 视口宽高比（`width / height`）。
     pub aspect: f32,
-    /// 近裁剪面距离。
     pub near: f32,
-    /// 远裁剪面距离。
     pub far: f32,
-    /// 可选正交半高；为 `Some` 时按正交视锥切片计算。
     pub ortho_half_height: Option<f32>,
 }
 
@@ -211,7 +179,6 @@ impl Default for CsmCameraInput {
 }
 
 impl CsmCameraInput {
-    /// 构造透视相机的 CSM 输入参数。
     #[must_use]
     pub const fn perspective(
         position: Vec3,
@@ -234,7 +201,6 @@ impl CsmCameraInput {
         }
     }
 
-    /// 将 [`CameraState`] 与视口宽高比转换为 [`CsmCameraInput`]。
     #[must_use]
     pub fn from_camera_state(state: &CameraState, aspect: f32) -> Self {
         let position = Vec3::from_array(state.position);
@@ -353,10 +319,6 @@ impl SanitizedCamera {
     }
 }
 
-/// 使用 Practical Split Scheme 计算 `cascade_count + 1` 个严格递增的级联分割深度。
-///
-/// 通过 `lambda` 混合对数分割与均匀分割（`0.0` 纯均匀、`1.0` 纯对数），
-/// 对非有限或反转的 `(near, far)` 自动防护，保证返回切片始终有限且严格单调递增。
 #[must_use]
 pub fn compute_practical_splits(
     near: f32,
@@ -398,35 +360,22 @@ pub fn compute_practical_splits(
     splits
 }
 
-/// 单个方向光阴影级联的预计算数据。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ShadowCascade {
-    /// 零基级联序号（`0` 为距相机最近级联）。
     pub index: usize,
-    /// 本级联视锥切片的视图空间近深度。
     pub split_near: f32,
-    /// 本级联视锥切片的视图空间远深度。
     pub split_far: f32,
-    /// 右手光空间视图矩阵。
     pub view: Mat4,
-    /// 右手 `[0, 1]` 深度正交投影矩阵。
     pub proj: Mat4,
-    /// 组合光空间视图投影矩阵（`proj * view`）。
     pub view_proj: Mat4,
-    /// 用于阴影投射体剔除的归一化光空间视锥平面。
     pub frustum: ViewFrustumPlanes,
-    /// 纹素对齐前的世界空间包围球中心。
     pub bounding_center: Vec3,
-    /// 量化后的世界空间包围球半径。
     pub bounding_radius: f32,
-    /// 单个阴影贴图纹素覆盖的世界空间尺寸（`2 * radius / resolution`）。
     pub texel_world_size: f32,
-    /// 纹素对齐后的光空间 XY 原点（世界单位）。
     pub snapped_light_origin: [f32; 2],
 }
 
 impl ShadowCascade {
-    /// 当全部矩阵、向量、标量与视锥平面均有限且合法时返回 `true`。
     #[must_use]
     pub fn is_finite(&self) -> bool {
         self.split_near.is_finite()
@@ -445,7 +394,6 @@ impl ShadowCascade {
             && self.snapped_light_origin[1].is_finite()
     }
 
-    /// 将世界空间点投影至连续阴影贴图纹素坐标 `[0, resolution]`。
     #[must_use]
     pub fn project_world_to_texel(
         &self,
@@ -464,7 +412,6 @@ impl ShadowCascade {
         [(ndc_x * 0.5 + 0.5) * res, (ndc_y * 0.5 + 0.5) * res]
     }
 
-    /// 转换为 [`CsmCascadeInfo`] 单级联元数据。
     #[must_use]
     pub fn to_upstream_info(&self) -> CsmCascadeInfo {
         CsmCascadeInfo {
@@ -476,7 +423,6 @@ impl ShadowCascade {
     }
 }
 
-/// 完整的确定性级联阴影贴图（CSM）级联集合。
 #[derive(Debug, Clone, PartialEq)]
 pub struct CsmCascadeSet {
     cascades: Vec<ShadowCascade>,
@@ -493,7 +439,6 @@ impl Default for CsmCascadeSet {
 }
 
 impl CsmCascadeSet {
-    /// 创建空的 CSM 级联集合。
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -505,7 +450,6 @@ impl CsmCascadeSet {
         }
     }
 
-    /// 为指定相机、方向光与配置计算完整方向光阴影级联集合。
     #[must_use]
     pub fn compute(camera: CsmCameraInput, light_dir: Vec3, config: CsmConfig) -> Self {
         let mut set = Self::new();
@@ -513,7 +457,6 @@ impl CsmCascadeSet {
         set
     }
 
-    /// 就地重算全部阴影级联并递增确定性修订号。
     pub fn update(&mut self, camera: CsmCameraInput, light_dir: Vec3, config: CsmConfig) {
         let cfg = config.sanitized();
         let cam = SanitizedCamera::from_input(camera, cfg.max_shadow_distance);
@@ -549,7 +492,6 @@ impl CsmCascadeSet {
                     raw_radius = d;
                 }
             }
-            // 向上量化半径至固定步长，避免平移导致的浮点半径漂移（确保 texel_world_size 严格稳定）。
             let bounding_radius =
                 ((raw_radius.max(0.25) * RADIUS_QUANTUM_INV).ceil() / RADIUS_QUANTUM_INV).max(0.25);
 
@@ -608,49 +550,42 @@ impl CsmCascadeSet {
         self.revision = self.revision.wrapping_add(1);
     }
 
-    /// 返回按由近及远排列的阴影级联切片。
     #[inline]
     #[must_use]
     pub fn cascades(&self) -> &[ShadowCascade] {
         &self.cascades
     }
 
-    /// 返回 `cascade_count + 1` 个分割深度切片。
     #[inline]
     #[must_use]
     pub fn split_depths(&self) -> &[f32] {
         &self.split_depths
     }
 
-    /// 返回归一化方向光向量。
     #[inline]
     #[must_use]
     pub const fn light_direction(&self) -> Vec3 {
         self.light_direction
     }
 
-    /// 返回最近一次计算所用的清洗后配置。
     #[inline]
     #[must_use]
     pub const fn config(&self) -> CsmConfig {
         self.config
     }
 
-    /// 返回单调递增的更新修订号。
     #[inline]
     #[must_use]
     pub const fn revision(&self) -> u64 {
         self.revision
     }
 
-    /// 若尚未计算级联或刚经历重置则返回 `true`。
     #[inline]
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.cascades.is_empty()
     }
 
-    /// 当所有级联矩阵有限、视锥平面有效且分割区间严格递增时返回 `true`。
     #[must_use]
     pub fn all_finite(&self) -> bool {
         if self.cascades.is_empty() {
@@ -669,7 +604,6 @@ impl CsmCascadeSet {
         true
     }
 
-    /// 选择覆盖正向 `view_depth` 的级联索引；超出范围返回 `None`。
     #[must_use]
     pub fn cascade_for_view_depth(&self, view_depth: f32) -> Option<usize> {
         if !view_depth.is_finite() || self.cascades.is_empty() {
@@ -687,7 +621,6 @@ impl CsmCascadeSet {
         None
     }
 
-    /// 计算覆盖全部级联分割与光空间矩阵的确定性 64 位 FNV-1a 哈希。
     #[must_use]
     pub fn state_hash(&self) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325_u64;
@@ -710,7 +643,6 @@ impl CsmCascadeSet {
         h
     }
 
-    /// 导出为可插拔 CSM 零件的 [`CsmCascadePlan`]。
     #[must_use]
     pub fn to_upstream_cascade_plan(&self) -> CsmCascadePlan {
         CsmCascadePlan {
@@ -722,7 +654,6 @@ impl CsmCascadeSet {
         }
     }
 
-    /// 直接委托 [`compute_csm_cascades`] 计算标准 [`CsmCascadePlan`]。
     pub fn compute_upstream_plan(
         config: &CsmShadowConfig,
         camera: &CameraState,
@@ -730,7 +661,6 @@ impl CsmCascadeSet {
         compute_csm_cascades(config, camera)
     }
 
-    /// 基于当前级联配置与方向光构造可直接 `attach` 至任意 `StrategyFramePlan` 的 [`CsmShadowPart`]。
     pub fn build_upstream_shadow_part(
         &self,
         camera: &CsmCameraInput,
@@ -742,7 +672,6 @@ impl CsmCascadeSet {
         CsmShadowPart::new(upstream_cfg)
     }
 
-    /// 清空全部级联并重置修订号与配置至默认初态（用于场景硬重置）。
     pub fn reset(&mut self) {
         self.cascades.clear();
         self.split_depths.clear();
@@ -801,7 +730,6 @@ fn build_orthonormal_basis(forward: Vec3, up_hint: Vec3) -> (Vec3, Vec3) {
     (right, up)
 }
 
-/// 由正交基 `(right, up, forward)` 直接构造右手视图矩阵。
 fn look_at_rh_basis(eye: Vec3, right: Vec3, up: Vec3, forward: Vec3) -> Mat4 {
     Mat4::from_cols(
         Vec4::new(right.x, up.x, -forward.x, 0.0),
@@ -811,7 +739,6 @@ fn look_at_rh_basis(eye: Vec3, right: Vec3, up: Vec3, forward: Vec3) -> Mat4 {
     )
 }
 
-/// 右手 `[0, 1]` 深度正交投影矩阵（适配 Vulkan 1.3）。
 fn orthographic_rh_zo(left: f32, right: f32, bottom: f32, top: f32, near: f32, far: f32) -> Mat4 {
     let rcp_w = 1.0 / (right - left);
     let rcp_h = 1.0 / (top - bottom);

@@ -1,5 +1,3 @@
-//! GPU 网格缓冲管理：持久化索引缓冲（IBO）+ 多帧环形顶点缓冲（`vbo_ring`）热更新。
-
 use ash::vk;
 use unbound_3d_core::{
     Aabb, AlphaMode, FrameVertexUpdate, MeshData, PbrMaterial, PbrVertex, Submesh,
@@ -8,27 +6,21 @@ use unbound_3d_core::{
 use crate::error::{RenderError, RenderResult};
 use crate::vk_helpers::{DeviceContext, GpuBuffer};
 
-/// 环形顶点缓冲默认槽位数（适配三帧在途不冲突热更）。
 pub const DEFAULT_VBO_RING_LEN: usize = 3;
 
-/// GPU 网格资源，支持动画逐帧零重建 IBO 的顶点环形热更新与子网格静态排序缓存。
 pub struct GpuMesh {
     mesh_data: MeshData,
     vbo_ring: Vec<GpuBuffer>,
-    /// 分离式蒙皮附加顶点缓冲（Binding 1）；未蒙皮静态网格保持 `None`，零额外显存分配。
     skin_vbo: Option<GpuBuffer>,
     active_vbo_slot: usize,
     ibo: GpuBuffer,
     ibo_rebuild_count: u64,
     vbo_hot_update_count: u64,
-    /// 上传时预计算的 `Opaque -> Mask -> Blend` 基准绘制顺序。
     static_submesh_order: Vec<usize>,
-    /// `static_submesh_order` 中首个 `AlphaMode::Blend` 子网格的起始偏移。
     blend_start_index: usize,
 }
 
 impl GpuMesh {
-    /// 上传 [`MeshData`] 至 GPU：初始化持久化 IBO 与 `DEFAULT_VBO_RING_LEN` 槽位 `vbo_ring`。
     pub fn upload(ctx: &DeviceContext, mut mesh_data: MeshData) -> RenderResult<Self> {
         validate_mesh_bounds(&mesh_data)?;
 
@@ -94,7 +86,6 @@ impl GpuMesh {
         })
     }
 
-    /// 帧间动画顶点热更新：轮转至下一 `vbo_ring` 槽位写入新顶点数据，全程零重建 IBO。
     pub fn update_frame_vertices(
         &mut self,
         device: &ash::Device,
@@ -114,7 +105,6 @@ impl GpuMesh {
         Ok(self.active_vbo_slot)
     }
 
-    /// 返回网格的整体世界空间轴对齐包围盒（优先使用 `MeshData::bounds`，否则从顶点实时计算）。
     #[must_use]
     pub fn bounds(&self) -> Option<Aabb> {
         self.mesh_data
@@ -122,75 +112,61 @@ impl GpuMesh {
             .or_else(|| Aabb::from_vertices(&self.mesh_data.vertices))
     }
 
-    /// 返回当前生效的 VBO 句柄。
     #[must_use]
     pub fn active_vbo(&self) -> vk::Buffer {
         self.vbo_ring[self.active_vbo_slot].buffer
     }
 
-    /// 返回当前生效的 `vbo_ring` 槽位索引。
     #[must_use]
     pub const fn active_vbo_slot(&self) -> usize {
         self.active_vbo_slot
     }
 
-    /// 返回可选分离式蒙皮附加顶点缓冲句柄（Binding 1；未蒙皮静态网格返回 `None`）。
     #[must_use]
     pub fn skin_vbo(&self) -> Option<vk::Buffer> {
         self.skin_vbo.as_ref().map(|b| b.buffer)
     }
 
-    /// 返回当前 GPU 网格是否分配了独立蒙皮附加顶点缓冲。
     #[must_use]
     pub const fn is_skinned(&self) -> bool {
         self.skin_vbo.is_some()
     }
 
-    /// 返回蒙皮附加顶点缓冲占用的显存字节数（未蒙皮静态网格严格为 `0`）。
     #[must_use]
     pub fn skin_vbo_bytes(&self) -> u64 {
         self.skin_vbo.as_ref().map_or(0, |b| b.size)
     }
 
-    /// 返回持久化 IBO 句柄。
     #[must_use]
     pub const fn ibo(&self) -> vk::Buffer {
         self.ibo.buffer
     }
 
-    /// 返回 IBO 重建次数（帧间顶点热更新期间恒为 `0`）。
     #[must_use]
     pub const fn ibo_rebuild_count(&self) -> u64 {
         self.ibo_rebuild_count
     }
 
-    /// 返回累计 `vbo_ring` 热更新次数。
     #[must_use]
     pub const fn vbo_hot_update_count(&self) -> u64 {
         self.vbo_hot_update_count
     }
 
-    /// 返回子网格列表。
     #[must_use]
     pub fn submeshes(&self) -> &[Submesh] {
         &self.mesh_data.submeshes
     }
 
-    /// 返回材质列表。
     #[must_use]
     pub fn materials(&self) -> &[PbrMaterial] {
         &self.mesh_data.materials
     }
 
-    /// 按 `Opaque -> Mask -> 从远到近 Blend` 阶段计算子网格绘制顺序。
     #[must_use]
     pub fn sorted_submesh_indices(&self, camera_pos: [f32; 3]) -> Vec<usize> {
         self.mesh_data.sorted_submesh_indices(camera_pos)
     }
 
-    /// 零分配快路径获取子网格绘制顺序：
-    /// - 当透明（`Blend`）子网格数量 `<= 1` 时，直接借用预计算切片（零拷贝、零排序、零分配）；
-    /// - 当存在 2 个及以上透明子网格时，复用 `scratch` 仅对尾部 `Blend` 区间按距相机从远到近排序。
     #[must_use]
     pub fn submesh_draw_order<'a>(
         &'a self,
@@ -212,14 +188,12 @@ impl GpuMesh {
         scratch.as_slice()
     }
 
-    /// 返回当前 VBO 环、可选蒙皮顶点缓冲与 IBO 占用的显存字节数。
     #[must_use]
     pub fn vram_bytes(&self) -> u64 {
         let vbo_total: u64 = self.vbo_ring.iter().map(|b| b.size).sum();
         vbo_total + self.skin_vbo_bytes() + self.ibo.size
     }
 
-    /// 返回顶点结构体的 Vulkan 顶点绑定与属性描述（严格对齐 64B [`PbrVertex`]）。
     pub fn vertex_input_descriptions() -> (
         vk::VertexInputBindingDescription,
         [vk::VertexInputAttributeDescription; 5],
@@ -260,7 +234,6 @@ impl GpuMesh {
         (binding, attrs)
     }
 
-    /// 显式释放 VBO 环、可选蒙皮顶点缓冲与 IBO。
     pub fn destroy(&mut self, device: &ash::Device) {
         for buf in &mut self.vbo_ring {
             buf.destroy(device);
@@ -303,7 +276,6 @@ fn compute_static_submesh_order(mesh_data: &MeshData) -> (Vec<usize>, usize) {
     (order, blend_start)
 }
 
-/// 纯 CPU 计算网格全部子网格的确定性绘制顺序（不透明/Mask 优先，透明子网格按 f64 距离从远到近排列）。
 #[must_use]
 pub fn compute_submesh_draw_order(mesh_data: &MeshData, camera_pos: [f32; 3]) -> Vec<usize> {
     let (mut order, blend_start) = compute_static_submesh_order(mesh_data);
@@ -367,7 +339,6 @@ fn dist_sq_f64(a: [f32; 3], b: [f32; 3]) -> f64 {
     dx * dx + dy * dy + dz * dz
 }
 
-/// 校验上传网格的顶点有限性、索引对齐与子网格区间边界，防止 GPU 越界读取或 `NaN` 污染。
 pub(crate) fn validate_mesh_bounds(mesh_data: &MeshData) -> RenderResult<()> {
     if mesh_data.vertices.is_empty() || mesh_data.indices.is_empty() {
         return Err(RenderError::InvalidInput(

@@ -1,6 +1,3 @@
-//! R4 (`#220`) SH9 Light Probes 3D Uniform Grid, PBR/Toon parity, and anti-leak
-//! Mesa Lavapipe + Vulkan Validation Layers (VVL) integration test suite.
-
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ash::vk;
@@ -47,12 +44,12 @@ struct EvalQueryGpu {
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 struct EvalOutputGpu {
-    irradiance: [f32; 4],   // xyz = E(n), w = validity
-    pbr_diffuse: [f32; 4],  // xyz = E(n) / PI, w = 0
-    ambient_l0: [f32; 4],   // xyz = eval_sh9_ambient_l0, w = 0
-    dominant_dir: [f32; 4], // xyz = dominant dir, w = 0
-    toon_color: [f32; 4],   // xyz = toon_shade_directional, w = 0
-    raw_probe: GpuSh9Probe, // raw readback of probe[0] from raw_probe_handle
+    irradiance: [f32; 4],
+    pbr_diffuse: [f32; 4],
+    ambient_l0: [f32; 4],
+    dominant_dir: [f32; 4],
+    toon_color: [f32; 4],
+    raw_probe: GpuSh9Probe,
 }
 
 const TEST_SHADER_SLANG: &str = r#"
@@ -488,7 +485,6 @@ fn sh9_layout_and_constant_field_energy_conservation() {
     )
     .expect("create VulkanBindlessPool");
 
-    // 1. Channel-planar 1.0..=28.0 round-trip verification across Rust <-> Bindless SSBO <-> Slang.
     let mut seq = [0.0_f32; 28];
     for (i, slot) in seq.iter_mut().enumerate() {
         *slot = (i + 1) as f32;
@@ -498,7 +494,6 @@ fn sh9_layout_and_constant_field_energy_conservation() {
         .create_storage_buffer_from_slice(&[sentinel_probe])
         .expect("upload sentinel probe");
 
-    // 2. Constant radiance field L(w) = (0.4, 0.7, 1.0) projected via cubemap integration.
     let const_rad = [0.4_f32, 0.7, 1.0];
     let baked = bake_sh9_probe_from_radiance_fn(32, |_| const_rad);
     assert!(baked.is_finite());
@@ -580,7 +575,6 @@ fn sh9_layout_and_constant_field_energy_conservation() {
         }
     }
 
-    // 3. Directional +X and +Y sources: verify dominant_direction alignment and non-negative Gibbs clamping.
     for target_dir in [Vec3::X, Vec3::Y] {
         let dir_probe = bake_sh9_probe_from_radiance_fn(32, |d| {
             let lobe = d.dot(target_dir).max(0.0).powi(12);
@@ -631,7 +625,6 @@ fn sh9_grid_trilinear_and_anti_leak_validity() {
         flags: SH9_VOLUME_FLAG_ENABLED | SH9_VOLUME_FLAG_WRAP_FALLBACK_SKY,
     };
 
-    // 1. Left (ix == 0) red, right (ix == 1) blue 2x2x2 grid.
     let (desc_cpu, probes) = bake_sh9_volume_cpu(&input, |_pos, [ix, _iy, _iz]| {
         if ix == 0 {
             GpuSh9Probe::uniform_radiance([1.0, 0.0, 0.0])
@@ -688,7 +681,6 @@ fn sh9_grid_trilinear_and_anti_leak_validity() {
         }
     }
 
-    // 2. Anti-leak test: place bright green (0, 10, 0) probe with validity = 0.0 at corner (1, 1, 1).
     let mut anti_leak_probes = probes;
     let invalid_idx = desc_cpu.probe_index(1, 1, 1).expect("corner (1,1,1)");
     anti_leak_probes[invalid_idx] =
@@ -736,7 +728,6 @@ fn sh9_pbr_toon_parity_and_receive_ibl_gate() {
     )
     .expect("create VulkanBindlessPool");
 
-    // Colored ground bounce: strong warm orange-red from -Y, dim cool sky from +Y.
     let ground_bounce_probe = bake_sh9_probe_from_radiance_fn(32, |dir| {
         if dir.y < 0.0 {
             [1.4, 0.45, 0.12]

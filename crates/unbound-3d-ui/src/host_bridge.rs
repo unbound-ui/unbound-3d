@@ -1,9 +1,3 @@
-//! 可选 `host-bridge` 特性：将 [`Viewport3DState`] 无损同步至 `unbound-3d-host` 的
-//! [`Viewport3DHostController`]，并提供纯 CPU 确定性视口尺寸、DPI 缩放与指针/滚轮坐标映射辅助。
-//!
-//! 本模块仅在启用 `feature = "host-bridge"` 时编译，保持默认特性下 `unbound-3d-ui`
-//! 与 `unbound-3d-host` 完全平级解耦且零直接 Vulkan 依赖。
-
 use unbound_3d_host::{
     InspectablePassEntry, PassCaptureTarget, PassChannelRemap, PassInspectionTarget,
     ShaderHotReloadStatus, Viewport3DHostController, compute_physical_viewport_extent,
@@ -17,7 +11,6 @@ use crate::viewport_3d_debug_panel::{
     ShaderReloadBadgeState, Viewport3DDebugInspectorPanel,
 };
 
-/// 桥接层单次滚轮增量安全绝对值上限，防止极端或非有限输入导致相机距离数值溢出。
 pub const MAX_BRIDGE_WHEEL_DELTA: f32 = 1024.0;
 
 #[inline]
@@ -25,7 +18,6 @@ fn normalize_zero(v: f32) -> f32 {
     if v == 0.0 { 0.0 } else { v }
 }
 
-/// 校验逻辑视口矩形是否有效（原点与宽高均有限，且宽、高严格大于零）。
 #[must_use]
 pub fn is_valid_viewport_rect(rect: Rect) -> bool {
     rect.origin.x.is_finite()
@@ -36,7 +28,6 @@ pub fn is_valid_viewport_rect(rect: Rect) -> bool {
         && rect.size.y > 0.0
 }
 
-/// 将视口逻辑矩形、HiDPI 缩放因子与渲染缩放系数确定性换算为物理像素尺寸；退化或非有限矩形返回 `None`。
 #[must_use]
 pub fn compute_bridge_viewport_extent(
     viewport_rect: Rect,
@@ -53,8 +44,6 @@ pub fn compute_bridge_viewport_extent(
     )
 }
 
-/// 将逻辑指针坐标确定性映射至视口归一化 UV（钳制于 `[0.0, 1.0]`，规范化 `-0.0 -> 0.0`）；
-/// 当指针坐标或视口矩形非有限或退化时返回 `None`（零 panic）。
 #[must_use]
 pub fn map_pointer_to_viewport_uv(pointer_logical: Vec2, viewport_rect: Rect) -> Option<[f32; 2]> {
     if !pointer_logical.x.is_finite()
@@ -75,8 +64,6 @@ pub fn map_pointer_to_viewport_uv(pointer_logical: Vec2, viewport_rect: Rect) ->
     Some([normalize_zero(u as f32), normalize_zero(v as f32)])
 }
 
-/// 将逻辑指针坐标结合清洗后的 HiDPI 与渲染缩放系数映射为物理渲染目标像素坐标；
-/// 当输入非有限或视口退化时返回 `None`（零 panic）。
 #[must_use]
 pub fn map_pointer_to_physical_pixels(
     pointer_logical: Vec2,
@@ -91,8 +78,6 @@ pub fn map_pointer_to_physical_pixels(
     Some([px, py])
 }
 
-/// 清洗滚轮缩放增量：非有限分量回退 `0.0`，有限分量按 `[-1024.0, 1024.0]` 钳制并规范化 `-0.0 -> 0.0`。
-/// 同时按清洗后的 HiDPI 缩放因子保持跨分屏确定性。
 #[must_use]
 pub fn sanitize_wheel_delta(delta: Vec2, dpi_scale: f32) -> [f32; 2] {
     let _safe_dpi = sanitize_dpi_scale(dpi_scale);
@@ -106,9 +91,6 @@ pub fn sanitize_wheel_delta(delta: Vec2, dpi_scale: f32) -> [f32; 2] {
     [sanitize_axis(delta.x), sanitize_axis(delta.y)]
 }
 
-/// 将 [`Viewport3DState`] 的全部权威状态（轨道相机、上轴、12 种调试着色模式、
-/// 完整光照/曝光/IBL 环境配置、地面网格、AABB、MatCap、清屏色、线框与材质覆盖、动态渲染缩放）
-/// 无损同步至 [`Viewport3DHostController`]。
 pub fn sync_state_to_host_controller(state: &Viewport3DState, host: &Viewport3DHostController) {
     host.set_orbit_camera(&state.camera);
     host.set_lighting(state.lighting);
@@ -134,9 +116,7 @@ pub fn sync_state_to_host_controller(state: &Viewport3DState, host: &Viewport3DH
     host.set_render_scale(sanitized_scale);
 }
 
-/// 为 [`Viewport3DState`] 提供的便捷宿主同步扩展 trait。
 pub trait Viewport3DStateHostExt {
-    /// 将当前 3D 视口状态一键无损同步至 [`Viewport3DHostController`]。
     fn sync_to_host(&self, host: &Viewport3DHostController);
 }
 
@@ -146,7 +126,6 @@ impl Viewport3DStateHostExt for Viewport3DState {
     }
 }
 
-/// 将 [`PassChannelRemap`] 格式化为面板展示用英文短标签。
 #[must_use]
 pub fn remap_display_label(remap: PassChannelRemap) -> &'static str {
     match remap {
@@ -160,7 +139,6 @@ pub fn remap_display_label(remap: PassChannelRemap) -> &'static str {
     }
 }
 
-/// 从任意策略自动枚举的 [`InspectablePassEntry`] 列表构建调试面板缓冲下拉选项（严禁硬编码 PBR Pass 名称）。
 #[must_use]
 pub fn build_buffer_options_from_entries(
     entries: &[InspectablePassEntry],
@@ -244,7 +222,6 @@ pub fn build_buffer_options_from_entries(
     options
 }
 
-/// 将宿主 [`ShaderHotReloadStatus`] 映射为面板状态徽章与诊断信息快照。
 #[must_use]
 pub fn badge_from_reload_status(status: &ShaderHotReloadStatus) -> ShaderReloadBadgeState {
     if status.pending_compilations > 0 {
@@ -294,7 +271,6 @@ pub fn badge_from_reload_status(status: &ShaderHotReloadStatus) -> ShaderReloadB
     }
 }
 
-/// 从宿主控制器提取当前抓图排队数量与最近快照摘要。
 #[must_use]
 pub fn capture_badge_from_host(host: &Viewport3DHostController) -> CaptureSnapshotBadge {
     let pending_count = host.pending_capture_count();
@@ -313,7 +289,6 @@ pub fn capture_badge_from_host(host: &Viewport3DHostController) -> CaptureSnapsh
     }
 }
 
-/// 将调试面板的某个 [`DebugBufferOption`] 结合宿主枚举条目解析为 [`PassInspectionTarget`]。
 #[must_use]
 pub fn inspection_target_for_option(
     option: &DebugBufferOption,
@@ -339,7 +314,6 @@ pub fn inspection_target_for_option(
     )
 }
 
-/// 从 [`Viewport3DHostController`] 实时同步可检视缓冲列表、当前检视项、层掩码、抓图摘要与热重载诊断至调试面板。
 pub fn sync_debug_panel_from_host(
     panel: &mut Viewport3DDebugInspectorPanel,
     host: &Viewport3DHostController,
@@ -368,7 +342,6 @@ pub fn sync_debug_panel_from_host(
     panel.capture_badge = capture_badge_from_host(host);
 }
 
-/// 将调试面板产生的一次 [`DebugInspectorAction`] 应用到 [`Viewport3DHostController`]。
 pub fn apply_debug_panel_action_to_host(
     panel: &mut Viewport3DDebugInspectorPanel,
     action: &DebugInspectorAction,
@@ -424,12 +397,10 @@ pub fn apply_debug_panel_action_to_host(
 }
 
 impl Viewport3DDebugInspectorPanel {
-    /// 从 [`Viewport3DHostController`] 一键同步可检视缓冲清单、层掩码、抓图状态与热重载诊断。
     pub fn sync_from_host(&mut self, host: &Viewport3DHostController) {
         sync_debug_panel_from_host(self, host);
     }
 
-    /// 将面板产出的 [`DebugInspectorAction`] 直接下发至 [`Viewport3DHostController`]。
     pub fn apply_action_to_host(
         &mut self,
         action: &DebugInspectorAction,
@@ -438,7 +409,6 @@ impl Viewport3DDebugInspectorPanel {
         apply_debug_panel_action_to_host(self, action, host)
     }
 
-    /// 一站式处理面板点击命中并同步应用至 [`Viewport3DHostController`]（供独立 3D 应用与编辑器直接调用）。
     pub fn handle_hit_with_host(
         &mut self,
         base_node_id: u64,

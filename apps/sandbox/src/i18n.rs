@@ -1,8 +1,3 @@
-//! `unbound-3d-sandbox` 内置 7 语种（`en-US` / `zh-CN` / `zh-TW` / `ja-JP` / `ko-KR` / `de-DE` / `fr-FR`）本地化文案表。
-//!
-//! 词条单一真相源位于 `apps/sandbox/locales/*.toml`，由 `build.rs` 调用
-//! `unbound-i18n-codegen` 在编译期校验 7 语种完整性与占位符对齐，并生成至 `OUT_DIR`。
-
 include!(concat!(env!("OUT_DIR"), "/i18n_generated.rs"));
 
 use unbound_3d_core::{CullMode, DebugShadingMode, RenderQualityTier, UpAxis};
@@ -13,7 +8,6 @@ use unbound_3d_ui::{
 use unbound_i18n::Locale;
 
 impl SandboxStrings {
-    /// 构造本地化的 [`Viewport3DToolbarLabels`]。
     #[must_use]
     pub const fn toolbar_labels(self) -> Viewport3DToolbarLabels<'static> {
         Viewport3DToolbarLabels {
@@ -43,7 +37,6 @@ impl SandboxStrings {
         }
     }
 
-    /// 构造本地化的 [`Viewport3DStatsOverlayLabels`]。
     #[must_use]
     pub const fn stats_overlay_labels(self) -> Viewport3DStatsOverlayLabels<'static> {
         Viewport3DStatsOverlayLabels {
@@ -58,13 +51,11 @@ impl SandboxStrings {
         }
     }
 
-    /// 返回世界比例尺的本地化单位标签。
     #[must_use]
     pub const fn scale_unit_label(self) -> &'static str {
         self.scale_unit_meter
     }
 
-    /// 构造本地化的 [`Viewport3DCameraInspectorLabels`]。
     #[must_use]
     pub const fn camera_inspector_labels(self) -> Viewport3DCameraInspectorLabels<'static> {
         Viewport3DCameraInspectorLabels {
@@ -102,7 +93,6 @@ impl SandboxStrings {
         }
     }
 
-    /// 构造本地化的 [`LightDirectionPad3DLabels`]。
     #[must_use]
     pub const fn light_direction_pad_labels(self) -> LightDirectionPad3DLabels<'static> {
         LightDirectionPad3DLabels {
@@ -127,7 +117,6 @@ impl SandboxStrings {
         }
     }
 
-    /// 返回导航预设的本地化显示名称。
     #[must_use]
     pub const fn nav_preset_label(self, preset: Viewport3DNavigationPreset) -> &'static str {
         match preset {
@@ -137,7 +126,6 @@ impl SandboxStrings {
         }
     }
 
-    /// 返回指定调试着色模式的本地化显示标签。
     #[must_use]
     pub const fn shading_mode_label(self, mode: DebugShadingMode) -> &'static str {
         match mode {
@@ -156,7 +144,6 @@ impl SandboxStrings {
         }
     }
 
-    /// 返回指定渲染画质档位的本地化显示标签。
     #[must_use]
     pub const fn quality_tier_label(self, tier: RenderQualityTier) -> &'static str {
         match tier {
@@ -166,7 +153,6 @@ impl SandboxStrings {
         }
     }
 
-    /// 返回指定世界坐标系上轴的本地化显示标签。
     #[must_use]
     pub const fn up_axis_label(self, axis: UpAxis) -> &'static str {
         match axis {
@@ -175,7 +161,6 @@ impl SandboxStrings {
         }
     }
 
-    /// 返回指定面剔除模式的本地化显示标签。
     #[must_use]
     pub const fn cull_mode_label(self, mode: CullMode) -> &'static str {
         match mode {
@@ -186,65 +171,28 @@ impl SandboxStrings {
     }
 }
 
-/// 可在运行时切换语种时实时重译的暂态通知描述符。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NoticeDescriptor {
-    /// 切换导航预设但保留了用户自定义参数。
-    NavPresetKeptCustom {
-        /// 目标导航预设。
-        preset: Viewport3DNavigationPreset,
-    },
-    /// 显式恢复导航预设默认值完成。
-    NavPresetRestoredDefaults {
-        /// 目标导航预设。
-        preset: Viewport3DNavigationPreset,
-    },
-    /// 近裁剪面因防倒挂约束被自动夹紧。
-    ClipNearClamped {
-        /// 夹紧后的格式化数值。
-        clamped_value: String,
-    },
-    /// 远裁剪面因防倒挂约束被自动夹紧。
-    ClipFarClamped {
-        /// 夹紧后的格式化数值。
-        clamped_value: String,
-    },
-    /// 当前着色模式为非受光模式，阴影开关不生效。
+    NavPresetKeptCustom { preset: Viewport3DNavigationPreset },
+    NavPresetRestoredDefaults { preset: Viewport3DNavigationPreset },
+    ClipNearClamped { clamped_value: String },
+    ClipFarClamped { clamped_value: String },
     ShadowsUnlitDisabled,
-    /// 已执行撤销。
-    Undone {
-        /// 操作描述文本。
-        action_label: String,
-    },
-    /// 已执行重做。
-    Redone {
-        /// 操作描述文本。
-        action_label: String,
-    },
-    /// 连续手势或编辑已通过 `Esc` 取消并回滚。
+    Undone { action_label: String },
+    Redone { action_label: String },
     GestureCancelled,
-    /// 更新器重启安装已推迟。
-    UpdaterRestartDeferred {
-        /// 目标版本标签（如 `v0.2.0`）。
-        version_tag: String,
-    },
+    UpdaterRestartDeferred { version_tag: String },
 }
 
-/// 按目标语种实时渲染后的暂态通知内容。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderedNotice {
-    /// 来源去重键（同一来源仅保留最新一条通知）。
     pub source_key: &'static str,
-    /// 已本地化的通知正文。
     pub message: String,
-    /// 可选主操作按钮文案（例如恢复默认）。
     pub primary_action_label: Option<&'static str>,
-    /// 可选次操作按钮文案（例如撤销或关闭）。
     pub secondary_action_label: Option<&'static str>,
 }
 
 impl NoticeDescriptor {
-    /// 返回该通知的稳定去重来源键。
     #[must_use]
     pub const fn source_key(&self) -> &'static str {
         match self {
@@ -258,7 +206,6 @@ impl NoticeDescriptor {
         }
     }
 
-    /// 使用指定语种实时重译通知正文与关联动作标签。
     #[must_use]
     pub fn render_for_locale(&self, locale: Locale) -> RenderedNotice {
         let s = SandboxStrings::for_locale(locale);
@@ -322,30 +269,25 @@ impl NoticeDescriptor {
     }
 }
 
-/// 持有当前活跃暂态通知的可重译槽位（单通道去重替换，切语时自动重译）。
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ActiveNoticeState {
     active: Option<NoticeDescriptor>,
 }
 
 impl ActiveNoticeState {
-    /// 构造空通知状态。
     #[must_use]
     pub const fn new() -> Self {
         Self { active: None }
     }
 
-    /// 写入或替换当前活跃通知。
     pub fn show(&mut self, descriptor: NoticeDescriptor) {
         self.active = Some(descriptor);
     }
 
-    /// 清除当前活跃通知。
     pub fn clear(&mut self) {
         self.active = None;
     }
 
-    /// 若当前通知与指定来源键匹配则清除。
     pub fn clear_if_source(&mut self, source_key: &str) {
         if self
             .active
@@ -356,13 +298,11 @@ impl ActiveNoticeState {
         }
     }
 
-    /// 返回当前原始通知描述符。
     #[must_use]
     pub const fn active(&self) -> Option<&NoticeDescriptor> {
         self.active.as_ref()
     }
 
-    /// 按指定语种实时重译当前活跃通知。
     #[must_use]
     pub fn render_for_locale(&self, locale: Locale) -> Option<RenderedNotice> {
         self.active
@@ -472,7 +412,6 @@ mod tests {
                 let s = SandboxStrings::for_locale(locale);
                 assert!(!getter(&s).is_empty(), "empty `{key}` for {locale:?}");
             }
-            // 这些词条在简/繁中文中字形完全相同。
             let same_cjk = matches!(
                 key,
                 "app_title"

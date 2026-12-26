@@ -1,11 +1,3 @@
-//! Mesa Lavapipe 无头端到端集成测试：验证程序化天空盒 Pass（`SkyAtmospherePart`）与太阳方向 IBL 联动（Issue #201）。
-//!
-//! 本测试文件验证：
-//! 1. `SkyAtmospherePart` 作为画风中立零件独立挂入 `RenderGraph`（零 `unbound-engine` 依赖），在 HDR 颜色画布上渲染无接缝程序化天空盒；
-//! 2. 调整主光太阳高度角与方位角时，正午呈现冷蓝天顶、黄昏呈现暖色地平线，太阳亮斑质心随方位角准确移动，且全程无 NaN/Inf；
-//! 3. 绑定 Reverse-Z 深度画布时，天空盒仅填充背景像素，绝不遮挡前景几何体；
-//! 4. `ProceduralIblResources::create_from_sky` 与 `update_prefilter_from_sky` 在真实 Vulkan/Lavapipe 下完成 GPU 上传与原地刷新，且环境色温与主方向同步变化。
-
 use glam::Mat4;
 use unbound_3d_core::{
     CameraProjection, CameraState, CullMode, MaterialHandle, PbrVertex, RenderLayerMask,
@@ -26,7 +18,6 @@ use unbound_3d_render::{
     perspective_rh_zo_reverse_z_glam,
 };
 
-/// 构造面向 +Z 方向的单位正方形网格（局部坐标 `[-half, +half]`，位于 `z = 0` 平面）。
 fn unit_front_quad(half_extent: f32) -> (Vec<PbrVertex>, Vec<u32>) {
     let normal = [0.0, 0.0, 1.0];
     let tangent = [1.0, 0.0, 0.0, 1.0];
@@ -68,7 +59,6 @@ fn unit_front_quad(half_extent: f32) -> (Vec<PbrVertex>, Vec<u32>) {
     (vertices, indices)
 }
 
-/// 仅挂载 `SkyAtmospherePart` + `BloomTonemapPart` 的独立天空盒测试策略。
 struct StandaloneSkyStrategy {
     sky: SkyAtmospherePart,
     post: BloomTonemapPart,
@@ -125,7 +115,6 @@ impl RenderStrategy for StandaloneSkyStrategy {
     }
 }
 
-/// 前景 Reverse-Z 深度预通道 + 前景 HDR 颜色填充 + `SkyAtmospherePart` 远平面背景填充策略。
 struct ForegroundWithSkyStrategy {
     prepass: DepthNormalPrepassPart,
     sky: SkyAtmospherePart,
@@ -169,7 +158,6 @@ impl RenderStrategy for ForegroundWithSkyStrategy {
             usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::SAMPLED | CanvasUsage::TRANSFER_SRC,
         });
 
-        // 模拟前景主 Pass：写入明确的前景标记色；随后由 SkyAtmospherePart 借深度测试仅覆盖背景区域。
         plan.add_pass(PassDesc {
             name: "foreground_hdr_fill".to_owned(),
             kind: PassKind::Graphics,
@@ -210,7 +198,6 @@ impl RenderStrategy for ForegroundWithSkyStrategy {
     }
 }
 
-/// 计算指定行区间 `[y_start, y_end)` 的 HDR RGB 均值。
 fn mean_hdr_rgb_rows(pixels: &[[f32; 4]], width: u32, y_start: u32, y_end: u32) -> [f32; 3] {
     let mut sum = [0.0_f64; 3];
     let mut count = 0_u64;
@@ -231,7 +218,6 @@ fn mean_hdr_rgb_rows(pixels: &[[f32; 4]], width: u32, y_start: u32, y_end: u32) 
     ]
 }
 
-/// 统计 HDR 帧中最大亮度像素的坐标与亮度值（用于验证太阳亮斑位置与能量）。
 fn find_brightest_pixel(pixels: &[[f32; 4]], width: u32, height: u32) -> (u32, u32, f32) {
     let mut best_x = 0_u32;
     let mut best_y = 0_u32;
@@ -257,7 +243,6 @@ fn sky_atmosphere_noon_vs_sunset_and_sun_azimuth_regression_on_lavapipe() {
 
     let width = 96_u32;
     let height = 64_u32;
-    // 相机沿 -Z 平视微仰，同时覆盖天顶、地平线与太阳盘区域。
     let camera = CameraState {
         position: [0.0, 0.0, 0.0],
         target: [0.0, 0.25, -1.0],
@@ -275,7 +260,6 @@ fn sky_atmosphere_noon_vs_sunset_and_sun_azimuth_regression_on_lavapipe() {
         .with_canvas("sky_atmosphere", "sky_hdr")
         .with_primary("post_tonemap");
 
-    // 场景 1：正午高太阳（偏蓝天顶 + 高亮太阳盘位于画面上半部）
     let mut noon_cfg = SkyAtmosphereConfig::from_sun_direction([0.0, 0.62, -0.78]);
     noon_cfg.load_existing_color = false;
     let mut noon_strategy = StandaloneSkyStrategy {
@@ -298,7 +282,6 @@ fn sky_atmosphere_noon_vs_sunset_and_sun_azimuth_regression_on_lavapipe() {
         "noon sky HDR pixels must be finite and non-negative"
     );
 
-    // 顶部天区应明显呈蓝色（B > R）。
     let noon_upper = mean_hdr_rgb_rows(&noon_hdr, width, 0, 10);
     assert!(
         noon_upper[2] > noon_upper[0],
@@ -315,7 +298,6 @@ fn sky_atmosphere_noon_vs_sunset_and_sun_azimuth_regression_on_lavapipe() {
         "high-elevation noon sun should appear in upper half of frame, got y={noon_peak_y}"
     );
 
-    // 场景 2：黄昏低太阳（地平线附近暖橙色温，R/B 显著高于正午）
     let mut sunset_cfg = SkyAtmosphereConfig::from_sun_direction([0.0, 0.06, -0.998]);
     sunset_cfg.load_existing_color = false;
     let mut sunset_strategy = StandaloneSkyStrategy {
@@ -347,7 +329,6 @@ fn sky_atmosphere_noon_vs_sunset_and_sun_azimuth_regression_on_lavapipe() {
         "sunset horizon should be warm (R > B) and warmer than noon: sunset={sunset_mid:?} (R/B={sunset_rb}), noon={noon_mid:?} (R/B={noon_rb})"
     );
 
-    // 场景 3：水平方位角左右偏移，太阳盘亮斑质心随之从左半屏移动到右半屏。
     let mut left_cfg = SkyAtmosphereConfig::from_sun_direction([-0.42, 0.35, -0.84]);
     left_cfg.load_existing_color = false;
     let mut left_strategy = StandaloneSkyStrategy {
@@ -459,7 +440,6 @@ fn sky_atmosphere_respects_reverse_z_depth_without_occluding_foreground() {
         .as_rgba16f_f32()
         .expect("decode scene_hdr");
 
-    // 中心前景像素（Reverse-Z 深度 > 0.0）必须保留前景标记色，不被天空盒覆盖。
     let center_px = hdr[((height / 2) * width + (width / 2)) as usize];
     assert!(
         (center_px[0] - fg_marker[0]).abs() < 0.02
@@ -468,7 +448,6 @@ fn sky_atmosphere_respects_reverse_z_depth_without_occluding_foreground() {
         "foreground center pixel must be preserved by Reverse-Z depth test, got {center_px:?}"
     );
 
-    // 顶部角落背景像素（Reverse-Z 深度 == 0.0）必须由天空盒填充为蓝天（B > R 且明显偏离前景绿色）。
     let top_corner_px = hdr[0];
     assert!(
         top_corner_px.iter().all(|c| c.is_finite() && *c >= 0.0),
@@ -496,12 +475,10 @@ fn procedural_ibl_syncs_and_updates_in_place_on_lavapipe() {
     assert!(ibl.vram_bytes() > 0);
     let initial_image = ibl.prefilter_env.image;
 
-    // 切换至黄昏太阳方向并原地刷新 GPU 预滤波 Cubemap，验证零句柄重建与零 Vulkan 报错。
     ibl.update_prefilter_from_sky(ctx, command_pool, &sunset_ibl_params)
         .expect("update sky-linked IBL cubemap in place");
     assert_eq!(ibl.prefilter_env.image, initial_image);
 
-    // 同步验证 CPU 端辐射摘要与太阳方位角变化一致且无 NaN/Inf。
     let noon_summary = sample_sky_ibl_summary(&noon_ibl_params);
     let sunset_summary = sample_sky_ibl_summary(&sunset_ibl_params);
     assert!(noon_summary.zenith_radiance[2] > noon_summary.zenith_radiance[0]);

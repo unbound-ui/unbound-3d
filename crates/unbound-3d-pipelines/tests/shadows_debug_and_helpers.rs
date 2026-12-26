@@ -1,5 +1,3 @@
-//! 无头 Mesa Lavapipe（`UNBOUND_TEST_GPU=cpu`）阴影、全套调试着色模式、动态光栅态与辅助线框回归测试。
-
 use unbound_3d_core::{
     Aabb, CameraProjection, CameraState, CullMode, DebugShadingMode, EnvironmentSource, FrontFace,
     LightingConfig, MeshData, PbrMaterial, PbrVertex, RenderQualityTier, Submesh,
@@ -71,8 +69,6 @@ fn mean_abs_diff(a: &[u8], b: &[u8]) -> f32 {
 fn shadow_map_casts_dark_region_and_respects_quality_tiers() {
     let mut renderer = HeadlessRenderer::new().expect("headless renderer");
 
-    // 接收面位于 z = 0，遮挡面位于上方前方 (y in [0.4, 1.0], z = 0.8)。
-    // 45 度主光 [0, 0.707, 0.707] 会把阴影投射在接收面中央 (x = 0, y = -0.1)，而右侧 (x = 0.9, y = -0.1) 保持受光。
     let (mut verts, mut indices) =
         quad_verts(-1.4, -1.4, 1.4, 1.4, 0.0, [0.0, 0.0, 1.0], [1.0, 1.0, 1.0]);
     let (occ_v, occ_i) = quad_verts(
@@ -108,7 +104,6 @@ fn shadow_map_casts_dark_region_and_respects_quality_tiers() {
         exposure: 1.0,
     };
 
-    // 1. Preview 档位关闭阴影（分辨率 0），阴影区与受光区亮度应基本一致。
     input.quality_tier = RenderQualityTier::Preview;
     input.shadows_enabled = true;
     let preview_img = renderer.render_rgba8(&input).expect("render preview");
@@ -120,7 +115,6 @@ fn shadow_map_casts_dark_region_and_respects_quality_tiers() {
         "Preview tier must disable shadows: shadow={prev_shadow_px:?} lit={prev_lit_px:?}"
     );
 
-    // 2. Studio 档位启用 1024x1024 PCF 阴影，中心阴影区应显著暗于受光区。
     input.quality_tier = RenderQualityTier::Studio;
     let studio_img = renderer.render_rgba8(&input).expect("render studio");
     assert_eq!(renderer.renderer().shadow_map_resolution(), 1024);
@@ -131,7 +125,6 @@ fn shadow_map_casts_dark_region_and_respects_quality_tiers() {
         "Studio shadow map must darken occluded region: shadow={studio_shadow_px:?} lit={studio_lit_px:?}"
     );
 
-    // 3. Ultra 档位启用 2048x2048 PCF 阴影。
     input.quality_tier = RenderQualityTier::Ultra;
     let ultra_img = renderer.render_rgba8(&input).expect("render ultra");
     assert_eq!(renderer.renderer().shadow_map_resolution(), 2048);
@@ -142,7 +135,6 @@ fn shadow_map_casts_dark_region_and_respects_quality_tiers() {
         "Ultra shadow map must darken occluded region: shadow={ultra_shadow_px:?} lit={ultra_lit_px:?}"
     );
 
-    // 4. 显式关闭 shadows_enabled 时即使 Ultra 档位也不启用阴影。
     input.shadows_enabled = false;
     let off_img = renderer.render_rgba8(&input).expect("render shadows off");
     assert_eq!(renderer.renderer().shadow_map_resolution(), 0);
@@ -158,7 +150,6 @@ fn shadow_map_casts_dark_region_and_respects_quality_tiers() {
 fn all_eleven_debug_modes_and_matcap_produce_distinct_valid_outputs() {
     let mut renderer = HeadlessRenderer::new().expect("headless renderer");
 
-    // 构造前后两层部分重叠的彩色四边形（前层略微倾斜以便 Faceted/Normals/Depth/Overdraw 均有清晰信号）。
     let (mut verts, mut indices) = quad_verts(
         -0.85,
         -0.85,
@@ -237,7 +228,6 @@ fn all_eleven_debug_modes_and_matcap_produce_distinct_valid_outputs() {
         );
     }
 
-    // 定向校验关键模式语义。
     let by_mode = |target: DebugShadingMode| -> &[u8] {
         &renders
             .iter()
@@ -246,14 +236,12 @@ fn all_eleven_debug_modes_and_matcap_produce_distinct_valid_outputs() {
             .1
     };
 
-    // Normals: +Z 主导 -> 蓝通道最高。
     let n_px = pixel_at(by_mode(DebugShadingMode::Normals), 64, 12, 32);
     assert!(
         n_px[2] > n_px[0] + 30 && n_px[2] > n_px[1] + 30,
         "Normals={n_px:?}"
     );
 
-    // VertexColor: 前层中心偏红，外围后层偏绿。
     let vc_center = pixel_at(by_mode(DebugShadingMode::VertexColor), 64, 32, 32);
     let vc_outer = pixel_at(by_mode(DebugShadingMode::VertexColor), 64, 12, 32);
     assert!(
@@ -265,7 +253,6 @@ fn all_eleven_debug_modes_and_matcap_produce_distinct_valid_outputs() {
         "VertexColor outer={vc_outer:?}"
     );
 
-    // Depth: 近处前层中心必须亮于远处后层外围。
     let d_center = pixel_at(by_mode(DebugShadingMode::Depth), 64, 32, 32);
     let d_outer = pixel_at(by_mode(DebugShadingMode::Depth), 64, 12, 32);
     assert!(
@@ -273,7 +260,6 @@ fn all_eleven_debug_modes_and_matcap_produce_distinct_valid_outputs() {
         "Depth center={d_center:?} outer={d_outer:?}"
     );
 
-    // Overdraw: 两层重叠中心必须显著亮于单层外围。
     let od_center = pixel_at(by_mode(DebugShadingMode::Overdraw), 64, 32, 32);
     let od_outer = pixel_at(by_mode(DebugShadingMode::Overdraw), 64, 12, 32);
     assert!(
@@ -281,7 +267,6 @@ fn all_eleven_debug_modes_and_matcap_produce_distinct_valid_outputs() {
         "Overdraw center={od_center:?} must exceed single-layer outer={od_outer:?}"
     );
 
-    // MatCap 自定义纹理槽绑定校验（洋红色 1x1 MatCap）。
     let custom_matcap = TextureRgba8::new(1, 1, vec![255, 30, 220, 255]).expect("matcap");
     renderer
         .upload_texture(99, &custom_matcap)
@@ -348,7 +333,6 @@ fn dynamic_cull_mode_and_front_face_control_visibility() {
 fn ground_grid_and_aabb_wireframe_render_with_depth_occlusion_and_up_axis() {
     let mut renderer = HeadlessRenderer::new().expect("headless renderer");
 
-    // 1. 验证 Y-Up 与 Z-Up 世界地面网格可见性。
     let mut input = RenderPassInput::new(64, 64);
     input.clear_color = [0.0, 0.0, 0.0, 1.0];
     input.quality_tier = RenderQualityTier::Preview;
@@ -400,7 +384,6 @@ fn ground_grid_and_aabb_wireframe_render_with_depth_occlusion_and_up_axis() {
         .count();
     assert!(zup_lit > 40, "Z-Up ground grid must be visible: {zup_lit}");
 
-    // 2. 验证 AABB 框线叠加与主场景深度缓冲遮挡交互。
     let (verts, indices) = quad_verts(-0.5, -0.5, 0.5, 0.5, 1.0, [0.0, 0.0, 1.0], [1.0, 1.0, 1.0]);
     let mat = PbrMaterial::default()
         .with_base_color([0.0, 0.0, 0.0, 1.0])
@@ -426,7 +409,6 @@ fn ground_grid_and_aabb_wireframe_render_with_depth_occlusion_and_up_axis() {
         .render_rgba8(&occ_input)
         .expect("render mesh without ground grid");
 
-    // 中心位于 z=1.0 的纯蓝不透明四边形必须完全遮挡其后方 z=0.0 的红/绿地面主轴线。
     let center_px = pixel_at(&occ_img, 64, 32, 32);
     let center_no_grid = pixel_at(&no_grid_img, 64, 32, 32);
     assert_eq!(
@@ -438,7 +420,6 @@ fn ground_grid_and_aabb_wireframe_render_with_depth_occlusion_and_up_axis() {
         "occluder center must stay blue: {center_px:?}"
     );
 
-    // 外围应可见黄色 AABB 框线（R > 120, G > 100, B < 90）。
     let aabb_yellow_pixels = occ_img
         .as_chunks::<4>()
         .0
@@ -493,7 +474,6 @@ fn material_and_wireframe_overrides_affect_pixels_and_clear_restores_native() {
         exposure: 1.0,
     };
 
-    // 1. 粗糙度覆盖生效，且清除回 None 后像素与原生材质严格一致。
     let native_img = renderer.render_rgba8(&input).expect("render native");
     let native_px = pixel_at(&native_img, 64, 32, 32);
 
@@ -516,7 +496,6 @@ fn material_and_wireframe_overrides_affect_pixels_and_clear_restores_native() {
         "clearing roughness_override must restore native material pixels"
     );
 
-    // 2. 金属度覆盖生效，且清除回 None 后像素与原生材质严格一致。
     input.metallic_override = Some(1.0);
     let metal_ovr_img = renderer
         .render_rgba8(&input)
@@ -535,7 +514,6 @@ fn material_and_wireframe_overrides_affect_pixels_and_clear_restores_native() {
         "clearing metallic_override must restore native material pixels"
     );
 
-    // 3. 线框颜色与不透明度覆盖在 Wireframe 模式下真实改变输出像素。
     input.debug_mode = DebugShadingMode::Wireframe;
     input.wireframe_color = [1.0, 0.1, 0.1, 1.0];
     input.wireframe_opacity = 1.0;
@@ -579,12 +557,10 @@ fn helper_lines_and_msaa_pipelines_are_cached_across_steady_frames() {
     input.ground_elevation = -1.0;
     input.requested_msaa = 1;
 
-    // 首帧渲染：触发一次辅助线框上传并缓存 1x MSAA 管线集。
     let frame1 = renderer.render_rgba8(&input).expect("render frame 1");
     assert_eq!(renderer.renderer().helper_lines_upload_count(), 1);
     assert_eq!(renderer.renderer().cached_pbr_pipeline_set_count(), 1);
 
-    // 稳态重复渲染（仅相机移动，辅助线框配置与包围盒未变）：不重复上传 line_vbo。
     input.camera.position = [0.25, 0.15, 3.5];
     let _frame2 = renderer.render_rgba8(&input).expect("render frame 2");
     assert_eq!(
@@ -593,12 +569,10 @@ fn helper_lines_and_msaa_pipelines_are_cached_across_steady_frames() {
         "steady-state frames must reuse cached helper line VBO without re-uploading"
     );
 
-    // 修改地面网格高程：缓存失效并触发一次新的辅助线框上传。
     input.ground_elevation = -0.5;
     let _frame3 = renderer.render_rgba8(&input).expect("render frame 3");
     assert_eq!(renderer.renderer().helper_lines_upload_count(), 2);
 
-    // 在 4x 与 1x MSAA 之间往返切换：管线集合缓存上限 <= 2 且像素输出保持一致。
     input.requested_msaa = 4;
     let _frame4 = renderer.render_rgba8(&input).expect("render 4x");
     let cached_after_4x = renderer.renderer().cached_pbr_pipeline_set_count();

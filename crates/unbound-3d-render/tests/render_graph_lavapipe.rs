@@ -1,12 +1,3 @@
-//! Mesa Lavapipe（`UNBOUND_TEST_GPU=cpu`）离屏 `RenderGraphExecutor` 多 Pass 集成测试。
-//!
-//! 覆盖工单 #171 全部 GPU 执行器验收项：
-//! - 任意格式与维度画布（MRT `Rgba8Unorm` + `Rgba16Float`、`Depth+Stencil` `D32FloatS8Uint`、`D3`、`D2Array`、`Cube`）；
-//! - Graphics Pass（Dynamic Rendering）与 Compute Pass（真实 SPIR-V `vkCmdDispatch`）混排与自动 `Synchronization2` 屏障；
-//! - 跨帧 `History` 双缓冲 Ping-Pong 累积与窗口缩放自动重建；
-//! - 瞬态画布物理显存别名复用（验证物理槽位收敛与真实 VRAM 降低）；
-//! - 确定性 `RenderDiagnosticsSnapshot` 输出与 JSON 往返校验。
-
 use ash::vk;
 use unbound_3d_render::vk_helpers::{
     GpuBuffer, ImageBarrierDesc, ImageSubresourceBarrierDesc, cmd_transition_image,
@@ -19,12 +10,6 @@ use unbound_3d_render::{
     RenderGraphExecutor, RenderPassStatus, StoreOp, StrategyFramePlan,
 };
 
-/// 最小 GLSL 450 计算着色器（已通过 `glslc --target-env=vulkan1.3 -O` 编译为 SPIR-V）：
-/// - `binding 0`：`src_mrt0`（readonly `rgba8`）
-/// - `binding 1`：`history_prev`（readonly `rgba8`）
-/// - `binding 2`：`history_curr`（writeonly `rgba8`）
-///
-/// 计算逻辑：`history_curr[xy] = clamp(history_prev[xy] + src_mrt0[xy], 0.0, 1.0)`。
 #[rustfmt::skip]
 const ACCUMULATE_COMP_SPV: &[u32] = &[
     0x0723_0203, 0x0001_0600, 0x000d_000b, 0x0000_0054, 0x0000_0000, 0x0002_0011, 0x0000_0001, 0x0002_0011,
@@ -69,7 +54,6 @@ const ACCUMULATE_COMP_SPV: &[u32] = &[
     0x0001_0038,
 ];
 
-/// 测试专用的最小 Compute Pipeline 包装（负责创建与释放 3 个 Storage Image 描述符）。
 struct AccumulateComputeHelper {
     device: ash::Device,
     shader: vk::ShaderModule,
@@ -324,7 +308,6 @@ fn lavapipe_graphics_compute_history_and_resize_roundtrip() {
             usage: CanvasUsage::COLOR_ATTACHMENT,
         });
 
-        // Pass 1: Graphics MRT + Depth+Stencil（自动 Dynamic Rendering 清屏产出本帧 MRT0 颜色）。
         plan.add_pass(PassDesc {
             name: "gbuffer_mrt".to_owned(),
             kind: PassKind::Graphics,
@@ -369,7 +352,6 @@ fn lavapipe_graphics_compute_history_and_resize_roundtrip() {
             commands: Vec::new(),
         });
 
-        // Pass 2: Compute（读取 MRT0 + History 上一帧，累积写入 History 当前帧）。
         plan.add_pass(PassDesc {
             name: "temporal_accumulate".to_owned(),
             kind: PassKind::Compute,
@@ -394,7 +376,6 @@ fn lavapipe_graphics_compute_history_and_resize_roundtrip() {
             commands: Vec::new(),
         });
 
-        // Pass 3: 将 History 当前帧拷贝至最终输出画布。
         plan.add_pass(PassDesc {
             name: "copy_history_to_output".to_owned(),
             kind: PassKind::Compute,
@@ -415,7 +396,6 @@ fn lavapipe_graphics_compute_history_and_resize_roundtrip() {
             commands: Vec::new(),
         });
 
-        // 死 Pass：无下游消费且非 side_effect，应被 RenderGraph 自动剔除。
         plan.add_pass(PassDesc {
             name: "dead_debug_pass".to_owned(),
             kind: PassKind::Graphics,
@@ -526,7 +506,6 @@ fn lavapipe_graphics_compute_history_and_resize_roundtrip() {
                             }
                         })?;
 
-                    // 将最终输出画布从 TransferDst 转为 TransferSrc 并拷贝至回读缓冲。
                     cmd_transition_image(
                         &ctx.device,
                         cmd,
@@ -578,7 +557,6 @@ fn lavapipe_graphics_compute_history_and_resize_roundtrip() {
             (pixels, snapshot.expect("snapshot populated"))
         };
 
-    // Frame 0 (32x32): history_prev 自动清零 -> 输出应等于 clear_0 = [0.25, 0.25, 0.0, 1.0]。
     let (frame0_px, snap0) = run_frame(&mut executor, 32, 32, [0.25, 0.25, 0.0, 1.0]);
     assert_rgba_approx(
         [frame0_px[0], frame0_px[1], frame0_px[2], frame0_px[3]],
@@ -594,8 +572,6 @@ fn lavapipe_graphics_compute_history_and_resize_roundtrip() {
     );
     assert!(snap0.vram_bytes > 0);
 
-    // Frame 1 (32x32): history_prev 持有 Frame 0 的 [0.25, 0.25, 0.0]，叠加 clear_1 = [0.25, 0.0, 0.50]
-    // -> 跨帧累积输出应为 [0.50, 0.25, 0.50, 1.0] ≈ [128, 64, 128, 255]。
     let (frame1_px, snap1) = run_frame(&mut executor, 32, 32, [0.25, 0.0, 0.50, 1.0]);
     assert_rgba_approx(
         [frame1_px[0], frame1_px[1], frame1_px[2], frame1_px[3]],
@@ -612,8 +588,6 @@ fn lavapipe_graphics_compute_history_and_resize_roundtrip() {
         serde_json::from_str(&json).expect("deserialize diagnostics");
     assert!(decoded.eq_deterministic(&snap1));
 
-    // Frame 2 (窗口缩放到 48x24): 自动重建全部瞬态与 History 画布并重置 history_prev 为 0
-    // -> 输出应等于 clear_2 = [0.0, 0.50, 0.25, 1.0] ≈ [0, 128, 64, 255]。
     let (frame2_px, snap2) = run_frame(&mut executor, 48, 24, [0.0, 0.50, 0.25, 1.0]);
     let last_px_offset = ((23 * 48 + 47) * 4) as usize;
     assert_rgba_approx(
@@ -637,7 +611,6 @@ fn lavapipe_transient_canvas_aliasing_reuses_physical_vram() {
     let headless = HeadlessDevice::new().expect("headless Vulkan 1.3 Lavapipe device must init");
     let ctx = headless.device_context().clone();
 
-    // 1. 不相交生命周期的 tmp_a [0, 1] 与 tmp_b [2, 2]（通过 bridge 串联）：应共享 1 个物理瞬态槽位。
     let mut aliased_plan = StrategyFramePlan::new(CanvasDesc {
         name: "tmp_b".to_owned(),
         format: CanvasFormat::Rgba8Unorm,
@@ -772,7 +745,6 @@ fn lavapipe_transient_canvas_aliasing_reuses_physical_vram() {
         Some(true)
     );
 
-    // 2. 重叠生命周期的 tmp_a 与 tmp_b（同 Pass MRT 并发写入）：必须分配 2 个独立槽位且显存更大。
     let mut overlap_plan = StrategyFramePlan::new(CanvasDesc {
         name: "tmp_b".to_owned(),
         format: CanvasFormat::Rgba8Unorm,
@@ -975,7 +947,7 @@ fn lavapipe_multi_mip_canvas_per_mip_views_and_barriers() {
             height: 16,
         },
         msaa_samples: 1,
-        mip_levels: 0, // 0 表示完整金字塔：floor(log2(16)) + 1 = 5
+        mip_levels: 0,
         lifetime: CanvasLifetime::Transient,
         usage: CanvasUsage::STORAGE | CanvasUsage::SAMPLED,
     });
@@ -1025,7 +997,6 @@ fn lavapipe_multi_mip_canvas_per_mip_views_and_barriers() {
                 assert_eq!(cube.array_layers, 6);
                 verified_pyramid_image = pyr.image;
 
-                // 执行逐 mip 精细屏障原语：将 mip 0 过渡到 SHADER_READ_ONLY_OPTIMAL（供 mip 1 读取）
                 cmd_transition_image_subresource(
                     &ctx.device,
                     p.cmd,
@@ -1042,7 +1013,6 @@ fn lavapipe_multi_mip_canvas_per_mip_views_and_barriers() {
                         vk::AccessFlags2::SHADER_SAMPLED_READ,
                     ),
                 );
-                // 再恢复回 GENERAL，保证与后续执行器布局跟踪一致
                 cmd_transition_image_subresource(
                     &ctx.device,
                     p.cmd,
@@ -1067,7 +1037,6 @@ fn lavapipe_multi_mip_canvas_per_mip_views_and_barriers() {
         .expect("multi-mip canvas allocation and per-mip barriers must succeed on Lavapipe");
 
     assert_ne!(verified_pyramid_image, vk::Image::null());
-    // 验证 CanvasPool 已为每个瞬态槽位（slot 0 = hiz_pyramid 5-mip，slot 1 = prefilter_env 3-mip）分配独立有效的 per-mip ImageView
     let mut seen_views = std::collections::HashSet::new();
     for mip in 0..5 {
         let view = executor
@@ -1100,7 +1069,6 @@ fn lavapipe_history_invalidation_state_machine() {
     let ctx = headless.device_context().clone();
     let mut executor = RenderGraphExecutor::new(ctx);
 
-    // 初始状态：首帧历史必然无效且标记 FIRST_FRAME
     assert!(!executor.is_history_valid());
     assert!(
         executor
@@ -1141,7 +1109,6 @@ fn lavapipe_history_invalidation_state_machine() {
         commands: Vec::new(),
     });
 
-    // 帧 1 提交后历史恢复有效
     headless
         .submit_one_time(|cmd| {
             let _ = executor.execute_plan(cmd, &plan, 16, 16, &[], |_| {
@@ -1156,7 +1123,6 @@ fn lavapipe_history_invalidation_state_machine() {
         HistoryResetReason::NONE
     );
 
-    // 显式触发 CAMERA_CUT | ENV_CHANGE 使历史失效
     executor.invalidate_history(HistoryResetReason::CAMERA_CUT | HistoryResetReason::ENV_CHANGE);
     assert!(!executor.is_history_valid());
     assert!(
@@ -1170,7 +1136,6 @@ fn lavapipe_history_invalidation_state_machine() {
             .contains(HistoryResetReason::ENV_CHANGE)
     );
 
-    // 帧 2 提交后再次恢复有效
     headless
         .submit_one_time(|cmd| {
             let _ = executor.execute_plan(cmd, &plan, 16, 16, &[], |_| {
@@ -1185,7 +1150,6 @@ fn lavapipe_history_invalidation_state_machine() {
         HistoryResetReason::NONE
     );
 
-    // 视口 Resize 期间自动置位 RESIZE 失效标志，完成后恢复有效
     headless
         .submit_one_time(|cmd| {
             let _ = executor.execute_plan(cmd, &plan, 32, 24, &[], |_| {
@@ -1194,7 +1158,6 @@ fn lavapipe_history_invalidation_state_machine() {
             Ok(())
         })
         .expect("frame 3 resize execute");
-    // 手动单独验证 MANUAL_RESET 置位逻辑
     executor.invalidate_history(HistoryResetReason::MANUAL_RESET);
     let saw_manual_invalid = !executor.is_history_valid()
         && executor

@@ -1,15 +1,3 @@
-//! 可直接嵌入任意 `unbound-ui` 桌面窗口的通用 3D 渲染调试检视面板（`Viewport3DDebugInspectorPanel`）。
-//!
-//! 职责边界与零重复代码设计：
-//! - 零直接 Vulkan 依赖，纯 CPU 布局、图元发射、命中测试与无障碍树构建；
-//! - 支持自动枚举的中间 Pass 缓冲下拉切换（Beauty / Depth / Normal / CSM Cascade / GTAO / Bloom / HDR 等，
-//!   由宿主构图计划动态枚举，绝不硬编码 PBR Pass 名称）；
-//! - 支持一键抓图触发与最近快照摘要展示；
-//! - 支持 `RenderLayerMask` 分层可见性开关与全显重置；
-//! - 支持 Slang 异步热重载状态徽章（Idle / Compiling / OK / Error）、结构化错误诊断提示与手动重载按钮；
-//! - 启用 `feature = "host-bridge"` 时可直接绑定 [`unbound_3d_host::Viewport3DHostController`]，
-//!   供独立 3D 软件与 `unbound-engine` 编辑器零重复代码直接复用。
-
 use accesskit::Role;
 use unbound_3d_core::RenderLayerMask;
 use unbound_a11y::A11yNode;
@@ -24,34 +12,24 @@ use unbound_widgets::{ControlState, OverlayElevationTier, SurfaceChrome, WidgetO
 
 use crate::viewport_3d::VIEWPORT_3D_DEFAULT_Z;
 
-/// 调试检视面板默认逻辑宽度（与 280px 侧栏停靠面板对齐）。
 pub const DEBUG_INSPECTOR_DEFAULT_WIDTH: f32 = 280.0;
 
-/// 调试检视面板默认绘制层级键。
 pub const DEBUG_INSPECTOR_DEFAULT_Z: u16 = VIEWPORT_3D_DEFAULT_Z + 14;
 
-/// 调试检视面板底板子节点偏移量。
 pub const DEBUG_INSPECTOR_BG_SUB_OFFSET: u64 = 500;
 
-/// 中间缓冲下拉触发按钮子节点偏移量。
 pub const DEBUG_INSPECTOR_DROPDOWN_SUB_OFFSET: u64 = 501;
 
-/// 一键抓图按钮子节点偏移量。
 pub const DEBUG_INSPECTOR_CAPTURE_SUB_OFFSET: u64 = 502;
 
-/// 渲染层全显重置按钮子节点偏移量。
 pub const DEBUG_INSPECTOR_LAYERS_ALL_SUB_OFFSET: u64 = 503;
 
-/// 手动触发着色器热重载按钮子节点偏移量。
 pub const DEBUG_INSPECTOR_RELOAD_SUB_OFFSET: u64 = 504;
 
-/// 中间缓冲下拉选项起始子节点偏移量（支持最多 64 个选项）。
 pub const DEBUG_INSPECTOR_OPTION_BASE_OFFSET: u64 = 520;
 
-/// `RenderLayerMask` 分层开关按钮起始子节点偏移量（支持最多 64 层）。
 pub const DEBUG_INSPECTOR_LAYER_BASE_OFFSET: u64 = 600;
 
-/// 单个下拉列表允许分配的最大选项数量。
 pub const DEBUG_INSPECTOR_MAX_OPTIONS: usize = 64;
 
 const PANEL_RADIUS: f32 = 8.0;
@@ -70,26 +48,16 @@ const RELOAD_BUTTON_WIDTH: f32 = 64.0;
 const ALL_BUTTON_WIDTH: f32 = 42.0;
 const LAYER_COLUMNS: usize = 4;
 
-/// 调试检视面板可本地化英文默认文案表。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Viewport3DDebugInspectorLabels<'a> {
-    /// 面板标题。
     pub title: &'a str,
-    /// 中间缓冲检视分区标题。
     pub pass_buffer: &'a str,
-    /// 默认主输出缓冲名称。
     pub beauty: &'a str,
-    /// 一键抓图按钮文案。
     pub capture: &'a str,
-    /// 渲染层掩码分区标题。
     pub layers: &'a str,
-    /// 渲染层全显按钮文案。
     pub layers_all: &'a str,
-    /// 着色器热重载分区标题。
     pub shader_reload: &'a str,
-    /// 手动重载按钮文案。
     pub reload_now: &'a str,
-    /// 无热重载错误时的提示文案。
     pub no_diagnostics: &'a str,
 }
 
@@ -109,29 +77,19 @@ impl Default for Viewport3DDebugInspectorLabels<'static> {
     }
 }
 
-/// 调试面板中间 Pass 缓冲下拉列表中的单个可选项（由构图计划动态枚举生成）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DebugBufferOption {
-    /// 选项唯一标识（如 `"beauty"` 或 `"<pass>::<canvas>::<layer>"`）。
     pub id: String,
-    /// 面板展示标签（如 `"Beauty"`、`"Depth (prepass_depth)"`、`"CSM Cascade 0"`）。
     pub label: String,
-    /// 对应 Pass 逻辑名称（`None` 表示恢复正常 Beauty 主输出）。
     pub pass_name: Option<String>,
-    /// 对应画布逻辑名称（`None` 表示使用 Pass 主输出或 Beauty）。
     pub canvas_name: Option<String>,
-    /// 重映射模式短标签（如 `"RGB"`、`"Linear Depth"`、`"World Normal"`）。
     pub remap_label: String,
-    /// 目标数组切片层索引（普通 2D 画布为 `0`）。
     pub array_layer: u32,
-    /// 画布总数组层数。
     pub array_layers: u32,
-    /// 当前是否支持零回读实时检视。
     pub inspectable: bool,
 }
 
 impl DebugBufferOption {
-    /// 构造默认 Beauty 主输出选项（始终作为下拉列表第 0 项）。
     #[must_use]
     pub fn beauty() -> Self {
         Self {
@@ -146,24 +104,19 @@ impl DebugBufferOption {
         }
     }
 
-    /// 判断本选项是否为 Beauty 主输出。
     #[must_use]
     pub const fn is_beauty(&self) -> bool {
         self.pass_name.is_none()
     }
 }
 
-/// 调试面板中的单个 `RenderLayerMask` 分层可见性开关项。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DebugLayerToggle {
-    /// 目标层索引（合法范围 `0..64`）。
     pub bit_index: u32,
-    /// 按钮显示标签（如 `"L0"`、`"Scene"`、`"Toon"`）。
     pub label: String,
 }
 
 impl DebugLayerToggle {
-    /// 创建指定层索引与显示名称的开关项。
     #[must_use]
     pub fn new(bit_index: u32, label: impl Into<String>) -> Self {
         Self {
@@ -172,7 +125,6 @@ impl DebugLayerToggle {
         }
     }
 
-    /// 返回默认的 8 个通用分层开关（`L0`..`L7`，零硬编码业务语义）。
     #[must_use]
     pub fn default_toggles() -> Vec<Self> {
         (0..8_u32)
@@ -181,41 +133,25 @@ impl DebugLayerToggle {
     }
 }
 
-/// 着色器热重载状态徽章与诊断信息纯数据快照。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShaderReloadBadgeState {
-    /// 尚未触发过热重载或未挂载热重载器。
     Idle {
-        /// 受监控着色器数量。
         watched_count: usize,
     },
-    /// 后台工作线程正在异步编译着色器。
     Compiling {
-        /// 正在编译中的任务数。
         pending: usize,
-        /// 受监控着色器总数。
         watched_count: usize,
     },
-    /// 最近一次热重载成功且无错误。
     Ok {
-        /// 当前生效最高版本号。
         version: u64,
-        /// 最近一次编译耗时（毫秒）。
         duration_ms: Option<u64>,
-        /// 累计成功热重载次数。
         total_succeeded: u64,
     },
-    /// 最近一次热重载编译失败（已保留旧版有效 PSO，零黑屏回退）。
     Error {
-        /// 失败的着色器 ID。
         shader_id: String,
-        /// 错误摘要消息。
         summary: String,
-        /// 可选源码定位（如 `"toon.frag.slang:42"`）。
         location: Option<String>,
-        /// 当前保留生效的已知可用版本号。
         retained_version: u64,
-        /// 累计失败次数。
         total_failed: u64,
     },
 }
@@ -227,7 +163,6 @@ impl Default for ShaderReloadBadgeState {
 }
 
 impl ShaderReloadBadgeState {
-    /// 生成用于状态徽章展示的紧凑英文状态文本。
     #[must_use]
     pub fn badge_text(&self) -> String {
         match self {
@@ -247,7 +182,6 @@ impl ShaderReloadBadgeState {
         }
     }
 
-    /// 若当前处于失败态，返回可供面板展示的单行结构化诊断文本。
     #[must_use]
     pub fn diagnostic_line(&self) -> Option<String> {
         match self {
@@ -265,34 +199,23 @@ impl ShaderReloadBadgeState {
     }
 }
 
-/// 一键抓图状态与最近快照摘要。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CaptureSnapshotBadge {
-    /// 当前排队等待 GPU 回读的抓图请求数量。
     pub pending_count: usize,
-    /// 最近一次完成抓图的紧凑摘要（如 `"prepass_depth 640x480"`）。
     pub last_summary: Option<String>,
 }
 
-/// 调试检视面板内部可交互子控件标识。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DebugInspectorPart {
-    /// 中间缓冲下拉触发按钮。
     DropdownTrigger,
-    /// 中间缓冲下拉列表第 `idx` 项。
     DropdownOption(usize),
-    /// 一键抓图按钮。
     CaptureButton,
-    /// 渲染层全显重置按钮。
     LayerAllButton,
-    /// 第 `idx` 个渲染层开关按钮。
     LayerToggle(usize),
-    /// 手动触发着色器热重载按钮。
     ReloadButton,
 }
 
 impl DebugInspectorPart {
-    /// 返回确定性子节点偏移量。
     #[must_use]
     pub const fn to_sub_offset(self) -> u64 {
         match self {
@@ -307,13 +230,11 @@ impl DebugInspectorPart {
         }
     }
 
-    /// 结合基准节点 ID 推导子控件命中节点 ID。
     #[must_use]
     pub const fn hit_node(self, base: u64) -> u64 {
         base.wrapping_add(self.to_sub_offset())
     }
 
-    /// 将命中的子节点 ID 反向解码为对应的 [`DebugInspectorPart`]。
     #[must_use]
     pub fn from_hit_node(
         base: u64,
@@ -350,87 +271,51 @@ impl DebugInspectorPart {
     }
 }
 
-/// 调试检视面板点击命中后产出的结构化操作事件。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DebugInspectorAction {
-    /// 展开或收起中间缓冲下拉菜单。
     ToggleDropdown {
-        /// 切换后的展开状态。
         open: bool,
     },
-    /// 切回正常 Beauty 主输出。
     SelectBeauty,
-    /// 选中指定索引的中间缓冲检视项。
     SelectBuffer {
-        /// 选项在 `buffer_options` 中的索引。
         index: usize,
     },
-    /// 触发一键抓取当前激活缓冲或主输出的离屏快照。
     CaptureSnapshot,
-    /// 切换指定层索引的可见性位，并返回更新后的完整 [`RenderLayerMask`]。
     ToggleLayerBit {
-        /// 被切换的层索引（`0..64`）。
         bit_index: u32,
-        /// 切换后的完整掩码。
         mask: RenderLayerMask,
     },
-    /// 将所有渲染层重置为全部可见（[`RenderLayerMask::ALL`]）。
     ShowAllLayers,
-    /// 手动触发全部受监控 `.slang` 着色器的异步热重载。
     TriggerShaderReload,
 }
 
-/// 调试检视面板确定性几何布局快照（用于图元发射、命中区域与纯 CPU 布局单测）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct DebugInspectorLayout {
-    /// 面板外框矩形。
     pub outer: Rect,
-    /// 中间缓冲下拉触发框矩形。
     pub dropdown_trigger: Rect,
-    /// 一键抓图按钮矩形。
     pub capture_button: Rect,
-    /// 展开状态下的中间缓冲下拉选项矩形列表。
     pub dropdown_options: Vec<Rect>,
-    /// 渲染层全显按钮矩形。
     pub layers_all_button: Rect,
-    /// 各渲染层开关按钮矩形列表。
     pub layer_buttons: Vec<Rect>,
-    /// 着色器热重载状态徽章矩形。
     pub reload_badge: Rect,
-    /// 手动热重载按钮矩形。
     pub reload_button: Rect,
-    /// 热重载诊断摘要框矩形（有错误或显示诊断栏时非空）。
     pub diagnostic_box: Option<Rect>,
-    /// 面板内容自然总高度（逻辑像素）。
     pub content_height: f32,
 }
 
-/// 可直接嵌入任意 `unbound-ui` 桌面窗口的通用 3D 渲染调试检视面板。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Viewport3DDebugInspectorPanel {
-    /// 动态枚举得到的可检视中间缓冲列表（第 0 项恒为 Beauty）。
     pub buffer_options: Vec<DebugBufferOption>,
-    /// 当前选中的缓冲选项索引。
     pub selected_buffer_index: usize,
-    /// 中间缓冲下拉菜单是否展开。
     pub dropdown_open: bool,
-    /// 可配置的 `RenderLayerMask` 分层开关列表。
     pub layer_toggles: Vec<DebugLayerToggle>,
-    /// 当前生效的调试层可见性掩码（默认 [`RenderLayerMask::ALL`]）。
     pub layer_visibility_mask: RenderLayerMask,
-    /// 着色器热重载状态徽章与诊断信息。
     pub reload_badge: ShaderReloadBadgeState,
-    /// 一键抓图排队与最近快照摘要。
     pub capture_badge: CaptureSnapshotBadge,
-    /// 当前悬停的子控件（用于高亮视觉反馈）。
     pub hovered_part: Option<DebugInspectorPart>,
-    /// 面板文案表（默认英文）。
     pub labels: Viewport3DDebugInspectorLabels<'static>,
-    /// 基础绘制层级键。
     pub z: u16,
-    /// 是否发射可交互命中区域。
     pub interactive: bool,
-    /// 无障碍区域名称。
     pub alt: &'static str,
 }
 
@@ -441,7 +326,6 @@ impl Default for Viewport3DDebugInspectorPanel {
 }
 
 impl Viewport3DDebugInspectorPanel {
-    /// 创建带默认 Beauty 选项与 8 个通用分层开关的调试检视面板。
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -460,7 +344,6 @@ impl Viewport3DDebugInspectorPanel {
         }
     }
 
-    /// 替换可检视缓冲选项列表（自动保证第 0 项为 Beauty，并安全钳制当前选中索引）。
     #[must_use]
     pub fn with_buffer_options(mut self, mut options: Vec<DebugBufferOption>) -> Self {
         if options.first().is_none_or(|first| !first.is_beauty()) {
@@ -474,55 +357,47 @@ impl Viewport3DDebugInspectorPanel {
         self
     }
 
-    /// 自定义 `RenderLayerMask` 分层开关按钮列表。
     #[must_use]
     pub fn with_layer_toggles(mut self, toggles: Vec<DebugLayerToggle>) -> Self {
         self.layer_toggles = toggles;
         self
     }
 
-    /// 设置当前调试层可见性掩码。
     #[must_use]
     pub const fn with_layer_visibility_mask(mut self, mask: RenderLayerMask) -> Self {
         self.layer_visibility_mask = mask;
         self
     }
 
-    /// 设置当前着色器热重载状态徽章快照。
     #[must_use]
     pub fn with_reload_badge(mut self, badge: ShaderReloadBadgeState) -> Self {
         self.reload_badge = badge;
         self
     }
 
-    /// 设置当前抓图状态摘要快照。
     #[must_use]
     pub fn with_capture_badge(mut self, badge: CaptureSnapshotBadge) -> Self {
         self.capture_badge = badge;
         self
     }
 
-    /// 设置基础绘制层级键。
     #[must_use]
     pub const fn with_z(mut self, z: u16) -> Self {
         self.z = z;
         self
     }
 
-    /// 开关交互命中区域发射。
     #[must_use]
     pub const fn with_interactive(mut self, interactive: bool) -> Self {
         self.interactive = interactive;
         self
     }
 
-    /// 返回当前选中的缓冲选项。
     #[must_use]
     pub fn selected_buffer(&self) -> Option<&DebugBufferOption> {
         self.buffer_options.get(self.selected_buffer_index)
     }
 
-    /// 计算面板及所有子控件在给定矩形内的确定性布局。
     #[must_use]
     pub fn compute_layout(&self, rect: Rect) -> DebugInspectorLayout {
         let ox = if rect.origin.x.is_finite() {
@@ -545,7 +420,6 @@ impl Viewport3DDebugInspectorPanel {
 
         let mut cursor_y = oy + PANEL_PADDING + HEADER_HEIGHT + SECTION_GAP;
 
-        // 1. 中间 Pass 缓冲下拉 + 一键抓图按钮行。
         cursor_y += SECTION_LABEL_HEIGHT + ITEM_GAP;
         let capture_w = CAPTURE_BUTTON_WIDTH.min(inner_w * 0.35);
         let dropdown_w = (inner_w - capture_w - ITEM_GAP).max(40.0);
@@ -570,7 +444,6 @@ impl Viewport3DDebugInspectorPanel {
         }
         cursor_y += SECTION_GAP;
 
-        // 2. RenderLayerMask 分层可见性开关分区。
         let layers_all_button = Rect::new(
             inner_x + inner_w - ALL_BUTTON_WIDTH,
             cursor_y - 2.0,
@@ -595,7 +468,6 @@ impl Viewport3DDebugInspectorPanel {
         }
         cursor_y += SECTION_GAP;
 
-        // 3. 着色器热重载状态徽章 + 手动重载按钮 + 诊断框。
         cursor_y += SECTION_LABEL_HEIGHT + ITEM_GAP;
         let reload_w = RELOAD_BUTTON_WIDTH.min(inner_w * 0.35);
         let badge_w = (inner_w - reload_w - ITEM_GAP).max(40.0);
@@ -639,7 +511,6 @@ impl Viewport3DDebugInspectorPanel {
         }
     }
 
-    /// 处理一次子控件点击命中，更新面板内部状态并返回结构化 [`DebugInspectorAction`]。
     pub fn handle_hit(&mut self, base_node_id: u64, hit_node: u64) -> Option<DebugInspectorAction> {
         let part = DebugInspectorPart::from_hit_node(
             base_node_id,
@@ -683,13 +554,11 @@ impl Viewport3DDebugInspectorPanel {
         }
     }
 
-    /// 使用默认占位字形整形器发射本面板的完整 GPU 图元、命中区域与无障碍树。
     #[must_use]
     pub fn emit(&self, node_id: u64, rect: Rect, state: ControlState) -> WidgetOutput {
         emit_viewport_3d_debug_panel(node_id, rect, self, state)
     }
 
-    /// 使用外部文本整形器发射本面板的完整 GPU 图元、命中区域与无障碍树。
     #[must_use]
     pub fn emit_with_shaper<F>(
         &self,
@@ -705,7 +574,6 @@ impl Viewport3DDebugInspectorPanel {
     }
 }
 
-/// 发射 [`Viewport3DDebugInspectorPanel`] 的图元与命中区域（无外部字形整形器，用于纯 CPU 测试与无头场景）。
 #[must_use]
 pub fn emit_viewport_3d_debug_panel(
     node_id: u64,
@@ -716,7 +584,6 @@ pub fn emit_viewport_3d_debug_panel(
     emit_viewport_3d_debug_panel_with_shaper(node_id, rect, panel, state, |_, _, _| Vec::new())
 }
 
-/// 发射 [`Viewport3DDebugInspectorPanel`] 的完整图元、命中区域与无障碍树，支持注入真实文本字形整形器。
 #[must_use]
 pub fn emit_viewport_3d_debug_panel_with_shaper<F>(
     node_id: u64,
@@ -748,7 +615,6 @@ where
         .with_border_width(1.0)
         .with_opacity(opacity);
 
-    // 1. 面板标题栏文本。
     let title_pos = Vec2::new(
         layout.outer.origin.x + PANEL_PADDING,
         layout.outer.origin.y + PANEL_PADDING + 2.0,
@@ -763,7 +629,6 @@ where
         &mut payloads,
     );
 
-    // 2. 中间 Pass 缓冲下拉触发器与一键抓图按钮。
     let pass_label_pos = Vec2::new(
         layout.dropdown_trigger.origin.x,
         layout.dropdown_trigger.origin.y - SECTION_LABEL_HEIGHT - ITEM_GAP,
@@ -891,7 +756,6 @@ where
         );
     }
 
-    // 展开的中间缓冲选项列表。
     for (idx, opt_rect) in layout.dropdown_options.iter().enumerate() {
         let Some(opt) = panel.buffer_options.get(idx) else {
             continue;
@@ -944,7 +808,6 @@ where
         }
     }
 
-    // 3. RenderLayerMask 分层开关区域。
     let layers_label_pos = Vec2::new(
         layout.outer.origin.x + PANEL_PADDING,
         layout.layers_all_button.origin.y + 2.0,
@@ -1063,7 +926,6 @@ where
         }
     }
 
-    // 4. 着色器热重载状态徽章、手动重载按钮与诊断提示区。
     let reload_label_pos = Vec2::new(
         layout.reload_badge.origin.x,
         layout.reload_badge.origin.y - SECTION_LABEL_HEIGHT - ITEM_GAP,

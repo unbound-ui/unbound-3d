@@ -1,12 +1,3 @@
-//! Wave-5 3D UI 视口 HUD 工具栏布局、比例尺格式化与相机预设插值确定性集成测试。
-//!
-//! 纯 CPU 无头确定性测试（零 `HashMap` / `HashSet` / `Instant::now` / `SystemTime`）：
-//! - 比例尺在极小（`1e-6`）、极大（`1e9` / `f32::MAX`）、负值/`-0.0`/`NaN`/`±Inf` 距离及不同单位制下的确定性格式化与零 panic 防护；
-//! - 相机预设快速连续打断、同预设重复触发、极端 `dt` 与 `YUp`/`ZUp` 切换下的确定性收敛；
-//! - 极端纵横比（超宽/超窄/极小/零宽高/非有限）下 HUD 工具栏按钮与多叠加控件布局不重叠、不产生 `NaN` 坐标；
-//! - 负零 `-0.0` 逐比特规范化校验；
-//! - 500 步复合状态机重放双跑逐比特一致断言。
-
 use unbound_3d_ui::{
     CameraPresetTransition, GizmoCorner, MotionPolicy, OrbitCamera, OrientationGizmo3DDesc,
     ProjectionMode, UpAxis, ViewPreset, Viewport3DDesc, Viewport3DEvent, Viewport3DGesture,
@@ -22,7 +13,6 @@ use unbound_widgets::ControlState;
 const VIEWPORT_NODE: u64 = 20_000;
 const NEG_ZERO_BITS: u32 = (-0.0_f32).to_bits();
 
-/// 确定性 xorshift64 伪随机数生成器（零系统时钟与非确定性熵源）。
 struct XorShift64(u64);
 
 impl XorShift64 {
@@ -231,7 +221,6 @@ fn scale_bar_extreme_distances_units_and_zero_panic() {
         }
     }
 
-    // 极端视口高度与目标像素宽度（含 f32::MAX / NaN / ±Inf / 负值）均不溢出、不 panic。
     let base_cam = OrbitCamera {
         distance: 1e9,
         ..OrbitCamera::default()
@@ -265,7 +254,6 @@ fn scale_bar_extreme_distances_units_and_zero_panic() {
         }
     }
 
-    // 极小 1e-6 与极大 1e9 距离应稳定产出科学计数法且互不相等。
     let micro = compute_world_scale_bar(
         &OrbitCamera {
             distance: 1e-6,
@@ -297,7 +285,6 @@ fn camera_preset_rapid_interruption_and_idempotent_retrigger() {
         ViewPreset::Bottom,
     ];
 
-    // 1. 平滑模式下快速连续打断：未收敛前连续切换 6 预设，不产生 NaN/-0.0 且最终精确收敛。
     let mut state = Viewport3DState::new(ViewportId::new(6001));
     let normal = MotionPolicy::normal();
     for (idx, &preset) in presets.iter().enumerate() {
@@ -311,7 +298,6 @@ fn camera_preset_rapid_interruption_and_idempotent_retrigger() {
             "transition to {preset:?} must animate"
         );
 
-        // 同预设在过渡中途重复触发必须幂等（不重置进度、不产生冗余脏标记）。
         let rev_before = state.state_revision();
         let undo_before = state.undo_len();
         let cam_before = state.camera;
@@ -320,7 +306,6 @@ fn camera_preset_rapid_interruption_and_idempotent_retrigger() {
         assert_eq!(state.undo_len(), undo_before);
         assert_camera_bit_exact(&state.camera, &cam_before, "mid-transition retrigger");
 
-        // 仅推进 1~2 帧后立刻被下一个预设打断。
         let ticks = (idx % 2) + 1;
         for _ in 0..ticks {
             let _ = state.tick(1.0 / 60.0, normal);
@@ -328,7 +313,6 @@ fn camera_preset_rapid_interruption_and_idempotent_retrigger() {
         }
     }
 
-    // 持续推进直到收敛至最后一个预设（ViewPreset::Bottom）。
     for _ in 0..240 {
         if !state.tick(1.0 / 60.0, normal) {
             break;
@@ -351,7 +335,6 @@ fn camera_preset_rapid_interruption_and_idempotent_retrigger() {
         "camera must converge to Bottom preset"
     );
 
-    // 2. 已收敛后同预设重复触发必须幂等，且不启动冗余过渡动画。
     let rev_settled = state.state_revision();
     let undo_settled = state.undo_len();
     let _ = state.apply_event(&Viewport3DEvent::SnapPreset(ViewPreset::Bottom));
@@ -360,7 +343,6 @@ fn camera_preset_rapid_interruption_and_idempotent_retrigger() {
     assert_eq!(state.state_revision(), rev_settled);
     assert_eq!(state.undo_len(), undo_settled);
 
-    // 3. 瞬切（reduced_motion）模式下快速连切与同预设重复触发。
     let mut snap_state = Viewport3DState::new(ViewportId::new(6002));
     snap_state.set_motion_policy(MotionPolicy::reduced());
     for &preset in &presets {
@@ -373,7 +355,6 @@ fn camera_preset_rapid_interruption_and_idempotent_retrigger() {
         assert_eq!(snap_state.state_revision(), rev);
     }
 
-    // 4. 外部注入非有限/非正 transition.speed + 极端 dt + ZUp 切换仍安全收敛且无 NaN。
     let mut dirty_state = Viewport3DState::new(ViewportId::new(6003));
     let _ = dirty_state.apply_event(&Viewport3DEvent::SetUpAxis(UpAxis::ZUp));
     dirty_state.transition = Some(CameraPresetTransition {
@@ -415,20 +396,17 @@ fn hud_extreme_aspect_ratios_non_overlapping_and_no_nan() {
     let valid_rects = [
         Rect::new(0.0, 0.0, 1280.0, 720.0),
         Rect::new(0.0, 0.0, 800.0, 600.0),
-        // 超宽超矮
         Rect::new(0.0, 0.0, 2560.0, 64.0),
         Rect::new(0.0, 0.0, 1920.0, 48.0),
         Rect::new(0.0, 0.0, 1280.0, 80.0),
         Rect::new(0.0, 0.0, 1280.0, 36.0),
         Rect::new(0.0, 0.0, 1280.0, 20.0),
-        // 超窄超高
         Rect::new(0.0, 0.0, 300.0, 720.0),
         Rect::new(0.0, 0.0, 200.0, 720.0),
         Rect::new(0.0, 0.0, 160.0, 900.0),
         Rect::new(0.0, 0.0, 80.0, 720.0),
         Rect::new(0.0, 0.0, 24.0, 600.0),
         Rect::new(0.0, 0.0, 12.0, 600.0),
-        // 极小方框与带原点偏移
         Rect::new(16.0, 24.0, 12.0, 12.0),
         Rect::new(16.0, 24.0, 6.0, 6.0),
     ];
@@ -436,7 +414,6 @@ fn hud_extreme_aspect_ratios_non_overlapping_and_no_nan() {
     for host in valid_rects {
         let out = emit_viewport_3d(VIEWPORT_NODE, host, &desc, ControlState::default());
 
-        // 所有 HUD surface 外框必须有限、无 -0.0、严格落在 host 内且两两互不重叠。
         let hud_rects: Vec<Rect> = out.surfaces.iter().map(|s| s.rect).collect();
         for (i, &r) in hud_rects.iter().enumerate() {
             assert_rect_clean(r, &format!("host {host:?} hud surface[{i}]"));
@@ -453,7 +430,6 @@ fn hud_extreme_aspect_ratios_non_overlapping_and_no_nan() {
             }
         }
 
-        // 所有 sub_hits 与 hit 矩形必须有限且无 NaN。
         if let Some(hit) = &out.hit {
             assert_rect_clean(hit.bounds, "viewport main hit");
         }
@@ -461,7 +437,6 @@ fn hud_extreme_aspect_ratios_non_overlapping_and_no_nan() {
             assert_rect_clean(sh.bounds, &format!("host {host:?} sub_hit[{idx}]"));
         }
 
-        // 工具栏自身 8 个按钮在所有纵横比下必须严格落在 pill 内且两两互不重叠。
         let tb_desc = Viewport3DToolbarDesc::new();
         let pill = tb_desc.toolbar_rect(host);
         assert_rect_clean(pill, &format!("toolbar_rect for {host:?}"));
@@ -481,7 +456,6 @@ fn hud_extreme_aspect_ratios_non_overlapping_and_no_nan() {
         }
     }
 
-    // 常规 1280x720 下 4 个内置 HUD 必须全部保留发射（零退化）。
     let standard_out = emit_viewport_3d(
         VIEWPORT_NODE,
         Rect::new(0.0, 0.0, 1280.0, 720.0),
@@ -494,7 +468,6 @@ fn hud_extreme_aspect_ratios_non_overlapping_and_no_nan() {
         "1280x720 viewport must emit all 4 HUD surfaces without dropping any"
     );
 
-    // 零宽高、负宽高、NaN/Inf 视口必须零 panic 且无 NaN 坐标。
     let degenerate_rects = [
         Rect::new(0.0, 0.0, 0.0, 0.0),
         Rect::new(-0.0, -0.0, 0.0, 720.0),
@@ -542,7 +515,6 @@ fn hud_extreme_aspect_ratios_non_overlapping_and_no_nan() {
         assert_rect_clean(st.toggle_rect(bad), "degenerate toggle_rect");
     }
 
-    // 手动传入非有限 metrics 给 scale_bar_rect_for_metrics 与非有限 outer 给 toggle_rect_for_layout。
     let poisoned_metrics = Viewport3DScaleBarMetrics {
         world_length: f32::NAN,
         pixel_width: f32::INFINITY,
@@ -569,7 +541,6 @@ fn negative_zero_normalization_across_camera_and_hud() {
     }));
     assert_camera_clean(&state.camera, "SetCameraPose with -0.0");
 
-    // 比例尺在 distance = -0.0、margin = -0.0 下无负零。
     let sb_desc = Viewport3DScaleBarDesc::new(OrbitCamera {
         distance: -0.0,
         ..OrbitCamera::default()
@@ -590,7 +561,6 @@ fn negative_zero_normalization_across_camera_and_hud() {
         "neg-zero scale bar rect",
     );
 
-    // 统计叠层在 bounds_size = [-0.0; 3] 与 render_scale = -0.0 下绝不格式化为 "-0.0"。
     let stats_desc = Viewport3DStatsOverlayDesc::new(
         Viewport3DStatsData::new()
             .with_bounds_size([-0.0, -0.0, -0.0])
@@ -609,7 +579,6 @@ fn negative_zero_normalization_across_camera_and_hud() {
         "neg-zero stats overlay rect",
     );
 
-    // 工具栏在 -0.0 原点与 -0.0 边距下无负零。
     let tb_desc = Viewport3DToolbarDesc::new().with_margin(-0.0);
     let pill = tb_desc.toolbar_rect(Rect::new(-0.0, -0.0, 640.0, 480.0));
     assert_rect_clean(pill, "neg-zero toolbar pill");
@@ -656,7 +625,6 @@ fn run_500_step_replay(seed: u64) -> Replay500Digest {
     for step in 0..500_usize {
         let op = rng.next_u64() % 12;
         match op {
-            // 0..=2: 相机预设快速切换（含偶发同预设重复触发）
             0..=2 => {
                 let preset = presets[(rng.next_u64() as usize) % presets.len()];
                 let _ = state.apply_event(&Viewport3DEvent::SnapPreset(preset));
@@ -664,14 +632,12 @@ fn run_500_step_replay(seed: u64) -> Replay500Digest {
                     let _ = state.apply_event(&Viewport3DEvent::SnapPreset(preset));
                 }
             }
-            // 3..=5: 工具栏 8 项动作循环触发
             3..=5 => {
                 let action = Viewport3DToolbarAction::ALL
                     [(rng.next_u64() as usize) % Viewport3DToolbarAction::ALL.len()];
                 let ev = toolbar_action_to_event(action, state.shading_mode);
                 let _ = state.apply_event(&ev);
             }
-            // 6..=8: 轨道/平移/缩放手势
             6 => {
                 let _ =
                     state.apply_event(&Viewport3DEvent::Gesture(Viewport3DGesture::OrbitDelta {
@@ -691,7 +657,6 @@ fn run_500_step_replay(seed: u64) -> Replay500Digest {
                         delta: rng.next_f32_signed(3.0),
                     }));
             }
-            // 9: 切换上轴
             9 => {
                 let next_up = if state.up_axis() == UpAxis::YUp {
                     UpAxis::ZUp
@@ -700,7 +665,6 @@ fn run_500_step_replay(seed: u64) -> Replay500Digest {
                 };
                 let _ = state.apply_event(&Viewport3DEvent::SetUpAxis(next_up));
             }
-            // 10: Undo / Redo 交替
             10 => {
                 if step % 2 == 0 {
                     let _ = state.apply_event(&Viewport3DEvent::Undo);
@@ -708,13 +672,11 @@ fn run_500_step_replay(seed: u64) -> Replay500Digest {
                     let _ = state.apply_event(&Viewport3DEvent::Redo);
                 }
             }
-            // 11: 连续多帧推进过渡或惯性
             _ => {
                 let _ = state.tick(1.0 / 60.0, policy);
             }
         }
 
-        // 每步统一推进 1 帧并校验相机无 NaN / 无 -0.0。
         let _ = state.tick(1.0 / 60.0, policy);
         assert_camera_clean(&state.camera, &format!("replay step {step}"));
 

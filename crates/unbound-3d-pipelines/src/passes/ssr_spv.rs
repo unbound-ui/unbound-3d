@@ -1,7 +1,3 @@
-//! Precompiled Vulkan 1.3 SPIR-V binaries for Screen-Space Reflections (SSR) passes
-//! (compiled with `glslangValidator -V --target-env vulkan1.3` and verified with `spirv-val`).
-
-/// Compute shader performing Hi-Z / LinearBinary screen-space reflection tracing.
 #[rustfmt::skip]
 pub(crate) const SSR_TRACE_SPV: &[u32] = &[
     0x07230203, 0x00010600, 0x0008000b, 0x0000049e, 0x00000000, 0x00020011, 0x00000001, 0x00020011,
@@ -863,7 +859,6 @@ pub(crate) const SSR_TRACE_SPV: &[u32] = &[
     0x00000113, 0x00000112, 0x00000000, 0x000200fe, 0x00000113, 0x00010038,
 ];
 
-/// Fragment shader performing energy-conserving Split-Specular-IBL SSR compositing.
 #[rustfmt::skip]
 pub(crate) const SSR_COMPOSITE_FRAG_SPV: &[u32] = &[
     0x07230203, 0x00010600, 0x0008000b, 0x00000097, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,

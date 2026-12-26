@@ -1,8 +1,3 @@
-//! 确定性 CPU 视锥光源裁剪、距离/亮度综合评分、严格全序排序与槽位预算截断。
-//!
-//! 100% 纯 CPU 无头可测，零非确定性集合，对候选光源输入顺序严格比特级无关；
-//! 对非有限或退化输入（`NaN`、`±Inf`、零长度方向、非正衰减半径/强度）自动清洗或安全剔除。
-
 use core::cmp::Ordering;
 use core::f32::consts::{FRAC_PI_2, FRAC_PI_4};
 
@@ -15,11 +10,8 @@ use unbound_3d_core::{
 
 use crate::passes::CsmShadowConfig;
 
-/// 单帧默认保留的最大方向光数量。
 pub const DEFAULT_MAX_DIRECTIONAL_LIGHTS: usize = 4;
-/// 单帧默认保留的最大局部光源（点光 + 聚光灯）数量。
 pub const DEFAULT_MAX_LOCAL_LIGHTS: usize = 64;
-/// 单帧默认保留的最大活跃光源总数。
 pub const DEFAULT_MAX_TOTAL_LIGHTS: usize = 68;
 
 const MIN_DIRECTION_LEN_SQ: f32 = MIN_LIGHT_DIRECTION_LEN_SQ;
@@ -27,31 +19,21 @@ const MIN_CONE_ANGLE_RAD: f32 = MIN_SPOT_CONE_ANGLE_RAD;
 const DEFAULT_MIN_EFFECTIVE_INTENSITY: f32 = 1e-4;
 const DEFAULT_MAX_CULL_DISTANCE: f32 = 500.0;
 
-/// CPU 裁剪与预算排序支持的解析光源类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[repr(u8)]
 pub enum LightKind {
-    /// 无限远平行方向光（如太阳/月亮）。
     #[default]
     Directional = 0,
-    /// 受 `range` 约束的全向局部点光源。
     Point = 1,
-    /// 受 `range` 与 `outer_cone_angle_rad` 约束的锥形局部聚光灯。
     Spot = 2,
 }
 
-/// 光源裁剪阈值与活跃槽位预算配置。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LightCullingConfig {
-    /// 排序后保留的最大方向光数量。
     pub max_directional_lights: usize,
-    /// 排序后保留的最大局部光源（点光 + 聚光灯）数量。
     pub max_local_lights: usize,
-    /// 活跃光源总数的硬上限（方向光 + 局部光源）。
     pub max_total_lights: usize,
-    /// 保留光源所需的最低亮度加权有效强度。
     pub min_effective_intensity: f32,
-    /// 局部光源外包边界距相机的最大裁剪距离；`0.0` 表示禁用距离裁剪。
     pub max_cull_distance: f32,
 }
 
@@ -68,42 +50,36 @@ impl Default for LightCullingConfig {
 }
 
 impl LightCullingConfig {
-    /// 设置方向光槽位预算。
     #[must_use]
     pub const fn with_max_directional_lights(mut self, count: usize) -> Self {
         self.max_directional_lights = count;
         self
     }
 
-    /// 设置局部光源（点光 + 聚光灯）槽位预算。
     #[must_use]
     pub const fn with_max_local_lights(mut self, count: usize) -> Self {
         self.max_local_lights = count;
         self
     }
 
-    /// 设置活跃光源总数硬上限。
     #[must_use]
     pub const fn with_max_total_lights(mut self, count: usize) -> Self {
         self.max_total_lights = count;
         self
     }
 
-    /// 设置最低有效亮度阈值。
     #[must_use]
     pub const fn with_min_effective_intensity(mut self, min_intensity: f32) -> Self {
         self.min_effective_intensity = min_intensity;
         self
     }
 
-    /// 设置局部光源最大裁剪距离（`0.0` 禁用距离裁剪）。
     #[must_use]
     pub const fn with_max_cull_distance(mut self, max_distance: f32) -> Self {
         self.max_cull_distance = max_distance;
         self
     }
 
-    /// 返回将全部浮点阈值清洗至有限非负区间的安全副本。
     #[must_use]
     pub fn sanitized(self) -> Self {
         let min_effective_intensity =
@@ -128,35 +104,22 @@ impl LightCullingConfig {
     }
 }
 
-/// 提交至 [`LightCullingPipeline`] 的候选光源。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LightInput {
-    /// 稳定的光源唯一标识（用于严格全序平局决胜）。
     pub light_id: u32,
-    /// 解析光源类型（`Directional` / `Point` / `Spot`）。
     pub kind: LightKind,
-    /// 世界空间位置（`Point` 与 `Spot` 使用，`Directional` 忽略）。
     pub position: Vec3,
-    /// 世界空间光线传播方向（`Directional` 与 `Spot` 使用，`Point` 忽略）。
     pub direction: Vec3,
-    /// 线性 RGB 颜色（`[0.0, 1.0]`）。
     pub color: [f32; 3],
-    /// 辐射强度倍乘因子（需为有限正数）。
     pub intensity: f32,
-    /// 衰减半径（世界单位，`Point` 与 `Spot` 使用）。
     pub range: f32,
-    /// 聚光灯内锥半角（弧度，钳制至 `[0.0, outer_cone_angle_rad]`）。
     pub inner_cone_angle_rad: f32,
-    /// 聚光灯外锥半角（弧度，需有限为正且钳制至 `PI / 2`）。
     pub outer_cone_angle_rad: f32,
-    /// 是否投射阴影。
     pub cast_shadows: bool,
-    /// 粗粒度启用开关。
     pub enabled: bool,
 }
 
 impl LightInput {
-    /// 构造默认启用的方向光。
     #[must_use]
     pub const fn directional(
         light_id: u32,
@@ -179,7 +142,6 @@ impl LightInput {
         }
     }
 
-    /// 构造默认启用的点光源。
     #[must_use]
     pub const fn point(
         light_id: u32,
@@ -203,7 +165,6 @@ impl LightInput {
         }
     }
 
-    /// 构造默认启用的聚光灯。
     #[must_use]
     #[expect(clippy::too_many_arguments)]
     pub const fn spot(
@@ -231,21 +192,18 @@ impl LightInput {
         }
     }
 
-    /// 设置是否投射阴影。
     #[must_use]
     pub const fn with_cast_shadows(mut self, cast_shadows: bool) -> Self {
         self.cast_shadows = cast_shadows;
         self
     }
 
-    /// 设置粗粒度启用开关。
     #[must_use]
     pub const fn with_enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
         self
     }
 
-    /// 由核心 [`PointLightDesc`] 构造裁剪管线候选点光源。
     #[must_use]
     pub const fn from_point_desc(light_id: u32, desc: PointLightDesc) -> Self {
         Self {
@@ -263,7 +221,6 @@ impl LightInput {
         }
     }
 
-    /// 由核心 [`SpotLightDesc`] 构造裁剪管线候选聚光灯。
     #[must_use]
     pub const fn from_spot_desc(light_id: u32, desc: SpotLightDesc) -> Self {
         Self {
@@ -282,41 +239,23 @@ impl LightInput {
     }
 }
 
-/// 经清洗、裁剪、评分与排序后的活跃光源，可直接用于着色器槽位上传。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CulledLight {
-    /// 稳定的光源唯一标识。
     pub light_id: u32,
-    /// 解析光源类型。
     pub kind: LightKind,
-    /// 清洗后的世界空间位置（方向光固定为 `Vec3::ZERO`）。
     pub position: Vec3,
-    /// 单位长度清洗方向（点光固定为 `Vec3::NEG_Y`）。
     pub direction: Vec3,
-    /// 清洗后的线性 RGB 颜色（`[0.0, 1.0]`）。
     pub color: [f32; 3],
-    /// 清洗后的有限正数强度。
     pub intensity: f32,
-    /// 清洗后的衰减半径（方向光固定为 `0.0`）。
     pub range: f32,
-    /// 清洗后的聚光灯内锥半角（非聚光灯固定为 `0.0`）。
     pub inner_cone_angle_rad: f32,
-    /// 清洗后的聚光灯外锥半角（非聚光灯固定为 `0.0`）。
     pub outer_cone_angle_rad: f32,
-    /// 光源到相机的距离（方向光固定为 `0.0`）。
     pub distance_to_camera: f32,
-    /// 确定性重要性评分（越高越靠前）。
     pub score: f32,
-    /// 是否投射阴影。
     pub cast_shadows: bool,
 }
 
 impl CulledLight {
-    /// 将方向光裁剪结果同步至 [`LightingConfig`] 主光字段。
-    ///
-    /// 方向约定对齐：`CulledLight::direction` 为光线传播方向（从光源指向场景），
-    /// 而 `LightingConfig::key_light_direction` 为指向光源的方向向量，因此取反映射。
-    /// 非方向光调用时保持 `base` 不变。
     #[must_use]
     pub fn apply_to_lighting_config(&self, mut base: LightingConfig) -> LightingConfig {
         if self.kind == LightKind::Directional {
@@ -327,7 +266,6 @@ impl CulledLight {
         base
     }
 
-    /// 将裁剪后的方向光转换为 std140/std430 对齐的 [`GpuDirectionalLight`]（方向取反为指向光源）。
     #[must_use]
     pub fn to_gpu_directional(&self) -> Option<GpuDirectionalLight> {
         if self.kind != LightKind::Directional {
@@ -341,7 +279,6 @@ impl CulledLight {
         ))
     }
 
-    /// 将裁剪后的点光源转换为 std140/std430 对齐的 [`GpuPointLight`]。
     #[must_use]
     pub fn to_gpu_point(&self) -> Option<GpuPointLight> {
         if self.kind != LightKind::Point {
@@ -355,7 +292,6 @@ impl CulledLight {
         ))
     }
 
-    /// 将裁剪后的聚光灯转换为 std140/std430 对齐的 [`GpuSpotLight`]。
     #[must_use]
     pub fn to_gpu_spot(&self) -> Option<GpuSpotLight> {
         if self.kind != LightKind::Spot {
@@ -374,20 +310,14 @@ impl CulledLight {
     }
 }
 
-/// [`GpuLightBuffer`] 打包统计信息（用于观测固定容量截断情况）。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct GpuLightPackStats {
-    /// 写入 GPU 缓冲的方向光数量。
     pub packed_directional_lights: usize,
-    /// 写入 GPU 缓冲的点光源数量。
     pub packed_point_lights: usize,
-    /// 写入 GPU 缓冲的聚光灯数量。
     pub packed_spot_lights: usize,
-    /// 因超出 GPU 固定缓冲容量被截断丢弃的光源总数。
     pub dropped_by_gpu_capacity: usize,
 }
 
-/// 将裁剪排序后的活跃光源切片打包为与 `unbound/lighting.slang` 字节一致的 [`GpuLightBuffer`]。
 #[must_use]
 pub fn pack_gpu_light_buffer_from_culled(
     lights: &[CulledLight],
@@ -431,32 +361,20 @@ pub fn pack_gpu_light_buffer_from_culled(
     (buffer, stats)
 }
 
-/// [`LightCullingPipeline::cull_and_sort`] 产出的单帧诊断统计。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct LightCullingStats {
-    /// 本帧提交的候选光源总数。
     pub total_candidates: usize,
-    /// 因 `enabled == false` 被跳过的光源数。
     pub culled_by_disabled: usize,
-    /// 因非有限、零向量或退化参数被拒绝的光源数。
     pub culled_by_invalid_input: usize,
-    /// 被视锥裁剪剔除的局部光源数。
     pub culled_by_frustum: usize,
-    /// 被 `max_cull_distance` 剔除的局部光源数。
     pub culled_by_distance: usize,
-    /// 因方向光、局部光或总槽位预算截断而丢弃的可见光源数。
     pub culled_by_budget: usize,
-    /// 保留的方向光数量。
     pub active_directional_lights: usize,
-    /// 保留的点光源数量。
     pub active_point_lights: usize,
-    /// 保留的聚光灯数量。
     pub active_spot_lights: usize,
-    /// 保留的活跃光源总数。
     pub active_total_lights: usize,
 }
 
-/// 确定性 CPU 光源裁剪与预算排序管线。
 #[derive(Debug, Clone)]
 pub struct LightCullingPipeline {
     config: LightCullingConfig,
@@ -472,7 +390,6 @@ impl Default for LightCullingPipeline {
 }
 
 impl LightCullingPipeline {
-    /// 使用清洗后的配置创建光源裁剪管线。
     #[must_use]
     pub fn new(config: LightCullingConfig) -> Self {
         Self {
@@ -483,62 +400,50 @@ impl LightCullingPipeline {
         }
     }
 
-    /// 返回当前生效的清洗后配置。
     #[inline]
     #[must_use]
     pub const fn config(&self) -> LightCullingConfig {
         self.config
     }
 
-    /// 更新裁剪配置（立即执行清洗）。
     pub fn set_config(&mut self, config: LightCullingConfig) {
         self.config = config.sanitized();
     }
 
-    /// 返回最近一帧经排序与预算截断后的活跃光源切片。
     #[inline]
     #[must_use]
     pub fn active_lights(&self) -> &[CulledLight] {
         &self.active_lights
     }
 
-    /// 按确定性优先级迭代保留的方向光。
     pub fn directional_lights(&self) -> impl Iterator<Item = &CulledLight> {
         self.active_lights
             .iter()
             .filter(|light| light.kind == LightKind::Directional)
     }
 
-    /// 按确定性优先级迭代保留的局部光源（点光 + 聚光灯）。
     pub fn local_lights(&self) -> impl Iterator<Item = &CulledLight> {
         self.active_lights
             .iter()
             .filter(|light| light.kind != LightKind::Directional)
     }
 
-    /// 返回按确定性优先级排序后的主方向光（若存在）。
     #[must_use]
     pub fn primary_directional_light(&self) -> Option<&CulledLight> {
         self.directional_lights().next()
     }
 
-    /// 返回按确定性优先级排序后且开启阴影投射的主方向光（若存在）。
     #[must_use]
     pub fn primary_shadow_caster(&self) -> Option<&CulledLight> {
         self.directional_lights().find(|light| light.cast_shadows)
     }
 
-    /// 将当前帧裁剪排序后的主方向光接通至 [`LightingConfig`]；若无方向光则原样返回 `base`。
     #[must_use]
     pub fn to_lighting_config(&self, base: LightingConfig) -> LightingConfig {
         self.primary_directional_light()
             .map_or(base, |light| light.apply_to_lighting_config(base))
     }
 
-    /// 将当前帧开启阴影投射的主方向光方向同步至 [`CsmShadowConfig`]。
-    ///
-    /// 方向约定对齐：`CulledLight::direction` 与 `CsmShadowConfig::light_direction` 均为从光源指向场景。
-    /// 若本帧无投射阴影的方向光，返回 `None`。
     #[must_use]
     pub fn to_csm_shadow_config(&self, mut base: CsmShadowConfig) -> Option<CsmShadowConfig> {
         let caster = self.primary_shadow_caster()?;
@@ -546,33 +451,28 @@ impl LightCullingPipeline {
         Some(base)
     }
 
-    /// 将当前帧裁剪排序后的活跃光源打包为 std140/std430 对齐的 [`GpuLightBuffer`]。
     #[must_use]
     pub fn pack_gpu_light_buffer(&self) -> GpuLightBuffer {
         self.pack_gpu_light_buffer_with_stats().0
     }
 
-    /// 将当前帧活跃光源打包为 [`GpuLightBuffer`] 并返回打包截断统计。
     #[must_use]
     pub fn pack_gpu_light_buffer_with_stats(&self) -> (GpuLightBuffer, GpuLightPackStats) {
         pack_gpu_light_buffer_from_culled(&self.active_lights)
     }
 
-    /// 返回最近一次 [`Self::cull_and_sort`] 的统计信息。
     #[inline]
     #[must_use]
     pub const fn last_stats(&self) -> &LightCullingStats {
         &self.last_stats
     }
 
-    /// 返回自创建或上次重置以来已处理的帧数。
     #[inline]
     #[must_use]
     pub const fn frame_count(&self) -> u64 {
         self.frame_count
     }
 
-    /// 对候选光源执行确定性视锥裁剪、距离/亮度评分、严格全序排序与预算截断。
     pub fn cull_and_sort(
         &mut self,
         frustum: &ViewFrustumPlanes,
@@ -743,7 +643,6 @@ impl LightCullingPipeline {
             }
         }
 
-        // 严格全序排序：高分优先，平局按稳定 `light_id` 升序。
         directional_pool.sort_by(cmp_culled_lights);
         local_pool.sort_by(cmp_culled_lights);
 
@@ -774,7 +673,6 @@ impl LightCullingPipeline {
         stats
     }
 
-    /// 计算涵盖活跃光源、统计信息与帧计数器的确定性 64 位 FNV-1a 哈希。
     #[must_use]
     pub fn state_hash(&self) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325_u64;
@@ -805,7 +703,6 @@ impl LightCullingPipeline {
         h
     }
 
-    /// 清空活跃光源、统计计数与帧计数器（用于场景硬重置）。
     pub fn reset(&mut self) {
         self.active_lights.clear();
         self.last_stats = LightCullingStats::default();
@@ -855,7 +752,6 @@ fn normalize_finite(v: Vec3) -> Option<Vec3> {
     }
 }
 
-/// 计算紧密包覆聚光灯圆锥的保守外接包围球。
 #[inline]
 fn spot_bounding_sphere(
     apex: Vec3,

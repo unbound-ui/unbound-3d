@@ -1,8 +1,3 @@
-//! 等距柱状 HDRI（`.hdr` Radiance RGBE 与 `.exr` OpenEXR）解码、尺寸钳制与编码工具。
-//!
-//! 所有输入在解码阶段即完成非有限值（NaN / Inf）与负辐射度清洗，并按上限 `2048x1024`
-//! 执行箱式滤波降采样，确保后续 GPU Compute IBL 烘焙显存可控且零尖峰污染。
-
 use std::io::Cursor;
 
 use exr::prelude::{
@@ -13,39 +8,26 @@ use unbound_3d_render::{RenderError, RenderResult};
 
 use crate::ibl::f32_to_f16;
 
-/// HDRI 源图允许的最大宽度（像素）。
 pub const MAX_HDRI_WIDTH: u32 = 2048;
-/// HDRI 源图允许的最大高度（像素）。
 pub const MAX_HDRI_HEIGHT: u32 = 1024;
 
-/// 支持的等距柱状 HDRI 源文件格式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HdriFormat {
-    /// Radiance RGBE（`.hdr` / `.pic`）。
     RadianceHdr,
-    /// OpenEXR（`.exr`，支持 half-float 与 f32 通道）。
     OpenExr,
 }
 
-/// 解码并清洗后的线性 HDR 等距柱状贴图数据。
 #[derive(Clone, Debug)]
 pub struct HdriImage {
-    /// 钳制后的宽度（`<= MAX_HDRI_WIDTH`）。
     pub width: u32,
-    /// 钳制后的高度（`<= MAX_HDRI_HEIGHT`）。
     pub height: u32,
-    /// 原始解码宽度（用于诊断与测试断言）。
     pub source_width: u32,
-    /// 原始解码高度（用于诊断与测试断言）。
     pub source_height: u32,
-    /// 是否触发了 `2048x1024` 上限降采样。
     pub was_clamped: bool,
-    /// 线性空间 RGBA32F 像素数据（行主序，`alpha` 固定为 `1.0`）。
     pub rgba_f32: Vec<[f32; 4]>,
 }
 
 impl HdriImage {
-    /// 构造一张全向均匀辐射度的线性 HDRI（常用于白炉能量守恒测试）。
     #[must_use]
     pub fn uniform(width: u32, height: u32, radiance: [f32; 3]) -> Self {
         let w = width.clamp(1, MAX_HDRI_WIDTH);
@@ -62,7 +44,6 @@ impl HdriImage {
         }
     }
 
-    /// 从线性 RGBA32F 像素构造 `HdriImage`，自动清洗非法值并按 `2048x1024` 上限钳制。
     pub fn from_rgba_f32(width: u32, height: u32, mut pixels: Vec<[f32; 4]>) -> RenderResult<Self> {
         if width == 0 || height == 0 {
             return Err(RenderError::InvalidInput(
@@ -87,7 +68,6 @@ impl HdriImage {
         Ok(clamp_dimensions(width, height, pixels))
     }
 
-    /// 打包为 Vulkan `R16G16B16A16_SFLOAT` 字节缓冲，供 GPU 纹理上传使用。
     #[must_use]
     pub fn to_rgba16f_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.rgba_f32.len() * 8);
@@ -101,7 +81,6 @@ impl HdriImage {
     }
 }
 
-/// 根据文件魔数自动识别 `.hdr` 或 `.exr` 格式。
 #[must_use]
 pub fn detect_hdri_format(bytes: &[u8]) -> Option<HdriFormat> {
     if bytes.len() >= 4 && bytes[0..4] == [0x76, 0x2F, 0x31, 0x01] {
@@ -113,7 +92,6 @@ pub fn detect_hdri_format(bytes: &[u8]) -> Option<HdriFormat> {
     None
 }
 
-/// 自动识别并解码 `.hdr` 或 `.exr` 字节流为线性 [`HdriImage`]。
 pub fn decode_hdri_bytes(bytes: &[u8]) -> RenderResult<HdriImage> {
     match detect_hdri_format(bytes) {
         Some(HdriFormat::OpenExr) => decode_exr_bytes(bytes),
@@ -125,7 +103,6 @@ pub fn decode_hdri_bytes(bytes: &[u8]) -> RenderResult<HdriImage> {
     }
 }
 
-/// 解码 OpenEXR（`.exr`，half-float / f32）字节流为线性 [`HdriImage`]。
 pub fn decode_exr_bytes(bytes: &[u8]) -> RenderResult<HdriImage> {
     let cursor = Cursor::new(bytes);
     let image_rows: PixelImage<Vec<Vec<[f32; 4]>>, _> = read()
@@ -163,7 +140,6 @@ pub fn decode_exr_bytes(bytes: &[u8]) -> RenderResult<HdriImage> {
     Ok(clamp_dimensions(width, height, flat))
 }
 
-/// 解码标准 Radiance RGBE（`.hdr`）字节流（支持现代自适应 RLE 与非压缩扫描线）。
 pub fn decode_hdr_bytes(bytes: &[u8]) -> RenderResult<HdriImage> {
     if !(bytes.starts_with(b"#?RADIANCE") || bytes.starts_with(b"#?RGBE")) {
         return Err(RenderError::InvalidInput(
@@ -175,7 +151,6 @@ pub fn decode_hdr_bytes(bytes: &[u8]) -> RenderResult<HdriImage> {
     let mut exposure = 1.0_f32;
     let mut found_empty_line = false;
 
-    // 1. 解析文本头直至空行。
     while pos < bytes.len() {
         let line_end = bytes[pos..]
             .iter()
@@ -215,7 +190,6 @@ pub fn decode_hdr_bytes(bytes: &[u8]) -> RenderResult<HdriImage> {
         ));
     }
 
-    // 2. 解析分辨率行（例如 `-Y 512 +X 1024`）。
     let res_end = bytes[pos..]
         .iter()
         .position(|&b| b == b'\n')
@@ -276,7 +250,6 @@ pub fn decode_hdr_bytes(bytes: &[u8]) -> RenderResult<HdriImage> {
     let mut scanline = vec![[0u8; 4]; w];
     let inv_exposure = 1.0 / exposure;
 
-    // 3. 逐扫描线解码（自适应 RLE 与非压缩兼容）。
     for y in 0..h {
         decode_rgbe_scanline(bytes, &mut pos, &mut scanline)?;
         let dst_y = if flip_y { h - 1 - y } else { y };
@@ -290,7 +263,6 @@ pub fn decode_hdr_bytes(bytes: &[u8]) -> RenderResult<HdriImage> {
     Ok(clamp_dimensions(width, height, pixels))
 }
 
-/// 将线性 RGB 像素编码为标准 Radiance `.hdr`（非压缩 RGBE 扫描线，供测试与工具复用）。
 #[must_use]
 pub fn encode_hdr_bytes(width: u32, height: u32, rgb_pixels: &[[f32; 3]]) -> Vec<u8> {
     let header = format!("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y {height} +X {width}\n");
@@ -302,7 +274,6 @@ pub fn encode_hdr_bytes(width: u32, height: u32, rgb_pixels: &[[f32; 3]]) -> Vec
     out
 }
 
-/// 将线性 RGB 像素编码为 OpenEXR half-float（`f16`）字节流（供测试与工具复用）。
 pub fn encode_exr_f16_bytes(
     width: u32,
     height: u32,
@@ -357,7 +328,6 @@ fn decode_rgbe_scanline(
         bytes[*pos + 3],
     ];
 
-    // 检查现代自适应 RLE 标记（`[2, 2, w_hi, w_lo]`，宽度范围为 `8..=32767`）。
     let is_new_rle = (8..=0x7FFF).contains(&width)
         && header[0] == 2
         && header[1] == 2
@@ -476,7 +446,6 @@ fn sanitize_rgb(rgb: [f32; 3]) -> [f32; 3] {
     ]
 }
 
-/// 若源图尺寸超过 `2048x1024`，按等比例或分量上限箱式滤波降采样至上限以内。
 fn clamp_dimensions(source_width: u32, source_height: u32, pixels: Vec<[f32; 4]>) -> HdriImage {
     if source_width <= MAX_HDRI_WIDTH && source_height <= MAX_HDRI_HEIGHT {
         return HdriImage {

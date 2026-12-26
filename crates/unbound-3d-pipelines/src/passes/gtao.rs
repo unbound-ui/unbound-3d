@@ -1,16 +1,3 @@
-//! 通用可插拔画风中立 GTAO（Ground Truth Ambient Occlusion）Compute Pass 零件（[`GtaoPart`]）。
-//!
-//! 直接复用 [`DepthNormalPrepassPart`](crate::passes::DepthNormalPrepassPart) 产出的
-//! Reverse-Z 深度（`D32Float`）与世界空间编码法线（`Rgba16Float`），在 Compute Shader 中转换至
-//! 视图空间并执行多切片地平线积分，结合可选深度/法线感知双边降噪输出 `gtao_ao`（`R8Unorm`：
-//! `1.0` = 无遮蔽，`0.0` = 全遮蔽）。
-//!
-//! 设计红线：
-//! - 仅依赖 `unbound-3d-core` 与 `unbound-3d-render` 公开 API（零 `ash` 私有后门）；
-//! - 画风中立：严禁写死进 PBR，外部卡通/自定义 `RenderStrategy` 可按需独立挂载并 `import unbound.gtao;`；
-//! - 支持 [`GtaoConfig`] 运行时开关、`half_res` 切换、`bilateral_blur_enabled` 开关与 64 位
-//!   [`RenderLayerMask`] 按层生效；关闭或层掩码不命中时零额外瞬态画布与 Pass 分配。
-
 use bytemuck::{Pod, Zeroable};
 use serde::{Deserialize, Serialize};
 use unbound_3d_core::{CameraProjection, CameraState, GtaoConfig, RenderLayerMask};
@@ -26,67 +13,44 @@ use unbound_3d_render::{
     },
 };
 
-/// GTAO Compute Shader 工作组尺寸（与 `gtao.comp.slang` 中 `[numthreads(8, 8, 1)]` 严格对齐）。
 pub const GTAO_WORKGROUP_SIZE: [u32; 3] = [8, 8, 1];
 
-/// 双边降噪默认相对线性深度容差（`sigma = 0.08`，兼顾接触面平滑与前景深度边缘锐利）。
 pub const DEFAULT_GTAO_BILATERAL_DEPTH_SIGMA: f32 = 0.08;
 
-/// 双边降噪默认法线点积幂次（高幂次防止跨法线折角发生 AO 渗漏）。
 pub const DEFAULT_GTAO_BILATERAL_NORMAL_POWER: f32 = 16.0;
 
-/// 双边降噪默认像素步进缩放。
 pub const DEFAULT_GTAO_BILATERAL_RADIUS_SCALE: f32 = 1.0;
 
-/// GTAO 主计算 Pass Push Constants（112 字节，位于 Vulkan 1.3 最小保证 128 字节上限内）。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 struct GtaoComputePushConstants {
-    /// 视图矩阵第 0 行 `xyz` + `near_plane`。
     view_row0_near: [f32; 4],
-    /// 视图矩阵第 1 行 `xyz` + `far_plane`。
     view_row1_far: [f32; 4],
-    /// 视图矩阵第 2 行 `xyz` + `is_ortho`（`0.0` = 透视，`1.0` = 正交）。
     view_row2_ortho: [f32; 4],
-    /// `(inv_proj_00, inv_proj_11, proj_offset_x, proj_offset_y)`。
     inv_proj_params: [f32; 4],
-    /// `(radius, falloff, intensity, abs(proj_00))`。
     gtao_params: [f32; 4],
-    /// `(abs(proj_11), slice_count, steps_per_slice, 0.0)`。
     sampling_params: [f32; 4],
-    /// `(ao_width, ao_height, inv_ao_width, inv_ao_height)`。
     viewport_params: [f32; 4],
 }
 
-/// GTAO 双边降噪 Pass Push Constants（48 字节）。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 struct GtaoBilateralBlurPushConstants {
-    /// `(ao_width, ao_height, inv_ao_width, inv_ao_height)`。
     viewport_params: [f32; 4],
-    /// `(near_plane, far_plane, is_ortho, depth_sigma)`。
     depth_params: [f32; 4],
-    /// `(normal_power, blur_radius_px, 0.0, 0.0)`。
     filter_params: [f32; 4],
 }
 
-/// 供 [`GtaoPart::attach`] 使用的显式相机视图/投影参数（支持透视与正交 Reverse-Z）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GtaoCameraParams {
-    /// 列主序世界到观察空间视图矩阵。
     pub view: [[f32; 4]; 4],
-    /// 列主序观察到裁剪空间 Reverse-Z 投影矩阵。
     pub proj: [[f32; 4]; 4],
-    /// 近裁剪面距离（正值）。
     pub near: f32,
-    /// 远裁剪面距离（必须大于 `near`）。
     pub far: f32,
-    /// 是否为正交投影。
     pub is_orthographic: bool,
 }
 
 impl GtaoCameraParams {
-    /// 由 [`CameraState`] 与视口尺寸构建与主通道完全同构的 Reverse-Z 相机参数。
     #[must_use]
     pub fn from_camera_state(
         camera: &CameraState,
@@ -115,7 +79,6 @@ impl GtaoCameraParams {
         }
     }
 
-    /// 校验矩阵元素与裁剪面范围有限且合法。
     pub fn validate(&self) -> RenderResult<()> {
         if !self.near.is_finite()
             || !self.far.is_finite()
@@ -144,33 +107,21 @@ impl GtaoCameraParams {
     }
 }
 
-/// [`GtaoPart`] 的显式 Pass 与画布装配配置。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GtaoPassConfig {
-    /// 核心 GTAO 算法与层掩码配置（归属 `unbound-3d-core`）。
     pub gtao: GtaoConfig,
-    /// GTAO 主计算 Pass 名称（默认 `"gtao_compute"`）。
     pub compute_pass_name: String,
-    /// 深度/法线感知双边降噪 Pass 名称（默认 `"gtao_bilateral_blur"`）。
     pub blur_pass_name: String,
-    /// 降噪前原始 AO 瞬态画布名称（仅在开启双边降噪时分配，默认 `"gtao_raw_ao"`）。
     pub raw_ao_canvas_name: String,
-    /// 最终输出 AO 瞬态画布名称（`R8Unorm`，默认 `"gtao_ao"`）。
     pub ao_canvas_name: String,
-    /// 双边降噪相对线性深度容差（默认 `0.08`）。
     pub bilateral_depth_sigma: f32,
-    /// 双边降噪法线权重幂次（默认 `16.0`）。
     pub bilateral_normal_power: f32,
-    /// 双边降噪采样步进缩放（默认 `1.0`）。
     pub bilateral_radius_scale: f32,
-    /// 是否标记最终 GTAO Pass 具备外部副作用（无下游消费但需独立抓图时设为 `true`）。
     pub side_effect: bool,
-    /// 是否允许离屏抓帧导出中间与最终 AO 画布。
     pub capture_output: bool,
 }
 
 impl GtaoPassConfig {
-    /// 基于 [`GtaoConfig`] 构造标准 Pass 装配配置。
     #[must_use]
     pub fn standard(gtao: GtaoConfig) -> Self {
         Self {
@@ -187,7 +138,6 @@ impl GtaoPassConfig {
         }
     }
 
-    /// 校验全部配置名称、标量与核心 [`GtaoConfig`] 合法性。
     pub fn validate(&self) -> RenderResult<()> {
         if !self.gtao.is_valid() {
             return Err(RenderError::InvalidInput(
@@ -235,29 +185,19 @@ impl GtaoPassConfig {
     }
 }
 
-/// [`GtaoPart::attach`] 挂载后向调用方策略返回的输出句柄集合。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GtaoOutputs {
-    /// 本帧是否实际挂载了 GTAO Compute Pass（关闭或 `RenderLayerMask` 不相交时为 `false`）。
     pub active: bool,
-    /// GTAO 主计算 Pass 名称（未激活时为 `None`）。
     pub compute_pass_name: Option<String>,
-    /// 双边降噪 Pass 名称（未激活或关闭双边降噪时为 `None`）。
     pub blur_pass_name: Option<String>,
-    /// 降噪前原始 AO 画布句柄（仅在激活且开启双边降噪时分配）。
     pub raw_ao_canvas: Option<CanvasId>,
-    /// 最终可供下游采样的 `R8Unorm` AO 画布句柄（未激活时为 `None`）。
     pub ao_canvas: Option<CanvasId>,
-    /// GTAO 主计算 Compute PSO 句柄。
     pub compute_pipeline: Option<ShaderPipelineHandle>,
-    /// 双边降噪 Compute PSO 句柄。
     pub blur_pipeline: Option<ShaderPipelineHandle>,
-    /// 实际派发的 AO 画布像素尺寸（半分辨率或全分辨率；未激活时为 `(0, 0)`）。
     pub dispatch_extent: (u32, u32),
 }
 
 impl GtaoOutputs {
-    /// 构造未激活/零开销旁路输出。
     #[must_use]
     pub const fn inactive() -> Self {
         Self {
@@ -273,26 +213,22 @@ impl GtaoOutputs {
     }
 }
 
-/// 画风中立、按需插拔的 GTAO Compute Pass 零件。
 #[derive(Debug, Clone)]
 pub struct GtaoPart {
     config: GtaoPassConfig,
 }
 
 impl GtaoPart {
-    /// 校验配置并创建 GTAO 零件实例。
     pub fn new(config: GtaoPassConfig) -> RenderResult<Self> {
         config.validate()?;
         Ok(Self { config })
     }
 
-    /// 返回当前零件配置只读引用。
     #[must_use]
     pub const fn config(&self) -> &GtaoPassConfig {
         &self.config
     }
 
-    /// 运行时热切换核心 [`GtaoConfig`]（支持开关、`half_res`、`bilateral_blur_enabled` 与 `layer_mask`）。
     pub fn set_gtao_config(&mut self, gtao: GtaoConfig) -> RenderResult<()> {
         let mut next = self.config.clone();
         next.gtao = gtao;
@@ -301,16 +237,11 @@ impl GtaoPart {
         Ok(())
     }
 
-    /// 判断当前配置对指定活跃渲染层集合是否需要执行 GTAO。
     #[must_use]
     pub const fn is_active_for_layers(&self, active_layers: RenderLayerMask) -> bool {
         self.config.gtao.enabled && self.config.gtao.layer_mask.intersects(active_layers)
     }
 
-    /// 向调用方的 [`StrategyFramePlan`] 注入 GTAO Compute Pass 与可选双边降噪 Pass。
-    ///
-    /// 当 `gtao.enabled == false` 或 `gtao.layer_mask` 与 `active_layers` 不相交时，
-    /// 直接返回 [`GtaoOutputs::inactive`]，零额外瞬态画布与 Pass 分配。
     #[allow(clippy::too_many_arguments)]
     pub fn attach(
         &self,
@@ -597,7 +528,6 @@ fn build_gtao_compute_push_constants(
     ao_width: u32,
     ao_height: u32,
 ) -> GtaoComputePushConstants {
-    // 列主序视图矩阵提取前 3 行（用于 `mul(mat3(view), world_normal)`）。
     let row0 = [camera.view[0][0], camera.view[1][0], camera.view[2][0]];
     let row1 = [camera.view[0][1], camera.view[1][1], camera.view[2][1]];
     let row2 = [camera.view[0][2], camera.view[1][2], camera.view[2][2]];
@@ -632,9 +562,6 @@ fn build_gtao_compute_push_constants(
         ],
     }
 }
-
-// 以下预编译 SPIR-V 1.6 指令字由 `slangc -target spirv -profile spirv_1_6 -O3` 编译
-// `shaders/gtao.comp.slang` 与 `shaders/gtao_bilateral_blur.comp.slang` 生成，并通过 `spirv-val --target-env vulkan1.3` 校验。
 
 #[rustfmt::skip]
 const GTAO_COMPUTE_SPV: &[u32] = &[
@@ -1439,7 +1366,6 @@ mod tests {
     fn gtao_disabled_or_disjoint_layer_allocates_zero_canvases_and_passes() {
         let camera = GtaoCameraParams::from_camera_state(&CameraState::default(), 320, 180);
 
-        // 1. enabled = false -> 零额外画布与 Pass。
         let (mut plan_off, depth, normal) = make_base_plan();
         let before_canvases = plan_off.canvases.len();
         let before_passes = plan_off.passes.len();
@@ -1461,7 +1387,6 @@ mod tests {
         assert_eq!(plan_off.canvases.len(), before_canvases);
         assert_eq!(plan_off.passes.len(), before_passes);
 
-        // 2. RenderLayerMask 不相交 -> 零额外画布与 Pass。
         let (mut plan_layer, depth2, normal2) = make_base_plan();
         let cfg_layer = GtaoConfig {
             enabled: true,
@@ -1490,7 +1415,6 @@ mod tests {
     fn gtao_half_res_full_res_and_blur_toggle_build_valid_plans() {
         let camera = GtaoCameraParams::from_camera_state(&CameraState::default(), 320, 180);
 
-        // 半分辨率 + 开启双边降噪（2 个画布 + 2 个 Compute Pass）。
         let (mut plan_half, depth, normal) = make_base_plan();
         let mut pass_cfg = GtaoPassConfig::standard(GtaoConfig {
             enabled: true,
@@ -1519,7 +1443,6 @@ mod tests {
         assert_eq!(plan_half.passes.len(), 2);
         assert!(plan_half.validate().is_ok());
 
-        // 运行时切换全分辨率 + 关闭双边降噪（仅 1 个画布 + 1 个 Compute Pass）。
         part.set_gtao_config(GtaoConfig {
             enabled: true,
             half_res: false,

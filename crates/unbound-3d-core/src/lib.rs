@@ -1,5 +1,3 @@
-//! `unbound-3d-core`：纯 CPU、零 Vulkan 依赖的 3D 渲染引擎核心数据模型与几何算法层。
-
 pub mod bvh;
 pub mod camera;
 pub mod config;
@@ -104,7 +102,6 @@ mod tests {
 
     #[test]
     fn generate_tangents_computes_unit_orthogonal_basis_and_handedness() {
-        // 标准右手 UV 朝向（+U 沿 +X，+V 沿 +Y，法线 +Z）=> 切线 +X，手性 +1.0。
         let mut right_handed = vec![
             PbrVertex::new([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]).with_uv0([0.0, 0.0]),
             PbrVertex::new([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]).with_uv0([1.0, 0.0]),
@@ -119,7 +116,6 @@ mod tests {
             assert_eq!(v.tangent[3], 1.0);
         }
 
-        // 镜像翻转 V 轴（+U 沿 +X，+V 沿 -Y，法线 +Z）=> 切线仍为 +X，但手性翻转为 -1.0。
         let mut mirrored = vec![
             PbrVertex::new([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]).with_uv0([0.0, 1.0]),
             PbrVertex::new([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]).with_uv0([1.0, 1.0]),
@@ -205,7 +201,6 @@ mod tests {
             assert_eq!(v.tangent[3], 1.0);
         }
 
-        // 属性长度不匹配必须返回显式错误而非 panic。
         let invalid = SimpleMeshUpload::new(
             vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
             vec![[0.0, 1.0, 0.0]],
@@ -228,13 +223,9 @@ mod tests {
             PbrMaterial::default().with_alpha_mode(AlphaMode::Opaque),
         ];
         let submeshes = vec![
-            // 索引 0：近处 Blend（z = 2）
             Submesh::new(0, 3, 0).with_bounds(Some(Aabb::new([0.0, 0.0, 2.0], [0.0, 0.0, 2.0]))),
-            // 索引 1：Mask
             Submesh::new(3, 3, 1).with_bounds(Some(Aabb::new([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]))),
-            // 索引 2：远处 Blend（z = -5）
             Submesh::new(6, 3, 0).with_bounds(Some(Aabb::new([0.0, 0.0, -5.0], [0.0, 0.0, -5.0]))),
-            // 索引 3：Opaque
             Submesh::new(9, 3, 2).with_bounds(Some(Aabb::new([0.0, 0.0, 1.0], [0.0, 0.0, 1.0]))),
         ];
 

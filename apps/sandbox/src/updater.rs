@@ -1,12 +1,3 @@
-//! Unbound 3D Showcase 真实自更新闭环集成层。
-//!
-//! 本模块将 `unbound-updater-ui`（[`AppUpdaterRuntime`] 与 [`UpdateSettingsBridge`]）接入
-//! 3D Showcase 桌面宿主，负责：
-//! - 构造面向公开仓库 `unbound-ui/unbound-3d` Releases 的更新配置与运行时；
-//! - 通过 [`UpdateSettingsBridge`] 零样板驱动统一设置中心内建 `Updates` / `Network` 页面；
-//! - 向标题栏 [`UpdateStatusBadgeState`]、全局 [`UpdateBannerState`] 与侧边栏投影只读状态；
-//! - 处理窗口启动自动检查（无头与单测默认关闭以保持 0-FPS 休眠）与退出临界区 `on_exit` 交接。
-
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,118 +12,72 @@ use unbound_updater_ui::{
 };
 use unbound_widgets::{UpdateBannerState, UpdateStatusBadgeState};
 
-/// 3D Showcase 公开 GitHub 发布仓库标识。
 pub const SHOWCASE_3D_RELEASE_REPO: &str = "unbound-ui/unbound-3d";
-/// 3D Showcase 对外应用名称。
 pub const SHOWCASE_3D_APP_NAME: &str = "Unbound 3D Showcase";
-/// 3D Showcase 伴生外部更新器可执行文件名。
 #[cfg(windows)]
 pub const SHOWCASE_3D_EXTERNAL_UPDATER_BIN: &str = "unbound-3d-showcase-updater.exe";
-/// 3D Showcase 伴生外部更新器可执行文件名。
 #[cfg(not(windows))]
 pub const SHOWCASE_3D_EXTERNAL_UPDATER_BIN: &str = "unbound-3d-showcase-updater";
 
-/// 侧边栏更新区动作执行结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateActionOutcome {
-    /// 未触发状态变化。
     None,
-    /// 已向后台更新运行时派发任务或更新提示文本。
     Dispatched,
-    /// 已拉起外部更新器，请求宿主立即优雅退出主进程。
     RequestAppExit(ExternalUpdaterLaunchPlan),
 }
 
-/// 侧边栏/状态卡更新器语义阶段（供 UI 与动作分发单一事实源绑定）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateUiPhase {
-    /// 空闲（当前已是最新版本）。
     Idle,
-    /// 后台正在检查更新。
     Checking,
-    /// 发现可自动下载的新版本。
     Available,
-    /// 发现新版本但当前为受管只读安装（禁止伪下载）。
     AvailableManagedReadonly,
-    /// 正在下载更新包。
     Downloading,
-    /// 下载已暂停。
     Paused,
-    /// 更新包已就绪，等待重启安装。
     ReadyToRestart,
-    /// 用户已选择稍后重启，保持可随时恢复重启状态。
     RestartDeferred,
-    /// 更新流程发生错误。
     Failed,
 }
 
-/// 更新器单一语义动作标识（杜绝同一按钮在生命周期内复用冲突语义）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateActionKind {
-    /// 无操作。
     None,
-    /// 发起手动检查更新。
     CheckUpdates,
-    /// 独立取消后台检查任务。
     CancelCheck,
-    /// 开始下载新版本。
     Download,
-    /// 打开 GitHub Releases 页面。
     OpenReleases,
-    /// 重新检查更新。
     Recheck,
-    /// 暂停当前下载。
     Pause,
-    /// 恢复已暂停的下载。
     Resume,
-    /// 独立取消下载任务。
     CancelDownload,
-    /// 立即重启并交接外部更新器安装。
     RestartNow,
-    /// 稍后提醒并推迟重启安装。
     RemindLater,
-    /// 失败后重试检查。
     RetryCheck,
-    /// 关闭错误或推迟提示。
     Dismiss,
 }
 
-/// 侧边栏更新区只读视图投影。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateUiProjection {
-    /// 当前更新器语义阶段。
     pub phase: UpdateUiPhase,
-    /// 单行状态摘要文案（含当前版本号或阶段进度）。
     pub status_line: String,
-    /// 主按钮标签（如 `Check Updates` / `Download v0.2.0` / `Restart Now`）。
     pub primary_label: String,
-    /// 主按钮对应的唯一语义动作。
     pub primary_action: UpdateActionKind,
-    /// 可选次按钮标签（如 `Remind Later` / `Cancel` / `Dismiss` / `Releases`）。
     pub secondary_label: Option<String>,
-    /// 可选次按钮对应的唯一语义动作。
     pub secondary_action: Option<UpdateActionKind>,
-    /// 独立取消操作位标签（仅在检查中 / 下载中 / 已暂停阶段提供）。
     pub cancel_label: Option<String>,
-    /// 独立取消操作位对应的唯一语义动作。
     pub cancel_action: Option<UpdateActionKind>,
-    /// 下载确定百分比（0..=100），若无确定进度则为 `None`。
     pub progress_percent: Option<u8>,
-    /// 是否为受管只读安装（禁止呈现伪下载按钮）。
     pub is_managed_readonly: bool,
 }
 
-/// 外部链接最大允许长度，防止异常长参数引发系统命令行截断或资源滥用。
 const MAX_EXTERNAL_URL_LEN: usize = 2048;
 
-/// 3D Showcase 主壳层持有的自更新控制器（同时桥接统一设置中心 `Updates` / `Network`）。
 #[derive(Clone)]
 pub struct ShowcaseUpdater {
     runtime: Option<Arc<AppUpdaterRuntime>>,
     bridge: Option<UpdateSettingsBridge>,
     startup_auto_check_enabled: bool,
     exit_handoff_dispatched: Arc<AtomicBool>,
-    /// 标记是否发生过待同步的更新器动作或后台任务，用于静止态 `Tick` 零分配短路。
     activity_pending: Arc<AtomicBool>,
     last_error_note: Option<String>,
     deferred_restart_version: Option<String>,
@@ -140,7 +85,6 @@ pub struct ShowcaseUpdater {
 }
 
 impl ShowcaseUpdater {
-    /// 构造 3D Showcase 生产环境默认 [`AppUpdaterConfig`]。
     #[must_use]
     pub fn default_config() -> AppUpdaterConfig {
         AppUpdaterConfig::new(
@@ -153,9 +97,6 @@ impl ShowcaseUpdater {
         .with_auto_download(false)
     }
 
-    /// 使用默认生产后端构造实时更新控制器（默认禁用启动自动检查以保护无头测试）。
-    ///
-    /// 若底层运行时初始化异常，自动安全降级为离线只读态，绝不 panic。
     #[must_use]
     pub fn new_default() -> Self {
         let config = Self::default_config();
@@ -200,7 +141,6 @@ impl ShowcaseUpdater {
         }
     }
 
-    /// 使用自定义配置与后端构造更新控制器（供确定性离线测试注入）。
     pub fn with_backend(
         config: AppUpdaterConfig,
         backend: Arc<dyn UpdaterBackend>,
@@ -219,38 +159,32 @@ impl ShowcaseUpdater {
         })
     }
 
-    /// 启用或禁用启动阶段自动检查更新（仅窗口模式开启，单测与离屏模式保持关闭）。
     #[must_use]
     pub fn with_startup_auto_check(mut self, enabled: bool) -> Self {
         self.startup_auto_check_enabled = enabled;
         self
     }
 
-    /// 返回底层 [`AppUpdaterRuntime`] 引用（初始化失败降级态返回 `None`）。
     #[must_use]
     pub fn runtime(&self) -> Option<&Arc<AppUpdaterRuntime>> {
         self.runtime.as_ref()
     }
 
-    /// 返回面向 `unbound-settings` 的 [`UpdateSettingsBridge`] 引用（降级态返回 `None`）。
     #[must_use]
     pub fn bridge(&self) -> Option<&UpdateSettingsBridge> {
         self.bridge.as_ref()
     }
 
-    /// 标记存在待同步的更新状态变化，促使下一次 `Tick` 刷新投影。
     pub fn mark_activity_pending(&self) {
         self.activity_pending.store(true, Ordering::Release);
     }
 
-    /// 将当前更新与网络状态同步至统一设置中心 [`SettingsViewState`]。
     pub fn sync_to_settings(&self, view_state: &mut SettingsViewState) {
         if let Some(bridge) = &self.bridge {
             bridge.sync(view_state);
         }
     }
 
-    /// 将设置中心的 `Update*` / `Network*` 事件委派给 [`UpdateSettingsBridge`]。
     pub fn handle_settings_event(
         &self,
         event: &SettingsEvent,
@@ -267,7 +201,6 @@ impl ShowcaseUpdater {
         outcome
     }
 
-    /// 在应用初始化阶段按开关幂等触发启动 `auto_check`。
     pub fn on_startup(&self) -> bool {
         if !self.startup_auto_check_enabled {
             return false;
@@ -282,7 +215,6 @@ impl ShowcaseUpdater {
         triggered
     }
 
-    /// 返回后台检查或下载任务是否仍在运行（决定 Tick 是否需要轮询刷新）。
     #[must_use]
     pub fn is_busy(&self) -> bool {
         self.runtime
@@ -290,7 +222,6 @@ impl ShowcaseUpdater {
             .is_some_and(|runtime| runtime.coordinator().is_busy())
     }
 
-    /// 获取当前 [`UpdateBannerSnapshot`]。
     #[must_use]
     pub fn banner_snapshot(&self) -> UpdateBannerSnapshot {
         self.runtime
@@ -300,7 +231,6 @@ impl ShowcaseUpdater {
             })
     }
 
-    /// 获取当前 [`UpdateStatusBadgeSnapshot`]。
     #[must_use]
     pub fn badge_snapshot(&self) -> UpdateStatusBadgeSnapshot {
         self.runtime
@@ -310,7 +240,6 @@ impl ShowcaseUpdater {
             })
     }
 
-    /// 仅在后台忙碌、语种变更或存在待处理更新活动时重新计算侧边栏投影；静止态零分配短路。
     pub fn sync_ui_projection_if_changed(
         &self,
         current: &mut UpdateUiProjection,
@@ -334,13 +263,11 @@ impl ShowcaseUpdater {
         }
     }
 
-    /// 将当前更新快照映射为标题栏 [`UpdateStatusBadgeState`]。
     #[must_use]
     pub fn title_bar_badge_state(&self) -> UpdateStatusBadgeState {
         map_badge_snapshot(&self.badge_snapshot())
     }
 
-    /// 将当前更新快照映射为全局更新横幅 [`UpdateBannerState`]（已关闭或隐藏时返回 `None`）。
     #[must_use]
     pub fn global_banner_state(&self) -> Option<UpdateBannerState> {
         if self.banner_dismissed {
@@ -349,24 +276,20 @@ impl ShowcaseUpdater {
         map_banner_snapshot_to_widget(&self.banner_snapshot())
     }
 
-    /// 隐藏当前全局更新横幅（下次检查或下载触发时自动恢复）。
     pub fn dismiss_banner(&mut self) {
         self.banner_dismissed = true;
     }
 
-    /// 返回用户已选择“稍后提醒”的目标版本标签（若存在）。
     #[must_use]
     pub fn deferred_restart_version(&self) -> Option<&str> {
         self.deferred_restart_version.as_deref()
     }
 
-    /// 生成面向侧边栏更新区的只读文案与按钮投影（使用当前全局语种）。
     #[must_use]
     pub fn ui_projection(&self) -> UpdateUiProjection {
         self.ui_projection_for_locale(global_locale())
     }
 
-    /// 生成面向侧边栏更新区的指定语种只读文案与按钮投影。
     #[must_use]
     pub fn ui_projection_for_locale(&self, locale: Locale) -> UpdateUiProjection {
         let snapshot = self.banner_snapshot();
@@ -380,7 +303,6 @@ impl ShowcaseUpdater {
         )
     }
 
-    /// 按显式单一语义动作执行更新器操作。
     pub fn handle_action(&mut self, action: UpdateActionKind) -> UpdateActionOutcome {
         match action {
             UpdateActionKind::None => UpdateActionOutcome::None,
@@ -472,13 +394,11 @@ impl ShowcaseUpdater {
         }
     }
 
-    /// 响应侧边栏更新区主按钮点击（严格映射当前投影的 `primary_action`）。
     pub fn handle_primary_click(&mut self) -> UpdateActionOutcome {
         let action = self.ui_projection().primary_action;
         self.handle_action(action)
     }
 
-    /// 响应侧边栏更新区次按钮点击（严格映射当前投影的 `secondary_action`）。
     pub fn handle_secondary_click(&mut self) -> UpdateActionOutcome {
         let action = self
             .ui_projection()
@@ -487,7 +407,6 @@ impl ShowcaseUpdater {
         self.handle_action(action)
     }
 
-    /// 响应独立取消操作位点击（严格映射当前投影的 `cancel_action`）。
     pub fn handle_cancel_click(&mut self) -> UpdateActionOutcome {
         let action = self
             .ui_projection()
@@ -496,8 +415,6 @@ impl ShowcaseUpdater {
         self.handle_action(action)
     }
 
-    /// 宿主正常退出临界区调用（进程生命周期内幂等，仅触发一次）：
-    /// 若存在已暂存待应用事务且开启了退出应用，则拉起伴生外部更新器。
     pub fn on_exit(&self) -> UpdaterResult<Option<ExternalUpdaterLaunchPlan>> {
         if self.exit_handoff_dispatched.swap(true, Ordering::AcqRel) {
             return Ok(None);
@@ -509,7 +426,6 @@ impl ShowcaseUpdater {
     }
 }
 
-/// 将 `UpdateStatusBadgeSnapshot` 映射为标题栏无状态组件状态。
 #[must_use]
 pub fn map_badge_snapshot(snapshot: &UpdateStatusBadgeSnapshot) -> UpdateStatusBadgeState {
     match snapshot {
@@ -526,7 +442,6 @@ pub fn map_badge_snapshot(snapshot: &UpdateStatusBadgeSnapshot) -> UpdateStatusB
     }
 }
 
-/// 将 `UpdateBannerSnapshot` 映射为全局 `UpdateBanner` 组件四态模型。
 #[must_use]
 pub fn map_banner_snapshot_to_widget(snapshot: &UpdateBannerSnapshot) -> Option<UpdateBannerState> {
     match snapshot {
@@ -560,14 +475,11 @@ pub fn map_banner_snapshot_to_widget(snapshot: &UpdateBannerSnapshot) -> Option<
     }
 }
 
-/// 返回本仓库公开 GitHub Releases 页面地址。
 #[must_use]
 pub fn releases_page_url() -> String {
     format!("https://github.com/{SHOWCASE_3D_RELEASE_REPO}/releases")
 }
 
-/// 校验允许交给系统浏览器打开的外部链接：
-/// 仅允许 `http://` 或 `https://`，拒绝空白/控制字符、空主机、超长 URL 以及 Windows shell 元字符注入。
 #[must_use]
 pub fn validate_external_url(url: &str) -> Option<&str> {
     let trimmed = url.trim();
@@ -594,7 +506,6 @@ pub fn validate_external_url(url: &str) -> Option<&str> {
     Some(trimmed)
 }
 
-/// 使用系统默认浏览器打开指定外部链接（仅允许通过安全校验的 http/https 链接）。
 pub fn open_external_url(url: &str) {
     let Some(safe_url) = validate_external_url(url) else {
         return;

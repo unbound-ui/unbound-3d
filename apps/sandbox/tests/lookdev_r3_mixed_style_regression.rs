@@ -1,16 +1,3 @@
-//! R3 同屏混搭 LookDev 展厅 Lavapipe 无头视觉回归测试（#216）。
-//!
-//! 零 `unbound-engine` 依赖，基于 `OffscreenTestHarness<ShowcaseApp>` 与真实 Vulkan / Lavapipe
-//! 离屏渲染链路端到端验证：
-//! 1. **零 Pass 重复**：`MixedStyleStrategy` 单帧内 Depth-Normal Prepass / CSM / GTAO / Sky /
-//!    HeightFog / Bloom-Tonemap 均严格只执行 1 次；
-//! 2. **同屏混搭与中间缓冲实时检视**：Beauty、Depth、Normal、CSM Cascade、GTAO、Bloom
-//!    全部中间缓冲实时检视输出有效且 0 NaN/Inf，切回 Beauty 后与基准帧一致；
-//! 3. **`RenderLayerMask` 可见性隔离与 `Viewport3DDebugInspectorPanel` 挂载**：通过底座面板同步
-//!    动态枚举缓冲列表与分层开关，隐藏卡通层后像素产生可量化差分；
-//! 4. **Slang 依赖图热重载切换与保旧回退**：注册 `.slang` 入口及共享模块并推送变更路径，
-//!    校验热重载状态机转换、诊断徽章投影与错误保旧回退（零崩溃、零黑屏）。
-
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -57,7 +44,6 @@ fn render_frames(
     (frame, vp_rect)
 }
 
-/// 裁取视口中心区域（避开左侧调试面板与顶栏）。
 fn lookdev_sample_rect(vp_rect: Rect) -> Rect {
     let left_pad = (vp_rect.width() * 0.30).max(300.0);
     let right_pad = (vp_rect.width() * 0.12).max(48.0);
@@ -71,7 +57,6 @@ fn lookdev_sample_rect(vp_rect: Rect) -> Rect {
     )
 }
 
-/// 计算指定区域内的平均 RGB 与非零像素比例。
 fn region_stats(frame: &RgbaImage, rect: Rect) -> ([f64; 3], f64) {
     let x0 = (rect.origin.x.max(0.0) as u32).min(frame.width);
     let y0 = (rect.origin.y.max(0.0) as u32).min(frame.height);
@@ -102,7 +87,6 @@ fn region_stats(frame: &RgbaImage, rect: Rect) -> ([f64; 3], f64) {
     )
 }
 
-/// 计算两帧在指定区域内的平均绝对 RGB 差分。
 fn region_mean_abs_diff(a: &RgbaImage, b: &RgbaImage, rect: Rect) -> f64 {
     let x0 = (rect.origin.x.max(0.0) as u32).min(a.width.min(b.width));
     let y0 = (rect.origin.y.max(0.0) as u32).min(a.height.min(b.height));
@@ -180,7 +164,6 @@ fn lookdev_r3_mixed_style_lavapipe_intermediate_inspections_and_layer_mask() {
         return;
     };
 
-    // 切换至 R3 Mixed-Style LookDev 展厅预设（自动启用 MixedStyleStrategy 与调试面板）。
     {
         let rt = harness.runtime_mut();
         let (app, state) = rt.application_and_state_mut();
@@ -211,7 +194,6 @@ fn lookdev_r3_mixed_style_lavapipe_intermediate_inspections_and_layer_mask() {
         "Beauty frame must render rich non-uniform mixed-style scene (nz={beauty_nz:.3})"
     );
 
-    // 验证宿主动态枚举出的可检视 Pass 覆盖 Depth / Normal / CSM / GTAO / Bloom。
     let host = harness.runtime().app().host().clone();
     let entries = host.list_inspectable_passes();
     assert!(
@@ -226,7 +208,6 @@ fn lookdev_r3_mixed_style_lavapipe_intermediate_inspections_and_layer_mask() {
         "Viewport3DDebugInspectorPanel must dynamically populate intermediate buffer options"
     );
 
-    // 定位目标中间缓冲：Depth / Normal / CSM Cascade / GTAO / Bloom。
     let find_entry = |pred: &dyn Fn(&unbound_3d_host::InspectablePassEntry) -> bool| {
         entries.iter().find(|e| pred(e)).cloned()
     };
@@ -310,7 +291,6 @@ fn lookdev_r3_mixed_style_lavapipe_intermediate_inspections_and_layer_mask() {
         );
     }
 
-    // 切回 Beauty 后画面必须恢复与初始 Beauty 一致。
     panel
         .apply_action_to_host(&DebugInspectorAction::SelectBeauty, &host)
         .expect("SelectBeauty via panel should succeed");
@@ -321,7 +301,6 @@ fn lookdev_r3_mixed_style_lavapipe_intermediate_inspections_and_layer_mask() {
         "restored Beauty should match baseline Beauty (diff={restore_diff:.2})"
     );
 
-    // 验证 RenderLayerMask 调试可见性过滤：隐藏卡通层仅保留 PBR 柱廊，应产生明显像素变化。
     panel
         .apply_action_to_host(
             &DebugInspectorAction::ToggleLayerBit {
@@ -338,7 +317,6 @@ fn lookdev_r3_mixed_style_lavapipe_intermediate_inspections_and_layer_mask() {
         "hiding Toon layers via RenderLayerMask must alter rendered viewport (diff={mask_diff:.2})"
     );
 
-    // 恢复全部层可见。
     panel
         .apply_action_to_host(&DebugInspectorAction::ShowAllLayers, &host)
         .expect("ShowAllLayers should succeed");
@@ -395,7 +373,6 @@ fn lookdev_r3_slang_hot_reload_dispatch_and_safe_fallback() {
     host.register_watched_shader_with_initial(spec, initial_module)
         .expect("register watched slang shader with initial module");
 
-    // 修改共享模块文件并通知宿主：依赖图应精准命中 lookdev_toon_frag 并异步入队。
     std::fs::write(
         &shared_path,
         "module shared_lookdev;\npublic float3 tint_color() { return float3(0.2, 0.9, 0.4); }\n",
@@ -408,7 +385,6 @@ fn lookdev_r3_slang_hot_reload_dispatch_and_safe_fallback() {
         "changing shared imported module must enqueue dependent entry shader"
     );
 
-    // 轮询后台编译结果（有 slangc 时编译成功升级版本；无 slangc 或语法错误时触发安全回退并保留初始有效版本）。
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut received_events = Vec::new();
     while Instant::now() < deadline {
@@ -432,7 +408,6 @@ fn lookdev_r3_slang_hot_reload_dispatch_and_safe_fallback() {
         "hot reloader must complete async compilation or report structured fallback status"
     );
 
-    // 同步至 Viewport3DDebugInspectorPanel 验证状态徽章无 panic 且反映最新状态。
     let mut panel = Viewport3DDebugInspectorPanel::new();
     panel.sync_from_host(&host);
     assert!(!panel.reload_badge.badge_text().is_empty());

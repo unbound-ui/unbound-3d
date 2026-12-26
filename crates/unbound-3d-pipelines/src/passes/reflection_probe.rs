@@ -1,6 +1,3 @@
-//! Reflection Probe offscreen capture helpers, GGX prefilter backend, and
-//! GPU compute evaluation pass backed by `unbound/gi_reflection_probe.slang`.
-
 #[path = "reflection_probe_spv.rs"]
 mod reflection_probe_spv;
 
@@ -21,16 +18,11 @@ use crate::reflection_probe::ReflectionProbePool;
 const IBL_PREFILTER_SPECULAR_COMP_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/ibl_prefilter_specular.comp.spv"));
 
-/// Configuration for offscreen 6-face capture and GGX specular prefiltering of a reflection probe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReflectionProbeBakeConfig {
-    /// Resolution (width = height) of each captured HDR cubemap face (power of two >= 8).
     pub capture_face_size: u32,
-    /// Base mip-0 resolution of the output prefiltered cubemap (power of two >= 8).
     pub prefilter_face_size: u32,
-    /// Number of mip levels in the prefiltered cubemap (`max_lod = prefilter_mip_levels - 1`).
     pub prefilter_mip_levels: u32,
-    /// Number of GGX importance samples per texel during prefiltering.
     pub prefilter_sample_count: u32,
 }
 
@@ -46,7 +38,6 @@ impl Default for ReflectionProbeBakeConfig {
 }
 
 impl ReflectionProbeBakeConfig {
-    /// Validates bake dimensions and sample counts before touching Vulkan resources.
     pub fn validate(&self) -> RenderResult<()> {
         if self.capture_face_size < 8 || !self.capture_face_size.is_power_of_two() {
             return Err(RenderError::InvalidInput(format!(
@@ -76,11 +67,6 @@ impl ReflectionProbeBakeConfig {
     }
 }
 
-/// Returns the normalized world-space sampling direction for a Vulkan cubemap face and
-/// normalized face coordinates `u, v in [-1, 1]`.
-///
-/// Strictly aligned with `crate::ibl::cubemap_face_dir` and `ibl_prefilter_specular.comp.slang`:
-/// `+X: [1,-v,-u]`, `-X: [-1,-v,u]`, `+Y: [u,1,v]`, `-Y: [u,-1,-v]`, `+Z: [u,-v,1]`, `-Z: [-u,-v,-1]`.
 #[must_use]
 pub fn probe_cubemap_face_dir(face: u32, u: f32, v: f32) -> Vec3 {
     let raw = match face {
@@ -94,7 +80,6 @@ pub fn probe_cubemap_face_dir(face: u32, u: f32, v: f32) -> Vec3 {
     raw.normalize_or(Vec3::Y)
 }
 
-/// Builds the right-handed view matrix for capturing cubemap `face` (`0..6`) from `origin`.
 #[must_use]
 pub fn probe_face_view_matrix(origin: Vec3, face: u32) -> Mat4 {
     let (forward, up) = match face {
@@ -108,7 +93,6 @@ pub fn probe_face_view_matrix(origin: Vec3, face: u32) -> Mat4 {
     glam::camera::rh::view::look_to_mat4(origin, forward, up)
 }
 
-/// 6-face linear HDR cubemap capture payload ready for GGX prefiltering.
 #[derive(Clone, Debug)]
 pub struct ProbeCaptureFaces {
     face_size: u32,
@@ -116,7 +100,6 @@ pub struct ProbeCaptureFaces {
 }
 
 impl ProbeCaptureFaces {
-    /// Creates a 6-face cubemap filled with a uniform linear RGB radiance.
     pub fn uniform(face_size: u32, rgb: [f32; 3]) -> RenderResult<Self> {
         if face_size < 8 || !face_size.is_power_of_two() {
             return Err(RenderError::InvalidInput(format!(
@@ -135,7 +118,6 @@ impl ProbeCaptureFaces {
         })
     }
 
-    /// Evaluates a directional radiance function over all 6 cubemap faces.
     pub fn from_fn<F>(face_size: u32, eval: F) -> RenderResult<Self>
     where
         F: Fn(Vec3) -> [f32; 3],
@@ -179,26 +161,18 @@ impl ProbeCaptureFaces {
         })
     }
 
-    /// Face width and height in texels.
     #[must_use]
     pub const fn face_size(&self) -> u32 {
         self.face_size
     }
 
-    /// Raw linear RGBA32F texels laid out face-by-face (`+X, -X, +Y, -Y, +Z, -Z`).
     #[must_use]
     pub fn faces_rgba_f32(&self) -> &[[f32; 4]] {
         &self.faces_rgba_f32
     }
 }
 
-/// Abstraction over reflection probe specular GGX prefiltering backends.
-///
-/// Allows Phase A standalone compute baking and future integration with shared
-/// scene capture / IBL runtime pipelines without tight coupling.
 pub trait ProbePrefilterBackend {
-    /// Prefilters a 6-face HDR capture into a mipmapped Vulkan cubemap image in
-    /// `SHADER_READ_ONLY_OPTIMAL` layout, returning `(image, max_lod)`.
     fn prefilter_faces(
         &mut self,
         ctx: &DeviceContext,
@@ -216,7 +190,6 @@ struct PrefilterPushConstants {
     src_face_size: f32,
 }
 
-/// GPU Compute GGX prefilter backend reusing the workspace `ibl_prefilter_specular.comp.spv`.
 pub struct ComputeProbePrefilterBackend {
     set_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
@@ -228,7 +201,6 @@ pub struct ComputeProbePrefilterBackend {
 }
 
 impl ComputeProbePrefilterBackend {
-    /// Creates the compute pipeline and descriptor resources for GGX cubemap prefiltering.
     pub fn new(ctx: &DeviceContext) -> RenderResult<Self> {
         let dev = &ctx.device;
         let bindings = [
@@ -354,7 +326,6 @@ impl ComputeProbePrefilterBackend {
         })
     }
 
-    /// Destroys all Vulkan pipeline, sampler, and descriptor resources owned by this backend.
     pub fn destroy(&mut self, device: &ash::Device) {
         if self.destroyed {
             return;
@@ -389,7 +360,6 @@ impl ProbePrefilterBackend for ComputeProbePrefilterBackend {
         let src_size = faces.face_size();
         let src_mips = src_size.ilog2() + 1;
 
-        // Convert RGBA32F face payload into RGBA16F staging buffer.
         let mut f16_words: Vec<u16> = Vec::with_capacity(faces.faces_rgba_f32().len() * 4);
         for px in faces.faces_rgba_f32() {
             f16_words.push(f32_to_f16(px[0]));
@@ -506,7 +476,6 @@ impl ProbePrefilterBackend for ComputeProbePrefilterBackend {
 
         let max_lod = config.prefilter_mip_levels.saturating_sub(1) as f32;
         let submit_res = submit_one_time(ctx, self.command_pool, |cmd| {
-            // 1. Copy 6-face staging buffer into env_cube mip 0.
             cmd_transition_image_subresource(
                 dev,
                 cmd,
@@ -554,7 +523,6 @@ impl ProbePrefilterBackend for ComputeProbePrefilterBackend {
                 );
             }
 
-            // 2. Generate env_cube mip chain via linear blit.
             cmd_transition_image_subresource(
                 dev,
                 cmd,
@@ -676,7 +644,6 @@ impl ProbePrefilterBackend for ComputeProbePrefilterBackend {
                 },
             );
 
-            // 3. Prefilter all mip levels via GGX compute shader.
             cmd_transition_image(
                 dev,
                 cmd,
@@ -730,7 +697,6 @@ impl ProbePrefilterBackend for ComputeProbePrefilterBackend {
                 }
             }
 
-            // 4. Transition prefilter_cube to SHADER_READ_ONLY_OPTIMAL for Bindless sampling.
             cmd_transition_image(
                 dev,
                 cmd,
@@ -767,30 +733,22 @@ impl ProbePrefilterBackend for ComputeProbePrefilterBackend {
     }
 }
 
-/// Evaluation mode for [`ReflectionProbeEvaluatorPass`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum ProbeEvalMode {
-    /// Full Top-2 selection, OBB box projection, Bindless cubemap sampling, and sky IBL fallback.
     FullTop2Blend = 0,
-    /// Single-probe OBB box projection and spatial weight parity mode on `probe_index`.
     SingleProbeObbParity = 1,
 }
 
-/// 48-byte GPU compute query record for [`ReflectionProbeEvaluatorPass`].
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct ProbeEvalQueryGpu {
-    /// `xyz = world_pos`, `w = roughness`.
     pub world_pos_roughness: [f32; 4],
-    /// `xyz = world_R`, `w = f32::from_bits(probe_index)` (used in `SingleProbeObbParity` mode).
     pub world_r_probe_idx: [f32; 4],
-    /// `xyz = sky_ibl`, `w = 0.0`.
     pub sky_ibl_pad: [f32; 4],
 }
 
 impl ProbeEvalQueryGpu {
-    /// Constructs a full Top-2 reflection probe evaluation query.
     #[must_use]
     pub const fn new_full(
         world_pos: [f32; 3],
@@ -805,7 +763,6 @@ impl ProbeEvalQueryGpu {
         }
     }
 
-    /// Constructs a single-probe OBB projection & weight parity query.
     #[must_use]
     pub fn new_single_obb(world_pos: [f32; 3], world_r: [f32; 3], probe_index: u32) -> Self {
         Self {
@@ -821,17 +778,12 @@ impl ProbeEvalQueryGpu {
     }
 }
 
-/// 64-byte GPU compute output record from [`ReflectionProbeEvaluatorPass`].
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct ProbeEvalOutputGpu {
-    /// `xyz = final_ibl`, `w = w_probe`.
     pub final_ibl_w_probe: [f32; 4],
-    /// `xyz = probe_ibl`, `w = single_or_first_weight`.
     pub probe_ibl_weight: [f32; 4],
-    /// `xyz = projected_dir`, `w = total_weight`.
     pub projected_dir_pad: [f32; 4],
-    /// `x = first.index`, `y = second.index`, `z = first.priority`, `w = second.priority`.
     pub selection_info: [i32; 4],
 }
 
@@ -844,8 +796,6 @@ struct EvalPushConstants {
     mode: u32,
 }
 
-/// Standalone Vulkan 1.3 Compute pass that executes `unbound/gi_reflection_probe.slang`
-/// directly against [`VulkanBindlessPool`] (Set 0) and reads back evaluated results.
 pub struct ReflectionProbeEvaluatorPass {
     io_set_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
@@ -856,7 +806,6 @@ pub struct ReflectionProbeEvaluatorPass {
 }
 
 impl ReflectionProbeEvaluatorPass {
-    /// Creates the compute evaluation pipeline bound to `bindless_pool`'s Set 0 layout.
     pub fn new(ctx: &DeviceContext, bindless_pool: &VulkanBindlessPool) -> RenderResult<Self> {
         let dev = &ctx.device;
         let io_bindings = [
@@ -952,7 +901,6 @@ impl ReflectionProbeEvaluatorPass {
         })
     }
 
-    /// Dispatches `unbound/gi_reflection_probe.slang` on the GPU for `queries` and reads back results.
     pub fn evaluate_probes(
         &mut self,
         ctx: &DeviceContext,
@@ -1074,7 +1022,6 @@ impl ReflectionProbeEvaluatorPass {
         read_res
     }
 
-    /// Destroys all Vulkan resources owned by this evaluation pass.
     pub fn destroy(&mut self, device: &ash::Device) {
         if self.destroyed {
             return;

@@ -1,5 +1,3 @@
-//! PBR 纹理上传、1x1 缺省回退纹理、默认 MatCap 球面贴图与独立 U/V 寻址采样器缓存（完整支持 `MirroredRepeat`）。
-
 use std::collections::BTreeMap;
 
 use ash::vk;
@@ -12,19 +10,14 @@ use crate::vk_helpers::{
     submit_one_time,
 };
 
-/// CPU 端 RGBA8 原始像素纹理数据。
 #[derive(Debug, Clone)]
 pub struct TextureRgba8 {
-    /// 纹理像素宽度。
     pub width: u32,
-    /// 纹理像素高度。
     pub height: u32,
-    /// 按行主序排列的 RGBA8 字节数组（长度须等于 `width * height * 4`）。
     pub pixels: Vec<u8>,
 }
 
 impl TextureRgba8 {
-    /// 构造并校验 RGBA8 纹理数据。
     pub fn new(width: u32, height: u32, pixels: Vec<u8>) -> RenderResult<Self> {
         let expected = (width as usize)
             .checked_mul(height as usize)
@@ -47,18 +40,15 @@ impl TextureRgba8 {
     }
 }
 
-/// GPU 纹理表与 3x3 独立 U/V 寻址采样器缓存。
 pub struct TextureStore {
     textures: BTreeMap<u32, GpuImage>,
     fallback_white: GpuImage,
     fallback_normal: GpuImage,
     fallback_matcap: GpuImage,
-    /// 按 `[u_idx][v_idx]` 索引的 9 个采样器（`ClampToEdge = 0, Repeat = 1, MirroredRepeat = 2`）。
     samplers: [[vk::Sampler; 3]; 3],
 }
 
 impl TextureStore {
-    /// 初始化回退纹理（1x1 白图、1x1 平坦切线法线、64x64 默认 MatCap）与全部 9 种 `(WrapMode, WrapMode)` 采样器。
     pub fn create(ctx: &DeviceContext, command_pool: vk::CommandPool) -> RenderResult<Self> {
         Self::create_with_submit(ctx, &mut |record| {
             submit_one_time(ctx, command_pool, |cmd| {
@@ -68,7 +58,6 @@ impl TextureStore {
         })
     }
 
-    /// 通过外部加锁一次性命令提交器初始化回退纹理与全部采样器（供宿主集成零队列冲突调用）。
     pub fn create_with_submit<F>(ctx: &DeviceContext, submit: &mut F) -> RenderResult<Self>
     where
         F: FnMut(&mut dyn FnMut(vk::CommandBuffer)) -> RenderResult<()>,
@@ -109,7 +98,6 @@ impl TextureStore {
         })
     }
 
-    /// 上传或替换指定逻辑 ID 的 RGBA8 纹理（统一按 `R8G8B8A8_UNORM` 存储，sRGB 解码由着色器按通道约定执行）。
     pub fn upload_rgba8(
         &mut self,
         ctx: &DeviceContext,
@@ -130,7 +118,6 @@ impl TextureStore {
         )
     }
 
-    /// 通过外部一次性命令提交器上传或替换指定逻辑 ID 的 RGBA8 纹理。
     pub fn upload_rgba8_with_submit<F>(
         &mut self,
         ctx: &DeviceContext,
@@ -148,7 +135,6 @@ impl TextureStore {
         Ok(())
     }
 
-    /// 在已有帧命令缓冲上录制 RGBA8 纹理上传，返回待延迟回收的暂存缓冲与被替换旧图像。
     pub fn upload_rgba8_on_cmd(
         &mut self,
         ctx: &DeviceContext,
@@ -161,7 +147,6 @@ impl TextureStore {
         Ok((staging, old))
     }
 
-    /// 解析材质纹理槽位对应的图像视图、独立 U/V 寻址采样器及是否命中有效用户纹理。
     #[must_use]
     pub fn resolve_slot(
         &self,
@@ -185,7 +170,6 @@ impl TextureStore {
         (fallback.view, default_sampler, false)
     }
 
-    /// 解析单槽 `MatCap` 纹理视图与钳制采样器（未指定或未命中时回退内置陶瓷球面 MatCap）。
     #[must_use]
     pub fn resolve_matcap(&self, texture_id: Option<u32>) -> (vk::ImageView, vk::Sampler) {
         let clamp =
@@ -198,7 +182,6 @@ impl TextureStore {
         (self.fallback_matcap.view, clamp)
     }
 
-    /// 返回全部用户纹理与回退纹理占用的显存字节数。
     #[must_use]
     pub fn vram_bytes(&self) -> u64 {
         let user_bytes: u64 = self.textures.values().map(|img| img.size).sum();
@@ -208,7 +191,6 @@ impl TextureStore {
             + self.fallback_matcap.size
     }
 
-    /// 显式销毁全部纹理与采样器。
     pub fn destroy(&mut self, device: &ash::Device) {
         for img in self.textures.values_mut() {
             img.destroy(device);

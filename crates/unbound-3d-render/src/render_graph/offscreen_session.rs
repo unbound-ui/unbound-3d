@@ -1,12 +1,3 @@
-//! 画风中立、零裸 Vulkan 句柄暴露的无头 `RenderGraph` 执行与中间 Pass 抓图会话（[`OffscreenGraphSession`]）。
-//!
-//! 供外部自定义 [`RenderStrategy`]、`unbound-3d-pipelines` 通用 Pass 零件库以及无头视觉回归测试使用：
-//! - 底层复用 [`HeadlessDevice`] 的 Vulkan 1.3 + Bindless 设备（自动遵循 `UNBOUND_TEST_GPU=cpu` 选中 Mesa Lavapipe）；
-//! - 内部统一管理 [`RenderGraphExecutor`]、[`ShaderPipelineCache`]、确定性 `PipelineLayout` 缓存与网格显存缓冲；
-//! - 自动根据 [`ShaderReflectionDesc`] 与 [`PassDesc::accesses`] 绑定采样纹理/存储图像/采样器描述符，
-//!   自动执行 [`PassCommand::Draw`] 与 [`PassCommand::DispatchCompute`]，并一键回读任意命名中间 Pass 输出画布与
-//!   确定性 [`RenderDiagnosticsSnapshot`]。
-
 use std::collections::BTreeMap;
 
 use ash::vk;
@@ -33,14 +24,10 @@ use crate::shader_pipeline::{
 };
 use crate::vk_helpers::{GpuBuffer, ImageSubresourceBarrierDesc, cmd_transition_image_subresource};
 
-/// 用于持久化缓存 `(DescriptorSetLayout, PipelineLayout)` 的确定性键。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct PipelineLayoutCacheKey {
-    /// Set 0 的资源绑定反射签名（已按 `binding` 升序规范化）。
     set0_bindings: Vec<(u32, u8, u32, u32)>,
-    /// Push Constant 总字节大小。
     push_constant_size: u32,
-    /// Push Constant 着色器阶段掩码原始值。
     push_constant_stages_raw: u32,
 }
 
@@ -55,7 +42,6 @@ struct UploadedMeshBuffers {
     index_buffer: GpuBuffer,
 }
 
-/// 画风中立的无头 `RenderGraph` 执行与中间 Pass 抓图会话（对外零 `ash::vk` 类型泄漏）。
 pub struct OffscreenGraphSession {
     headless: HeadlessDevice,
     executor: RenderGraphExecutor,
@@ -67,7 +53,6 @@ pub struct OffscreenGraphSession {
 }
 
 impl OffscreenGraphSession {
-    /// 创建独立无头 `RenderGraph` 执行会话（遵循 `UNBOUND_TEST_GPU=cpu` 优先选择 Mesa Lavapipe）。
     pub fn new() -> RenderResult<Self> {
         let headless = HeadlessDevice::new()?;
         let ctx = headless.device_context().clone();
@@ -96,19 +81,16 @@ impl OffscreenGraphSession {
         })
     }
 
-    /// 返回当前底层 Vulkan 物理设备名称（如 `llvmpipe`）。
     #[must_use]
     pub fn device_name(&self) -> &str {
         self.headless.device_name()
     }
 
-    /// 返回最近一帧执行产出的确定性 [`RenderDiagnosticsSnapshot`]。
     #[must_use]
     pub const fn diagnostics_snapshot(&self) -> &RenderDiagnosticsSnapshot {
         self.executor.diagnostics_snapshot()
     }
 
-    /// 上传或替换指定 [`MeshId`] 的静态网格顶点与 `u32` 索引缓冲，供 `FilteredInstances` / `Instanced` 绘制原语消费。
     pub fn upload_mesh_data(
         &mut self,
         mesh_id: MeshId,
@@ -178,13 +160,11 @@ impl OffscreenGraphSession {
         Ok(())
     }
 
-    /// 设置当前帧可供 [`DrawPrimitive::FilteredInstances`] 按 64 位 [`RenderLayerMask`] 筛选的候选实例列表。
     pub fn set_instances(&mut self, instances: Vec<RenderableInstanceEntry>) {
         self.resource_table
             .set_filtered_instances(instances, None, 1);
     }
 
-    /// 执行给定 [`RenderStrategy`] 的单帧构图计划，并回读请求的任意命名中间 Pass 画布与确定性诊断快照。
     pub fn execute_strategy_with_captures<S: RenderStrategy>(
         &mut self,
         strategy: &mut S,
@@ -200,8 +180,6 @@ impl OffscreenGraphSession {
         )
     }
 
-    /// 执行任意声明式 [`StrategyFramePlan`]，自动编译/缓存 PSO、绑定中间画布描述符、录制绘制/计算指令，
-    /// 并同步回读请求的任意命名中间 Pass 画布与确定性 [`RenderDiagnosticsSnapshot`]。
     pub fn execute_plan_with_captures(
         &mut self,
         plan: &StrategyFramePlan,
@@ -214,7 +192,6 @@ impl OffscreenGraphSession {
         let ctx = self.headless.device_context().clone();
         let command_pool = self.headless.command_pool();
 
-        // 预先为计划内所有 ShaderPipeline 确保 PipelineLayout 缓存并编译 PSO。
         let mut compiled_pipelines = Vec::with_capacity(plan.pipelines.len());
         let mut pipeline_layout_keys = Vec::with_capacity(plan.pipelines.len());
         for desc in &plan.pipelines {
@@ -225,7 +202,6 @@ impl OffscreenGraphSession {
             pipeline_layout_keys.push(key);
         }
 
-        // 跟踪本帧临时分配的 DescriptorPool，待 GPU 执行完毕后统一销毁。
         let mut transient_pools: Vec<vk::DescriptorPool> = Vec::new();
         let linear_sampler = self.linear_sampler;
         let layouts_ref = &self.layouts;
@@ -264,7 +240,6 @@ impl OffscreenGraphSession {
         report_result
     }
 
-    /// 按管线反射签名获取或创建持久化的 `(DescriptorSetLayout, PipelineLayout)`。
     fn ensure_pipeline_layout(
         &mut self,
         device: &ash::Device,
@@ -375,7 +350,6 @@ impl Drop for OffscreenGraphSession {
     }
 }
 
-/// 录制单个 Pass 内的全部 [`PassCommand`]，并按着色器反射自动绑定 Set 0 的画布纹理与采样器。
 #[expect(clippy::too_many_arguments)]
 fn record_pass_commands(
     pass_ctx: &PassExecutionContext<'_>,
@@ -405,8 +379,6 @@ fn record_pass_commands(
         let layout_key = &pipeline_layout_keys[p_idx];
         let cached_layout = &layouts[layout_key];
 
-        // Allocate and bind Set 0 descriptors in declared access order; multi-mip StorageImage
-        // dispatches automatically bind single-mip views and emit intra-pass subresource barriers.
         if let Some(set0_layout) = cached_layout.set0_layout {
             let (pool, set) = allocate_and_bind_pass_set0(
                 pass_ctx,
@@ -458,8 +430,6 @@ fn record_pass_commands(
     })
 }
 
-/// Allocate and populate Set 0 descriptors for a pass command, binding single-mip views
-/// whenever a multi-mip canvas is accessed as a `StorageImage`.
 fn allocate_and_bind_pass_set0(
     pass_ctx: &PassExecutionContext<'_>,
     pass_desc: &PassDesc,
@@ -468,7 +438,6 @@ fn allocate_and_bind_pass_set0(
     bindings: &[ShaderBindingDesc],
     linear_sampler: vk::Sampler,
 ) -> RenderResult<(vk::DescriptorPool, vk::DescriptorSet)> {
-    // Collect sampled views and storage canvas entries in declared access order.
     let mut sampled_views: Vec<vk::ImageView> = Vec::new();
     let mut storage_entries: Vec<(
         crate::contract::pass_desc::CanvasId,
@@ -521,8 +490,6 @@ fn allocate_and_bind_pass_set0(
         && storage_entries[0].1.mip_levels > 1
         && ((cmd_index as u32) + 1) < storage_entries[0].1.mip_levels
     {
-        // In-place mip pyramid downsample step (`src_mip -> src_mip + 1`): emit an intra-pass
-        // subresource barrier for `src_mip` after the previous dispatch wrote it.
         let (canvas_id, resolved) = storage_entries[0];
         let src_mip = cmd_index as u32;
         let dst_mip = src_mip + 1;
@@ -673,7 +640,6 @@ fn allocate_and_bind_pass_set0(
     Ok((pool, set))
 }
 
-/// 合并同一管线全部着色器阶段中 Set 0 的资源绑定反射描述。
 fn collect_set0_bindings(desc: &ShaderPipelineDesc) -> RenderResult<Vec<ShaderBindingDesc>> {
     let mut merged: BTreeMap<u32, ShaderBindingDesc> = BTreeMap::new();
     let mut ingest = |bindings: &[ShaderBindingDesc]| -> RenderResult<()> {

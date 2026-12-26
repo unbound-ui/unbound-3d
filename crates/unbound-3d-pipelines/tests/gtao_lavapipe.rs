@@ -1,12 +1,3 @@
-//! Mesa Lavapipe 无头端到端量化回归测试：验证画风中立 GTAO Compute Pass 与降噪模块（Issue #218）。
-//!
-//! 全程仅依赖 `unbound-3d-core`、`unbound-3d-render` 公开 API 与 `unbound-3d-pipelines`，
-//! 零 `ash` 依赖、零 PBR 硬编码，在 Lavapipe 上定量验证：
-//! 1. 凹角/接触面遮蔽显著压暗，开放平坦面保持高亮度，天空/无有效深度像素恒回退 `1.0` 且 0 NaN/Inf；
-//! 2. `half_res` / `full_res`、`bilateral_blur_enabled`、`enabled = false` 与 64 位 `RenderLayerMask` 按层生效；
-//! 3. 外部非 PBR 策略可独立挂载 `DepthNormalPrepassPart` + `GtaoPart` 并抓图；
-//! 4. `unbound/gtao.slang` 无 `[[vk::binding]]`、画风中立、Compute 友好，在有 `slangc` 环境下全量编译通过 `spirv-val`。
-
 use std::fs;
 use std::path::PathBuf;
 
@@ -27,7 +18,6 @@ use unbound_3d_render::{
     math::{camera_view_and_proj, viewport_aspect},
 };
 
-/// 构造单个双面可见的轴对齐矩形面片（用于拼装凹角房间与平坦对照墙面）。
 fn build_quad(
     p0: [f32; 3],
     p1: [f32; 3],
@@ -54,7 +44,6 @@ fn build_quad(
     (vertices, indices)
 }
 
-/// 拼装包含 90 度凹角（左侧垂直折墙 + 底板接触缝）与右侧开放平坦墙面的测试网格。
 fn build_concave_corner_and_flat_wall_mesh() -> (Vec<PbrVertex>, Vec<u32>) {
     let mut all_verts = Vec::new();
     let mut all_indices = Vec::new();
@@ -65,7 +54,6 @@ fn build_concave_corner_and_flat_wall_mesh() -> (Vec<PbrVertex>, Vec<u32>) {
         all_indices.extend(quad.1.into_iter().map(|i| i + base));
     };
 
-    // 后墙（+Z）
     push_quad(build_quad(
         [-1.4, -0.45, 0.0],
         [1.4, -0.45, 0.0],
@@ -74,7 +62,6 @@ fn build_concave_corner_and_flat_wall_mesh() -> (Vec<PbrVertex>, Vec<u32>) {
         [0.0, 0.0, 1.0],
     ));
 
-    // 左侧垂直凸出墙（+X），在 x = -0.35, z = 0.0 形成 90° 内凹角
     push_quad(build_quad(
         [-0.35, -0.45, 1.0],
         [-0.35, -0.45, 0.0],
@@ -83,7 +70,6 @@ fn build_concave_corner_and_flat_wall_mesh() -> (Vec<PbrVertex>, Vec<u32>) {
         [1.0, 0.0, 0.0],
     ));
 
-    // 底板（+Y），在 y = -0.45, z = 0.0 与左墙交汇形成三面凹角
     push_quad(build_quad(
         [-0.35, -0.45, 1.0],
         [0.35, -0.45, 1.0],
@@ -130,7 +116,6 @@ fn append_clear_output_pass(plan: &mut StrategyFramePlan, clear_rgba: [f32; 4]) 
     });
 }
 
-/// 外部非 PBR 自定义策略：仅装配 `DepthNormalPrepassPart` + `GtaoPart`（零 PBR 耦合）。
 struct StandaloneGtaoStrategy {
     prepass: DepthNormalPrepassPart,
     gtao: GtaoPart,
@@ -192,7 +177,6 @@ impl RenderStrategy for StandaloneGtaoStrategy {
     }
 }
 
-/// 计算 R8Unorm 抓图（1 字节/像素）在归一化矩形区域 `[u0, u1] x [v0, v1]` 内的平均 AO 值（`[0.0, 1.0]`）。
 fn region_mean_ao_r8(
     r8: &[u8],
     width: u32,
@@ -292,7 +276,6 @@ fn gtao_lavapipe_darkens_concave_corner_preserves_flat_and_sky() {
     assert_eq!(ao_capture.height, 120);
     assert_eq!(ao_capture.raw_bytes.len(), (160 * 120) as usize);
 
-    // 1. 顶部无几何体的天空背景带（Reverse-Z depth == 0.0）必须恒回退 1.0（>= 0.99）。
     let sky_ao = region_mean_ao_r8(
         &ao_capture.raw_bytes,
         ao_capture.width,
@@ -307,7 +290,6 @@ fn gtao_lavapipe_darkens_concave_corner_preserves_flat_and_sky() {
         "sky/empty depth pixels must fall back to 1.0, got {sky_ao:.4}"
     );
 
-    // 2. 右侧开放平坦墙面保持高亮度（无虚假自遮蔽）。
     let flat_ao = region_mean_ao_r8(
         &ao_capture.raw_bytes,
         ao_capture.width,
@@ -322,7 +304,6 @@ fn gtao_lavapipe_darkens_concave_corner_preserves_flat_and_sky() {
         "open flat wall must remain bright (>= 0.85), got {flat_ao:.4}"
     );
 
-    // 3. 左侧 90° 内凹角接触带显著压暗，低于开放平坦面。
     let corner_ao = region_mean_ao_r8(
         &ao_capture.raw_bytes,
         ao_capture.width,
@@ -352,7 +333,6 @@ fn gtao_lavapipe_supports_half_res_blur_toggle_layer_mask_and_empty_depth_fallba
     prepass_cfg.cull_mode = CullMode::None;
     prepass_cfg.side_effect = true;
 
-    // 1. 无几何体（全空深度）-> 半分辨率无降噪模式输出全屏 1.0（255）。
     inspector.set_instances(Vec::new());
     let mut gtao_cfg_half = GtaoPassConfig::standard(GtaoConfig {
         enabled: true,
@@ -393,7 +373,6 @@ fn gtao_lavapipe_supports_half_res_blur_toggle_layer_mask_and_empty_depth_fallba
         "empty depth scene must output 1.0 (255) for all pixels"
     );
 
-    // 2. 运行时关闭 enabled = false -> 零 GTAO 分配且帧正常完成。
     inspector.set_instances(vec![RenderableInstanceEntry {
         instance_id: 1,
         mesh_id: MeshId(1),
@@ -415,7 +394,6 @@ fn gtao_lavapipe_supports_half_res_blur_toggle_layer_mask_and_empty_depth_fallba
     assert!(!strategy.last_active);
     assert_eq!(strategy.last_dispatch_extent, (0, 0));
 
-    // 3. RenderLayerMask 按层过滤：仅对 layer(3) 启用，对 DEFAULT 层自动旁路；切到 layer(3) 时生效。
     strategy
         .gtao
         .set_gtao_config(GtaoConfig {
@@ -466,7 +444,6 @@ fn gtao_slang_module_is_style_neutral_binding_free_and_compiles() {
     let gtao_module_path = module_root.join("unbound").join("gtao.slang");
     let gtao_src = fs::read_to_string(&gtao_module_path).expect("unbound/gtao.slang must exist");
 
-    // 1. 静态红线：零 `[[vk::binding]]`、画风中立（零 PBR BRDF）、Compute 友好（零隐式导数与隐式 LOD 采样）。
     for forbidden in [
         "[[vk::binding",
         "ddx(",
@@ -501,7 +478,6 @@ fn gtao_slang_module_is_style_neutral_binding_free_and_compiles() {
         );
     }
 
-    // 2. 验证 GTAO Compute 源码文件存在且显式 import `unbound.gtao`。
     let gtao_comp_path = manifest_dir.join("shaders").join("gtao.comp.slang");
     let gtao_blur_path = manifest_dir
         .join("shaders")
@@ -512,7 +488,6 @@ fn gtao_slang_module_is_style_neutral_binding_free_and_compiles() {
     assert!(comp_src.contains("import unbound.gtao;"));
     assert!(blur_src.contains("import unbound.gtao;"));
 
-    // 3. 若环境存在 `slangc`，实机编译 Fragment 风格化消费者、Compute 消费者与两份 GTAO Compute 着色器并通过 `spirv-val`。
     let Ok(compiler) = SlangcToolchain::discover() else {
         return;
     };
@@ -524,7 +499,6 @@ fn gtao_slang_module_is_style_neutral_binding_free_and_compiles() {
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(&tmp_dir).expect("create temp dir for gtao slang compile test");
 
-    // 风格化 Fragment 消费者（非 PBR，独立决定绑定槽位）
     let toon_frag_path = tmp_dir.join("toon_gtao_consumer.frag.slang");
     fs::write(
         &toon_frag_path,
@@ -558,7 +532,6 @@ float4 fs_main([[vk::location(0)]] float2 uv : TEXCOORD0) : SV_Target0 {
         .expect("toon fragment consumer importing unbound.gtao must compile and pass spirv-val");
     assert!(!frag_art.module.spirv_words.is_empty());
 
-    // 编译两份内置 GTAO Compute 着色器
     for (path, label) in [
         (gtao_comp_path, "gtao.comp"),
         (gtao_blur_path, "gtao_bilateral_blur.comp"),

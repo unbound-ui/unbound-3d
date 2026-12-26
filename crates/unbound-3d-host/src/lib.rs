@@ -1,17 +1,3 @@
-//! `unbound-3d-host`：`unbound-ui` `CustomViewportPass` v2 宿主桥接层。
-//!
-//! 负责将纯 Vulkan 1.3 PBR 渲染内核 [`PbrRenderer`] 无缝接入 `unbound-ui` 宿主帧管线：
-//! - 通过线程安全的 [`Viewport3DHostController`]（别名 [`Scene3DHandle`]）维护权威 CPU 影子状态
-//!   （网格、最新动画顶点、外部 RGBA8 纹理、光照、画质档位、阴影、调试模式、动态光栅态与辅助线框）；
-//! - 仅消费 `unbound-3d-core` 单一事实源类型（不反向依赖任何 3D UI 套件）；
-//! - 实现 [`CustomViewportPass`] v2 全部生命周期钩子（`on_attach`、`on_detach`、`vram_bytes`、
-//!   `pre_render`、`record_pass`），遵循 `ViewportColorSpace::SrgbEncodedUnorm8` 与
-//!   `RenderTargetMode::HostManaged` 契约；
-//! - 通过 [`Viewport3DHostController::make_viewport_pass_factory`] /
-//!   [`Viewport3DHostController::register_with_registrar`] 与 `UnboundApp::register_viewport_pass_factory`
-//!   及 `AppRuntime::register_viewport_pass_factory` 无缝对接，在 `DeviceLost` 恢复时确定性释放旧资源
-//!   并在新设备上完整重放 CPU 影子场景。
-
 pub mod shared_assets;
 pub mod strategy;
 
@@ -57,56 +43,36 @@ use unbound_gpu::{
 };
 use unbound_ui::desktop::ViewportPassRegistrar;
 
-/// 宿主 3D 视口场景共享句柄别名（等价于 [`Viewport3DHostController`]）。
 pub type Scene3DHandle = Viewport3DHostController;
 
-/// 单次中间 Pass 离屏抓图完成后的快照结果（含原始像素回读与确定性观测摘要）。
 #[derive(Debug, Clone)]
 pub struct PassCaptureSnapshot {
-    /// 由 [`Viewport3DHostController::capture_pass_snapshot`] 分配的请求编号。
     pub request_id: u64,
-    /// 实际录制该抓图拷贝的帧号。
     pub frame_index: u64,
-    /// GPU 回读的原始画布像素载荷。
     pub canvas: CapturedCanvas,
-    /// 预计算的确定性摘要（尺寸、像素格式与 64 位 FNV-1a 哈希）。
     pub summary: CapturedCanvasSummary,
 }
 
-/// 宿主桥接运行时诊断快照（用于 VRAM 观测与 `DeviceLost` 恢复验证）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HostDiagnosticsSnapshot {
-    /// 累计成功执行的 `on_attach` 次数（每次 `DeviceLost` 恢复后递增）。
     pub attach_count: u64,
-    /// 累计执行的 `on_detach` 次数。
     pub detach_count: u64,
-    /// 累计完成录制的有效帧数。
     pub rendered_frames: u64,
-    /// 最近一次观测到的 GPU 显存占用（字节；`on_detach` 后归零）。
     pub last_vram_bytes: u64,
-    /// 最近一帧实际生效的主光阴影贴图分辨率（关闭时为 `0`）。
     pub last_shadow_resolution: u32,
-    /// 最近一帧内部 HDR 缓冲实际像素尺寸 `(width, height)`。
     pub last_hdr_extent: Option<(u32, u32)>,
-    /// 最近一次观测到的跨视口共享全局资产池 GPU 显存占用（字节）。
     pub shared_vram_bytes: u64,
-    /// 运行期按视口动态替换 `RenderStrategy` 的累计次数。
     pub strategy_swap_count: u64,
 }
 
-/// 内部 HDR 渲染缩放下限（与 `unbound-3d-render` 保持一致）。
 pub const MIN_HOST_RENDER_SCALE: f32 = 0.25;
 
-/// 内部 HDR 渲染缩放上限（与 `unbound-3d-render` 保持一致）。
 pub const MAX_HOST_RENDER_SCALE: f32 = 2.0;
 
-/// HiDPI 缩放因子最小安全值。
 pub const MIN_HOST_DPI_SCALE: f32 = 0.125;
 
-/// HiDPI 缩放因子最大安全值。
 pub const MAX_HOST_DPI_SCALE: f32 = 64.0;
 
-/// 离屏视口单边物理像素安全上限，防止极端 DPI 或超大逻辑尺寸导致乘法溢出。
 pub const MAX_HOST_VIEWPORT_DIMENSION: u32 = 16_384;
 
 const MAX_GROUND_ELEVATION: f32 = 1_000_000.0;
@@ -123,7 +89,6 @@ fn normalize_zero(v: f32) -> f32 {
     if v == 0.0 { 0.0 } else { v }
 }
 
-/// 清洗 HiDPI 缩放因子：非有限或非正值回退 `1.0`，有效正值钳制至 `[0.125, 64.0]`。
 #[must_use]
 pub fn sanitize_dpi_scale(dpi_scale: f32) -> f32 {
     if dpi_scale.is_finite() && dpi_scale > 0.0 {
@@ -133,7 +98,6 @@ pub fn sanitize_dpi_scale(dpi_scale: f32) -> f32 {
     }
 }
 
-/// 清洗内部 HDR 渲染缩放系数：非有限或非正值回退 `1.0`，有效正值钳制至 `[0.25, 2.0]`。
 #[must_use]
 pub fn sanitize_render_scale(scale: f32) -> f32 {
     if scale.is_finite() && scale > 0.0 {
@@ -143,7 +107,6 @@ pub fn sanitize_render_scale(scale: f32) -> f32 {
     }
 }
 
-/// 将逻辑视口尺寸、HiDPI 缩放与渲染缩放确定性换算为安全物理像素尺寸；退化或非有限尺寸返回 `None`。
 #[must_use]
 pub fn compute_physical_viewport_extent(
     logical_size: (f32, f32),
@@ -369,72 +332,39 @@ fn sanitize_camera_state(camera: CameraState) -> CameraState {
     }
 }
 
-/// 宿主 CPU 影子场景状态纯数据快照（用于纯 CPU 无头测试与确定性状态核验）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct HostSceneSnapshot {
-    /// 当前单物体网格版本号。
     pub mesh_revision: u64,
-    /// 当前动画顶点热更新版本号。
     pub vertex_revision: u64,
-    /// 多物体网格池中当前注册的网格数量。
     pub pool_mesh_count: usize,
-    /// 多物体实例列表长度。
     pub instance_count: usize,
-    /// 多物体实例列表版本号。
     pub instances_revision: u64,
-    /// 骨骼矩阵池长度。
     pub skin_matrix_count: usize,
-    /// 骨骼矩阵池版本号。
     pub skin_matrices_revision: u64,
-    /// 已上传纹理逻辑 ID 列表（按升序确定性排列）。
     pub texture_ids: Vec<u32>,
-    /// 清洗后的光照与曝光配置。
     pub lighting: LightingConfig,
-    /// 当前画质档位。
     pub quality_tier: RenderQualityTier,
-    /// 是否开启主光阴影。
     pub shadows_enabled: bool,
-    /// 当前调试着色模式。
     pub debug_mode: DebugShadingMode,
-    /// 当前面剔除模式。
     pub cull_mode: CullMode,
-    /// 当前正面绕序约定。
     pub front_face: FrontFace,
-    /// 当前 MatCap 纹理槽逻辑 ID。
     pub matcap_texture_id: Option<u32>,
-    /// 是否显示世界地面参考网格。
     pub show_ground_grid: bool,
-    /// 是否显示模型 AABB 包围盒框线。
     pub show_aabb_bounds: bool,
-    /// 当前世界坐标系上轴。
     pub up_axis: UpAxis,
-    /// 清洗后的地面参考网格高程。
     pub ground_elevation: f32,
-    /// 清洗后的 HDR 离屏背景清屏色。
     pub clear_color: [f32; 4],
-    /// 清洗后的相机覆盖快照。
     pub camera_override: Option<CameraState>,
-    /// 清洗后的渲染缩放覆盖值（`None` 表示回退 `1.0`）。
     pub render_scale_override: Option<f32>,
-    /// 清洗后的期望 MSAA 采样数覆盖值。
     pub requested_msaa_override: Option<u32>,
-    /// 清洗后的线框高亮颜色。
     pub wireframe_color: [f32; 4],
-    /// 清洗后的线框不透明度。
     pub wireframe_opacity: f32,
-    /// 清洗后的粗糙度调试覆盖。
     pub roughness_override: Option<f32>,
-    /// 清洗后的金属度调试覆盖。
     pub metallic_override: Option<f32>,
-    /// 当前视口挂载的 `RenderStrategy` 名称。
     pub active_strategy_name: String,
-    /// 当前视口 `RenderStrategy` 替换修订号。
     pub strategy_revision: u64,
-    /// 共享资产池中当前注册的通用材质数量。
     pub material_count: usize,
-    /// 当前调试层可见性掩码（默认 [`RenderLayerMask::ALL`]）。
     pub debug_layer_visibility_mask: RenderLayerMask,
-    /// 当前激活的零回读中间 Pass 实时检视目标（`None` 表示正常 Beauty 输出）。
     pub active_pass_inspection: Option<PassInspectionTarget>,
 }
 
@@ -565,11 +495,6 @@ impl Default for HostSceneState {
     }
 }
 
-/// 线程安全的 3D 视口宿主控制器：维护 CPU 影子状态、按视口独立挂载的 [`RenderStrategy`] 并驱动 [`Unbound3DViewportPass`]。
-///
-/// 下游应用可在 UI 线程或后台加载线程随时提交网格、纹理、动画顶点热更新、渲染参数与自定义 [`RenderStrategy`]；
-/// 多个视口可通过 [`Self::with_shared_assets`] 共享同一 [`SharedHostAssetPool`] 实现零重复显存分配；
-/// 即使发生 `DeviceLost`，新重建的 Pass 实例也会在 `on_attach` 阶段自动重放全部影子状态与挂载策略。
 #[derive(Clone)]
 pub struct Viewport3DHostController {
     viewport_id: ViewportId,
@@ -590,7 +515,6 @@ impl core::fmt::Debug for Viewport3DHostController {
 }
 
 impl Viewport3DHostController {
-    /// 为指定 [`ViewportId`] 创建使用独立资产池与默认 [`DefaultPbrStrategy`] 的宿主控制器。
     #[must_use]
     pub fn new(viewport_id: ViewportId) -> Self {
         let label = format!("unbound-3d-viewport-{}", viewport_id.raw());
@@ -603,10 +527,6 @@ impl Viewport3DHostController {
         }
     }
 
-    /// 为指定 [`ViewportId`] 创建绑定到共享 [`SharedHostAssetPool`] 的宿主控制器。
-    ///
-    /// 同一进程内多个控制器传入同一 `asset_pool` 时，Mesh 显存池、贴图池、通用材质 SSBO 与骨骼矩阵 SSBO
-    /// 在相同 Vulkan 设备上仅存一份，而每个视口的相机、渲染策略与瞬态画布完全隔离。
     #[must_use]
     pub fn with_shared_assets(viewport_id: ViewportId, asset_pool: SharedHostAssetPool) -> Self {
         let label = format!("unbound-3d-viewport-{}", viewport_id.raw());
@@ -619,22 +539,16 @@ impl Viewport3DHostController {
         }
     }
 
-    /// 返回当前视口绑定的共享全局资产池句柄（可用于将更多视口接入同一显存池）。
     #[must_use]
     pub const fn shared_assets(&self) -> &SharedHostAssetPool {
         &self.asset_pool
     }
 
-    /// 返回当前共享全局资产池的运行时诊断快照。
     #[must_use]
     pub fn shared_asset_diagnostics(&self) -> SharedAssetDiagnostics {
         self.asset_pool.diagnostics()
     }
 
-    /// 按视口动态替换为任意自定义 [`RenderStrategy`]（热切换时先触发旧策略 `on_detach`）。
-    ///
-    /// 无论替换为哪种风格化或自定义策略，宿主合成出口均统一强制遵守 `SrgbEncodedUnorm8` 契约，
-    /// 且该策略在 `DeviceLost` 恢复后自动保持挂载，不会回退丢失。
     pub fn set_render_strategy<S: RenderStrategy>(&self, strategy: S) {
         let mut state = lock_state(&self.state);
         state.strategy.on_detach();
@@ -646,7 +560,6 @@ impl Viewport3DHostController {
             state.diagnostics.strategy_swap_count.saturating_add(1);
     }
 
-    /// 将当前视口的渲染策略重置为官方默认 [`DefaultPbrStrategy`]。
     pub fn reset_default_render_strategy(&self) {
         let mut state = lock_state(&self.state);
         state.strategy.on_detach();
@@ -658,28 +571,21 @@ impl Viewport3DHostController {
             state.diagnostics.strategy_swap_count.saturating_add(1);
     }
 
-    /// 返回当前视口挂载的 [`RenderStrategy`] 名称。
     #[must_use]
     pub fn active_strategy_name(&self) -> String {
         lock_state(&self.state).strategy.name().to_owned()
     }
 
-    /// 返回当前视口挂载策略声明的出口色彩空间契约。
     #[must_use]
     pub fn output_color_contract(&self) -> OutputColorContract {
         lock_state(&self.state).strategy.output_color_contract()
     }
 
-    /// 返回最近一帧由当前视口 [`RenderStrategy`] 生成并通过校验的声明式构图计划。
     #[must_use]
     pub fn last_strategy_plan(&self) -> Option<StrategyFramePlan> {
         lock_state(&self.state).last_strategy_plan.clone()
     }
 
-    /// 画风中立地枚举当前视口 [`RenderStrategy`] 产出的全部可检视中间画布列表。
-    ///
-    /// 若尚未渲染过任何帧，则基于当前影子状态在纯 CPU 侧自动构建并编译一帧计划以完成枚举，
-    /// 严禁硬编码任何 PBR Pass 名称。
     #[must_use]
     pub fn list_inspectable_passes(&self) -> Vec<InspectablePassEntry> {
         let mut state = lock_state(&self.state);
@@ -713,10 +619,6 @@ impl Viewport3DHostController {
         enumerate_plan_inspectable_passes(&plan, extent).unwrap_or_default()
     }
 
-    /// 配置或关闭零回读中间 Pass 实时检视目标（`None` 恢复正常 Beauty 主输出）。
-    ///
-    /// 传入非法目标（空 Pass/画布名、非法深度裁剪范围或非正 HDR 亮度上限）时立即 Fail-Fast 报错，
-    /// 不修改当前已生效状态。
     pub fn set_pass_inspection(&self, target: Option<PassInspectionTarget>) -> RenderResult<()> {
         if let Some(ref spec) = target {
             spec.validate()?;
@@ -726,16 +628,11 @@ impl Viewport3DHostController {
         Ok(())
     }
 
-    /// 返回当前激活的零回读中间 Pass 实时检视目标（`None` 表示正常 Beauty 输出）。
     #[must_use]
     pub fn active_pass_inspection(&self) -> Option<PassInspectionTarget> {
         lock_state(&self.state).active_pass_inspection.clone()
     }
 
-    /// 请求在下一帧抓取指定中间 Pass 输出画布的离屏快照，返回单调递增的请求编号。
-    ///
-    /// 抓图拷贝将在 `pre_render` 命令缓冲中录制，并在 GPU 完成对应帧代数后安全回读；
-    /// 调用方可通过 [`Self::poll_captured_snapshots`] 或 [`Self::last_captured_snapshot`] 取回结果。
     pub fn capture_pass_snapshot(&self, target: PassCaptureTarget) -> RenderResult<u64> {
         if target.pass_name.trim().is_empty() {
             return Err(RenderError::InvalidInput(
@@ -756,28 +653,22 @@ impl Viewport3DHostController {
         Ok(request_id)
     }
 
-    /// 排空并返回所有已由 GPU 回读完成的中间 Pass 快照列表。
     #[must_use]
     pub fn poll_captured_snapshots(&self) -> Vec<PassCaptureSnapshot> {
         let mut state = lock_state(&self.state);
         core::mem::take(&mut state.completed_captures)
     }
 
-    /// 返回最近一次完成的中间 Pass 快照（便于调试面板持续展示摘要）。
     #[must_use]
     pub fn last_captured_snapshot(&self) -> Option<PassCaptureSnapshot> {
         lock_state(&self.state).last_captured_snapshot.clone()
     }
 
-    /// 返回当前排队等待 GPU 执行的抓图请求数量。
     #[must_use]
     pub fn pending_capture_count(&self) -> usize {
         lock_state(&self.state).pending_capture_requests.len()
     }
 
-    /// 设置调试层可见性掩码（默认 [`RenderLayerMask::ALL`] 全部可见）。
-    ///
-    /// 仅与该掩码相交的 [`SceneInstance`] 会被提交至当前视口渲染，立即触发实例修订号递增。
     pub fn set_debug_layer_visibility_mask(&self, mask: RenderLayerMask) {
         let mut state = lock_state(&self.state);
         if state.debug_layer_visibility_mask != mask {
@@ -786,32 +677,27 @@ impl Viewport3DHostController {
         }
     }
 
-    /// 返回当前生效的调试层可见性掩码。
     #[must_use]
     pub fn debug_layer_visibility_mask(&self) -> RenderLayerMask {
         lock_state(&self.state).debug_layer_visibility_mask
     }
 
-    /// 返回按当前 [`Self::debug_layer_visibility_mask`] 过滤后的可见场景实例副本（用于 CPU 确定性校验）。
     #[must_use]
     pub fn visible_instances_for_debug_mask(&self) -> Vec<SceneInstance> {
         let state = lock_state(&self.state);
         filter_instances_by_layer_mask(&state.instances, state.debug_layer_visibility_mask)
     }
 
-    /// 挂载外部构造的 [`ShaderHotReloader`] 实例（不引入 OS 文件监控依赖）。
     pub fn attach_shader_hot_reloader(&self, reloader: ShaderHotReloader) {
         let mut state = lock_state(&self.state);
         state.last_shader_reload_status = reloader.status();
         state.shader_reloader = Some(reloader);
     }
 
-    /// 使用指定 [`SlangcToolchain`] 初始化内置异步 [`ShaderHotReloader`]。
     pub fn configure_shader_hot_reload(&self, toolchain: SlangcToolchain) {
         self.attach_shader_hot_reloader(ShaderHotReloader::new(toolchain));
     }
 
-    /// 卸载当前挂载的 [`ShaderHotReloader`] 并清空热重载模块覆盖缓存。
     pub fn detach_shader_hot_reloader(&self) {
         let mut state = lock_state(&self.state);
         state.shader_reloader = None;
@@ -819,7 +705,6 @@ impl Viewport3DHostController {
         state.last_shader_reload_status = empty_shader_reload_status();
     }
 
-    /// 注册受监控的 `.slang` 着色器并立即编译初始版本（要求已挂载热重载器）。
     pub fn register_watched_shader(
         &self,
         spec: ShaderWatchSpec,
@@ -835,7 +720,6 @@ impl Viewport3DHostController {
         Ok(ver)
     }
 
-    /// 注册已有初始 SPIR-V 模块的受监控 `.slang` 着色器（不触发阻塞编译）。
     pub fn register_watched_shader_with_initial(
         &self,
         spec: ShaderWatchSpec,
@@ -850,8 +734,6 @@ impl Viewport3DHostController {
         Ok(())
     }
 
-    /// 向热重载依赖图推送变更文件路径（宿主中立，零 OS watcher 依赖），
-    /// 仅异步增量重编受影响的入口着色器，返回本次入队的着色器 ID 列表。
     #[must_use]
     pub fn notify_shader_paths_changed(&self, changed_paths: &[PathBuf]) -> Vec<String> {
         let mut state = lock_state(&self.state);
@@ -863,7 +745,6 @@ impl Viewport3DHostController {
         queued
     }
 
-    /// 手动触发指定着色器的后台异步重编译。
     pub fn trigger_shader_reload(&self, id: &str) -> Result<u64, ShaderToolchainError> {
         let mut state = lock_state(&self.state);
         let reloader = state.shader_reloader.as_mut().ok_or_else(|| {
@@ -874,7 +755,6 @@ impl Viewport3DHostController {
         Ok(ver)
     }
 
-    /// 手动触发全部已注册着色器的后台异步重编译（供调试面板一键重载按钮调用）。
     #[must_use]
     pub fn trigger_shader_reload_all(&self) -> Vec<String> {
         let mut state = lock_state(&self.state);
@@ -897,8 +777,6 @@ impl Viewport3DHostController {
         queued
     }
 
-    /// 非阻塞轮询后台 Slang 异步编译结果；编译成功时自动更新热替换覆盖表并同步状态快照，
-    /// 编译失败时保留上一版有效模块并输出结构化诊断。
     #[must_use]
     pub fn poll_shader_hot_reload(&self) -> Vec<ShaderReloadEvent> {
         let mut state = lock_state(&self.state);
@@ -918,7 +796,6 @@ impl Viewport3DHostController {
         events
     }
 
-    /// 返回结构化 Slang 热重载状态快照（含受监控数量、编译中任务数、成败计数与结构化错误诊断）。
     #[must_use]
     pub fn shader_reload_status(&self) -> ShaderHotReloadStatus {
         let state = lock_state(&self.state);
@@ -929,26 +806,22 @@ impl Viewport3DHostController {
         }
     }
 
-    /// 自定义 DevTools VRAM 盘点使用的调试标签。
     #[must_use]
     pub fn with_debug_label(mut self, label: impl Into<String>) -> Self {
         self.debug_label = Arc::new(label.into());
         self
     }
 
-    /// 返回关联的视口唯一标识。
     #[must_use]
     pub const fn viewport_id(&self) -> ViewportId {
         self.viewport_id
     }
 
-    /// 返回调试标签字符串。
     #[must_use]
     pub fn debug_label(&self) -> &str {
         self.debug_label.as_str()
     }
 
-    /// 提交或替换当前视口渲染的完整 PBR 网格（同时存入 CPU 影子状态以支持设备丢失重建）。
     pub fn set_mesh(&self, mesh: MeshData) {
         let mut state = lock_state(&self.state);
         state.mesh = Some(mesh);
@@ -956,7 +829,6 @@ impl Viewport3DHostController {
         state.latest_vertex_update = None;
     }
 
-    /// 清空当前视口网格。
     pub fn clear_mesh(&self) {
         let mut state = lock_state(&self.state);
         state.mesh = None;
@@ -964,120 +836,99 @@ impl Viewport3DHostController {
         state.latest_vertex_update = None;
     }
 
-    /// 提交帧间动画顶点热更新（零重建 IBO，轮转 `vbo_ring`；同时保留最新帧快照供设备丢失重放）。
     pub fn update_frame_vertices(&self, update: FrameVertexUpdate) {
         let mut state = lock_state(&self.state);
         state.latest_vertex_update = Some(Arc::new(update));
         state.vertex_revision = state.vertex_revision.wrapping_add(1);
     }
 
-    /// 向多物体网格池注册或替换指定 [`MeshId`] 的网格资产（存入共享资产池供多视口复用与 `DeviceLost` 重放）。
     pub fn set_pool_mesh(&self, mesh_id: MeshId, mesh: MeshData) {
         self.asset_pool.set_pool_mesh(mesh_id, mesh);
     }
 
-    /// 从多物体网格池移除指定 [`MeshId`] 的网格资产；若存在则返回 `true`。
     pub fn remove_pool_mesh(&self, mesh_id: MeshId) -> bool {
         self.asset_pool.remove_pool_mesh(mesh_id)
     }
 
-    /// 清空多物体网格池中的全部网格资产。
     pub fn clear_pool_meshes(&self) {
         self.asset_pool.clear_pool_meshes();
     }
 
-    /// 对多物体网格池中指定 [`MeshId`] 的网格提交帧间动画顶点热更新。
     pub fn update_pool_mesh_vertices(&self, mesh_id: MeshId, update: FrameVertexUpdate) -> bool {
         self.asset_pool.update_pool_mesh_vertices(mesh_id, update)
     }
 
-    /// 提交多物体 / GPU 实例化场景实例列表（非空时启用 BVH 视锥剔除与实例化合批渲染）。
     pub fn set_instances(&self, instances: Vec<SceneInstance>) {
         let mut state = lock_state(&self.state);
         state.instances = Arc::new(instances);
         state.instances_revision = state.instances_revision.wrapping_add(1);
     }
 
-    /// 清空多物体实例列表（清空后若存在单物体网格则自动回退单物体兼容路径）。
     pub fn clear_instances(&self) {
         let mut state = lock_state(&self.state);
         state.instances = Arc::new(Vec::new());
         state.instances_revision = state.instances_revision.wrapping_add(1);
     }
 
-    /// 提交本帧全局 SSBO 48B [`Mat3x4`] 骨骼矩阵池（存入共享资产池供多视口复用与 `DeviceLost` 重放）。
     pub fn set_skin_matrices(&self, matrices: Vec<Mat3x4>) {
         self.asset_pool.set_skin_matrices(matrices);
     }
 
-    /// 清空全局骨骼矩阵池。
     pub fn clear_skin_matrices(&self) {
         self.asset_pool.clear_skin_matrices();
     }
 
-    /// 提交或替换指定逻辑 ID 的 RGBA8 纹理（存入共享贴图池供多视口复用，可用于 PBR 贴图槽或单槽 `MatCap`）。
     pub fn upload_texture(&self, texture_id: u32, texture: TextureRgba8) {
         let _ = self.asset_pool.upload_texture(texture_id, texture);
     }
 
-    /// 向全局共享材质 SSBO 池写入或更新指定 [`MaterialHandle`] 的通用字节块载荷。
     pub fn set_material_bytes(&self, handle: MaterialHandle, bytes: Vec<u8>) {
         self.asset_pool.set_material_bytes(handle, bytes);
     }
 
-    /// 从全局共享材质 SSBO 池移除指定 [`MaterialHandle`]；若存在则返回 `true`。
     pub fn remove_material(&self, handle: MaterialHandle) -> bool {
         self.asset_pool.remove_material(handle)
     }
 
-    /// 清空全局共享材质 SSBO 池中的全部材质条目。
     pub fn clear_materials(&self) {
         self.asset_pool.clear_materials();
     }
 
-    /// 设置光照、环境与曝光配置（自动清洗非有限与越界标量）。
     pub fn set_lighting(&self, lighting: LightingConfig) {
         let mut state = lock_state(&self.state);
         state.lighting = sanitize_lighting_config(lighting);
     }
 
-    /// 设置渲染画质档位（控制阴影分辨率与默认 MSAA 档位）。
     pub fn set_quality_tier(&self, tier: RenderQualityTier) {
         let mut state = lock_state(&self.state);
         state.quality_tier = tier;
     }
 
-    /// 开关单向主光阴影贴图。
     pub fn set_shadows_enabled(&self, enabled: bool) {
         let mut state = lock_state(&self.state);
         state.shadows_enabled = enabled;
     }
 
-    /// 切换调试着色模式（全 11 种诊断模式 + `MatCap`）。
     pub fn set_debug_mode(&self, mode: DebugShadingMode) {
         let mut state = lock_state(&self.state);
         state.debug_mode = mode;
     }
 
-    /// 设置动态面剔除模式。
     pub fn set_cull_mode(&self, mode: CullMode) {
         let mut state = lock_state(&self.state);
         state.cull_mode = mode;
     }
 
-    /// 设置动态正面绕序约定。
     pub fn set_front_face(&self, face: FrontFace) {
         let mut state = lock_state(&self.state);
         state.front_face = face;
     }
 
-    /// 绑定或清空单槽 `MatCap` 纹理逻辑 ID（`None` 时使用内置程序化陶瓷球面 MatCap）。
     pub fn set_matcap_texture_id(&self, texture_id: Option<u32>) {
         let mut state = lock_state(&self.state);
         state.matcap_texture_id = texture_id;
     }
 
-    /// 配置世界地面参考网格显隐、上轴方向与高程（自动清洗非有限高程）。
     pub fn set_ground_grid(&self, visible: bool, up_axis: UpAxis, elevation: f32) {
         let mut state = lock_state(&self.state);
         state.show_ground_grid = visible;
@@ -1085,44 +936,37 @@ impl Viewport3DHostController {
         state.ground_elevation = sanitize_ground_elevation(elevation);
     }
 
-    /// 开关模型 AABB 包围盒框线叠加。
     pub fn set_aabb_bounds(&self, visible: bool) {
         let mut state = lock_state(&self.state);
         state.show_aabb_bounds = visible;
     }
 
-    /// 设置 HDR 离屏背景清屏颜色（线性 RGBA，自动清洗非有限与越界分量）。
     pub fn set_clear_color(&self, clear_color: [f32; 4]) {
         let mut state = lock_state(&self.state);
         state.clear_color = sanitize_clear_color(clear_color);
     }
 
-    /// 显式设置渲染相机状态快照（`None` 时回退至默认 [`CameraState`]，自动清洗退化与非有限参数）。
     pub fn set_camera(&self, camera: Option<CameraState>) {
         let mut state = lock_state(&self.state);
         state.camera_override = camera.map(sanitize_camera_state);
     }
 
-    /// 从 [`OrbitCamera`] 单一事实源直接同步渲染相机快照与世界坐标系上轴。
     pub fn set_orbit_camera(&self, camera: &OrbitCamera) {
         let mut state = lock_state(&self.state);
         state.camera_override = Some(sanitize_camera_state(camera.to_camera_state()));
         state.up_axis = camera.up_axis;
     }
 
-    /// 显式覆盖内部 HDR 渲染缩放系数（`None` 或非有限/非正值回退 `1.0`，有效正值钳制至 `[0.25, 2.0]`）。
     pub fn set_render_scale(&self, scale: Option<f32>) {
         let mut state = lock_state(&self.state);
         state.render_scale_override = sanitize_render_scale_override(scale);
     }
 
-    /// 显式覆盖期望的 MSAA 采样数（`1` 或 `4`；`None` 或 `Some(0)` 时跟随画质档位默认采样数）。
     pub fn set_requested_msaa(&self, samples: Option<u32>) {
         let mut state = lock_state(&self.state);
         state.requested_msaa_override = sanitize_msaa_samples(samples);
     }
 
-    /// 设置线框高亮颜色（线性 RGBA，同步至 `Wireframe` 与 `SolidWithWireframe` 管线）。
     pub fn set_wireframe_color(&self, color: [f32; 4]) {
         let mut state = lock_state(&self.state);
         state.wireframe_color = color.map(|c| {
@@ -1134,7 +978,6 @@ impl Viewport3DHostController {
         });
     }
 
-    /// 设置线框叠加不透明度（自动钳制至 `0.0..=1.0`）。
     pub fn set_wireframe_opacity(&self, opacity: f32) {
         let mut state = lock_state(&self.state);
         state.wireframe_opacity = if opacity.is_finite() {
@@ -1144,7 +987,6 @@ impl Viewport3DHostController {
         };
     }
 
-    /// 设置或清除全局 PBR 粗糙度调试覆盖（`None` 回退网格原生材质，`Some(r)` 钳制至 `0.04..=1.0`）。
     pub fn set_roughness_override(&self, roughness: Option<f32>) {
         let mut state = lock_state(&self.state);
         state.roughness_override = roughness
@@ -1152,7 +994,6 @@ impl Viewport3DHostController {
             .map(|v| normalize_zero(v.clamp(0.04, 1.0)));
     }
 
-    /// 设置或清除全局 PBR 金属度调试覆盖（`None` 回退网格原生材质，`Some(m)` 钳制至 `0.0..=1.0`）。
     pub fn set_metallic_override(&self, metallic: Option<f32>) {
         let mut state = lock_state(&self.state);
         state.metallic_override = metallic
@@ -1160,7 +1001,6 @@ impl Viewport3DHostController {
             .map(|v| normalize_zero(v.clamp(0.0, 1.0)));
     }
 
-    /// 构造一个绑定当前控制器的 [`Unbound3DViewportPass`] 实例。
     #[must_use]
     pub fn build_pass(&self) -> Unbound3DViewportPass {
         Unbound3DViewportPass {
@@ -1190,42 +1030,35 @@ impl Viewport3DHostController {
         }
     }
 
-    /// 生成可重复调用的 Pass 工厂（供 `AppRuntime::register_viewport_pass_factory` 与 `DeviceLost` 恢复重放）。
     pub fn make_viewport_pass_factory(&self) -> ViewportPassFactory {
         let controller = self.clone();
         Box::new(move || Box::new(controller.build_pass()))
     }
 
-    /// 直接向 `unbound-ui` 的 [`ViewportPassRegistrar`] 注册当前视口的 PBR Pass 工厂。
     pub fn register_with_registrar(&self, registrar: &mut ViewportPassRegistrar) {
         let controller = self.clone();
         registrar.register(move || Box::new(controller.build_pass()));
     }
 
-    /// 读取当前桥接诊断快照（含 attach/detach 次数、已渲染帧数与最新显存统计）。
     #[must_use]
     pub fn diagnostics(&self) -> HostDiagnosticsSnapshot {
         lock_state(&self.state).diagnostics
     }
 
-    /// 读取最近一帧由 Render Graph 导出的纯数据可序列化渲染诊断快照。
     #[must_use]
     pub fn render_diagnostics(&self) -> RenderDiagnosticsSnapshot {
         lock_state(&self.state).last_render_diagnostics.clone()
     }
 
-    /// 读取最近一次在 `pre_render` 或 `record_pass` 中捕获的渲染或上传错误（无错误时返回 `None`）。
     #[must_use]
     pub fn last_error(&self) -> Option<String> {
         lock_state(&self.state).last_error.clone()
     }
 
-    /// 清空已记录的最近一次桥接错误。
     pub fn clear_last_error(&self) {
         lock_state(&self.state).last_error = None;
     }
 
-    /// 导出当前 CPU 影子场景的确定性纯数据快照（供纯 CPU 无头测试与状态校验使用）。
     #[must_use]
     pub fn scene_snapshot(&self) -> HostSceneSnapshot {
         let (
@@ -1272,11 +1105,6 @@ impl Viewport3DHostController {
         }
     }
 
-    /// 确定性重置当前视口的 CPU 影子场景状态至默认值（保留诊断计数器，递增版本号确保下次帧同步零残留）。
-    ///
-    /// 当本控制器通过 [`Self::with_shared_assets`] 挂载至跨视口共享资产池时，
-    /// 仅重置当前视口私有状态而不会清空共享池，避免干扰同池其他存活视口；
-    /// 如需全局清空共享资产池，请显式调用 [`SharedHostAssetPool::clear_all_assets`]。
     pub fn reset_scene_state(&self) {
         if self.owns_private_asset_pool {
             self.asset_pool.reset_shadow_assets();
@@ -1303,7 +1131,6 @@ impl Viewport3DHostController {
     }
 }
 
-/// 接入 `unbound-ui` 离屏 3D 视口管线的 [`CustomViewportPass`] v2 实现（支持多视口共享资产与独立 `RenderStrategy`）。
 pub struct Unbound3DViewportPass {
     viewport_id: ViewportId,
     debug_label: Arc<String>,
@@ -1362,7 +1189,6 @@ impl CustomViewportPass for Unbound3DViewportPass {
     }
 
     fn on_attach(&mut self, dev: &ViewportDeviceContext<'_>) -> Result<(), GpuError> {
-        // 如重复挂载，先幂等释放旧视口资源并从旧设备共享池卸载。
         if let Some(mut runner) = self.custom_runner.take() {
             runner.destroy();
         }
@@ -1391,7 +1217,6 @@ impl CustomViewportPass for Unbound3DViewportPass {
         self.last_frame_used_custom_runner = false;
         self.last_frame_index = 0;
 
-        // 1. 先接入同设备共享全局资产池（多视口同设备仅初始化与上传一份显存）。
         let (device_raw, shared_vram) = self.asset_pool.attach_viewport(self.viewport_id, dev)?;
 
         let ctx = unsafe {
@@ -1431,7 +1256,6 @@ impl CustomViewportPass for Unbound3DViewportPass {
             }
         };
 
-        // 仅当当前挂载默认 PBR 策略时才向 PBR 后端重放共享资产，自定义策略不重复占用 PBR 资产槽。
         let (
             is_default_pbr,
             mesh_snapshot,
@@ -1601,7 +1425,6 @@ impl CustomViewportPass for Unbound3DViewportPass {
                 state.completed_captures.push(snapshot);
             }
         }
-        // 仅触发策略 `on_detach` 生命周期钩子而不丢弃策略实例，保证 `DeviceLost` 重建后自动恢复原策略。
         state.strategy.on_detach();
         state.diagnostics.detach_count = state.diagnostics.detach_count.saturating_add(1);
         state.diagnostics.last_vram_bytes = 0;
@@ -1626,7 +1449,6 @@ impl CustomViewportPass for Unbound3DViewportPass {
             return;
         }
 
-        // 1. 增量同步跨视口共享全局资产池（同帧多视口仅首视口触发 GPU 上传）。
         let (shared_vram, shared_error) = self.asset_pool.sync_on_pre_render(
             device_raw,
             ctx.cmd,
@@ -1640,7 +1462,6 @@ impl CustomViewportPass for Unbound3DViewportPass {
         });
         self.last_frame_instant = Some(now);
 
-        // 1.5 排空 GPU 帧代数已完成的离屏抓图回读，避免长期滞留 staging 缓冲。
         if let Some(runner) = self.custom_runner.as_mut() {
             let ready_captures = runner.drain_completed_captures(ctx.frame.completed_generation);
             if !ready_captures.is_empty() {
@@ -1668,7 +1489,6 @@ impl CustomViewportPass for Unbound3DViewportPass {
             }
         }
 
-        // 2. 构建画风中立帧输入并驱动本视口独立挂载的 `RenderStrategy` 产图与校验。
         let (
             is_default_pbr,
             strategy_rev,
@@ -1786,8 +1606,6 @@ impl CustomViewportPass for Unbound3DViewportPass {
         let mut frame_error: Option<String> = shared_error;
 
         if !is_default_pbr {
-            // 自定义 RenderStrategy 路径：若构图计划包含真实管线与绘制/计算指令，则由 RenderGraphExecutor 执行；
-            // 否则走轻量瞬态画布同步 + 清屏兼容路径。
             let plan = match plan_result {
                 Ok(plan) => plan,
                 Err(err) => {
@@ -1910,7 +1728,6 @@ impl CustomViewportPass for Unbound3DViewportPass {
             return;
         }
 
-        // 默认 DefaultPbrStrategy 路径：按帧代数延迟回收可能残留的自定义策略瞬态画布并由 PBR 渲染器执行。
         self.last_frame_used_custom_runner = false;
         if let Some(runner) = self.custom_runner.as_mut() {
             runner.reclaim_retired(ctx.frame.completed_generation);
@@ -2168,7 +1985,6 @@ impl CustomViewportPass for Unbound3DViewportPass {
     }
 }
 
-/// 将 [`RenderError`] 映射为宿主 [`GpuError`]。
 #[must_use]
 pub fn map_render_error(err: RenderError) -> GpuError {
     match err {
@@ -2248,7 +2064,6 @@ mod tests {
         controller.clear_last_error();
         assert_eq!(controller.last_error(), None);
 
-        // 模拟其他线程持锁 panic 导致 Mutex 中毒后，控制器读写仍应平滑恢复而非级联 panic。
         let shared = Arc::clone(&controller.state);
         let _ = std::thread::spawn(move || {
             let _guard = shared.lock().expect("acquire lock to poison");
@@ -2386,7 +2201,6 @@ mod tests {
             vp_a.shared_assets().clone(),
         );
 
-        // 两视口默认挂载 DefaultPbrStrategy 且遵守 SrgbEncodedUnorm8 契约。
         assert_eq!(vp_a.active_strategy_name(), DEFAULT_PBR_STRATEGY_NAME);
         assert_eq!(vp_b.active_strategy_name(), DEFAULT_PBR_STRATEGY_NAME);
         assert_eq!(
@@ -2398,7 +2212,6 @@ mod tests {
             OutputColorContract::SrgbEncodedUnorm8
         );
 
-        // 任一视口写入共享资产池后，另一视口立即可见同一资产与 Bindless 句柄状态。
         let mesh = MeshData::new(
             vec![
                 unbound_3d_core::PbrVertex::new([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
@@ -2425,7 +2238,6 @@ mod tests {
         assert_eq!(vp_b.scene_snapshot().material_count, 1);
         assert_eq!(vp_b.scene_snapshot().skin_matrix_count, 1);
 
-        // 动态替换 vp_b 的 RenderStrategy 不影响 vp_a，且热切换触发旧策略 on_detach。
         let detach_a = Arc::new(AtomicU64::new(0));
         vp_b.set_render_strategy(StubCustomStrategy {
             label: "stylized_toon_v1",
@@ -2441,13 +2253,11 @@ mod tests {
         assert_eq!(vp_b.active_strategy_name(), DEFAULT_PBR_STRATEGY_NAME);
         assert_eq!(vp_b.diagnostics().strategy_swap_count, 2);
 
-        // 单视口调用 reset_scene_state 不应清空跨视口共享资产池，避免影响同池其他视口。
         vp_b.reset_scene_state();
         assert_eq!(vp_a.scene_snapshot().pool_mesh_count, 1);
         assert_eq!(vp_a.scene_snapshot().texture_ids, vec![42]);
         assert_eq!(vp_a.scene_snapshot().material_count, 1);
 
-        // 显式调用 clear_all_assets 时才清空共享资产池。
         shared_pool.clear_all_assets();
         assert_eq!(vp_a.scene_snapshot().pool_mesh_count, 0);
         assert_eq!(vp_b.scene_snapshot().material_count, 0);

@@ -1,15 +1,3 @@
-//! 通用单线程声明式 Render Graph（`Declare -> Compile -> Execute`）。
-//!
-//! 负责将多 Pass 图形与计算渲染流程统一为显式资源读写依赖图与可执行运行时：
-//! - 声明阶段（[`RenderGraphBuilder`] / [`StrategyFramePlan`]）：注册任意格式与维度的瞬态画布、
-//!   跨帧 `History` 画布、外部导入图像以及 Graphics / Compute Pass 读写关系；
-//! - 编译阶段（[`CompiledRenderGraph`]）：执行依赖图构建、确定性 Kahn 拓扑排序、
-//!   Tarjan 环检测报错、死 Pass 剔除、资源状态转换合法性校验、`Synchronization2` 屏障规划
-//!   与瞬态画布生命周期/别名槽位分配；
-//! - 执行阶段（[`RenderGraphExecutor`]）：自动管理瞬态显存别名池与跨帧 `History` 双缓冲、
-//!   窗口缩放重建、自动合批插入 Vulkan 1.3 `Synchronization2` 屏障、驱动 Dynamic Rendering（MRT + Depth/Stencil）
-//!   与 Compute 混排，并汇总生成确定性 [`RenderDiagnosticsSnapshot`]。
-
 pub mod canvas_pool;
 pub mod capture;
 pub mod executor;
@@ -47,55 +35,34 @@ pub use inspection::{
 };
 pub use offscreen_session::OffscreenGraphSession;
 
-/// Render Graph 逻辑图像资源句柄。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ResourceId(pub u32);
 
-/// Render Graph Pass 节点句柄。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PassId(pub u32);
 
-/// 语义化的 Vulkan 1.3 图像资源访问状态（映射至 Layout / PipelineStage2 / AccessFlags2）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ResourceState {
-    /// 未定义初始布局（首次写入前使用；不可直接作为读取前置状态）。
     Undefined,
-    /// 纯深度附件写入状态（`DEPTH_ATTACHMENT_OPTIMAL`）。
     DepthAttachmentWrite,
-    /// 深度+模板附件写入状态（`DEPTH_STENCIL_ATTACHMENT_OPTIMAL`）。
     DepthStencilAttachmentWrite,
-    /// 深度/模板附件只读状态（`DEPTH_STENCIL_READ_ONLY_OPTIMAL`）。
     DepthStencilRead,
-    /// 颜色附件写入状态（`COLOR_ATTACHMENT_OPTIMAL`）。
     ColorAttachmentWrite,
-    /// 片元着色器只读采样状态（`SHADER_READ_ONLY_OPTIMAL`）。
     FragmentShaderRead,
-    /// 计算着色器只读采样状态（`SHADER_READ_ONLY_OPTIMAL`）。
     ComputeShaderRead,
-    /// 通用图形+计算着色器只读采样状态（`SHADER_READ_ONLY_OPTIMAL`）。
     ShaderRead,
-    /// 计算着色器 Storage Image 只读状态（`GENERAL`）。
     ComputeStorageRead,
-    /// 计算着色器 Storage Image 只写状态（`GENERAL`）。
     ComputeStorageWrite,
-    /// 计算着色器 Storage Image 读写状态（`GENERAL`）。
     ComputeStorageReadWrite,
-    /// 图形着色器 Storage Image 只读状态（`GENERAL`）。
     GraphicsStorageRead,
-    /// 图形着色器 Storage Image 只写状态（`GENERAL`）。
     GraphicsStorageWrite,
-    /// 图形着色器 Storage Image 读写状态（`GENERAL`）。
     GraphicsStorageReadWrite,
-    /// 传输拷贝源只读状态（`TRANSFER_SRC_OPTIMAL`）。
     TransferSrc,
-    /// 传输拷贝/清屏目标写入状态（`TRANSFER_DST_OPTIMAL`）。
     TransferDst,
-    /// 呈现只读状态（`PRESENT_SRC_KHR`）。
     Present,
 }
 
 impl ResourceState {
-    /// 判断该状态是否属于写入访问。
     #[must_use]
     pub const fn is_write(self) -> bool {
         matches!(
@@ -111,7 +78,6 @@ impl ResourceState {
         )
     }
 
-    /// 转换为 Vulkan 1.3 `Synchronization2` 对应的 `(layout, stage_mask, access_mask)`。
     #[must_use]
     pub const fn to_vk_sync(self) -> (vk::ImageLayout, vk::PipelineStageFlags2, vk::AccessFlags2) {
         match self {
@@ -235,76 +201,44 @@ impl ResourceState {
     }
 }
 
-/// Render Graph 编译期校验与运行期屏障绑定错误。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RenderGraphError {
-    /// 逻辑资源名称为空。
     EmptyResourceName,
-    /// 存在重名逻辑资源。
     DuplicateResourceName(String),
-    /// Pass 名称为空。
     EmptyPassName,
-    /// 存在重名 Pass。
     DuplicatePassName(String),
-    /// 检测到依赖环（附带涉环 Pass 名称列表，按确定性声明序排列）。
     CycleDetected {
-        /// 参与环路的 Pass 名称列表。
         passes: Vec<String>,
     },
-    /// Pass 引用了不存在的资源句柄。
     InvalidResourceId {
-        /// 引用方 Pass 名称。
         pass: String,
-        /// 非法资源句柄。
         resource: ResourceId,
     },
-    /// 同一 Pass 内对同一资源声明了相互冲突的访问状态。
     ConflictingResourceAccess {
-        /// 冲突 Pass 名称。
         pass: String,
-        /// 冲突资源名称。
         resource: String,
-        /// 首次声明状态。
         first: ResourceState,
-        /// 冲突声明状态。
         second: ResourceState,
     },
-    /// 非法的资源状态转换（例如读取未初始化的 `Undefined` 资源，或写入目标状态为 `Undefined`）。
     InvalidStateTransition {
-        /// 触发错误的 Pass 名称。
         pass: String,
-        /// 关联资源名称。
         resource: String,
-        /// 转换前状态。
         from: ResourceState,
-        /// 期望目标状态。
         to: ResourceState,
     },
-    /// 图内托管资源在发射 Barrier 时缺失有效物理 `vk::Image` 绑定（未传入或为 `vk::Image::null()`）。
     MissingImageBinding {
-        /// 触发错误的 Pass 名称。
         pass: String,
-        /// 缺失绑定的资源名称。
         resource: String,
     },
-    /// `StrategyFramePlan` 声明式契约校验失败。
     InvalidStrategyPlan(String),
-    /// 非 `History` 生命周期画布禁止以 `HistoryPreviousRead` 方式读取。
     HistoryReadOnNonHistoryResource {
-        /// 触发错误的 Pass 名称。
         pass: String,
-        /// 目标画布名称。
         resource: String,
     },
-    /// Pass 类型与声明的资源访问模式不兼容（如 Compute Pass 声明颜色/深度附件写入）。
     PassKindAccessMismatch {
-        /// 触发错误的 Pass 名称。
         pass: String,
-        /// Pass 类型。
         kind: PassKind,
-        /// 目标画布名称。
         resource: String,
-        /// 不兼容的访问语义。
         access: PassResourceAccess,
     },
 }
@@ -388,14 +322,10 @@ impl fmt::Display for RenderGraphError {
 
 impl std::error::Error for RenderGraphError {}
 
-/// 单个 Pass 实际录制后的统计回报。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PassExecutionStats {
-    /// 本 Pass 产生的 DrawCall 次数。
     pub draw_calls: u32,
-    /// 本 Pass 提交的三角形总数。
     pub triangles: u64,
-    /// 本 Pass CPU 命令录制耗时（微秒）。
     pub cpu_record_time_us: u64,
 }
 
@@ -424,34 +354,26 @@ struct PassDecl {
     side_effect: bool,
 }
 
-/// 瞬态资源别名槽位兼容分类键（区分声明式画布与旧版裸图像资源）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AliasCompatKey {
     Canvas(TransientSlotKey),
     LegacyAspect(vk::ImageAspectFlags),
 }
 
-/// 编译期规划出的单条图像状态转换屏障。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlannedBarrier {
-    /// 目标逻辑资源句柄。
     pub resource: ResourceId,
-    /// 图像子资源方面（颜色、深度或深度+模板）。
     pub aspect: vk::ImageAspectFlags,
-    /// 转换前语义状态。
     pub old_state: ResourceState,
-    /// 转换后语义状态。
     pub new_state: ResourceState,
 }
 
 impl PlannedBarrier {
-    /// 结合具体 `vk::Image` 生成可直接提交至 `cmd_transition_images` 的 Vulkan 1.3 Barrier 描述（单 Mip、单层）。
     #[must_use]
     pub const fn to_image_barrier_desc(self, image: vk::Image) -> ImageBarrierDesc {
         self.to_image_barrier_desc_with_subresource(image, 1, 1)
     }
 
-    /// 结合具体 `vk::Image` 与子资源层数生成 Vulkan 1.3 Barrier 描述（支持 `D2Array` / `Cube`）。
     #[must_use]
     pub const fn to_image_barrier_desc_with_subresource(
         self,
@@ -505,7 +427,6 @@ impl PlannedBarrier {
     }
 }
 
-/// 声明式单线程 Render Graph 构建器。
 #[derive(Debug, Default)]
 pub struct RenderGraphBuilder {
     resources: Vec<ResourceDecl>,
@@ -516,13 +437,11 @@ pub struct RenderGraphBuilder {
 }
 
 impl RenderGraphBuilder {
-    /// 创建空的 Render Graph 构建器。
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 导入由 Render Graph 托管同步屏障的外部或持久图像资源，并指定帧初语义状态。
     pub fn import_image(
         &mut self,
         name: impl Into<String>,
@@ -541,10 +460,6 @@ impl RenderGraphBuilder {
         id
     }
 
-    /// 导入由外部宿主独立托管 Vulkan 布局转换的图像资源（如最终输出目标 `output_color`）。
-    ///
-    /// 该资源仍完整参与依赖排序、死 Pass 剔除、状态合法性校验与诊断生命周期统计，
-    /// 但编译期不会为其生成 [`PlannedBarrier`]，执行期也不要求在 `bindings` 中提供物理句柄。
     pub fn import_externally_managed_image(
         &mut self,
         name: impl Into<String>,
@@ -563,7 +478,6 @@ impl RenderGraphBuilder {
         id
     }
 
-    /// 声明图内临时图像资源（帧初状态固定为 [`ResourceState::Undefined`]，支持生命周期与别名分析）。
     pub fn create_transient_image(
         &mut self,
         name: impl Into<String>,
@@ -581,7 +495,6 @@ impl RenderGraphBuilder {
         id
     }
 
-    /// 声明带完整画布规格的瞬态或跨帧 `History` 画布资源。
     pub fn declare_canvas(
         &mut self,
         spec: CanvasResourceSpec,
@@ -613,12 +526,10 @@ impl RenderGraphBuilder {
         id
     }
 
-    /// 开始声明一个新的渲染 Pass 节点（默认类型为 [`PassKind::Graphics`]）。
     pub fn add_pass(&mut self, name: impl Into<String>) -> PassBuilder<'_> {
         self.add_pass_with_kind(name, PassKind::Graphics)
     }
 
-    /// 开始声明一个显式指定类型（Graphics / Compute）的 Pass 节点。
     pub fn add_pass_with_kind(
         &mut self,
         name: impl Into<String>,
@@ -635,23 +546,19 @@ impl RenderGraphBuilder {
         }
     }
 
-    /// 开始声明一个 Compute Pass 节点。
     pub fn add_compute_pass(&mut self, name: impl Into<String>) -> PassBuilder<'_> {
         self.add_pass_with_kind(name, PassKind::Compute)
     }
 
-    /// 将指定逻辑资源的生命周期强制延长至帧尾，防止在实时检视期间被后续不相交画布别名覆写。
     pub fn pin_resource_to_end(&mut self, resource: ResourceId) -> &mut Self {
         self.pinned_to_end_resources.insert(resource);
         self
     }
 
-    /// 执行编译：依赖建图、确定性拓扑排序、环检测、死 Pass 剔除、状态转换校验、Barrier 规划与瞬态别名槽位分配。
     pub fn compile(self) -> Result<CompiledRenderGraph, RenderGraphError> {
         let pass_count = self.passes.len();
         let res_count = self.resources.len();
 
-        // 1. 基础声明合法性校验（资源与 Pass 的空名/重名、越界 ResourceId、单 Pass 内状态冲突）。
         let mut seen_resource_names = BTreeSet::new();
         for res in &self.resources {
             if res.name.is_empty() {
@@ -699,7 +606,6 @@ impl RenderGraphBuilder {
             }
         }
 
-        // 2. 基于资源读写依赖构建确定性有向边（RAW / WAW / WAR）。
         let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); pass_count];
         let mut rev_adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); pass_count];
 
@@ -761,7 +667,6 @@ impl RenderGraphBuilder {
             }
         }
 
-        // 3. 确定性 Kahn 拓扑排序与环检测（BTreeSet 保证入度为 0 时按声明序稳定输出）。
         let mut in_degree = vec![0_usize; pass_count];
         for neighbors in &adj {
             for &v in neighbors {
@@ -796,7 +701,6 @@ impl RenderGraphBuilder {
             });
         }
 
-        // 4. 死 Pass 剔除：从所有标记 side_effect 的根输出 Pass 或写入被钉选资源的 Pass 沿反向依赖边 BFS 标记活跃节点。
         let mut active = vec![false; pass_count];
         let mut queue = VecDeque::new();
         for (idx, pass) in self.passes.iter().enumerate() {
@@ -818,7 +722,6 @@ impl RenderGraphBuilder {
             }
         }
 
-        // 5. 按拓扑序遍历活跃 Pass，校验资源状态转换并规划 Synchronization2 Barriers。
         let mut execution_order = Vec::new();
         let mut exec_pos_of_pass: Vec<Option<u32>> = vec![None; pass_count];
         let mut pass_barriers: Vec<Vec<PlannedBarrier>> = vec![Vec::new(); pass_count];
@@ -842,7 +745,6 @@ impl RenderGraphBuilder {
                 let res_decl = &self.resources[res_idx];
                 let prev_state = current_states[res_idx];
 
-                // 严禁读取从未初始化且初始状态为 Undefined 的资源（含 StorageReadWrite 首访）。
                 if (!acc.is_write
                     || matches!(
                         acc.state,
@@ -859,7 +761,6 @@ impl RenderGraphBuilder {
                     });
                 }
 
-                // 仅对图内托管资源生成 Synchronization2 屏障；外部托管资源由宿主自行转换布局。
                 if !res_decl.external_barriers
                     && (prev_state != acc.state || (prev_state.is_write() && acc.is_write))
                 {
@@ -882,8 +783,6 @@ impl RenderGraphBuilder {
             }
         }
 
-        // 5.5 实时检视生命周期保护：将被钉选至帧尾的瞬态资源最后使用点延长至帧末哨兵，
-        // 阻止贪心区间着色将其与后续不相交画布分配到同一物理别名槽位。
         let frame_end_sentinel = execution_order.len() as u32;
         for &pinned_res in &self.pinned_to_end_resources {
             let res_idx = pinned_res.0 as usize;
@@ -892,7 +791,6 @@ impl RenderGraphBuilder {
             }
         }
 
-        // 6. 临时资源确定性贪心区间着色别名槽位分配（同兼容键且生命周期严格不相交时共享物理槽位）。
         let mut active_transients: Vec<(u32, usize)> = Vec::new();
         for i in 0..res_count {
             if self.resources[i].imported {
@@ -970,14 +868,12 @@ impl RenderGraphBuilder {
     }
 }
 
-/// 单个 Pass 的链式声明构建器。
 pub struct PassBuilder<'a> {
     graph: &'a mut RenderGraphBuilder,
     decl: PassDecl,
 }
 
 impl PassBuilder<'_> {
-    /// 声明该 Pass 在指定状态下读取逻辑资源。
     pub fn read(mut self, resource: ResourceId, state: ResourceState) -> Self {
         self.decl.accesses.push(ResourceAccess {
             resource,
@@ -987,7 +883,6 @@ impl PassBuilder<'_> {
         self
     }
 
-    /// 声明该 Pass 在指定状态下写入逻辑资源。
     pub fn write(mut self, resource: ResourceId, state: ResourceState) -> Self {
         self.decl.accesses.push(ResourceAccess {
             resource,
@@ -997,7 +892,6 @@ impl PassBuilder<'_> {
         self
     }
 
-    /// 声明该 Pass 对逻辑资源执行读写访问（如 Compute `ComputeStorageReadWrite`）。
     pub fn read_write(mut self, resource: ResourceId, state: ResourceState) -> Self {
         self.decl.accesses.push(ResourceAccess {
             resource,
@@ -1007,13 +901,11 @@ impl PassBuilder<'_> {
         self
     }
 
-    /// 将该 Pass 标记为具有外部副作用的根输出节点（不会被死 Pass 剔除）。
     pub fn side_effect(mut self) -> Self {
         self.decl.side_effect = true;
         self
     }
 
-    /// 完成该 Pass 声明并返回其 [`PassId`]。
     pub fn build(self) -> PassId {
         let id = PassId(self.graph.passes.len() as u32);
         self.graph.passes.push(self.decl);
@@ -1021,7 +913,6 @@ impl PassBuilder<'_> {
     }
 }
 
-/// 编译完成的单线程 Render Graph 执行计划。
 #[derive(Debug, Clone)]
 pub struct CompiledRenderGraph {
     resources: Vec<ResourceDecl>,
@@ -1040,11 +931,6 @@ pub struct CompiledRenderGraph {
 }
 
 impl CompiledRenderGraph {
-    /// 纯 CPU 将声明式 [`StrategyFramePlan`] 编译为可执行 [`CompiledRenderGraph`]。
-    ///
-    /// - 自动解析任意格式/尺寸画布（含 MRT、`Depth+Stencil`、`D2Array`、`D3`、`Cube`）；
-    /// - 为引用 `HistoryPreviousRead` 的 `CanvasLifetime::History` 画布自动注册上一帧逻辑资源 `<name>@prev`；
-    /// - 自动推导 Graphics / Compute 混排同步屏障并在构图期拦截环依赖、冲突读写与未初始化读取。
     pub fn from_strategy_plan(
         plan: &StrategyFramePlan,
         viewport_width: u32,
@@ -1060,8 +946,6 @@ impl CompiledRenderGraph {
         )
     }
 
-    /// 纯 CPU 将声明式 [`StrategyFramePlan`] 编译为可执行 [`CompiledRenderGraph`]，
-    /// 并在启用实时检视目标画布时将其生命周期强制延长至帧尾，避免被后续瞬态别名槽位覆写。
     pub fn from_strategy_plan_with_inspection(
         plan: &StrategyFramePlan,
         viewport_width: u32,
@@ -1075,7 +959,6 @@ impl CompiledRenderGraph {
         let mut builder = RenderGraphBuilder::new();
         let mut canvas_res_ids = Vec::with_capacity(plan.canvases.len());
 
-        // 1. 注册全部当前帧画布资源。
         for (idx, desc) in plan.canvases.iter().enumerate() {
             let canvas_id = CanvasId::new(idx as u32);
             let spec = CanvasResourceSpec::from_desc(
@@ -1089,7 +972,6 @@ impl CompiledRenderGraph {
             canvas_res_ids.push(res_id);
         }
 
-        // 2. 扫描所有 Pass，为使用了 HistoryPreviousRead 的 History 画布注册伴生上一帧资源。
         let mut history_prev_res_ids: BTreeMap<CanvasId, ResourceId> = BTreeMap::new();
         for pass in &plan.passes {
             for binding in &pass.accesses {
@@ -1128,7 +1010,6 @@ impl CompiledRenderGraph {
             }
         }
 
-        // 3. 将全部 PassDesc 转换为 RenderGraph PassDecl（显式校验 PassKind 与访问语义兼容）。
         for pass in &plan.passes {
             let mut pb = builder.add_pass_with_kind(pass.name.clone(), pass.kind);
             let mut recorded_pairs: Vec<(ResourceId, ResourceState)> = Vec::new();
@@ -1158,9 +1039,6 @@ impl CompiledRenderGraph {
                 }
             }
 
-            // 自动补齐 Graphics Pass 声明的 MRT / Resolve / Depth+Stencil 附件访问，
-            // 确保即使调用方未在 accesses 中重复列出，也能生成完整同步屏障；
-            // 若 accesses 中对同一资源声明了冲突状态，则保留两者交由 compile() 确定性拦截。
             if pass.kind == PassKind::Graphics {
                 for att in &pass.color_attachments {
                     let res_id = canvas_res_ids[att.canvas.raw() as usize];
@@ -1220,7 +1098,6 @@ impl CompiledRenderGraph {
         builder.compile()
     }
 
-    /// 便捷纯 CPU 编译入口（假设所有 `History` 上一帧槽位处于首帧默认 `TransferDst` 清零态）。
     pub fn compile_strategy_plan(
         plan: &StrategyFramePlan,
         viewport_width: u32,
@@ -1229,7 +1106,6 @@ impl CompiledRenderGraph {
         Self::from_strategy_plan(plan, viewport_width, viewport_height, &BTreeMap::new())
     }
 
-    /// 便捷纯 CPU 编译入口（支持显式指定实时检视保护的目标画布）。
     pub fn compile_strategy_plan_with_inspection(
         plan: &StrategyFramePlan,
         viewport_width: u32,
@@ -1245,13 +1121,11 @@ impl CompiledRenderGraph {
         )
     }
 
-    /// 返回图内声明的逻辑资源总数。
     #[must_use]
     pub const fn resource_count(&self) -> usize {
         self.resources.len()
     }
 
-    /// 按 [`ResourceId`] 查询逻辑资源名称。
     #[must_use]
     pub fn resource_name(&self, resource: ResourceId) -> Option<&str> {
         self.resources
@@ -1259,13 +1133,11 @@ impl CompiledRenderGraph {
             .map(|r| r.name.as_str())
     }
 
-    /// 按 [`PassId`] 查询 Pass 名称。
     #[must_use]
     pub fn pass_name(&self, pass: PassId) -> Option<&str> {
         self.passes.get(pass.0 as usize).map(|p| p.name.as_str())
     }
 
-    /// 按 [`PassId`] 查询 Pass 执行类型（Graphics / Compute）。
     #[must_use]
     pub fn pass_kind(&self, pass: PassId) -> PassKind {
         self.passes
@@ -1273,7 +1145,6 @@ impl CompiledRenderGraph {
             .map_or(PassKind::Graphics, |p| p.kind)
     }
 
-    /// 按 [`ResourceId`] 查询画布解析规格（旧版裸图像资源返回 `None`）。
     #[must_use]
     pub fn canvas_spec(&self, resource: ResourceId) -> Option<&CanvasResourceSpec> {
         self.resources
@@ -1281,19 +1152,16 @@ impl CompiledRenderGraph {
             .and_then(|r| r.canvas_spec.as_ref())
     }
 
-    /// 按 [`CanvasId`] 查询当前帧对应的逻辑 [`ResourceId`]。
     #[must_use]
     pub fn canvas_resource_id(&self, canvas: CanvasId) -> Option<ResourceId> {
         self.canvas_to_resource.get(&canvas).copied()
     }
 
-    /// 按 [`CanvasId`] 查询跨帧 `History` 画布上一帧对应的伴生逻辑 [`ResourceId`]。
     #[must_use]
     pub fn history_prev_resource_id(&self, canvas: CanvasId) -> Option<ResourceId> {
         self.history_prev_to_resource.get(&canvas).copied()
     }
 
-    /// 查询活跃瞬态资源分配到的物理别名槽位编号（导入/历史/被剔除资源返回 `None`）。
     #[must_use]
     pub fn alias_slot_of(&self, resource: ResourceId) -> Option<u32> {
         self.res_alias_slot
@@ -1302,7 +1170,6 @@ impl CompiledRenderGraph {
             .flatten()
     }
 
-    /// 查询资源在活跃执行序列中的生命周期闭区间 `(first_pass, last_pass)`（未参与执行返回 `None`）。
     #[must_use]
     pub fn resource_lifetime(&self, resource: ResourceId) -> Option<(u32, u32)> {
         let idx = resource.0 as usize;
@@ -1311,7 +1178,6 @@ impl CompiledRenderGraph {
         Some((first, last))
     }
 
-    /// 判断指定资源是否与其它瞬态资源共享了同一物理别名槽位。
     #[must_use]
     pub fn is_resource_aliased(&self, resource: ResourceId) -> bool {
         self.res_aliased
@@ -1320,8 +1186,6 @@ impl CompiledRenderGraph {
             .unwrap_or(false)
     }
 
-    /// 画风中立地自动枚举当前已编译 [`StrategyFramePlan`] 中所有活跃 Pass 产出的可检视中间画布列表，
-    /// 按拓扑执行顺序输出，严禁硬编码任何 PBR Pass 名称。
     #[must_use]
     pub fn enumerate_inspectable_passes(
         &self,
@@ -1397,7 +1261,6 @@ impl CompiledRenderGraph {
         entries
     }
 
-    /// 查询资源在所有活跃 Pass 执行完毕后的最终语义状态。
     #[must_use]
     pub fn final_state_of(&self, resource: ResourceId) -> ResourceState {
         self.res_final_state
@@ -1406,7 +1269,6 @@ impl CompiledRenderGraph {
             .unwrap_or(ResourceState::Undefined)
     }
 
-    /// 判断指定资源在活跃执行路径中是否被至少一个 Pass 引用。
     #[must_use]
     pub fn is_resource_used_in_execution(&self, resource: ResourceId) -> bool {
         self.res_first_pass
@@ -1416,7 +1278,6 @@ impl CompiledRenderGraph {
             .is_some()
     }
 
-    /// 判断指定资源在活跃执行路径中是否被至少一个 Pass 写入。
     #[must_use]
     pub fn is_resource_written_in_execution(&self, resource: ResourceId) -> bool {
         self.res_written
@@ -1425,13 +1286,11 @@ impl CompiledRenderGraph {
             .unwrap_or(false)
     }
 
-    /// 返回按拓扑序排列的活跃 Pass 句柄切片。
     #[must_use]
     pub fn execution_order(&self) -> &[PassId] {
         &self.execution_order
     }
 
-    /// 返回按拓扑序排列的活跃 Pass 名称列表。
     #[must_use]
     pub fn executed_pass_names(&self) -> Vec<&str> {
         self.execution_order
@@ -1440,7 +1299,6 @@ impl CompiledRenderGraph {
             .collect()
     }
 
-    /// 判断指定 Pass 在编译后是否处于活跃执行状态（未被死 Pass 剔除）。
     #[must_use]
     pub fn is_pass_executed(&self, pass: PassId) -> bool {
         self.exec_pos_of_pass
@@ -1450,7 +1308,6 @@ impl CompiledRenderGraph {
             .is_some()
     }
 
-    /// 判断指定逻辑资源是否声明为外部宿主托管布局转换。
     #[must_use]
     pub fn is_resource_externally_managed(&self, resource: ResourceId) -> bool {
         self.resources
@@ -1458,7 +1315,6 @@ impl CompiledRenderGraph {
             .is_some_and(|r| r.external_barriers)
     }
 
-    /// 查询指定 Pass 执行前需要插入的编译期 Barrier 列表。
     #[must_use]
     pub fn barriers_for_pass(&self, pass: PassId) -> &[PlannedBarrier] {
         self.pass_barriers
@@ -1466,10 +1322,6 @@ impl CompiledRenderGraph {
             .map_or(&[], Vec::as_slice)
     }
 
-    /// 将指定 Pass 的编译期 Barrier 解析为物理 [`ImageBarrierDesc`] 列表。
-    ///
-    /// 若任一图内托管资源的计划屏障缺失绑定或绑定了 `vk::Image::null()`，
-    /// 返回 [`RenderGraphError::MissingImageBinding`] 而非静默跳过。
     pub fn resolve_barriers_for_pass(
         &self,
         pass: PassId,
@@ -1512,8 +1364,6 @@ impl CompiledRenderGraph {
         Ok(descs)
     }
 
-    /// 将指定 Pass 的所有图内托管编译期 Barrier 合批提交至命令缓冲；
-    /// 若缺失有效物理 `vk::Image` 绑定则返回 [`RenderGraphError::MissingImageBinding`]。
     pub fn emit_barriers_for_pass(
         &self,
         device: &ash::Device,
@@ -1528,7 +1378,6 @@ impl CompiledRenderGraph {
         Ok(())
     }
 
-    /// 按拓扑执行顺序一次性驱动全部活跃 Pass：自动提交 Barrier 并记录各 Pass 统计。
     pub fn execute<F>(
         &self,
         device: &ash::Device,
@@ -1549,7 +1398,6 @@ impl CompiledRenderGraph {
         Ok(results)
     }
 
-    /// 汇总编译期图拓扑与运行期各 Pass 录制统计，生成纯数据可序列化的 [`RenderDiagnosticsSnapshot`]。
     #[expect(
         clippy::too_many_arguments,
         reason = "keep backward-compatible diagnostics snapshot builder signature"
@@ -1644,7 +1492,6 @@ impl CompiledRenderGraph {
     }
 }
 
-/// 将 `PassDesc` 中的 [`PassResourceAccess`] 结合 Pass 类型与画布规格映射为 `(ResourceId, ResourceState, is_write)`。
 fn map_pass_access_to_state(
     pass_name: &str,
     pass_kind: PassKind,
@@ -1744,8 +1591,6 @@ fn map_pass_access_to_state(
     }
 }
 
-/// 使用 Tarjan 强连通分量算法提取真正位于有向环路中的节点索引（按声明序升序返回），
-/// 避免把仅位于环路下游或双环桥接路径上的非环节点混入报错列表。
 fn find_cycle_node_indices(adj: &[BTreeSet<usize>]) -> Vec<usize> {
     struct TarjanState<'a> {
         adj: &'a [BTreeSet<usize>],
@@ -1864,7 +1709,6 @@ mod tests {
             ResourceState::Undefined,
         );
 
-        // 故意逆序声明 Tonemap -> PBR -> Shadow，验证自动拓扑排序仍输出 Shadow -> PBR -> Tonemap。
         let tonemap = builder
             .add_pass("tonemap")
             .read(hdr_color, ResourceState::FragmentShaderRead)
@@ -2390,7 +2234,6 @@ mod tests {
             usage: CanvasUsage::STORAGE | CanvasUsage::SAMPLED,
         });
 
-        // 故意逆序声明 Composite -> Compute History -> GBuffer Graphics，验证拓扑排序与混排屏障。
         plan.add_pass(PassDesc {
             name: "composite_output".to_owned(),
             kind: PassKind::Graphics,
@@ -2512,7 +2355,6 @@ mod tests {
         assert_eq!(compiled.pass_kind(PassId(1)), PassKind::Compute);
         assert_eq!(compiled.pass_kind(PassId(0)), PassKind::Graphics);
 
-        // 验证 Compute Pass 对 Graphics MRT 产出的自动 Synchronization2 屏障与 History 上一帧屏障。
         let compute_barriers = compiled.barriers_for_pass(PassId(1));
         let albedo_res = compiled
             .canvas_resource_id(gbuffer_albedo)
@@ -2531,7 +2373,6 @@ mod tests {
                 && b.new_state == ResourceState::ComputeStorageRead
         }));
 
-        // 验证不相交瞬态画布 gbuffer_albedo [0,1] 与 output_color [2,2]（同为 Rgba8Unorm 128x64）共享物理别名槽位。
         let output_res = compiled.canvas_resource_id(output_id).expect("output res");
         assert_eq!(
             compiled.alias_slot_of(albedo_res),
@@ -2575,7 +2416,6 @@ mod tests {
             (plan, a, b)
         };
 
-        // 1. Graphics <-> Compute 环路必须报确定性 CycleDetected。
         let (mut cyclic, a, b) = make_base_plan();
         cyclic.add_pass(PassDesc {
             name: "gfx_pass".to_owned(),
@@ -2623,7 +2463,6 @@ mod tests {
             }
         );
 
-        // 2. 同 Pass 内对同一画布冲突读写必须报 ConflictingResourceAccess。
         let (mut conflict, a, _) = make_base_plan();
         conflict.add_pass(PassDesc {
             name: "bad_conflict".to_owned(),
@@ -2655,7 +2494,6 @@ mod tests {
             }
         );
 
-        // 3. 未初始化读取（Undefined -> StorageRead / StorageReadWrite）必须报 InvalidStateTransition。
         let (mut uninit, a, _) = make_base_plan();
         uninit.add_pass(PassDesc {
             name: "read_uninit".to_owned(),
@@ -2681,7 +2519,6 @@ mod tests {
             }
         );
 
-        // 4. Compute Pass 尝试声明 ColorAttachmentWrite 必须报 PassKindAccessMismatch。
         let (mut mismatch, a, _) = make_base_plan();
         mismatch.add_pass(PassDesc {
             name: "compute_with_color_att".to_owned(),
@@ -2896,7 +2733,6 @@ mod tests {
             ResourceState::FragmentShaderRead
         );
 
-        // 模拟帧 1 未写 curr，但回写了 prev 终态 FragmentShaderRead 后，帧 2 再次只读不应产生过期的 GENERAL -> SHADER_READ 屏障。
         prev_states.insert("temporal_hist".to_owned(), frame1.final_state_of(prev_res));
         let frame2 = CompiledRenderGraph::from_strategy_plan(&plan, 64, 64, &prev_states)
             .expect("readonly history frame 2 must compile");

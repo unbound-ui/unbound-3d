@@ -1,10 +1,3 @@
-//! 按视口独立挂载的 [`RenderStrategy`] 管理、默认 [`DefaultPbrStrategy`] 与视口瞬态画布池。
-//!
-//! 本模块实现 ADR-0003 的视口策略隔离与出口色彩契约：
-//! - 每个视口默认挂载 [`DefaultPbrStrategy`]，并支持运行期按视口动态热切换为任意自定义 [`RenderStrategy`]；
-//! - 所有策略最终出口均强制遵守 `OutputColorContract::SrgbEncodedUnorm8` 与 `CanvasFormat::Rgba8Unorm` 契约；
-//! - 每个视口独立管理匹配其物理尺寸的瞬态画布（`Transient`）与跨帧历史画布（`History`），互不串帧。
-
 use std::collections::BTreeMap;
 
 use ash::vk;
@@ -26,7 +19,6 @@ pub use unbound_3d_pipelines::{DEFAULT_PBR_STRATEGY_NAME, DefaultPbrStrategy};
 
 use crate::sanitize_render_scale;
 
-/// 单个视口私有的瞬态/历史离屏画布分配键。
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CanvasAllocKey {
     format: CanvasFormat,
@@ -44,8 +36,6 @@ struct AllocatedViewportCanvas {
     image: GpuImage,
 }
 
-/// 按视口隔离管理的离屏瞬态与跨帧历史画布池（仅在当前视口缩放、策略切换或卸载时变更，
-/// 替换或剔除的旧画布按 `completed_generation` 延迟销毁以保障 GPU 在途安全）。
 #[derive(Default)]
 pub(crate) struct ViewportTransientCanvases {
     canvases: BTreeMap<String, AllocatedViewportCanvas>,
@@ -53,7 +43,6 @@ pub(crate) struct ViewportTransientCanvases {
 }
 
 impl ViewportTransientCanvases {
-    /// 回收已完成帧代数 `<= completed_generation` 的退役瞬态画布。
     pub(crate) fn reclaim_retired(&mut self, device: &ash::Device, completed_generation: u64) {
         let mut idx = 0;
         while idx < self.retired_images.len() {
@@ -66,14 +55,12 @@ impl ViewportTransientCanvases {
         }
     }
 
-    /// 将当前全部瞬态画布转入延迟销毁队列（用于运行期热切回默认策略时避免销毁在途图像）。
     pub(crate) fn retire_all(&mut self, frame_index: u64) {
         for (_, entry) in core::mem::take(&mut self.canvases) {
             self.retired_images.push((frame_index, entry.image));
         }
     }
 
-    /// 按当前帧 [`StrategyFramePlan`] 与视口物理尺寸同步本视口的离屏画布（自动剔除未引用画布）。
     pub(crate) fn sync_plan(
         &mut self,
         ctx: &DeviceContext,
@@ -92,7 +79,6 @@ impl ViewportTransientCanvases {
 
         let mut desired_names = BTreeMap::new();
         for (idx, desc) in plan.canvases.iter().enumerate() {
-            // 宿主托管的最终输出画布由 `unbound-ui` 外部提供，不在本池重复分配。
             if idx == plan.output_canvas.raw() as usize {
                 continue;
             }
@@ -127,7 +113,6 @@ impl ViewportTransientCanvases {
             desired_names.insert(desc.name.clone(), key);
         }
 
-        // 将不再被当前策略引用的旧画布转入延迟销毁队列，确保在途 GPU 命令安全。
         let stale_names: Vec<String> = self
             .canvases
             .keys()
@@ -140,7 +125,6 @@ impl ViewportTransientCanvases {
             }
         }
 
-        // 按需创建或重建尺寸/格式变化的视口私有画布，旧画布按帧代数延迟释放。
         for (name, key) in desired_names {
             let needs_alloc = match self.canvases.get(&name) {
                 Some(existing) => existing.key != key,
@@ -160,17 +144,14 @@ impl ViewportTransientCanvases {
         Ok(())
     }
 
-    /// 返回本视口私有瞬态与历史画布总显存占用（字节）。
     pub(crate) fn vram_bytes(&self) -> u64 {
         self.canvases.values().map(|c| c.image.size).sum()
     }
 
-    /// 返回当前已分配画布数量。
     pub(crate) fn len(&self) -> usize {
         self.canvases.len()
     }
 
-    /// 显式销毁本视口全部私有离屏画布及待回收队列（仅在设备空闲的 `on_detach` / 重建阶段调用）。
     pub(crate) fn destroy(&mut self, device: &ash::Device) {
         for (_, mut entry) in core::mem::take(&mut self.canvases) {
             entry.image.destroy(device);
@@ -271,7 +252,6 @@ fn canvas_usage_to_vk(usage: CanvasUsage, format: CanvasFormat) -> vk::ImageUsag
     }
 }
 
-/// 校验策略出口契约：必须声明 `SrgbEncodedUnorm8` 且最终输出画布格式为 `Rgba8Unorm`。
 pub(crate) fn validate_strategy_output_contract(
     strategy: &dyn RenderStrategy,
     plan: &StrategyFramePlan,
@@ -300,7 +280,6 @@ pub(crate) fn validate_strategy_output_contract(
     Ok(())
 }
 
-/// 将单通道线性色值编码为 IEC 61966-2-1 sRGB 值（用于 `SrgbEncodedUnorm8` 输出契约）。
 #[inline]
 #[must_use]
 pub(crate) fn linear_to_srgb_channel(linear: f32) -> f32 {
@@ -315,7 +294,6 @@ pub(crate) fn linear_to_srgb_channel(linear: f32) -> f32 {
     }
 }
 
-/// 从自定义策略构图计划的输出 Pass 提取清屏色并编码为 `SrgbEncodedUnorm8`。
 #[must_use]
 pub(crate) fn extract_output_clear_color_srgb(
     plan: &StrategyFramePlan,
@@ -344,7 +322,6 @@ pub(crate) fn extract_output_clear_color_srgb(
     ]
 }
 
-/// 为自定义 `RenderStrategy` 构图计划生成确定性 [`RenderDiagnosticsSnapshot`]。
 #[must_use]
 pub(crate) fn build_strategy_diagnostics(
     plan: &StrategyFramePlan,
@@ -449,7 +426,6 @@ pub(crate) fn build_strategy_diagnostics(
     }
 }
 
-/// 1:1 全屏三角形顶点着色器（Slang 编译并通过 `spirv-val --target-env vulkan1.3` 校验）。
 #[rustfmt::skip]
 const BLIT_PRESENT_VERT_SPV: &[u32] = &[
     0x0723_0203, 0x0001_0600, 0x0028_0000, 0x0000_0026, 0x0000_0000, 0x0002_0011, 0x0000_114b, 0x0002_0011,
@@ -482,7 +458,6 @@ const BLIT_PRESENT_VERT_SPV: &[u32] = &[
     0x0001_0038,
 ];
 
-/// 1:1 全屏采样呈现片元着色器（原样透传已编码 `SrgbEncodedUnorm8` 像素至宿主目标）。
 #[rustfmt::skip]
 const BLIT_PRESENT_FRAG_SPV: &[u32] = &[
     0x0723_0203, 0x0001_0600, 0x0028_0000, 0x0000_0018, 0x0000_0000, 0x0002_0011, 0x0000_0001, 0x0003_000e,
@@ -522,7 +497,6 @@ struct CachedCustomLayout {
     sorted_bindings: Vec<ShaderBindingDesc>,
 }
 
-/// 画风中立地在纯 CPU 侧枚举任意 [`StrategyFramePlan`] 的可检视中间画布列表。
 pub(crate) fn enumerate_plan_inspectable_passes(
     plan: &StrategyFramePlan,
     extent: (u32, u32),
@@ -536,18 +510,12 @@ pub(crate) fn enumerate_plan_inspectable_passes(
     Ok(compiled.enumerate_inspectable_passes(plan))
 }
 
-/// 已在命令缓冲录制完毕、等待 GPU 帧代数完成以安全回读的中间 Pass 抓图条目。
 struct PendingHostCapture {
     request_id: u64,
     frame_index: u64,
     pending: PendingCaptureReadback,
 }
 
-/// 宿主侧自定义 [`RenderStrategy`] 的真实 GPU 执行器（复用 `unbound-3d-render` 公开原语）。
-///
-/// 负责在 `pre_render` 阶段通过 [`RenderGraphExecutor`] 与 [`ShaderPipelineCache`] 执行
-/// 自定义策略声明的全部 Graphics/Compute Pass，并在 `record_pass` 阶段将符合 `SrgbEncodedUnorm8`
-/// 契约的 `output_canvas` 1:1 呈现到宿主 `HostManaged` 视口目标。
 pub(crate) struct CustomStrategyRunner {
     ctx: DeviceContext,
     executor: RenderGraphExecutor,
@@ -564,7 +532,6 @@ pub(crate) struct CustomStrategyRunner {
 }
 
 impl CustomStrategyRunner {
-    /// 在指定外部 Vulkan 设备上下文上初始化自定义策略执行器。
     pub(crate) fn new(ctx: DeviceContext) -> RenderResult<Self> {
         let executor = RenderGraphExecutor::new(ctx.clone());
         let pipeline_cache = ShaderPipelineCache::new(&ctx.device)?;
@@ -640,7 +607,6 @@ impl CustomStrategyRunner {
         })
     }
 
-    /// 配置或清除零回读中间 Pass 实时检视目标（`None` 恢复正常主输出）。
     pub(crate) fn set_active_inspection(
         &mut self,
         target: Option<PassInspectionTarget>,
@@ -648,7 +614,6 @@ impl CustomStrategyRunner {
         self.executor.set_active_inspection(target)
     }
 
-    /// 回收已完成帧代数 `<= completed_generation` 的临时描述符池与延迟退役管线。
     pub(crate) fn reclaim_retired(&mut self, completed_generation: u64) {
         let device = &self.ctx.device;
         let mut idx = 0;
@@ -665,7 +630,6 @@ impl CustomStrategyRunner {
         let _ = self.pipeline_cache.reclaim_retired_pipelines(device);
     }
 
-    /// 回读所有 GPU 帧代数已完成的中间 Pass 抓图请求并立即释放对应 staging 缓冲。
     pub(crate) fn drain_completed_captures(
         &mut self,
         completed_generation: u64,
@@ -684,7 +648,6 @@ impl CustomStrategyRunner {
         completed
     }
 
-    /// 在设备空闲（如 `on_detach`）时排空全部尚未回读的抓图请求。
     pub(crate) fn drain_all_captures_idle(
         &mut self,
     ) -> Vec<(u64, u64, RenderResult<CapturedCanvas>)> {
@@ -698,19 +661,15 @@ impl CustomStrategyRunner {
             .collect()
     }
 
-    /// 返回当前自定义策略执行器在瞬态/历史画布池上占用的显存字节数。
     #[must_use]
     pub(crate) fn vram_bytes(&self) -> u64 {
         self.executor.vram_bytes()
     }
 
-    /// 清空上一帧呈现视图缓存（用于切换回默认策略或失败回退）。
     pub(crate) fn clear_last_output(&mut self) {
         self.last_output_view = None;
     }
 
-    /// 在宿主 `pre_render` 命令缓冲区上执行完整的声明式 [`StrategyFramePlan`]，
-    /// 支持零回读中间 Pass 实时检视、可选异步抓图拷贝录制与热重载着色器安全 PSO 热替换。
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn execute_plan(
         &mut self,
@@ -726,7 +685,6 @@ impl CustomStrategyRunner {
         self.reclaim_retired(completed_generation);
         self.last_output_view = None;
 
-        // 校验输出画布已声明 SAMPLED 用途以便在宿主 record_pass 中 1:1 采样呈现。
         let output_desc = plan
             .canvases
             .get(plan.output_canvas.raw() as usize)
@@ -740,7 +698,6 @@ impl CustomStrategyRunner {
             )));
         }
 
-        // 预编译并缓存计划内所有管线布局与 PSO；若存在热重载模块则尝试安全 PSO 热替换，失败时保留旧管线。
         let mut compiled_pipelines: Vec<CompiledPipelineInfo> =
             Vec::with_capacity(plan.pipelines.len());
         let mut layout_keys: Vec<CustomLayoutCacheKey> = Vec::with_capacity(plan.pipelines.len());
@@ -849,7 +806,6 @@ impl CustomStrategyRunner {
         }
 
         if let Some((img, sampled_view, raw_last_write_access)) = output_image {
-            // 当启用了零回读中间 Pass 实时检视时，`debug_inspect_blit` 会作为最终颜色附件写入输出画布。
             let last_write_access = if inspection_active {
                 PassResourceAccess::ColorAttachmentWrite
             } else {
@@ -899,7 +855,6 @@ impl CustomStrategyRunner {
         Ok((snap, hot_swap_warning))
     }
 
-    /// 在宿主 `HostManaged` 活跃动态渲染通道内将 `output_canvas` 1:1 采样绘制至宿主视口目标。
     pub(crate) fn record_present(
         &mut self,
         cmd: vk::CommandBuffer,
@@ -1177,7 +1132,6 @@ impl CustomStrategyRunner {
         Ok(key)
     }
 
-    /// 显式销毁自定义策略执行器持有的全部 Vulkan 管线、描述符池与瞬态/历史画布资源。
     pub(crate) fn destroy(&mut self) {
         let device = &self.ctx.device;
         self.last_output_view = None;
@@ -1507,7 +1461,6 @@ fn custom_stage_mask_to_vk(mask: u32) -> vk::ShaderStageFlags {
     }
 }
 
-/// 若热重载着色器覆盖表命中某条管线的 `source_label`，返回替换后的管线描述副本。
 fn apply_shader_overrides(
     desc: &ShaderPipelineDesc,
     overrides: &BTreeMap<String, ShaderModuleDesc>,

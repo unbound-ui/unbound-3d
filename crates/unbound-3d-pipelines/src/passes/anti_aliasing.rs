@@ -1,16 +1,3 @@
-//! 通用可插拔 LDR 后处理抗锯齿零件（[`AntiAliasingPart`]）。
-//!
-//! 挂在 `BloomTonemapPart` 之后运行于 sRGB 编码的 LDR 颜色空间，消费画风中立的
-//! [`AntiAliasingConfig`]（`Off` / `Fxaa` / `Smaa`），严格遵守
-//! [`OutputColorContract::SrgbEncodedUnorm8`](unbound_3d_render::OutputColorContract::SrgbEncodedUnorm8)
-//! 与出口 Alpha 零破坏契约：
-//! - [`AntiAliasingMode::Off`]：零中间画布分配；当 `ldr_input_canvas == output_canvas` 时零 Pass 直通，
-//!   否则注入单 Pass 原样拷贝；
-//! - [`AntiAliasingMode::Fxaa`]：单 Pass LDR FXAA 3.11 Quality，片元内即时计算感知亮度（perceptual luma），
-//!   输出严格保留中心纹素 `center.a`；
-//! - [`AntiAliasingMode::Smaa`]：三段式形态学抗锯齿（`Edge Detection` -> `Blending Weight` ->
-//!   `Neighborhood Blending`），采用纯解析梯形覆盖面积近似，零外部纹理文件依赖，严格保留 `center.a`。
-
 use bytemuck::{Pod, Zeroable};
 use serde::{Deserialize, Serialize};
 use unbound_3d_core::{AntiAliasingConfig, AntiAliasingMode, CullMode, FrontFace};
@@ -25,13 +12,10 @@ use unbound_3d_render::{
 
 use crate::passes::shaders_spv::FULLSCREEN_UV_VERT_SPV;
 
-/// FXAA 默认相对对比度边缘阈值。
 pub const DEFAULT_FXAA_EDGE_THRESHOLD: f32 = 0.0625;
 
-/// SMAA 默认形态学边缘最大搜索步数。
 pub const DEFAULT_SMAA_MAX_SEARCH_STEPS: u32 = 16;
 
-/// SMAA 形态学搜索步数硬上限（与着色器循环边界对齐）。
 pub const MAX_SMAA_SEARCH_STEPS: u32 = 32;
 
 #[repr(C)]
@@ -65,37 +49,23 @@ struct SmaaNeighborhoodPushConstants {
     _pad: [f32; 2],
 }
 
-/// [`AntiAliasingPart`] 的显式 Pass 与资源配置。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AntiAliasingPassConfig {
-    /// 核心抗锯齿模式与质量参数（来自 `unbound-3d-core`）。
     pub aa: AntiAliasingConfig,
-    /// FXAA 相对亮度对比度阈值（合法范围 `[0.01, 0.5]`，默认 `0.0625`）。
     pub fxaa_edge_threshold: f32,
-    /// SMAA 边缘搜索最大步数（合法范围 `1..=32`，默认 `16`）。
     pub smaa_max_search_steps: u32,
-    /// `Off` 模式下跨画布直通拷贝 Pass 名称。
     pub passthrough_pass_name: String,
-    /// `Fxaa` 单 Pass 名称。
     pub fxaa_pass_name: String,
-    /// `Smaa` Pass 1（边缘检测）名称。
     pub smaa_edge_pass_name: String,
-    /// `Smaa` Pass 2（混合权重）名称。
     pub smaa_weight_pass_name: String,
-    /// `Smaa` Pass 3（邻域混合）名称。
     pub smaa_neighborhood_pass_name: String,
-    /// `Smaa` 边缘检测瞬态画布名称。
     pub smaa_edges_canvas_name: String,
-    /// `Smaa` 混合权重瞬态画布名称。
     pub smaa_weights_canvas_name: String,
-    /// 是否标记最终抗锯齿输出 Pass 具有外部副作用（防止被死 Pass 剔除）。
     pub side_effect: bool,
-    /// 是否允许中间与最终 Pass 离屏抓帧导出。
     pub capture_output: bool,
 }
 
 impl AntiAliasingPassConfig {
-    /// 基于 [`AntiAliasingConfig`] 构造标准 Pass 配置。
     #[must_use]
     pub fn from_aa_config(aa: AntiAliasingConfig) -> Self {
         Self {
@@ -114,7 +84,6 @@ impl AntiAliasingPassConfig {
         }
     }
 
-    /// 构造关闭抗锯齿（`Off`）的标准配置。
     #[must_use]
     pub fn off() -> Self {
         Self::from_aa_config(AntiAliasingConfig {
@@ -123,7 +92,6 @@ impl AntiAliasingPassConfig {
         })
     }
 
-    /// 构造默认高质量 FXAA 配置。
     #[must_use]
     pub fn fxaa() -> Self {
         Self::from_aa_config(AntiAliasingConfig {
@@ -132,7 +100,6 @@ impl AntiAliasingPassConfig {
         })
     }
 
-    /// 构造默认三段式 SMAA 配置。
     #[must_use]
     pub fn smaa() -> Self {
         Self::from_aa_config(AntiAliasingConfig {
@@ -141,7 +108,6 @@ impl AntiAliasingPassConfig {
         })
     }
 
-    /// 构造 TAA 模式配置（后置 LDR 抗锯齿自动互斥跳过 FXAA/SMAA，仅零开销直通）。
     #[must_use]
     pub fn taa() -> Self {
         Self::from_aa_config(AntiAliasingConfig {
@@ -150,7 +116,6 @@ impl AntiAliasingPassConfig {
         })
     }
 
-    /// Fail-Fast 校验全部参数与命名约束。
     pub fn validate(&self) -> RenderResult<()> {
         if !self.aa.is_valid() {
             return Err(RenderError::InvalidInput(format!(
@@ -193,61 +158,47 @@ impl AntiAliasingPassConfig {
     }
 }
 
-/// [`AntiAliasingPart::attach`] 挂载后向调用方策略返回的输出句柄集合。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AntiAliasingOutputs {
-    /// 本帧实际生效的抗锯齿模式。
     pub mode: AntiAliasingMode,
-    /// 按执行顺序注入的 Pass 名称列表（`Off` 且原位直通时为空）。
     pub pass_names: Vec<String>,
-    /// SMAA 边缘检测中间画布（仅 `Smaa` 模式分配，`Off`/`Fxaa` 为 `None`）。
     pub smaa_edges_canvas: Option<CanvasId>,
-    /// SMAA 混合权重中间画布（仅 `Smaa` 模式分配，`Off`/`Fxaa` 为 `None`）。
     pub smaa_weights_canvas: Option<CanvasId>,
-    /// 最终交付的 LDR 输出画布句柄。
     pub output_canvas: CanvasId,
-    /// 本次挂载注册的全部 PSO 句柄。
     pub pipelines: Vec<ShaderPipelineHandle>,
 }
 
-/// 可插拔画风中立 LDR 抗锯齿零件（支持 `Off` / `Fxaa` / `Smaa` 运行时切换）。
 #[derive(Debug, Clone)]
 pub struct AntiAliasingPart {
     config: AntiAliasingPassConfig,
 }
 
 impl AntiAliasingPart {
-    /// 校验配置并创建抗锯齿零件实例。
     pub fn new(config: AntiAliasingPassConfig) -> RenderResult<Self> {
         config.validate()?;
         Ok(Self { config })
     }
 
-    /// 直接从 [`AntiAliasingConfig`] 创建标准抗锯齿零件实例。
     pub fn from_aa_config(aa: AntiAliasingConfig) -> RenderResult<Self> {
         Self::new(AntiAliasingPassConfig::from_aa_config(aa))
     }
 
-    /// 返回当前 Pass 完整配置的只读引用。
     #[must_use]
     pub const fn config(&self) -> &AntiAliasingPassConfig {
         &self.config
     }
 
-    /// 返回当前核心 [`AntiAliasingConfig`]。
     #[must_use]
     pub const fn aa_config(&self) -> AntiAliasingConfig {
         self.config.aa
     }
 
-    /// 运行时替换完整配置（Fail-Fast 校验失败时保持原状态不变）。
     pub fn set_config(&mut self, config: AntiAliasingPassConfig) -> RenderResult<()> {
         config.validate()?;
         self.config = config;
         Ok(())
     }
 
-    /// 运行时动态切换 [`AntiAliasingConfig`]（支持零重建在 `Off`/`Fxaa`/`Smaa` 间切换）。
     pub fn set_aa_config(&mut self, aa: AntiAliasingConfig) -> RenderResult<()> {
         if !aa.is_valid() {
             return Err(RenderError::InvalidInput(format!(
@@ -258,11 +209,6 @@ impl AntiAliasingPart {
         Ok(())
     }
 
-    /// 向调用方的 [`StrategyFramePlan`] 注入后处理抗锯齿 Pass。
-    ///
-    /// - `ldr_input_canvas`：上游已 Tonemap + sRGB 编码的 LDR 颜色画布（需含 `CanvasUsage::SAMPLED`）；
-    /// - `output_canvas`：最终输出画布（通常为 `plan.output_canvas`，需含 `CanvasUsage::COLOR_ATTACHMENT`）；
-    /// - `viewport_width` / `viewport_height`：当前视口像素尺寸（必须非零）。
     pub fn attach(
         &self,
         plan: &mut StrategyFramePlan,
@@ -305,8 +251,6 @@ impl AntiAliasingPart {
 
         match self.config.aa.mode {
             AntiAliasingMode::Off | AntiAliasingMode::Taa => {
-                // `Off` 与 `Taa` 模式下后置 LDR 抗锯齿严格零中间画布分配（与 FXAA/SMAA 互斥跳过）；
-                // 若输入即输出则零 Pass 直通。
                 let active_mode = self.config.aa.mode;
                 if ldr_input_canvas == output_canvas {
                     return Ok(AntiAliasingOutputs {
@@ -429,7 +373,6 @@ impl AntiAliasingPart {
                     ));
                 }
 
-                // Pass 1：边缘检测 -> 瞬态 `smaa_edges` 画布。
                 let edges_canvas = plan.add_canvas(CanvasDesc {
                     name: self.config.smaa_edges_canvas_name.clone(),
                     format: CanvasFormat::Rgba8Unorm,
@@ -484,7 +427,6 @@ impl AntiAliasingPart {
                     })],
                 });
 
-                // Pass 2：纯解析梯形覆盖面积混合权重 -> 瞬态 `smaa_weights` 画布。
                 let weights_canvas = plan.add_canvas(CanvasDesc {
                     name: self.config.smaa_weights_canvas_name.clone(),
                     format: CanvasFormat::Rgba8Unorm,
@@ -539,7 +481,6 @@ impl AntiAliasingPart {
                     })],
                 });
 
-                // Pass 3：邻域混合 -> `output_canvas`（原样保留中心 Alpha）。
                 let blend_push_size = core::mem::size_of::<SmaaNeighborhoodPushConstants>() as u32;
                 let blend_pso = plan.add_pipeline(build_fullscreen_aa_pipeline(
                     SMAA_NEIGHBORHOOD_FRAG_SPV,
@@ -1802,7 +1743,6 @@ mod tests {
         let initial_canvases = plan.canvases.len();
         let part = AntiAliasingPart::new(AntiAliasingPassConfig::off()).expect("valid off");
 
-        // 同画布直通：0 Pass、0 中间画布。
         let in_place = part
             .attach(&mut plan, out, out, 128, 128)
             .expect("in-place off");
@@ -1812,7 +1752,6 @@ mod tests {
         assert!(in_place.smaa_weights_canvas.is_none());
         assert_eq!(plan.canvases.len(), initial_canvases);
 
-        // 跨画布拷贝：1 Passthrough Pass、0 中间画布。
         let copy = part
             .attach(&mut plan, ldr_in, out, 128, 128)
             .expect("copy off");

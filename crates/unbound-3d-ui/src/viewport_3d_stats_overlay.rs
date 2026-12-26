@@ -1,10 +1,3 @@
-//! 3D viewport corner statistics overlay widget (`Viewport3DStatsOverlay`).
-//!
-//! Displays vertex count, triangle count, bounding-box dimensions, dynamic render scale,
-//! and active projection mode. Automatically collapses into a compact clickable badge
-//! when the host viewport width drops below [`Viewport3DStatsOverlayDesc::collapse_width`],
-//! and honors explicit user expand/collapse overrides.
-
 use accesskit::Role;
 use core::fmt::Write as _;
 use unbound_3d_core::ProjectionMode;
@@ -22,21 +15,14 @@ use unbound_widgets::CONTROL_LAYER;
 use unbound_widgets::primitive::{glyphs_with_opacity, instance};
 use unbound_widgets::{ControlState, OverlayElevationTier, SurfaceChrome, WidgetOutput};
 
-/// Default viewport width threshold below which the stats overlay auto-collapses.
 pub const VIEWPORT_3D_STATS_DEFAULT_COLLAPSE_WIDTH: f32 = 420.0;
 
-/// Default inset margin from the host viewport edges in logical pixels.
 pub const VIEWPORT_3D_STATS_DEFAULT_MARGIN: f32 = 12.0;
 
-/// Default draw-order key for the stats overlay (above the 3D surface).
 pub const VIEWPORT_3D_STATS_DEFAULT_Z: u16 = VIEWPORT_3D_DEFAULT_Z + 10;
 
-/// Sub-node offset for the stats overlay expand/collapse toggle badge.
-///
-/// Disjoint from [`crate::GizmoAxis`] (`1..=6`) and [`crate::Viewport3DToolbarAction`] (`100..=107`).
 pub const VIEWPORT_3D_STATS_TOGGLE_SUB_OFFSET: u64 = 201;
 
-/// Sub-node offset for the expanded stats card backdrop hit region.
 pub const VIEWPORT_3D_STATS_BG_SUB_OFFSET: u64 = 200;
 
 const CARD_RADIUS: f32 = 8.0;
@@ -49,18 +35,12 @@ const BADGE_HEIGHT: f32 = 24.0;
 const CARD_PADDING: f32 = 8.0;
 const ROW_HEIGHT: f32 = 15.0;
 
-/// Mesh and render telemetry displayed by [`Viewport3DStatsOverlayDesc`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Viewport3DStatsData {
-    /// Total mesh vertex count.
     pub vertex_count: u32,
-    /// Total mesh triangle count.
     pub triangle_count: u32,
-    /// Axis-aligned bounding box extents `[width, height, depth]` in world units.
     pub bounds_size: [f32; 3],
-    /// Current dynamic render resolution scale factor (e.g. `1.0`, `0.5`).
     pub render_scale: f32,
-    /// Active camera projection mode.
     pub projection: ProjectionMode,
 }
 
@@ -77,7 +57,6 @@ impl Default for Viewport3DStatsData {
 }
 
 impl Viewport3DStatsData {
-    /// Creates zeroed statistics data with `1.0` render scale and `Perspective` projection.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -89,7 +68,6 @@ impl Viewport3DStatsData {
         }
     }
 
-    /// Sets vertex and triangle counts.
     #[must_use]
     pub const fn with_counts(mut self, vertex_count: u32, triangle_count: u32) -> Self {
         self.vertex_count = vertex_count;
@@ -97,21 +75,18 @@ impl Viewport3DStatsData {
         self
     }
 
-    /// Sets the bounding-box `[width, height, depth]` dimensions.
     #[must_use]
     pub const fn with_bounds_size(mut self, bounds_size: [f32; 3]) -> Self {
         self.bounds_size = bounds_size;
         self
     }
 
-    /// Sets the displayed render scale multiplier.
     #[must_use]
     pub const fn with_render_scale(mut self, render_scale: f32) -> Self {
         self.render_scale = render_scale;
         self
     }
 
-    /// Sets the displayed camera projection mode.
     #[must_use]
     pub const fn with_projection(mut self, projection: ProjectionMode) -> Self {
         self.projection = projection;
@@ -119,24 +94,15 @@ impl Viewport3DStatsData {
     }
 }
 
-/// Customizable display labels for [`Viewport3DStatsOverlayDesc`] (English defaults).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Viewport3DStatsOverlayLabels<'a> {
-    /// Compact badge label when collapsed (and header title when expanded).
     pub badge: &'a str,
-    /// Vertices row prefix.
     pub vertices: &'a str,
-    /// Triangles row prefix.
     pub triangles: &'a str,
-    /// Bounds row prefix.
     pub bounds: &'a str,
-    /// Render scale row prefix.
     pub scale: &'a str,
-    /// Projection row prefix.
     pub projection: &'a str,
-    /// Perspective mode display value.
     pub perspective: &'a str,
-    /// Orthographic mode display value.
     pub orthographic: &'a str,
 }
 
@@ -155,30 +121,18 @@ impl Default for Viewport3DStatsOverlayLabels<'static> {
     }
 }
 
-/// Descriptor for the [`Viewport3DStatsOverlay`] corner HUD widget.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Viewport3DStatsOverlayDesc<'a> {
-    /// Telemetry snapshot to display.
     pub stats: Viewport3DStatsData,
-    /// Host viewport width below which the card auto-collapses into a compact badge (default `420.0`).
     pub collapse_width: f32,
-    /// Explicit user expand/collapse override (`None` = auto-collapse by `collapse_width`).
     pub expanded_override: Option<bool>,
-    /// Anchor corner or edge inside the host viewport (default `BottomLeft`).
     pub anchor: Viewport3DHudAnchor,
-    /// Inset margin from host viewport edges in logical pixels (default `12.0`).
     pub margin: f32,
-    /// Base draw-order key (default `VIEWPORT_3D_DEFAULT_Z + 10`).
     pub z: u16,
-    /// Whether the expand/collapse toggle badge is hovered.
     pub hovered_toggle: bool,
-    /// Whether interactive hit regions are emitted.
     pub interactive: bool,
-    /// Customizable English/localized labels.
     pub labels: Viewport3DStatsOverlayLabels<'a>,
-    /// Optional extra `(label, value)` telemetry rows appended below the 5 built-in rows.
     pub extra_rows: &'a [(&'a str, &'a str)],
-    /// Accessibility label for the stats overlay.
     pub alt: &'a str,
 }
 
@@ -189,7 +143,6 @@ impl Default for Viewport3DStatsOverlayDesc<'static> {
 }
 
 impl<'a> Viewport3DStatsOverlayDesc<'a> {
-    /// Creates a stats overlay descriptor with default thresholds and English labels.
     #[must_use]
     pub fn new(stats: Viewport3DStatsData) -> Self {
         Self {
@@ -207,7 +160,6 @@ impl<'a> Viewport3DStatsOverlayDesc<'a> {
         }
     }
 
-    /// Sets the auto-collapse width threshold in logical pixels.
     #[must_use]
     pub fn with_collapse_width(mut self, width: f32) -> Self {
         self.collapse_width = if width.is_finite() && width > 0.0 {
@@ -218,21 +170,18 @@ impl<'a> Viewport3DStatsOverlayDesc<'a> {
         self
     }
 
-    /// Sets an explicit expand/collapse override (`None` restores automatic width-based behavior).
     #[must_use]
     pub const fn with_expanded_override(mut self, expanded: Option<bool>) -> Self {
         self.expanded_override = expanded;
         self
     }
 
-    /// Sets the anchor corner or edge inside the host viewport.
     #[must_use]
     pub const fn with_anchor(mut self, anchor: Viewport3DHudAnchor) -> Self {
         self.anchor = anchor;
         self
     }
 
-    /// Sets the inset margin from the host viewport edges.
     #[must_use]
     pub fn with_margin(mut self, margin: f32) -> Self {
         self.margin = if margin.is_finite() && margin >= 0.0 {
@@ -243,74 +192,63 @@ impl<'a> Viewport3DStatsOverlayDesc<'a> {
         self
     }
 
-    /// Sets the base draw-order key.
     #[must_use]
     pub const fn with_z(mut self, z: u16) -> Self {
         self.z = z;
         self
     }
 
-    /// Sets hover feedback state for the expand/collapse toggle badge.
     #[must_use]
     pub const fn with_hovered_toggle(mut self, hovered: bool) -> Self {
         self.hovered_toggle = hovered;
         self
     }
 
-    /// Enables or disables interactive hit regions.
     #[must_use]
     pub const fn with_interactive(mut self, interactive: bool) -> Self {
         self.interactive = interactive;
         self
     }
 
-    /// Sets custom display labels (for i18n customization).
     #[must_use]
     pub const fn with_labels(mut self, labels: Viewport3DStatsOverlayLabels<'a>) -> Self {
         self.labels = labels;
         self
     }
 
-    /// Appends extra `(label, value)` telemetry rows below the 5 built-in rows.
     #[must_use]
     pub const fn with_extra_rows(mut self, extra_rows: &'a [(&'a str, &'a str)]) -> Self {
         self.extra_rows = extra_rows;
         self
     }
 
-    /// Computes the expanded card height for `5 + extra_rows.len()` rows.
     #[must_use]
     pub fn card_height(&self) -> f32 {
         CARD_HEADER_AND_PADDING + (BASE_ROW_COUNT + self.extra_rows.len()) as f32 * ROW_HEIGHT
     }
 
-    /// Sets the accessibility label.
     #[must_use]
     pub const fn with_alt(mut self, alt: &'a str) -> Self {
         self.alt = alt;
         self
     }
 
-    /// Returns whether the overlay should render expanded for `host_rect`.
     #[must_use]
     pub fn is_expanded(&self, host_rect: Rect) -> bool {
         self.expanded_override
             .unwrap_or_else(|| host_rect.width() >= self.collapse_width)
     }
 
-    /// Deterministic sub-hit node id for the expand/collapse toggle under `base`.
     #[must_use]
     pub const fn toggle_hit_node(base: u64) -> u64 {
         base.wrapping_add(VIEWPORT_3D_STATS_TOGGLE_SUB_OFFSET)
     }
 
-    /// Returns `true` if `hit_node` matches the stats toggle sub-hit for `base`.
     #[must_use]
     pub const fn is_toggle_hit_node(base: u64, hit_node: u64) -> bool {
         hit_node == Self::toggle_hit_node(base)
     }
 
-    /// 按已知展开态推导叠层外框矩形，避免单帧重复判定展开态。
     #[must_use]
     pub fn overlay_rect_for_expanded(&self, host_rect: Rect, expanded: bool) -> Rect {
         let margin = if self.margin.is_finite() && self.margin >= 0.0 {
@@ -334,7 +272,6 @@ impl<'a> Viewport3DStatsOverlayDesc<'a> {
         anchor_hud_rect(host_rect, size, self.anchor, margin)
     }
 
-    /// 按已知外框矩形与展开态推导折叠按钮矩形。
     #[must_use]
     pub fn toggle_rect_for_layout(outer: Rect, expanded: bool) -> Rect {
         let ox = if outer.origin.x.is_finite() {
@@ -373,14 +310,12 @@ impl<'a> Viewport3DStatsOverlayDesc<'a> {
         }
     }
 
-    /// Computes the outer bounding rectangle of the overlay (card or compact badge) inside `host_rect`.
     #[must_use]
     pub fn overlay_rect(&self, host_rect: Rect) -> Rect {
         let expanded = self.is_expanded(host_rect);
         self.overlay_rect_for_expanded(host_rect, expanded)
     }
 
-    /// Computes the clickable toggle badge rectangle inside `host_rect`.
     #[must_use]
     pub fn toggle_rect(&self, host_rect: Rect) -> Rect {
         let expanded = self.is_expanded(host_rect);
@@ -388,7 +323,6 @@ impl<'a> Viewport3DStatsOverlayDesc<'a> {
         Self::toggle_rect_for_layout(outer, expanded)
     }
 
-    /// Formats the 5 telemetry lines displayed in expanded mode.
     #[must_use]
     pub fn formatted_lines(&self) -> [String; 5] {
         let bx = if self.stats.bounds_size[0].is_finite() {
@@ -424,7 +358,6 @@ impl<'a> Viewport3DStatsOverlayDesc<'a> {
         ]
     }
 
-    /// Formats the 5 built-in telemetry lines followed by any [`Self::extra_rows`].
     #[must_use]
     pub fn all_formatted_lines(&self) -> Vec<String> {
         let base = self.formatted_lines();
@@ -437,7 +370,6 @@ impl<'a> Viewport3DStatsOverlayDesc<'a> {
     }
 }
 
-/// Emits primitives and hit regions for [`Viewport3DStatsOverlayDesc`] without text glyph shaping.
 #[must_use]
 pub fn emit_viewport_3d_stats_overlay(
     node: u64,
@@ -448,7 +380,6 @@ pub fn emit_viewport_3d_stats_overlay(
     emit_viewport_3d_stats_overlay_with_shaper(node, host_rect, desc, state, |_, _, _| Vec::new())
 }
 
-/// Emits primitives and hit regions for [`Viewport3DStatsOverlayDesc`] with a custom text shaper.
 #[must_use]
 pub fn emit_viewport_3d_stats_overlay_with_shaper<F>(
     node: u64,
@@ -518,7 +449,6 @@ where
             primitives.push(header_btn);
         }
 
-        // 复用单一临时字符串缓冲完成标题与全部遥测行格式化，消除每帧 Vec<String> 及多行堆分配。
         let mut text_buf = String::with_capacity(48);
         let _ = write!(&mut text_buf, "{} -", desc.labels.badge);
         let header_quads = shape(

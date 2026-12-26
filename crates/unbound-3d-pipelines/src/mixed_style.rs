@@ -1,17 +1,3 @@
-//! 写实 PBR + 卡通 Toon 同屏分层混搭渲染策略（[`MixedStyleStrategy`]）。
-//!
-//! 严格实现 `unbound-3d-render` 公开的 [`RenderStrategy`] 契约（零 `ash` 私有后门、零 `unbound-engine` 依赖），
-//! 在单帧内以 **零 Pass 重复** 拓扑复用全部基础预处理与后处理通道：
-//! 1. 单次 [`DepthNormalPrepassPart`]（`StoreOp::Store` + `CanvasUsage::SAMPLED`）；
-//! 2. 单次 [`CsmShadowPart`]（强制 `cast_shadow_only = true` 与 `AlphaModeFilter::OpaqueOrMask`）；
-//! 3. 单次 [`GtaoPart`]（直接复用 `prepass_depth` 与 `prepass_normal`）；
-//! 4. 共享 HDR 颜色画布与 Reverse-Z 深度缓冲（零清深度、`DepthState::REVERSE_Z_READ_ONLY`）上分层着色：
-//!    - `hdr_pbr_opaque`（`pbr_mask`，吃全量 CSM + GTAO + IBL）；
-//!    - `hdr_toon_opaque`（`toon_mask` 或逐层 [`ToonLayerOverride`]，按材质 [`MaterialReceptionWeights`] 独立调制 CSM/GTAO/雾权重）；
-//!    - `hdr_toon_outline`（`outline_mask`，`CullMode::Front` 反面外扩描边 + 视距钳制，与共享深度精确互遮）；
-//! 5. 共享单次 [`SkyAtmospherePart`] → [`HeightFogPart`] → [`BloomTonemapPart`]，最终出口严格遵守
-//!    [`OutputColorContract::SrgbEncodedUnorm8`]。
-
 use core::mem::{offset_of, size_of};
 
 use bytemuck::{Pod, Zeroable};
@@ -44,39 +30,26 @@ use crate::passes::{
     HeightFogPassConfig, SkyAtmosphereConfig, SkyAtmospherePart,
 };
 
-/// 同屏混搭渲染策略标准名称。
 pub const MIXED_STYLE_STRATEGY_NAME: &str = "mixed_style";
 
-/// 写实 PBR 不透明着色 Pass 名称。
 pub const MIXED_HDR_PBR_PASS_NAME: &str = "hdr_pbr_opaque";
 
-/// 卡通 Toon 不透明着色 Pass 名称。
 pub const MIXED_HDR_TOON_PASS_NAME: &str = "hdr_toon_opaque";
 
-/// 卡通反面外扩描边 Pass 名称。
 pub const MIXED_HDR_OUTLINE_PASS_NAME: &str = "hdr_toon_outline";
 
-/// 共享 HDR 颜色画布名称。
 pub const MIXED_HDR_COLOR_CANVAS_NAME: &str = "mixed_hdr_color";
 
-/// 默认写实 PBR 渲染层掩码（第 0 层）。
 pub const DEFAULT_MIXED_PBR_LAYER: RenderLayerMask = RenderLayerMask::layer(0);
 
-/// 默认卡通 Toon 渲染层掩码（第 1 层）。
 pub const DEFAULT_MIXED_TOON_LAYER: RenderLayerMask = RenderLayerMask::layer(1);
 
-/// 写实 PBR + 卡通 Toon 同屏分层掩码配置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MixedStyleLayerConfig {
-    /// 参与单次 Depth-Normal Prepass 的场景层掩码（通常为 `pbr_mask | toon_mask`）。
     pub prepass_mask: RenderLayerMask,
-    /// 参与单次 CSM 阴影投射的场景层掩码（仍受 `cast_shadow_only = true` 约束）。
     pub shadow_caster_mask: RenderLayerMask,
-    /// 参与 `hdr_pbr_opaque` 写实 PBR 着色的场景层掩码。
     pub pbr_mask: RenderLayerMask,
-    /// 参与 `hdr_toon_opaque` 卡通 Toon 着色的场景层掩码。
     pub toon_mask: RenderLayerMask,
-    /// 参与 `hdr_toon_outline` 反面外扩描边的场景层掩码（为空时跳过描边 Pass）。
     pub outline_mask: RenderLayerMask,
 }
 
@@ -94,7 +67,6 @@ impl Default for MixedStyleLayerConfig {
 }
 
 impl MixedStyleLayerConfig {
-    /// 显式构造分层掩码配置。
     #[must_use]
     pub const fn new(
         prepass_mask: RenderLayerMask,
@@ -112,7 +84,6 @@ impl MixedStyleLayerConfig {
         }
     }
 
-    /// Fail-Fast 校验分层掩码合法性（拦截空预通道、空着色层以及 PBR/Toon 重叠双着色）。
     pub fn validate(&self) -> RenderResult<()> {
         if self.prepass_mask.is_empty() {
             return Err(RenderError::InvalidInput(
@@ -135,17 +106,13 @@ impl MixedStyleLayerConfig {
     }
 }
 
-/// 同一 `hdr_toon_opaque` Pass 内的逐子层卡通材质覆盖项（如角色脸部与服饰分离接收权重）。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ToonLayerOverride {
-    /// 该子层匹配的 64 位 [`RenderLayerMask`]（须为 `toon_mask` 的非空子集）。
     pub layer_mask: RenderLayerMask,
-    /// 该子层使用的 [`ToonMaterial`] 参数（含独立 `shading_flags` 与 `reception_weights`）。
     pub material: ToonMaterial,
 }
 
 impl ToonLayerOverride {
-    /// 构造指定子层掩码与卡通材质的覆盖配置。
     #[must_use]
     pub const fn new(layer_mask: RenderLayerMask, material: ToonMaterial) -> Self {
         Self {
@@ -155,14 +122,10 @@ impl ToonLayerOverride {
     }
 }
 
-/// `hdr_pbr_opaque` 默认写实 PBR 表面参数。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct MixedStylePbrSettings {
-    /// 基础反照率乘子（线性 RGB，各通道 `>= 0.0`）。
     pub base_color: [f32; 3],
-    /// 金属度（`[0.0, 1.0]`）。
     pub metallic: f32,
-    /// 粗糙度（`[0.04, 1.0]`）。
     pub roughness: f32,
 }
 
@@ -177,7 +140,6 @@ impl Default for MixedStylePbrSettings {
 }
 
 impl MixedStylePbrSettings {
-    /// Fail-Fast 校验写实 PBR 默认表面参数。
     pub fn validate(&self) -> RenderResult<()> {
         if !self.base_color.iter().all(|c| c.is_finite() && *c >= 0.0) {
             return Err(RenderError::InvalidInput(
@@ -200,36 +162,21 @@ impl MixedStylePbrSettings {
     }
 }
 
-/// [`MixedStyleStrategy`] 完整可序列化配置。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MixedStyleConfig {
-    /// 写实/卡通/描边/预通道/阴影分层掩码。
     pub layers: MixedStyleLayerConfig,
-    /// 指向主方向光（太阳）的世界空间方向向量（不得为零向量）。
     pub sun_direction: [f32; 3],
-    /// 主方向光线性辐射强度（必须有限且 `>= 0.0`）。
     pub sun_intensity: f32,
-    /// 共享 HDR 画布清屏背景色（线性 RGBA）。
     pub clear_color: [f32; 4],
-    /// 写实 PBR 层默认表面参数。
     pub pbr_settings: MixedStylePbrSettings,
-    /// 卡通 Toon 层默认材质参数（当 `toon_layer_overrides` 为空时生效，亦提供默认描边参数）。
     pub default_toon_material: ToonMaterial,
-    /// 可选逐子层卡通材质覆盖列表（用于同 Pass 内区分脸部与服饰的 `MaterialReceptionWeights`）。
     pub toon_layer_overrides: Vec<ToonLayerOverride>,
-    /// 单次 CSM 阴影零件配置。
     pub csm_config: CsmShadowConfig,
-    /// 单次 GTAO 环境遮蔽零件配置。
     pub gtao_config: GtaoPassConfig,
-    /// 单次程序化天空盒零件配置。
     pub sky_config: SkyAtmosphereConfig,
-    /// 单次高度雾零件配置。
     pub height_fog_config: HeightFogPassConfig,
-    /// 单次 Bloom + ACES Tonemap 后处理零件配置。
     pub bloom_tonemap_config: BloomTonemapConfig,
-    /// 是否启用 `SkyAtmospherePart`（默认 `true`）。
     pub sky_enabled: bool,
-    /// 是否允许全部核心 Pass 开启离屏抓帧导出。
     pub capture_output: bool,
 }
 
@@ -290,13 +237,11 @@ impl Default for MixedStyleConfig {
 }
 
 impl MixedStyleConfig {
-    /// 返回归一化后的太阳方向向量（指向光源）。
     #[must_use]
     pub fn normalized_sun_direction(&self) -> [f32; 3] {
         normalize3(self.sun_direction, [0.0, 1.0, 0.0])
     }
 
-    /// Fail-Fast 校验全部子零件配置与分层掩码。
     pub fn validate(&self) -> RenderResult<()> {
         self.layers.validate()?;
         if !self.sun_direction.iter().all(|v| v.is_finite()) {
@@ -353,53 +298,32 @@ impl MixedStyleConfig {
     }
 }
 
-/// 单帧构图完成后记录的关键 Pass 与画布拓扑摘要（供测试与诊断审计零 Pass 重复）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MixedStyleFrameTopology {
-    /// Depth-Normal Prepass 名称。
     pub prepass_pass_name: String,
-    /// 共享 Reverse-Z 深度画布句柄。
     pub prepass_depth_canvas: CanvasId,
-    /// 共享编码法线画布句柄。
     pub prepass_normal_canvas: CanvasId,
-    /// 单次 CSM 阴影零件注入的级联 Pass 名称列表。
     pub csm_pass_names: Vec<String>,
-    /// 单次 GTAO 计算 Pass 名称（若关闭则为 `None`）。
     pub gtao_compute_pass_name: Option<String>,
-    /// 单次 GTAO 双边降噪 Pass 名称（若关闭则为 `None`）。
     pub gtao_blur_pass_name: Option<String>,
-    /// 共享 HDR 颜色画布句柄。
     pub hdr_color_canvas: CanvasId,
-    /// 高度雾输出 HDR 画布句柄。
     pub post_fog_hdr_canvas: CanvasId,
-    /// 最终色调映射与 Bloom Pass 名称列表。
     pub bloom_tonemap_pass_names: Vec<String>,
 }
 
-/// 单帧 Pass 执行次数审计结果（验证零 Pass 重复）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MixedStylePassCounts {
-    /// `depth_normal_prepass` Pass 出现次数（必须为 `1`）。
     pub depth_normal_prepass: usize,
-    /// CSM 阴影 Pass 组出现次数（单次 `CsmShadowPart` 调用，`cascade_0` 必须为 `1`）。
     pub csm_shadow_root: usize,
-    /// `gtao_compute` Pass 出现次数（启用时为 `1`，关闭时为 `0`）。
     pub gtao_compute: usize,
-    /// `hdr_pbr_opaque` Pass 出现次数（`pbr_mask` 非空时为 `1`）。
     pub hdr_pbr_opaque: usize,
-    /// `hdr_toon_opaque` Pass 出现次数（`toon_mask` 非空时为 `1`）。
     pub hdr_toon_opaque: usize,
-    /// `hdr_toon_outline` Pass 出现次数（`outline_mask` 非空时为 `1`）。
     pub hdr_toon_outline: usize,
-    /// `sky_atmosphere` Pass 出现次数（启用时为 `1`）。
     pub sky_atmosphere: usize,
-    /// `height_fog` Pass 出现次数（必须为 `1`）。
     pub height_fog: usize,
-    /// `post_tonemap` Pass 出现次数（必须为 `1`）。
     pub bloom_tonemap_final: usize,
 }
 
-/// 写实 PBR + 卡通 Toon 同屏分层混搭渲染策略（`msaa_samples = 1`，零 Pass 重复）。
 #[derive(Debug, Clone)]
 pub struct MixedStyleStrategy {
     config: MixedStyleConfig,
@@ -444,12 +368,10 @@ struct MixedOutlinePushConstants {
 }
 
 impl MixedStyleStrategy {
-    /// 使用默认配置创建同屏混搭渲染策略。
     pub fn new() -> RenderResult<Self> {
         Self::with_config(MixedStyleConfig::default())
     }
 
-    /// 校验配置并创建同屏混搭渲染策略（同步全部子零件的太阳方向与掩码）。
     pub fn with_config(mut config: MixedStyleConfig) -> RenderResult<Self> {
         let sun_dir = config.normalized_sun_direction();
         config.sun_direction = sun_dir;
@@ -483,31 +405,26 @@ impl MixedStyleStrategy {
         })
     }
 
-    /// 返回当前策略只读配置引用。
     #[must_use]
     pub const fn config(&self) -> &MixedStyleConfig {
         &self.config
     }
 
-    /// 返回最近一帧构建的拓扑摘要（便于测试断言画布与 Pass 句柄）。
     #[must_use]
     pub const fn last_topology(&self) -> Option<&MixedStyleFrameTopology> {
         self.last_topology.as_ref()
     }
 
-    /// 返回最近一次 `on_resize` 接收到的视口尺寸。
     #[must_use]
     pub const fn last_extent(&self) -> Option<(u32, u32)> {
         self.last_extent
     }
 
-    /// 返回累计触发 `on_detach` 的次数。
     #[must_use]
     pub const fn detach_count(&self) -> u64 {
         self.detach_count
     }
 
-    /// 统计单个 [`StrategyFramePlan`] 中各类核心 Pass 的出现次数，用于断言零 Pass 重复。
     #[must_use]
     pub fn audit_pass_counts(
         plan: &StrategyFramePlan,
@@ -589,10 +506,8 @@ impl RenderStrategy for MixedStyleStrategy {
         });
         let output_canvas = plan.output_canvas;
 
-        // 1. 单次 Depth-Normal Prepass（StoreOp::Store + CanvasUsage::SAMPLED）。
         let prepass_out = self.prepass.attach(&mut plan, view_proj, identity)?;
 
-        // 2. 单次 CSM 级联阴影 Pass，并强制切换为 `cast_shadow_only = true` 与 `OpaqueOrMask` 过滤。
         let csm_start_idx = plan.passes.len();
         let csm_out = self
             .csm
@@ -612,7 +527,6 @@ impl RenderStrategy for MixedStyleStrategy {
             }
         }
 
-        // 3. 单次 GTAO Compute（直接复用 prepass_depth 与 prepass_normal）。
         let gtao_cam = GtaoCameraParams::from_camera_state(&input.camera, width, height);
         let gtao_out = self.gtao.attach(
             &mut plan,
@@ -624,14 +538,12 @@ impl RenderStrategy for MixedStyleStrategy {
             self.config.layers.prepass_mask,
         )?;
 
-        // 解析级联 0 的紧凑正交投影参数（用于 128B Push Constants 精确重建光空间 UV/深度）。
         let shadow_cascade0_canvas = csm_out.shadow_canvases[0];
         let (shadow_offset_and_sxy, shadow_sz) =
             extract_cascade0_ortho_params(&csm_out.shadow_uniform.light_view_proj[0], sun_dir);
         let ao_canvas_for_sampling = gtao_out.ao_canvas.unwrap_or(prepass_out.normal_canvas);
         let ao_active_f32 = if gtao_out.active { 1.0_f32 } else { 0.0_f32 };
 
-        // 4. 共享单张 HDR 颜色画布（Rgba16Float，msaa_samples = 1），在共享 Reverse-Z 深度上零清深度分层着色。
         let hdr_color_canvas = plan.add_canvas(CanvasDesc {
             name: MIXED_HDR_COLOR_CANVAS_NAME.to_owned(),
             format: CanvasFormat::Rgba16Float,
@@ -645,7 +557,6 @@ impl RenderStrategy for MixedStyleStrategy {
 
         let mut hdr_initialized = false;
 
-        // 4a. 写实 PBR 不透明着色层（hdr_pbr_opaque）。
         if !self.config.layers.pbr_mask.is_empty() {
             let pbr_pipeline = register_layered_shading_pipeline(
                 &mut plan,
@@ -726,7 +637,6 @@ impl RenderStrategy for MixedStyleStrategy {
             hdr_initialized = true;
         }
 
-        // 4b. 卡通 Toon 不透明着色层（hdr_toon_opaque，支持同 Pass 逐子层独立 MaterialReceptionWeights）。
         if !self.config.layers.toon_mask.is_empty() {
             let toon_pipeline = register_layered_shading_pipeline(
                 &mut plan,
@@ -807,7 +717,6 @@ impl RenderStrategy for MixedStyleStrategy {
             hdr_initialized = true;
         }
 
-        // 4c. 卡通反面外扩描边层（hdr_toon_outline，CullMode::Front + 共享 Reverse-Z 深度精确互遮）。
         if !self.config.layers.outline_mask.is_empty() {
             let outline_pipeline = register_layered_shading_pipeline(
                 &mut plan,
@@ -888,7 +797,6 @@ impl RenderStrategy for MixedStyleStrategy {
             });
         }
 
-        // 5a. 共享单次程序化大气天空盒（仅在远平面深度处绘制，零遮挡前景 PBR/Toon/描边）。
         if self.config.sky_enabled {
             let _sky_out = self.sky.attach(
                 &mut plan,
@@ -900,7 +808,6 @@ impl RenderStrategy for MixedStyleStrategy {
             )?;
         }
 
-        // 5b. 共享单次高度雾后处理（消费 hdr_color + prepass_depth -> hdr_fog_color）。
         let fog_out = self.height_fog.attach_transient(
             &mut plan,
             hdr_color_canvas,
@@ -911,7 +818,6 @@ impl RenderStrategy for MixedStyleStrategy {
             height,
         )?;
 
-        // 5c. 共享单次 Bloom + ACES Filmic Tonemap（严格输出 SrgbEncodedUnorm8）。
         let bloom_out = self.bloom_tonemap.attach(
             &mut plan,
             fog_out.output_canvas,
@@ -936,7 +842,6 @@ impl RenderStrategy for MixedStyleStrategy {
     }
 }
 
-/// 构造共享只读 Reverse-Z 深度附件描述符（零清深度，严格保留 Prepass 深度供互遮）。
 const fn shared_readonly_depth_attachment(depth_canvas: CanvasId) -> DepthStencilAttachmentDesc {
     DepthStencilAttachmentDesc {
         canvas: depth_canvas,
@@ -948,7 +853,6 @@ const fn shared_readonly_depth_attachment(depth_canvas: CanvasId) -> DepthStenci
     }
 }
 
-/// 构造完整 [`PbrVertex`]（64 字节步长，`location 0..=4`）顶点输入布局。
 fn full_pbr_vertex_layout() -> VertexInputLayout {
     VertexInputLayout {
         bindings: vec![VertexBindingDesc {
@@ -991,7 +895,6 @@ fn full_pbr_vertex_layout() -> VertexInputLayout {
     }
 }
 
-/// 注册分层着色 Graphics PSO（Set 0 自动绑定阴影/GTAO 纹理与采样器，Reverse-Z 只读深度测试）。
 fn register_layered_shading_pipeline(
     plan: &mut StrategyFramePlan,
     label: &str,
@@ -1067,7 +970,6 @@ fn register_layered_shading_pipeline(
     }))
 }
 
-/// 构造单个卡通子层绘制指令（将 [`ToonMaterial`] 的 `reception_weights` 与 `shading_flags` 打包进 Push Constants）。
 #[expect(clippy::too_many_arguments)]
 fn build_toon_draw_command(
     pipeline: ShaderPipelineHandle,
@@ -1120,7 +1022,6 @@ fn build_toon_draw_command(
     })
 }
 
-/// 从 CSM 级联 0 正交矩阵中提取紧凑 5 标量投影参数 `([tx, ty, tz, s_xy], s_z)`。
 fn extract_cascade0_ortho_params(
     light_view_proj: &[[f32; 4]; 4],
     dir_to_sun: [f32; 3],
@@ -1181,7 +1082,6 @@ mod tests {
         assert_eq!(counts.height_fog, 1);
         assert_eq!(counts.bloom_tonemap_final, 1);
 
-        // 验证全部画布强制 msaa_samples == 1。
         for canvas in &plan.canvases {
             assert_eq!(
                 canvas.msaa_samples, 1,
@@ -1190,7 +1090,6 @@ mod tests {
             );
         }
 
-        // 验证三层着色 Pass 均在共享 Reverse-Z 深度上零清深度（LoadOp::Load + read_only = true）。
         let topo = strategy.last_topology().expect("topology recorded");
         for pass_name in [
             MIXED_HDR_PBR_PASS_NAME,
@@ -1210,7 +1109,6 @@ mod tests {
             assert!(ds.read_only);
         }
 
-        // 验证 CSM Pass 强制开启 cast_shadow_only = true。
         for csm_name in &topo.csm_pass_names {
             let pass = plan
                 .passes

@@ -1,4 +1,3 @@
-//! `unbound-3d-ui` 可选 `host-bridge` 特性纯 CPU 无头确定性与极端边界集成测试。
 #![cfg(feature = "host-bridge")]
 
 use unbound_3d_core::{
@@ -148,7 +147,6 @@ fn bridge_viewport_dpi_and_pointer_wheel_mapping_handle_extreme_boundaries() {
         );
     }
 
-    // Center & clamped boundary checks with -0.0 normalization.
     let center_uv = map_pointer_to_viewport_uv(Vec2::new(420.0, 340.0), valid_rect).expect("uv");
     assert!((center_uv[0] - 0.5).abs() < 1e-6);
     assert!((center_uv[1] - 0.5).abs() < 1e-6);
@@ -166,7 +164,6 @@ fn bridge_viewport_dpi_and_pointer_wheel_mapping_handle_extreme_boundaries() {
         .expect("physical pixels");
     assert_eq!(phys, [400.0, 300.0]);
 
-    // Wheel delta sanitization.
     assert_eq!(
         sanitize_wheel_delta(Vec2::new(f32::NAN, f32::INFINITY), f32::NAN),
         [0.0, 0.0]
@@ -373,7 +370,6 @@ fn interleaved_input_routing_and_host_sync_is_bit_exact_across_double_runs_and_r
 
     assert_host_snapshots_bit_eq(&snap_a, &snap_b);
 
-    // State reset zero-residual check: reset UI & host, then replay sequence -> bit-identical.
     state_a.apply_event(&Viewport3DEvent::ResetCamera);
     state_a.apply_event(&Viewport3DEvent::SetShadingMode(DebugShadingMode::SolidLit));
     state_a.apply_event(&Viewport3DEvent::SetUpAxis(UpAxis::YUp));

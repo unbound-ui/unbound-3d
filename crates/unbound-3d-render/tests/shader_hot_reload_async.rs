@@ -1,15 +1,3 @@
-//! Slang 异步依赖图热重载与 `ShaderPipelineCache` 安全 PSO 热替换集成测试。
-//!
-//! 覆盖验收项：
-//! 1. 修改 `unbound/*.slang` 共享模块或传递 `#include` 头文件时，依赖图仅触发实际引用该模块的
-//!    入口着色器重编，不误触发无关着色器；
-//! 2. 后台编译线程异步执行 `slangc`，主线程 `notify_paths_changed` / `poll_async_results`
-//!    严格零阻塞，并输出结构化 `ShaderHotReloadStatus`（版本号、耗时、最后一次错误诊断）；
-//! 3. 注入 Slang 语法错误或破坏性反射布局变更时，热重载与 `ShaderPipelineCache` 自动保留
-//!    上一版有效 `vk::Pipeline`（零黑屏、零崩溃、零 VVL 报错），修复后自动恢复；
-//! 4. 成功热替换后旧 `vk::Pipeline` 进入 Fence 延迟释放队列：Fence 未触发前不提前销毁，
-//!    Fence 触发后经 `reclaim_retired_pipelines` 安全释放且零泄漏。
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -61,7 +49,6 @@ impl Drop for TestTempDir {
     }
 }
 
-/// 经 `spirv-val --target-env vulkan1.3` 校验的最小全屏三角形顶点着色器（入口 `main`）。
 const FULLSCREEN_VERT_SPV: &[u32] = &[
     0x07230203, 0x00010600, 0x000d000b, 0x00000030, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
     0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
@@ -94,7 +81,6 @@ const FULLSCREEN_VERT_SPV: &[u32] = &[
     0x0003003e, 0x00000029, 0x0000002f, 0x000100fd, 0x00010038,
 ];
 
-/// 经 `spirv-val --target-env vulkan1.3` 校验的最小片元着色器（入口 `main`，透传 location 0 颜色）。
 const PASSTHROUGH_FRAG_SPV: &[u32] = &[
     0x07230203, 0x00010600, 0x000d000b, 0x0000000d, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
     0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
@@ -219,7 +205,6 @@ fn dependency_graph_tracks_transitive_imports_and_includes_without_false_positiv
         policy,
     };
 
-    // 验证传递依赖解析：toon -> toon_shading.slang -> toon_math.slangh（不含被注释的 fog）。
     let toon_deps = resolve_transitive_dependencies(&spec_toon);
     assert_eq!(toon_deps.len(), 3);
 
@@ -242,10 +227,8 @@ fn dependency_graph_tracks_transitive_imports_and_includes_without_false_positiv
         .register_with_initial_module(spec_standalone, dummy_module)
         .expect("register standalone");
 
-    // 修改 `unbound/toon_shading.slang` 或其传递 `#include` 头文件仅命中 `toon.frag`。
     assert_eq!(reloader.dependents_of(&shared_toon), vec!["toon.frag"]);
     assert_eq!(reloader.dependents_of(&nested_header), vec!["toon.frag"]);
-    // 修改 `unbound/fog.slang` 仅命中 `pbr.frag`，绝不误命中 `toon.frag` 或 `standalone.frag`。
     assert_eq!(reloader.dependents_of(&shared_fog), vec!["pbr.frag"]);
     assert_eq!(
         reloader.dependents_of(&entry_standalone),
@@ -273,7 +256,6 @@ fn async_hot_reload_is_non_blocking_selective_and_recovers_after_syntax_error() 
     fs::write(&entry_a, "import unbound.shared_a;\n// ok v1\n").expect("write entry_a");
     fs::write(&entry_b, "import unbound.shared_b;\n// ok v1\n").expect("write entry_b");
 
-    // 预落盘一份合法 Vulkan 1.3 SPIR-V 样本，供 mock `slangc` 快速产出有效模块。
     let spv_fixture = dir.path().join("valid.frag.spv");
     fs::write(&spv_fixture, spirv_words_to_bytes(PASSTHROUGH_FRAG_SPV)).expect("write spv fixture");
 
@@ -344,7 +326,6 @@ JSON
         policy,
     };
 
-    // 首次注册使用离线模块，避免并行测试下刚写入脚本的 ETXTBSY 抖动。
     let initial_mod = ShaderModuleDesc {
         stage: ShaderStage::Fragment,
         entry_point: "main".to_owned(),
@@ -359,7 +340,6 @@ JSON
         .register_with_initial_module(spec_b, initial_mod.clone())
         .expect("register entry_b");
 
-    // 1. 修改 `shared_a.slang` 并在 `entry_a` 加入 SLOW_COMPILE 标记，验证异步非阻塞派发且不误编 `entry_b`。
     fs::write(&entry_a, "import unbound.shared_a;\n// SLOW_COMPILE\n").expect("update entry_a");
     fs::write(&shared_a, "module shared_a;\n// v2\n").expect("update shared_a");
 
@@ -373,7 +353,6 @@ JSON
     assert!(reloader.has_pending_compilations());
     assert_eq!(reloader.pending_compilation_count(), 1);
 
-    // 立即轮询必须零阻塞返回。
     let poll_start = Instant::now();
     let immediate_events = reloader.poll_async_results();
     assert!(
@@ -394,7 +373,6 @@ JSON
     assert_eq!(reloader.current_version("entry_a"), Some(2));
     assert_eq!(reloader.current_version("entry_b"), Some(1));
 
-    // 校验后台编译日志：仅编译了 entry_a，从未编译 entry_b。
     let invoked = fs::read_to_string(&compile_log).expect("read compile log");
     assert_eq!(invoked.lines().count(), 1);
     assert!(invoked.contains("entry_a.frag.slang"));
@@ -408,7 +386,6 @@ JSON
     assert!(status.last_compile_duration_ms.is_some());
     assert!(status.last_error.is_none());
 
-    // 2. 注入语法错误：必须保留 v2 有效模块、输出精确第 3 行诊断并更新状态。
     let v2_module = reloader
         .current_module("entry_a")
         .expect("v2 module")
@@ -452,7 +429,6 @@ JSON
             .is_some()
     );
 
-    // 3. 修复语法错误后自动恢复热重载并清空该条目错误状态。
     fs::write(&entry_a, "import unbound.shared_a;\n// fixed v3\n").expect("write fixed entry_a");
     assert_eq!(
         reloader.notify_paths_changed(std::slice::from_ref(&entry_a)),
@@ -493,7 +469,6 @@ fn wait_for_async_events(
 #[test]
 fn pipeline_cache_hot_swap_validates_layout_retains_old_pso_on_error_and_reclaims_via_fence() {
     let Ok(device_ctx) = HeadlessDevice::new() else {
-        // 无可用 Vulkan 驱动/Lavapipe 的极端环境仅运行纯 CPU 兼容性断言。
         let old_desc = make_graphics_desc(
             "frag_v1",
             PASSTHROUGH_FRAG_SPV.to_vec(),
@@ -528,7 +503,6 @@ fn pipeline_cache_hot_swap_validates_layout_retains_old_pso_on_error_and_reclaim
 
     let mut cache = ShaderPipelineCache::new(&ctx.device).expect("create pipeline cache");
 
-    // 1. 创建初始有效 PSO（v1）。
     let desc_v1 = make_graphics_desc(
         "hot_swap_v1.frag",
         PASSTHROUGH_FRAG_SPV.to_vec(),
@@ -541,7 +515,6 @@ fn pipeline_cache_hot_swap_validates_layout_retains_old_pso_on_error_and_reclaim
     assert_ne!(info_v1.pipeline, vk::Pipeline::null());
     assert_eq!(cache.pending_retired_pipeline_count(), 0);
 
-    // 2. 注入破坏性反射布局变更（新增未声明的 descriptor binding）：必须失败且保留 v1 PSO。
     let breaking_refl = ShaderReflectionDesc {
         push_constant_size: 16,
         workgroup_size: [0, 0, 0],
@@ -568,7 +541,6 @@ fn pipeline_cache_hot_swap_validates_layout_retains_old_pso_on_error_and_reclaim
     assert_eq!(cache.lookup(info_v1.cache_key, layout), Some(info_v1));
     assert_eq!(cache.pending_retired_pipeline_count(), 0);
 
-    // 3. 注入非法 SPIR-V（编译失败场景）：必须失败且完好保留 v1 PSO。
     let desc_corrupt = make_graphics_desc(
         "hot_swap_corrupt.frag",
         vec![0xdead_beef, 0, 0, 0, 0],
@@ -584,7 +556,6 @@ fn pipeline_cache_hot_swap_validates_layout_retains_old_pso_on_error_and_reclaim
     assert_eq!(cache.lookup(info_v1.cache_key, layout), Some(info_v1));
     assert_eq!(cache.pending_retired_pipeline_count(), 0);
 
-    // 4. 修复后传入兼容布局的新 SPIR-V 并绑定未触发的 Fence：热替换成功，旧 PSO 进入延迟释放队列。
     let fence = unsafe {
         ctx.device
             .create_fence(&vk::FenceCreateInfo::default(), None)
@@ -592,7 +563,6 @@ fn pipeline_cache_hot_swap_validates_layout_retains_old_pso_on_error_and_reclaim
     };
     let mut v2_words = PASSTHROUGH_FRAG_SPV.to_vec();
     assert_eq!(v2_words[0], SPIRV_MAGIC_NUMBER);
-    // 复用合法 SPIR-V，仅通过 source_label 形成新的确定性缓存键以验证完整热替换路径。
     let desc_v2 = make_graphics_desc(
         "hot_swap_v2.frag",
         std::mem::take(&mut v2_words),
@@ -612,7 +582,6 @@ fn pipeline_cache_hot_swap_validates_layout_retains_old_pso_on_error_and_reclaim
         Some(swap_ok.active)
     );
 
-    // Fence 尚未触发时回收必须返回 0，防止销毁 GPU 仍在使用的旧管线。
     assert_eq!(
         cache
             .reclaim_retired_pipelines(&ctx.device)
@@ -621,7 +590,6 @@ fn pipeline_cache_hot_swap_validates_layout_retains_old_pso_on_error_and_reclaim
     );
     assert_eq!(cache.pending_retired_pipeline_count(), 1);
 
-    // 提交空队列以触发 Fence，等待 GPU 完成后再回收旧管线。
     unsafe {
         ctx.device
             .queue_submit(ctx.graphics_queue, &[], fence)
@@ -638,7 +606,6 @@ fn pipeline_cache_hot_swap_validates_layout_retains_old_pso_on_error_and_reclaim
     );
     assert_eq!(cache.pending_retired_pipeline_count(), 0);
 
-    // 清理 Vulkan 对象，确保零泄漏与零 VVL 告警。
     unsafe {
         let _ = ctx.device.device_wait_idle();
         ctx.device.destroy_fence(fence, None);

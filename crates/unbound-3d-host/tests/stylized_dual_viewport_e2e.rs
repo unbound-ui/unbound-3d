@@ -1,16 +1,3 @@
-//! 端到端 Lavapipe 验收回归测试（Issue #178 / ADR-0003）：
-//!
-//! 1. 严格仅通过 `unbound-3d-render` 公开底座 API（零 `ash::vk` 导入、零私有 Vulkan 代码）
-//!    拼装一套最小自定义风格化 [`RenderStrategy`]（`StylizedToonStrategy`），完整覆盖：
-//!    - Graphics + Compute 多 Pass 混排与自动 `Synchronization2` 同步屏障；
-//!    - 自定义 Slang 着色器（`.slang` 源码 + 预编译 `.spv` 与 `.refl.json`）；
-//!    - 8 位硬件 Stencil 遮罩写入/比对与 `BlendState::ALPHA_BLEND` 混合配置；
-//!    - 64 位 `RenderLayerMask` 按位实例过滤（命中渲染 + 未命中彻底剔除）；
-//!    - 死 Pass 自动裁剪与确定性 [`RenderDiagnosticsSnapshot`] 校验。
-//! 2. 在同进程双视口中分别挂载 `StylizedToonStrategy` 与官方 [`DefaultPbrStrategy`]，
-//!    通过 [`SharedHostAssetPool`] 验证资产显存共享、两视口离屏像素各自准确、
-//!    运行期热修改互不串帧、`SrgbEncodedUnorm8` 出口契约与 `DeviceLost` 恢复一致性。
-
 use std::f32::consts::PI;
 use std::path::PathBuf;
 
@@ -42,13 +29,10 @@ use unbound_ui::desktop::{
     AppConfig, AppContext, FacadeAppAdapter, UnboundApp, ViewportPassRegistrar,
 };
 
-/// 角色主几何图层（写入 Stencil = 1 并接受 Stencil 遮罩染色）。
 const LAYER_CHARACTER: RenderLayerMask = RenderLayerMask::layer(0);
 
-/// 半透明叠加层图层（仅在 Stencil != 1 区域进行 Alpha Blend）。
 const LAYER_OVERLAY: RenderLayerMask = RenderLayerMask::layer(1);
 
-/// 策略未订阅的隐藏调试图层（用于验证 `RenderLayerMask` 按位过滤完全剔除）。
 const LAYER_HIDDEN: RenderLayerMask = RenderLayerMask::layer(2);
 
 #[derive(Debug, Clone, Copy)]
@@ -106,7 +90,6 @@ impl StylizedPostPush {
     }
 }
 
-/// 仅通过 `unbound-3d-render` 公开 API 拼装的最小自定义风格化 [`RenderStrategy`]。
 #[derive(Clone)]
 struct StylizedToonStrategy {
     mesh_vert: ShaderModuleDesc,
@@ -247,7 +230,6 @@ impl RenderStrategy for StylizedToonStrategy {
             reference: 1,
         };
 
-        // 管线 0：主角色卡通渲染 + 写入硬件 8 位 Stencil = 1。
         let p_character = plan.add_pipeline(ShaderPipelineDesc::Graphics(Box::new(
             GraphicsPipelineDesc {
                 vertex_shader: self.mesh_vert.clone(),
@@ -271,7 +253,6 @@ impl RenderStrategy for StylizedToonStrategy {
             },
         )));
 
-        // 管线 1：全屏三角形 + Stencil == 1 + Alpha Blend 风格化染色。
         let p_stencil_tint = plan.add_pipeline(ShaderPipelineDesc::Graphics(Box::new(
             GraphicsPipelineDesc {
                 vertex_shader: self.fullscreen_vert.clone(),
@@ -295,7 +276,6 @@ impl RenderStrategy for StylizedToonStrategy {
             },
         )));
 
-        // 管线 2：叠加层网格 + Stencil != 1 + Alpha Blend。
         let p_overlay = plan.add_pipeline(ShaderPipelineDesc::Graphics(Box::new(
             GraphicsPipelineDesc {
                 vertex_shader: self.mesh_vert.clone(),
@@ -319,7 +299,6 @@ impl RenderStrategy for StylizedToonStrategy {
             },
         )));
 
-        // 管线 3：Compute 后处理（卡通色阶量化 + 邻域描边 + sRGB 编码输出）。
         let p_compute_post = plan.add_pipeline(ShaderPipelineDesc::Compute(ComputePipelineDesc {
             compute_shader: self.post_comp.clone(),
             workgroup_size: [8, 8, 1],
@@ -345,7 +324,6 @@ impl RenderStrategy for StylizedToonStrategy {
             cel_steps: 4.0,
         };
 
-        // Pass 1：仅过滤 LAYER_CHARACTER 绘制角色并写入 Stencil = 1。
         plan.add_pass(PassDesc {
             name: "stylized_character_stencil".to_owned(),
             kind: PassKind::Graphics,
@@ -385,7 +363,6 @@ impl RenderStrategy for StylizedToonStrategy {
             })],
         });
 
-        // Pass 2：Stencil == 1 全屏染色混合 + LAYER_OVERLAY 半透明叠加（Stencil != 1）。
         plan.add_pass(PassDesc {
             name: "stylized_stencil_blend_and_overlay".to_owned(),
             kind: PassKind::Graphics,
@@ -432,7 +409,6 @@ impl RenderStrategy for StylizedToonStrategy {
             ],
         });
 
-        // Pass 3：Compute 后处理（Graphics -> Compute 自动 Synchronization2 屏障）。
         plan.add_pass(PassDesc {
             name: "stylized_compute_cel_outline".to_owned(),
             kind: PassKind::Compute,
@@ -680,10 +656,6 @@ fn e2e_custom_stylized_strategy_graphics_compute_stencil_blend_layer_mask_on_lav
     let width = 96_u32;
     let height = 96_u32;
 
-    // 三个在水平方向互不重叠的区域：
-    // - 中心 [-0.65, 0.65]：LAYER_CHARACTER（写入 Stencil = 1 + 暖红 Alpha Blend + Compute 描边）
-    // - 右侧 [ 1.15, 1.85]：LAYER_OVERLAY（Stencil != 1 + 翠绿 Alpha Blend）
-    // - 左侧 [-1.85,-1.15]：LAYER_HIDDEN（策略不订阅该位，必须被 RenderLayerMask 完全过滤）
     let char_mesh = build_rect_mesh(-0.65, 0.65, -0.65, 0.65, 0.0);
     let overlay_mesh = build_rect_mesh(1.15, 1.85, -0.55, 0.55, 0.0);
     let hidden_mesh = build_rect_mesh(-1.85, -1.15, -0.55, 0.55, 0.0);
@@ -746,7 +718,6 @@ fn e2e_custom_stylized_strategy_graphics_compute_stencil_blend_layer_mask_on_lav
         .execute_strategy_with_captures(&mut strategy, &input, &captures)
         .expect("second stylized frame on Lavapipe must succeed");
 
-    // 1. 确定性诊断快照、死 Pass 自动裁剪与抓图摘要哈希逐位一致。
     assert_eq!(report_a.diagnostics.executed_pass_count, 3);
     assert_eq!(report_a.diagnostics.culled_pass_count, 1);
     assert_eq!(
@@ -774,7 +745,6 @@ fn e2e_custom_stylized_strategy_graphics_compute_stencil_blend_layer_mask_on_lav
     assert_eq!(out_cap.height, height);
     let pixels = &out_cap.raw_bytes;
 
-    // 2. 采样角落背景像素（Stencil == 0，未命中任何物体；清屏色 [0.04, 0.06, 0.12] 经 4-step 量化归零）。
     let bg_px = sample_rgba(pixels, width, 2, 2);
     assert_eq!(
         bg_px,
@@ -782,38 +752,29 @@ fn e2e_custom_stylized_strategy_graphics_compute_stencil_blend_layer_mask_on_lav
         "stylized background corner must quantize cleanly to opaque black, got {bg_px:?}"
     );
 
-    // 3. 采样左侧 LAYER_HIDDEN 所在区域（x ≈ 12, y = 48）：必须被 RenderLayerMask 完全剔除，等于背景色。
     let hidden_px = sample_rgba(pixels, width, 12, height / 2);
     assert_eq!(
         hidden_px, bg_px,
         "LAYER_HIDDEN instance must be filtered out by RenderLayerMask, got {hidden_px:?} vs bg {bg_px:?}"
     );
 
-    // 4. 采样中心 LAYER_CHARACTER 区域（x = 48, y = 48）：
-    //    原角色为海蓝色 [0.08, 0.48, 0.92]，经 Stencil == 1 全屏暖红 Alpha Blend ([0.96, 0.12, 0.08, 0.60])
-    //    混色后红色通道跃升至 ~0.60 线性（sRGB > 180），蓝色通道保留明显分量。
     let char_px = sample_rgba(pixels, width, width / 2, height / 2);
     assert!(
         char_px[0] > 170 && char_px[2] > 110 && char_px != bg_px,
         "character center must reflect stencil-masked red alpha blend over blue base, got {char_px:?}"
     );
 
-    // 5. 采样右侧 LAYER_OVERLAY 区域（x ≈ 84, y = 48）：
-    //    Stencil != 1 且绿色通道主导（线性混色 ~0.65 -> 4-step 量化至 0.75 -> sRGB 编码 ~225，显著高于线性值 191），
-    //    定量验证第二图层过滤、Alpha Blend 与 SrgbEncodedUnorm8 编码曲线均生效且未受 Stencil == 1 染色污染。
     let overlay_px = sample_rgba(pixels, width, 84, height / 2);
     assert!(
         (220..=230).contains(&overlay_px[1]) && overlay_px[1] > overlay_px[0] + 100,
         "overlay region must render sRGB-encoded 0.75 green (~225, vs linear 191) without stencil tint spill, got {overlay_px:?}"
     );
 
-    // 6. 验证 Compute Pass 邻域描边检测在中心角色边界多条扫描线上产出深色墨线像素。
     let mut outline_pixels = 0_usize;
     let mid_y = height / 2;
     for y in [mid_y.saturating_sub(4), mid_y, mid_y + 4] {
         for x in 20..(width - 20) {
             let px = sample_rgba(pixels, width, x, y);
-            // 描边色线性 [0.02, 0.01, 0.05] -> sRGB 约 [38, 25, 63]，显著暗于角色与叠加层且不同于背景。
             if px[0] < 55 && px[1] < 45 && px[2] < 85 && px != bg_px {
                 outline_pixels += 1;
             }
@@ -838,7 +799,6 @@ fn e2e_dual_viewport_mixed_stylized_and_default_pbr_shares_vram_with_zero_cross_
         Viewport3DHostController::with_shared_assets(vp_stylized_id, shared_pool.clone())
             .with_debug_label("e2e-dual-vp-stylized");
 
-    // 共享全局资产池：同一份球体网格（MeshId(1)）同时供 DefaultPbrStrategy 与 StylizedToonStrategy 复用。
     let shared_sphere_id = MeshId::new(1);
     let overlay_quad_id = MeshId::new(2);
     let hidden_quad_id = MeshId::new(3);
@@ -856,7 +816,6 @@ fn e2e_dual_viewport_mixed_stylized_and_default_pbr_shares_vram_with_zero_cross_
     shared_pool.set_material_bytes(MaterialHandle::new(1), vec![0x5A; 64]);
     shared_pool.set_skin_matrices(vec![unbound_3d_host::Mat3x4::IDENTITY; 2]);
 
-    // 视口 A：官方 DefaultPbrStrategy。
     vp_pbr.set_quality_tier(RenderQualityTier::Studio);
     vp_pbr.set_shadows_enabled(true);
     vp_pbr.set_clear_color([0.01, 0.01, 0.02, 1.0]);
@@ -876,7 +835,6 @@ fn e2e_dual_viewport_mixed_stylized_and_default_pbr_shares_vram_with_zero_cross_
         Mat4::IDENTITY,
     )]);
 
-    // 视口 B：自定义 StylizedToonStrategy（复用同一 shared_sphere_id 显存 + 附加过滤图层实例）。
     vp_stylized.set_render_strategy(StylizedToonStrategy::load([0.96, 0.12, 0.08, 0.60], true));
     vp_stylized.set_instances(vec![
         SceneInstance::new(10, shared_sphere_id, Mat4::IDENTITY).with_layer_mask(LAYER_CHARACTER),
@@ -914,7 +872,6 @@ fn e2e_dual_viewport_mixed_stylized_and_default_pbr_shares_vram_with_zero_cross_
         .register_boxed_viewport_pass_factories(factories)
         .expect("register dual-viewport factories");
 
-    // 1. 验证资产显存共享：同设备双视口仅初始化 1 份设备池，3 个网格各上传 1 次（零重复上传）。
     let shared_diag = shared_pool.diagnostics();
     assert_eq!(shared_diag.device_attach_count, 1);
     assert_eq!(shared_diag.attached_viewport_count, 2);
@@ -924,7 +881,6 @@ fn e2e_dual_viewport_mixed_stylized_and_default_pbr_shares_vram_with_zero_cross_
     assert_eq!(shared_diag.gpu_skin_uploads, 1);
     assert!(shared_diag.shared_vram_bytes > 0);
 
-    // 2. 渲染第 1 帧（两视口采用不同物理尺寸：128x96 vs 96x96）。
     let (pbr_frame1, stylized_frame1) = {
         let (_, renderer) = harness.runtime_and_renderer_mut();
         let renderer = renderer.expect("renderer");
@@ -963,8 +919,6 @@ fn e2e_dual_viewport_mixed_stylized_and_default_pbr_shares_vram_with_zero_cross_
         "DefaultPbrStrategy viewport must render lit PBR sphere"
     );
 
-    // 验证风格化视口真实执行了 Graphics + Compute + Stencil + Blend + RenderLayerMask，
-    // 且出口像素定量满足 SrgbEncodedUnorm8 编码（overlay 0.75 线性量化值 -> sRGB ~225，显著高于线性 191）。
     let st_bg = sample_rgba(&stylized_frame1, 96, 2, 2);
     assert_eq!(st_bg, [0, 0, 0, 255]);
     let st_hidden = sample_rgba(&stylized_frame1, 96, 12, 48);
@@ -985,7 +939,6 @@ fn e2e_dual_viewport_mixed_stylized_and_default_pbr_shares_vram_with_zero_cross_
     assert_eq!(vp_stylized.render_diagnostics().executed_pass_count, 3);
     assert_eq!(vp_stylized.render_diagnostics().culled_pass_count, 1);
 
-    // 3. 零串帧隔离测试 A：热更新风格化视口染色（暖红 -> 亮金黄），验证 PBR 视口零扰动。
     vp_stylized.set_render_strategy(StylizedToonStrategy::load([0.95, 0.92, 0.05, 0.65], true));
     let (pbr_frame2, stylized_frame2) = {
         let (_, renderer) = harness.runtime_and_renderer_mut();
@@ -1013,7 +966,6 @@ fn e2e_dual_viewport_mixed_stylized_and_default_pbr_shares_vram_with_zero_cross_
         "hot-swapped stylized tint must raise green channel at character center: before={st_center:?}, after={st_center_gold:?}"
     );
 
-    // 4. 零串帧隔离测试 B：切换 PBR 视口为 Normals 调试着色模式，验证风格化视口像素逐字节零漂移。
     vp_pbr.set_debug_mode(DebugShadingMode::Normals);
     let (pbr_frame3, stylized_frame3) = {
         let (_, renderer) = harness.runtime_and_renderer_mut();
@@ -1040,7 +992,6 @@ fn e2e_dual_viewport_mixed_stylized_and_default_pbr_shares_vram_with_zero_cross_
         "mutating PBR viewport state must produce zero cross-talk on stylized viewport"
     );
 
-    // 5. DeviceLost 恢复：双视口与共享资产池重建后保持各自策略与精确像素输出。
     harness
         .simulate_device_lost_recovery()
         .expect("simulate DeviceLost on dual-viewport harness");
@@ -1086,7 +1037,6 @@ fn e2e_dual_viewport_mixed_stylized_and_default_pbr_shares_vram_with_zero_cross_
         "stylized viewport output must match pre-DeviceLost frame"
     );
 
-    // 6. 销毁 harness 后全部视口卸载，共享 GPU 显存池归零且无残留。
     drop(harness);
     let final_diag = shared_pool.diagnostics();
     assert_eq!(final_diag.attached_viewport_count, 0);
@@ -1127,7 +1077,6 @@ fn e2e_slang_source_files_match_checked_in_spirv_and_reflection() {
         assert_eq!(loaded.reflection.push_constant_size, expected_pc);
         assert_eq!(loaded.reflection.bindings.len(), expected_bindings);
 
-        // 若运行环境已安装 slangc，则同步执行现场编译校验，确保 .slang 源码与签入反射零漂移。
         if let Some(ref tc) = toolchain {
             let req = SlangcCompileRequest {
                 source_path: src_path,
