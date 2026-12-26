@@ -25,6 +25,8 @@ pub mod taa;
 mod taa_shaders_spv;
 pub mod transparent_refraction;
 mod transparent_shaders_spv;
+pub mod volumetric_fog;
+mod volumetric_fog_spv;
 
 use core::mem::{offset_of, size_of};
 
@@ -126,6 +128,25 @@ pub use transparent_refraction::{
     TransparentDrawInput, TransparentHeightFogHook, TransparentRefractionConfig,
     TransparentRefractionMaterialParams, TransparentRefractionOutputs, TransparentRefractionPart,
     TransparentRefractionPushConstants, transparent_pbr_vertex_layout,
+};
+pub use volumetric_fog::{
+    FogMode, VOLUMETRIC_FOG_BYTES_PER_VOXEL, VOLUMETRIC_FOG_DEFAULT_EXTINCTION_SCALE,
+    VOLUMETRIC_FOG_DEFAULT_FAR, VOLUMETRIC_FOG_DEFAULT_HISTORY_WEIGHT, VOLUMETRIC_FOG_DEFAULT_NEAR,
+    VOLUMETRIC_FOG_DEFAULT_PHASE_G, VOLUMETRIC_FOG_FLAG_DISTANT_HEIGHT_FOG,
+    VOLUMETRIC_FOG_FLAG_ENABLED, VOLUMETRIC_FOG_FLAG_USE_CSM, VOLUMETRIC_FOG_FLAG_USE_NOISE,
+    VOLUMETRIC_FOG_INJECT_WORKGROUP_SIZE, VOLUMETRIC_FOG_INTEGRATE_WORKGROUP_SIZE,
+    VOLUMETRIC_FOG_INVALID_HANDLE, VOLUMETRIC_FOG_NOISE_BYTES, VOLUMETRIC_FOG_NOISE_DIM,
+    VOLUMETRIC_FOG_VOLUME_COUNT, VolumetricFogCompositePushConstants, VolumetricFogConfig,
+    VolumetricFogDispatchPC, VolumetricFogInjectPushConstants, VolumetricFogInputs,
+    VolumetricFogIntegratePushConstants, VolumetricFogOutputs, VolumetricFogPart,
+    VolumetricFogTier, VolumetricFogUniform, apply_volumetric_fog_additive_cpu,
+    apply_volumetric_fog_cpu, apply_volumetric_fog_forward_cpu,
+    apply_volumetric_fog_premultiplied_cpu, apply_volumetric_fog_stylized_cpu,
+    eval_distant_height_fog_for_mode_cpu, eval_sky_horizon_fog_for_mode_cpu,
+    volumetric_fog_depth_to_slice_index_cpu, volumetric_fog_depth_to_slice_w_cpu,
+    volumetric_fog_halton_3d_cpu, volumetric_fog_halton_cpu, volumetric_fog_henyey_greenstein_cpu,
+    volumetric_fog_integrate_slice_cpu, volumetric_fog_slice_index_to_depth_cpu,
+    volumetric_fog_slice_w_to_depth_cpu,
 };
 
 #[must_use]
