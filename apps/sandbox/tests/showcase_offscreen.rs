@@ -7,10 +7,21 @@ use unbound_app::prelude::{
     RgbaImage,
 };
 
+fn gpu_test_is_explicitly_requested() -> bool {
+    std::env::var("UNBOUND_TEST_GPU")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+}
+
 fn init_showcase_harness() -> Option<OffscreenTestHarness<ShowcaseApp>> {
     match OffscreenTestHarness::try_new(ShowcaseApp::new(), 1120, 720) {
         Ok(harness) => Some(harness),
         Err(OffscreenInitError::NoVulkanDevice(reason)) => {
+            if gpu_test_is_explicitly_requested() {
+                panic!(
+                    "UNBOUND_TEST_GPU is set but OffscreenTestHarness::try_new returned NoVulkanDevice: {reason}"
+                );
+            }
             eprintln!("[showcase_offscreen] skipping L3 test (no Vulkan device): {reason}");
             None
         }

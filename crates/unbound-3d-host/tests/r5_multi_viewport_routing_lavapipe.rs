@@ -32,6 +32,16 @@ fn should_run_gpu_tests() -> bool {
         .unwrap_or(false)
 }
 
+fn vvl_is_strictly_required() -> bool {
+    let env_req = std::env::var("UNBOUND_REQUIRE_VVL")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+        .unwrap_or(false);
+    let layer_env = std::env::var("VK_INSTANCE_LAYERS")
+        .map(|v| v.contains("VK_LAYER_KHRONOS_validation"))
+        .unwrap_or(false);
+    env_req || layer_env
+}
+
 struct VvlHarness {
     _entry: ash::Entry,
     instance: ash::Instance,
@@ -95,22 +105,91 @@ impl VvlHarness {
             .application_name(&app_name)
             .api_version(vk::API_VERSION_1_3);
 
-        // SAFETY: Querying supported instance extensions and layers from valid entry.
-        let available_exts = unsafe { entry.enumerate_instance_extension_properties(None).ok()? };
-        let has_debug_utils = available_exts.iter().any(|ext| {
-            // SAFETY: extension_name is a NUL-terminated Vulkan C string.
-            let name = unsafe { CStr::from_ptr(ext.extension_name.as_ptr()) };
-            name == debug_utils::NAME
+        let validation_layer = c"VK_LAYER_KHRONOS_validation";
+        // SAFETY: Querying supported instance layers from valid entry.
+        let layer_props =
+            unsafe { entry.enumerate_instance_layer_properties() }.unwrap_or_default();
+        let has_vvl = layer_props.iter().any(|l| {
+            // SAFETY: Vulkan guarantees layer_name is a NUL-terminated C string.
+            let name = unsafe { CStr::from_ptr(l.layer_name.as_ptr()) };
+            name == validation_layer
         });
+
+        // SAFETY: Querying supported instance extensions from valid entry.
+        let available_exts = unsafe { entry.enumerate_instance_extension_properties(None).ok()? };
+        let vvl_ext_props = if has_vvl {
+            // SAFETY: Querying layer-level instance extensions for VK_LAYER_KHRONOS_validation.
+            unsafe { entry.enumerate_instance_extension_properties(Some(validation_layer)) }
+                .expect("enumerate validation layer extensions")
+        } else {
+            Vec::new()
+        };
+        let has_debug_utils = available_exts
+            .iter()
+            .chain(vvl_ext_props.iter())
+            .any(|ext| {
+                // SAFETY: extension_name is a NUL-terminated Vulkan C string.
+                let name = unsafe { CStr::from_ptr(ext.extension_name.as_ptr()) };
+                name == debug_utils::NAME
+            });
+        let has_val_features = available_exts
+            .iter()
+            .chain(vvl_ext_props.iter())
+            .any(|ext| {
+                // SAFETY: extension_name is a NUL-terminated Vulkan C string.
+                let name = unsafe { CStr::from_ptr(ext.extension_name.as_ptr()) };
+                name == ash::ext::validation_features::NAME
+            });
+
+        let require_vvl = vvl_is_strictly_required();
+        if require_vvl {
+            assert!(
+                has_vvl,
+                "UNBOUND_REQUIRE_VVL is set but VK_LAYER_KHRONOS_validation is not installed"
+            );
+            assert!(
+                has_debug_utils,
+                "UNBOUND_REQUIRE_VVL is set but VK_EXT_debug_utils is not available"
+            );
+        }
+        if has_vvl {
+            assert!(
+                has_val_features,
+                "VK_EXT_validation_features must be available when VK_LAYER_KHRONOS_validation is present"
+            );
+        }
+
+        let mut layer_ptrs = Vec::new();
+        if has_vvl {
+            layer_ptrs.push(validation_layer.as_ptr());
+        }
         let mut ext_ptrs = Vec::new();
         if has_debug_utils {
             ext_ptrs.push(debug_utils::NAME.as_ptr());
         }
+        let sync_validation_enabled = has_vvl && has_val_features;
+        if sync_validation_enabled {
+            ext_ptrs.push(ash::ext::validation_features::NAME.as_ptr());
+        }
+        if require_vvl {
+            assert!(
+                sync_validation_enabled,
+                "UNBOUND_REQUIRE_VVL is set but SYNCHRONIZATION_VALIDATION could not be enabled"
+            );
+        }
 
-        let create_info = vk::InstanceCreateInfo::default()
+        let sync_features = [vk::ValidationFeatureEnableEXT::SYNCHRONIZATION_VALIDATION];
+        let mut val_features_ext =
+            vk::ValidationFeaturesEXT::default().enabled_validation_features(&sync_features);
+
+        let mut create_info = vk::InstanceCreateInfo::default()
             .application_info(&app_info)
+            .enabled_layer_names(&layer_ptrs)
             .enabled_extension_names(&ext_ptrs);
-        // SAFETY: Valid InstanceCreateInfo with supported extensions.
+        if sync_validation_enabled {
+            create_info = create_info.push_next(&mut val_features_ext);
+        }
+        // SAFETY: Valid InstanceCreateInfo with supported layers and extensions.
         let instance = unsafe { entry.create_instance(&create_info, None).ok()? };
 
         let vvl_errors = Arc::new(Mutex::new(Vec::new()));
@@ -140,6 +219,12 @@ impl VvlHarness {
         } else {
             (None, None)
         };
+        if require_vvl {
+            assert!(
+                debug_messenger.is_some(),
+                "UNBOUND_REQUIRE_VVL is set but VK_EXT_debug_utils messenger failed to initialize"
+            );
+        }
 
         // SAFETY: Enumerating physical devices on a valid instance.
         let physical_devices = unsafe { instance.enumerate_physical_devices().ok()? };
