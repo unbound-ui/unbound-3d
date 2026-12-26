@@ -1,17 +1,14 @@
-use std::ffi::{CStr, c_void};
-use std::sync::Mutex;
-
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use unbound_3d_render::vk_helpers::{
     GpuBuffer, GpuImage, ImageBarrierDesc, ImageDesc, cmd_transition_image, submit_one_time,
 };
+use unbound_3d_render::vvl_test_support::{VvlHarnessConfig, VvlLavapipeHarness};
 use unbound_3d_render::{
     BindlessBufferHandle, BindlessCubemapHandle, BindlessPoolConfig, BindlessResourcePool,
     BindlessSamplerDesc, BindlessSamplerHandle, BindlessTextureHandle, BindlessTextureUploadDesc,
     DeviceContext, FrameGeneration, HeadlessDevice, MaterialHandle, TextureRgba8,
-    VulkanBindlessPool, query_bindless_support, required_bindless_vulkan12_features,
-    validate_bindless_vulkan12_features,
+    VulkanBindlessPool,
 };
 
 const BINDLESS_E2E_COMP_SPV: &[u8] = include_bytes!("shaders/bindless_e2e.comp.spv");
@@ -47,48 +44,12 @@ struct BindlessPushConstants {
     output_buffer_handle: BindlessBufferHandle,
 }
 
-struct ValidationCapture {
-    errors: Mutex<Vec<String>>,
-}
-
-unsafe extern "system" fn debug_utils_callback(
-    severity: vk::DebugUtilsMessageSeverityFlagsEXT,
-    _ty: vk::DebugUtilsMessageTypeFlagsEXT,
-    callback_data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
-    user_data: *mut c_void,
-) -> vk::Bool32 {
-    if callback_data.is_null() || user_data.is_null() {
-        return vk::FALSE;
-    }
-    if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) {
-        let data = unsafe { &*callback_data };
-        let msg = if data.p_message.is_null() {
-            "<null validation message>".to_owned()
-        } else {
-            unsafe { CStr::from_ptr(data.p_message) }
-                .to_string_lossy()
-                .into_owned()
-        };
-        let capture = unsafe { &*(user_data.cast::<ValidationCapture>()) };
-        if let Ok(mut guard) = capture.errors.lock() {
-            guard.push(msg);
-        }
-    }
-    vk::FALSE
-}
-
 struct BindlessValidationHarness {
-    _entry: ash::Entry,
-    instance: ash::Instance,
-    debug_utils: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
-    validation_capture: Box<ValidationCapture>,
-    validation_enabled: bool,
-    ctx: DeviceContext,
-    command_pool: vk::CommandPool,
+    harness: Option<VvlLavapipeHarness>,
     pipeline_layout: vk::PipelineLayout,
     compute_pipeline: vk::Pipeline,
     shader_module: vk::ShaderModule,
-    destroyed: bool,
+    destroyed_pipeline: bool,
 }
 
 impl BindlessValidationHarness {
@@ -107,151 +68,15 @@ impl BindlessValidationHarness {
         push_constant_size: u32,
         bindless_set_layout_fn: impl FnOnce(&DeviceContext) -> VulkanBindlessPool,
     ) -> (Self, VulkanBindlessPool) {
-        let entry = unsafe { ash::Entry::load() }.expect("load Vulkan entry");
+        let harness = VvlLavapipeHarness::try_new(VvlHarnessConfig::new("unbound-3d-bindless-e2e"))
+            .expect("create Vulkan 1.3 Bindless VVL Lavapipe harness");
+        let ctx = harness.device_context();
+        assert!(
+            ctx.bindless_caps.supported,
+            "physical device must support Vulkan 1.3 Bindless"
+        );
 
-        let validation_layer = c"VK_LAYER_KHRONOS_validation";
-        let available_layers =
-            unsafe { entry.enumerate_instance_layer_properties() }.unwrap_or_default();
-        let has_validation_layer = available_layers.iter().any(|layer| {
-            let name = unsafe { CStr::from_ptr(layer.layer_name.as_ptr()) };
-            name == validation_layer
-        });
-
-        let available_exts =
-            unsafe { entry.enumerate_instance_extension_properties(None) }.unwrap_or_default();
-        let has_debug_utils = available_exts.iter().any(|ext| {
-            let name = unsafe { CStr::from_ptr(ext.extension_name.as_ptr()) };
-            name == ash::ext::debug_utils::NAME
-        });
-
-        let enable_validation = has_validation_layer && has_debug_utils;
-        let enabled_layers: Vec<*const std::ffi::c_char> = if enable_validation {
-            vec![validation_layer.as_ptr()]
-        } else {
-            Vec::new()
-        };
-        let enabled_exts: Vec<*const std::ffi::c_char> = if enable_validation {
-            vec![ash::ext::debug_utils::NAME.as_ptr()]
-        } else {
-            Vec::new()
-        };
-
-        let app_info = vk::ApplicationInfo::default()
-            .application_name(c"unbound-3d-bindless-e2e")
-            .api_version(vk::API_VERSION_1_3);
-        let instance_info = vk::InstanceCreateInfo::default()
-            .application_info(&app_info)
-            .enabled_layer_names(&enabled_layers)
-            .enabled_extension_names(&enabled_exts);
-        let instance = unsafe { entry.create_instance(&instance_info, None) }
-            .expect("create Vulkan 1.3 instance");
-
-        let validation_capture = Box::new(ValidationCapture {
-            errors: Mutex::new(Vec::new()),
-        });
-        let debug_utils = if enable_validation {
-            let loader = ash::ext::debug_utils::Instance::new(&entry, &instance);
-            let messenger_info = vk::DebugUtilsMessengerCreateInfoEXT::default()
-                .message_severity(
-                    vk::DebugUtilsMessageSeverityFlagsEXT::ERROR
-                        | vk::DebugUtilsMessageSeverityFlagsEXT::WARNING,
-                )
-                .message_type(
-                    vk::DebugUtilsMessageTypeFlagsEXT::GENERAL
-                        | vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
-                        | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE,
-                )
-                .pfn_user_callback(Some(debug_utils_callback))
-                .user_data(
-                    (&*validation_capture as *const ValidationCapture)
-                        .cast_mut()
-                        .cast(),
-                );
-            let messenger = unsafe { loader.create_debug_utils_messenger(&messenger_info, None) }
-                .expect("create debug utils messenger");
-            Some((loader, messenger))
-        } else {
-            None
-        };
-
-        let force_cpu = std::env::var("UNBOUND_TEST_GPU")
-            .map(|v| v.eq_ignore_ascii_case("cpu"))
-            .unwrap_or(false);
-        let devices =
-            unsafe { instance.enumerate_physical_devices() }.expect("enumerate physical devices");
-        let (physical_device, queue_family) = devices
-            .into_iter()
-            .filter_map(|pd| {
-                let props = unsafe { instance.get_physical_device_properties(pd) };
-                if props.api_version < vk::API_VERSION_1_3 {
-                    return None;
-                }
-                if force_cpu && props.device_type != vk::PhysicalDeviceType::CPU {
-                    return None;
-                }
-                let mut vk12 = vk::PhysicalDeviceVulkan12Features::default();
-                let mut vk13 = vk::PhysicalDeviceVulkan13Features::default();
-                let mut features2 = vk::PhysicalDeviceFeatures2::default()
-                    .push_next(&mut vk12)
-                    .push_next(&mut vk13);
-                unsafe { instance.get_physical_device_features2(pd, &mut features2) };
-                if vk13.dynamic_rendering == vk::FALSE
-                    || vk13.synchronization2 == vk::FALSE
-                    || validate_bindless_vulkan12_features(&vk12).is_err()
-                {
-                    return None;
-                }
-                let queues = unsafe { instance.get_physical_device_queue_family_properties(pd) };
-                let family = queues.iter().position(|q| {
-                    q.queue_flags
-                        .contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
-                })?;
-                let score = match props.device_type {
-                    vk::PhysicalDeviceType::CPU if force_cpu => 100,
-                    vk::PhysicalDeviceType::DISCRETE_GPU => 90,
-                    vk::PhysicalDeviceType::INTEGRATED_GPU => 70,
-                    vk::PhysicalDeviceType::CPU => 50,
-                    _ => 20,
-                };
-                Some((score, pd, family as u32))
-            })
-            .max_by_key(|(score, ..)| *score)
-            .map(|(_, pd, q)| (pd, q))
-            .expect("select Vulkan 1.3 Bindless physical device");
-
-        let caps = unsafe { query_bindless_support(&instance, physical_device) }
-            .expect("physical device must support Vulkan 1.3 Bindless");
-        assert!(caps.supported);
-
-        let priorities = [1.0_f32];
-        let queue_info = vk::DeviceQueueCreateInfo::default()
-            .queue_family_index(queue_family)
-            .queue_priorities(&priorities);
-        let mut vk12_features = required_bindless_vulkan12_features();
-        let mut vk13_features = vk::PhysicalDeviceVulkan13Features::default()
-            .dynamic_rendering(true)
-            .synchronization2(true);
-        let device_info = vk::DeviceCreateInfo::default()
-            .push_next(&mut vk12_features)
-            .push_next(&mut vk13_features)
-            .queue_create_infos(std::slice::from_ref(&queue_info));
-        let device = unsafe { instance.create_device(physical_device, &device_info, None) }
-            .expect("create Vulkan 1.3 Bindless logical device");
-        let queue = unsafe { device.get_device_queue(queue_family, 0) };
-        let ctx = unsafe {
-            DeviceContext::from_vulkan(&instance, physical_device, device, queue, queue_family)
-        };
-
-        let pool_info = vk::CommandPoolCreateInfo::default()
-            .queue_family_index(queue_family)
-            .flags(
-                vk::CommandPoolCreateFlags::TRANSIENT
-                    | vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER,
-            );
-        let command_pool = unsafe { ctx.device.create_command_pool(&pool_info, None) }
-            .expect("create command pool");
-
-        let pool = bindless_set_layout_fn(&ctx);
+        let pool = bindless_set_layout_fn(ctx);
 
         let words: Vec<u32> = spv_bytes
             .as_chunks::<4>()
@@ -290,20 +115,28 @@ impl BindlessValidationHarness {
 
         (
             Self {
-                _entry: entry,
-                instance,
-                debug_utils,
-                validation_capture,
-                validation_enabled: enable_validation,
-                ctx,
-                command_pool,
+                harness: Some(harness),
                 pipeline_layout,
                 compute_pipeline,
                 shader_module,
-                destroyed: false,
+                destroyed_pipeline: false,
             },
             pool,
         )
+    }
+
+    fn ctx(&self) -> &DeviceContext {
+        self.harness
+            .as_ref()
+            .expect("VvlLavapipeHarness must be active")
+            .device_context()
+    }
+
+    fn command_pool(&self) -> vk::CommandPool {
+        self.harness
+            .as_ref()
+            .expect("VvlLavapipeHarness must be active")
+            .command_pool()
     }
 
     fn dispatch_and_wait(&self, pool: &VulkanBindlessPool, pc: BindlessPushConstants, count: u32) {
@@ -311,25 +144,26 @@ impl BindlessValidationHarness {
     }
 
     fn dispatch_bytes_and_wait(&self, pool: &VulkanBindlessPool, pc_bytes: &[u8], count: u32) {
+        let ctx = self.ctx();
+        let command_pool = self.command_pool();
         let alloc_info = vk::CommandBufferAllocateInfo::default()
-            .command_pool(self.command_pool)
+            .command_pool(command_pool)
             .level(vk::CommandBufferLevel::PRIMARY)
             .command_buffer_count(1);
-        let cmd = unsafe { self.ctx.device.allocate_command_buffers(&alloc_info) }
+        let cmd = unsafe { ctx.device.allocate_command_buffers(&alloc_info) }
             .expect("allocate cmd")[0];
         let begin_info = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         unsafe {
-            self.ctx
-                .device
+            ctx.device
                 .begin_command_buffer(cmd, &begin_info)
                 .expect("begin cmd");
-            self.ctx.device.cmd_bind_pipeline(
+            ctx.device.cmd_bind_pipeline(
                 cmd,
                 vk::PipelineBindPoint::COMPUTE,
                 self.compute_pipeline,
             );
-            self.ctx.device.cmd_bind_descriptor_sets(
+            ctx.device.cmd_bind_descriptor_sets(
                 cmd,
                 vk::PipelineBindPoint::COMPUTE,
                 self.pipeline_layout,
@@ -337,14 +171,14 @@ impl BindlessValidationHarness {
                 &[pool.descriptor_set()],
                 &[],
             );
-            self.ctx.device.cmd_push_constants(
+            ctx.device.cmd_push_constants(
                 cmd,
                 self.pipeline_layout,
                 vk::ShaderStageFlags::COMPUTE,
                 0,
                 pc_bytes,
             );
-            self.ctx.device.cmd_dispatch(cmd, count, 1, 1);
+            ctx.device.cmd_dispatch(cmd, count, 1, 1);
 
             let mem_barrier = vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
@@ -353,13 +187,12 @@ impl BindlessValidationHarness {
                 .dst_access_mask(vk::AccessFlags2::HOST_READ);
             let dep =
                 vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&mem_barrier));
-            self.ctx.device.cmd_pipeline_barrier2(cmd, &dep);
-            self.ctx.device.end_command_buffer(cmd).expect("end cmd");
+            ctx.device.cmd_pipeline_barrier2(cmd, &dep);
+            ctx.device.end_command_buffer(cmd).expect("end cmd");
         }
 
         let fence = unsafe {
-            self.ctx
-                .device
+            ctx.device
                 .create_fence(&vk::FenceCreateInfo::default(), None)
         }
         .expect("create fence");
@@ -367,76 +200,52 @@ impl BindlessValidationHarness {
         let submit_info =
             vk::SubmitInfo2::default().command_buffer_infos(std::slice::from_ref(&cmd_info));
         unsafe {
-            self.ctx
-                .device
-                .queue_submit2(self.ctx.graphics_queue, &[submit_info], fence)
+            ctx.device
+                .queue_submit2(ctx.graphics_queue, &[submit_info], fence)
                 .expect("submit compute");
-            self.ctx
-                .device
+            ctx.device
                 .wait_for_fences(&[fence], true, u64::MAX)
                 .expect("wait fence");
-            self.ctx.device.destroy_fence(fence, None);
-            self.ctx
-                .device
-                .free_command_buffers(self.command_pool, &[cmd]);
+            ctx.device.destroy_fence(fence, None);
+            ctx.device.free_command_buffers(command_pool, &[cmd]);
         }
     }
 
-    fn validation_errors(&self) -> Vec<String> {
-        self.validation_capture
-            .errors
-            .lock()
-            .expect("lock validation errors")
-            .clone()
-    }
-    fn destroy_device_and_assert_clean(mut self) {
-        self.destroy_vulkan_objects();
-        let validation_errors = self.validation_errors();
-        assert!(
-            validation_errors.is_empty(),
-            "Vulkan Validation Layer reported errors (enabled={}):\n{}",
-            self.validation_enabled,
-            validation_errors.join("\n---\n")
-        );
-        eprintln!(
-            "bindless e2e finished cleanly including vkDestroyDevice leak check (validation_enabled={})",
-            self.validation_enabled
-        );
-    }
-
-    fn destroy_vulkan_objects(&mut self) {
-        if self.destroyed {
+    fn destroy_pipeline_objects(&mut self) {
+        if self.destroyed_pipeline {
             return;
         }
-        self.destroyed = true;
-        unsafe {
-            let _ = self.ctx.device.device_wait_idle();
-            self.ctx
-                .device
-                .destroy_pipeline(self.compute_pipeline, None);
-            self.ctx
-                .device
-                .destroy_pipeline_layout(self.pipeline_layout, None);
-            self.ctx
-                .device
-                .destroy_shader_module(self.shader_module, None);
-            self.ctx
-                .device
-                .destroy_command_pool(self.command_pool, None);
-            self.ctx.device.destroy_device(None);
+        self.destroyed_pipeline = true;
+        if let Some(ref harness) = self.harness {
+            let device = &harness.device_context().device;
+            unsafe {
+                let _ = device.device_wait_idle();
+                device.destroy_pipeline(self.compute_pipeline, None);
+                device.destroy_pipeline_layout(self.pipeline_layout, None);
+                device.destroy_shader_module(self.shader_module, None);
+            }
         }
+    }
+
+    fn destroy_device_and_assert_clean(mut self) {
+        self.destroy_pipeline_objects();
+        let harness = self
+            .harness
+            .take()
+            .expect("VvlLavapipeHarness must be active");
+        let validation_enabled = harness.validation_enabled();
+        let sync_validation_enabled = harness.sync_validation_enabled();
+        let (errors, _warnings) = harness.destroy_device_and_assert_clean();
+        assert_eq!(errors, 0);
+        eprintln!(
+            "bindless e2e finished cleanly including vkDestroyDevice leak check (validation_enabled={validation_enabled}, sync_validation_enabled={sync_validation_enabled})"
+        );
     }
 }
 
 impl Drop for BindlessValidationHarness {
     fn drop(&mut self) {
-        self.destroy_vulkan_objects();
-        unsafe {
-            if let Some((ref loader, messenger)) = self.debug_utils {
-                loader.destroy_debug_utils_messenger(messenger, None);
-            }
-            self.instance.destroy_instance(None);
-        }
+        self.destroy_pipeline_objects();
     }
 }
 
@@ -486,13 +295,13 @@ fn bindless_e2e_multi_texture_material_and_custom_ssbo_with_validation_layer() {
     assert_eq!(check_trait.current_generation(), FrameGeneration::ZERO);
 
     let red_tex = pool
-        .upload_texture_rgba8(harness.command_pool, &solid_rgba8(255, 0, 0, 255))
+        .upload_texture_rgba8(harness.command_pool(), &solid_rgba8(255, 0, 0, 255))
         .expect("upload red texture");
     let green_tex = pool
-        .upload_texture_rgba8(harness.command_pool, &solid_rgba8(0, 255, 0, 255))
+        .upload_texture_rgba8(harness.command_pool(), &solid_rgba8(0, 255, 0, 255))
         .expect("upload green texture");
     let blue_tex = pool
-        .upload_texture_rgba8(harness.command_pool, &solid_rgba8(0, 0, 255, 255))
+        .upload_texture_rgba8(harness.command_pool(), &solid_rgba8(0, 0, 255, 255))
         .expect("upload blue texture");
     let sampler = pool
         .create_sampler(BindlessSamplerDesc::nearest_clamp())
@@ -609,10 +418,10 @@ fn bindless_e2e_multi_texture_material_and_custom_ssbo_with_validation_layer() {
         let frame_gen = pool.current_generation();
         let val = ((round * 11) % 255) as u8;
         let t0 = pool
-            .upload_texture_rgba8(harness.command_pool, &solid_rgba8(val, 255 - val, 128, 255))
+            .upload_texture_rgba8(harness.command_pool(), &solid_rgba8(val, 255 - val, 128, 255))
             .expect("round upload t0");
         let t1 = pool
-            .upload_texture_rgba8(harness.command_pool, &solid_rgba8(255 - val, val, 64, 255))
+            .upload_texture_rgba8(harness.command_pool(), &solid_rgba8(255 - val, val, 64, 255))
             .expect("round upload t1");
         let s = pool
             .create_sampler(BindlessSamplerDesc::nearest_clamp())
@@ -870,7 +679,7 @@ fn bindless_e2e_cubemap_sampling_replace_and_two_phase_reclaim_with_validation_l
     rg16f_mip1.extend_from_slice(&f32_to_f16_bits(1.0).to_le_bytes());
     let rg16f_tex = pool
         .upload_texture_2d(
-            harness.command_pool,
+            harness.command_pool(),
             &BindlessTextureUploadDesc {
                 width: 2,
                 height: 2,
@@ -889,7 +698,7 @@ fn bindless_e2e_cubemap_sampling_replace_and_two_phase_reclaim_with_validation_l
     }
     let rgba16f_tex = pool
         .upload_texture_2d(
-            harness.command_pool,
+            harness.command_pool(),
             &BindlessTextureUploadDesc {
                 width: 2,
                 height: 2,
@@ -919,14 +728,14 @@ fn bindless_e2e_cubemap_sampling_replace_and_two_phase_reclaim_with_validation_l
         .expect("create output SSBO");
 
     let cube_a_img = create_test_cubemap_rgba16f(
-        &harness.ctx,
-        harness.command_pool,
+        harness.ctx(),
+        harness.command_pool(),
         [1.0, 0.25, 0.0, 1.0],
         [0.0, 0.5, 1.0, 1.0],
     );
     let cube_b_img = create_test_cubemap_rgba16f(
-        &harness.ctx,
-        harness.command_pool,
+        harness.ctx(),
+        harness.command_pool(),
         [0.25, 1.0, 0.5, 1.0],
         [0.75, 0.0, 0.75, 1.0],
     );
@@ -1081,7 +890,7 @@ fn bindless_e2e_cubemap_sampling_replace_and_two_phase_reclaim_with_validation_l
     assert_eq!(reclaimed0.deferred_resources_reclaimed, 1);
 
     let ext_2d_img = GpuImage::new(
-        &harness.ctx,
+        harness.ctx(),
         ImageDesc {
             width: 2,
             height: 2,
