@@ -812,7 +812,7 @@ pub fn run_gate3_hiz_ssr() -> Gate3HizSsrMetrics {
         let mut floor_roi_hits = 0_u32;
         let mut color_delta_sum = 0.0_f64;
 
-        for y in (height / 2)..height {
+        for y in 0..(height / 2) {
             for x in (width / 4)..(3 * width / 4) {
                 let idx = (y * width + x) as usize;
                 let s = scene[idx];
@@ -872,7 +872,7 @@ pub fn run_gate3_hiz_ssr() -> Gate3HizSsrMetrics {
     let lin_px = lin_out_pixels.expect("LinearBinary output");
     let mut mae_sum = 0.0_f64;
     let mut mae_cnt = 0_usize;
-    for y in (height / 2)..height {
+    for y in 0..(height / 2) {
         for x in (width / 4)..(3 * width / 4) {
             let idx = (y * width + x) as usize;
             for c in 0..3 {
