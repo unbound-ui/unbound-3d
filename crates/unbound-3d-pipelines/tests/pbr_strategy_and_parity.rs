@@ -510,21 +510,23 @@ fn pbr_renderer_wires_sh9_volume_handle_and_reverts_cleanly_on_lavapipe() {
 
 #[test]
 fn default_pbr_strategy_assembles_full_r2_pass_chain_in_order() {
-    let mut cfg = DefaultPbrConfig::default();
-    cfg.gtao = GtaoConfig {
-        enabled: true,
-        ..GtaoConfig::default()
+    let cfg = DefaultPbrConfig {
+        gtao: GtaoConfig {
+            enabled: true,
+            ..GtaoConfig::default()
+        },
+        height_fog: HeightFogConfig {
+            enabled: true,
+            ..HeightFogConfig::default()
+        },
+        anti_aliasing: AntiAliasingConfig {
+            mode: AntiAliasingMode::Smaa,
+            ..AntiAliasingConfig::default()
+        },
+        transparent_refraction_enabled: true,
+        motion_vectors_enabled: true,
+        ..DefaultPbrConfig::default()
     };
-    cfg.height_fog = HeightFogConfig {
-        enabled: true,
-        ..HeightFogConfig::default()
-    };
-    cfg.anti_aliasing = AntiAliasingConfig {
-        mode: AntiAliasingMode::Smaa,
-        ..AntiAliasingConfig::default()
-    };
-    cfg.transparent_refraction_enabled = true;
-    cfg.motion_vectors_enabled = true;
 
     let mut strategy = DefaultPbrStrategy::with_config(cfg);
     assert_eq!(

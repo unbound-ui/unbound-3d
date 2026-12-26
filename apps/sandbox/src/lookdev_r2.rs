@@ -327,9 +327,11 @@ pub fn build_lookdev_r2_scene(settings: LookDevR2Settings) -> LookDevR2Scene {
     };
 
     let sun_dir = normalize3([0.38, 0.72, -0.58]);
-    let mut lighting = LightingConfig::default();
-    lighting.key_light_direction = [-sun_dir[0], -sun_dir[1], -sun_dir[2]];
-    lighting.key_light_intensity = 3.2;
+    let lighting = LightingConfig {
+        key_light_direction: [-sun_dir[0], -sun_dir[1], -sun_dir[2]],
+        key_light_intensity: 3.2,
+        ..LightingConfig::default()
+    };
 
     let mut sky = SkyAtmosphereConfig::noon();
     sky.sun_direction = sun_dir;

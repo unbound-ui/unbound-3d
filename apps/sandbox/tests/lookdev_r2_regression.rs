@@ -1,16 +1,10 @@
 use ash::vk;
 use unbound_3d_core::{AntiAliasingMode, DebugShadingMode, RenderQualityTier};
 use unbound_3d_pipelines::{
-    PbrRenderer, RenderPassInput, compute_motion_vector_cpu, eval_height_fog_cpu,
+    HeadlessPbrRenderer, RenderPassInput, compute_motion_vector_cpu, eval_height_fog_cpu,
     eval_sky_horizon_fog_cpu,
 };
-use unbound_3d_render::vk_helpers::{
-    DeviceContext, GpuBuffer, GpuImage, ImageBarrierDesc, ImageDesc, cmd_transition_image,
-};
-use unbound_3d_render::{
-    HeadlessDevice, OutputColorContract, RenderError, RenderResult, RenderStrategy,
-    StrategyFrameInput,
-};
+use unbound_3d_render::{OutputColorContract, RenderError, RenderStrategy, StrategyFrameInput};
 use unbound_3d_sandbox::lookdev_r2::{LookDevR2Settings, build_lookdev_r2_scene};
 use unbound_3d_sandbox::scenes::{GeometryPreset, build_preset_scene};
 use unbound_i18n::Locale;
@@ -33,169 +27,22 @@ fn vulkan_required_by_env() -> bool {
     })
 }
 
-struct LookDevR2Harness {
-    device: HeadlessDevice,
-    renderer: PbrRenderer,
-    target_image: Option<(u32, u32, GpuImage, GpuBuffer)>,
-}
-
-impl LookDevR2Harness {
-    fn new() -> RenderResult<Self> {
-        let device = HeadlessDevice::new()?;
-        let renderer =
-            PbrRenderer::new(device.device_context().clone(), vk::Format::R8G8B8A8_UNORM)?;
-        Ok(Self {
-            device,
-            renderer,
-            target_image: None,
-        })
-    }
-
-    #[track_caller]
-    fn try_new() -> Option<Self> {
-        match Self::new() {
-            Ok(harness) => Some(harness),
-            Err(err) if is_vulkan_unavailable(&err) && !vulkan_required_by_env() => {
-                eprintln!("[lookdev_r2_regression] skipping GPU test (no Vulkan driver): {err}");
-                None
-            }
-            Err(err) => panic!("Lavapipe headless renderer init failed: {err}"),
+#[track_caller]
+fn try_headless_renderer() -> Option<HeadlessPbrRenderer> {
+    match HeadlessPbrRenderer::new() {
+        Ok(renderer) => Some(renderer),
+        Err(err) if is_vulkan_unavailable(&err) && !vulkan_required_by_env() => {
+            eprintln!("[lookdev_r2_regression] skipping GPU test (no Vulkan driver): {err}");
+            None
         }
-    }
-
-    fn renderer_mut(&mut self) -> &mut PbrRenderer {
-        &mut self.renderer
-    }
-
-    fn ensure_target(&mut self, width: u32, height: u32) -> RenderResult<()> {
-        let needs_rebuild = match &self.target_image {
-            Some((w, h, _, _)) => *w != width || *h != height,
-            None => true,
-        };
-        if !needs_rebuild {
-            return Ok(());
-        }
-        let ctx: &DeviceContext = self.device.device_context();
-        if let Some((_, _, mut old_img, mut old_buf)) = self.target_image.take() {
-            old_img.destroy(&ctx.device);
-            old_buf.destroy(&ctx.device);
-        }
-        let byte_len = u64::from(width) * u64::from(height) * 4;
-        let image = GpuImage::new(
-            ctx,
-            ImageDesc {
-                width,
-                height,
-                mip_levels: 1,
-                array_layers: 1,
-                samples: vk::SampleCountFlags::TYPE_1,
-                format: vk::Format::R8G8B8A8_UNORM,
-                usage: vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
-                aspect: vk::ImageAspectFlags::COLOR,
-            },
-        )?;
-        let readback = GpuBuffer::new(
-            ctx,
-            byte_len,
-            vk::BufferUsageFlags::TRANSFER_DST,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-        )?;
-        self.target_image = Some((width, height, image, readback));
-        Ok(())
-    }
-
-    fn render_rgba8(&mut self, input: &RenderPassInput) -> RenderResult<Vec<u8>> {
-        self.ensure_target(input.width, input.height)?;
-        let (width, height, ref image, ref readback) =
-            *self.target_image.as_ref().expect("target image allocated");
-        let target_img = image.image;
-        let target_view = image.view;
-        let readback_buf = readback.buffer;
-        let ctx = self.device.device_context().clone();
-        let renderer = &mut self.renderer;
-
-        self.device.submit_and_wait(|cmd| {
-            cmd_transition_image(
-                &ctx.device,
-                cmd,
-                ImageBarrierDesc {
-                    image: target_img,
-                    aspect: vk::ImageAspectFlags::COLOR,
-                    old_layout: vk::ImageLayout::UNDEFINED,
-                    new_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                    src_stage: vk::PipelineStageFlags2::TOP_OF_PIPE,
-                    dst_stage: vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                    src_access: vk::AccessFlags2::NONE,
-                    dst_access: vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                    mip_levels: 1,
-                    array_layers: 1,
-                },
-            );
-            renderer.record_frame(cmd, target_view, input)?;
-            cmd_transition_image(
-                &ctx.device,
-                cmd,
-                ImageBarrierDesc {
-                    image: target_img,
-                    aspect: vk::ImageAspectFlags::COLOR,
-                    old_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                    new_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    src_stage: vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                    dst_stage: vk::PipelineStageFlags2::TRANSFER,
-                    src_access: vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                    dst_access: vk::AccessFlags2::TRANSFER_READ,
-                    mip_levels: 1,
-                    array_layers: 1,
-                },
-            );
-            let region = vk::BufferImageCopy::default()
-                .image_subresource(vk::ImageSubresourceLayers {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    mip_level: 0,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                })
-                .image_extent(vk::Extent3D {
-                    width,
-                    height,
-                    depth: 1,
-                });
-            unsafe {
-                ctx.device.cmd_copy_image_to_buffer(
-                    cmd,
-                    target_img,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    readback_buf,
-                    &[region],
-                );
-            }
-            Ok(())
-        })?;
-
-        let mut bytes = vec![0u8; (width * height * 4) as usize];
-        let (_, _, _, ref readback) = *self.target_image.as_ref().expect("target image allocated");
-        readback.read_bytes(&ctx.device, &mut bytes)?;
-        Ok(bytes)
-    }
-}
-
-impl Drop for LookDevR2Harness {
-    fn drop(&mut self) {
-        let ctx = self.device.device_context();
-        unsafe {
-            let _ = ctx.device.device_wait_idle();
-        }
-        if let Some((_, _, mut img, mut buf)) = self.target_image.take() {
-            img.destroy(&ctx.device);
-            buf.destroy(&ctx.device);
-        }
+        Err(err) => panic!("Lavapipe headless renderer init failed: {err}"),
     }
 }
 
 fn mean_luma(rgba: &[u8]) -> f32 {
     let mut sum = 0.0_f64;
     let count = (rgba.len() / 4).max(1) as f64;
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         let r = f64::from(px[0]) / 255.0;
         let g = f64::from(px[1]) / 255.0;
         let b = f64::from(px[2]) / 255.0;
@@ -260,16 +107,16 @@ fn lookdev_r2_height_fog_and_motion_vectors_math_invariants() {
     let fog = scene.settings.to_height_fog_config();
 
     let valley = eval_height_fog_cpu(
-        &fog,
-        scene.camera.position,
         [0.0, -0.5, -10.0],
+        scene.camera.position,
         scene.sky.sun_direction,
+        &fog,
     );
     let ridge = eval_height_fog_cpu(
-        &fog,
-        scene.camera.position,
         [0.0, 4.0, -10.0],
+        scene.camera.position,
         scene.sky.sun_direction,
+        &fog,
     );
     assert!(
         valley.fog_factor > ridge.fog_factor,
@@ -279,8 +126,18 @@ fn lookdev_r2_height_fog_and_motion_vectors_math_invariants() {
     );
     assert!(valley.fog_factor.is_finite() && ridge.fog_factor.is_finite());
 
-    let horizon = eval_sky_horizon_fog_cpu(&fog, [0.0, 0.02, -1.0], scene.sky.sun_direction);
-    let zenith = eval_sky_horizon_fog_cpu(&fog, [0.0, 0.98, -0.1], scene.sky.sun_direction);
+    let horizon = eval_sky_horizon_fog_cpu(
+        [0.0, 0.02, -1.0],
+        scene.camera.position,
+        scene.sky.sun_direction,
+        &fog,
+    );
+    let zenith = eval_sky_horizon_fog_cpu(
+        [0.0, 0.98, -0.1],
+        scene.camera.position,
+        scene.sky.sun_direction,
+        &fog,
+    );
     assert!(
         horizon.fog_factor > zenith.fog_factor,
         "horizon sky must blend more strongly into fog than zenith ({} vs {})",
@@ -294,13 +151,8 @@ fn lookdev_r2_height_fog_and_motion_vectors_math_invariants() {
         [0.0, 0.0, 1.0, 0.0],
         [0.0, 0.0, 0.0, 1.0],
     ];
-    let static_mv = compute_motion_vector_cpu(
-        [0.2, -0.1, 0.5],
-        identity,
-        Some(identity),
-        [0.0, 0.0],
-        [0.0, 0.0],
-    );
+    let static_mv =
+        compute_motion_vector_cpu(identity, identity, [0.2, -0.1, 0.5], [0.2, -0.1, 0.5]);
     assert!(
         static_mv[0].abs() < 1e-5 && static_mv[1].abs() < 1e-5,
         "static camera must yield zero motion vector, got {static_mv:?}"
@@ -345,7 +197,7 @@ fn lookdev_r2_sandbox_preset_and_architectural_redlines() {
 
 #[test]
 fn lookdev_r2_renders_on_lavapipe_across_quality_tiers_and_debug_modes() {
-    let Some(mut harness) = LookDevR2Harness::try_new() else {
+    let Some(mut harness) = try_headless_renderer() else {
         return;
     };
 
@@ -407,7 +259,7 @@ fn lookdev_r2_renders_on_lavapipe_across_quality_tiers_and_debug_modes() {
 
 #[test]
 fn lookdev_r2_toggles_and_aa_modes_render_cleanly_on_lavapipe() {
-    let Some(mut harness) = LookDevR2Harness::try_new() else {
+    let Some(mut harness) = try_headless_renderer() else {
         return;
     };
 
