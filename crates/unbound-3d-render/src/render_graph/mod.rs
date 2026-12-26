@@ -1,3 +1,4 @@
+pub mod aliasing;
 pub mod canvas_pool;
 pub mod capture;
 pub mod executor;
@@ -9,8 +10,9 @@ use std::fmt;
 
 use ash::vk;
 
+use crate::contract::bindless::BindlessBufferHandle;
 use crate::contract::pass_desc::{
-    CanvasId, CanvasLifetime, CanvasUsage, PassKind, PassResourceAccess,
+    CanvasId, CanvasLifetime, CanvasUsage, PassBufferAccess, PassKind, PassResourceAccess,
 };
 use crate::contract::strategy::StrategyFramePlan;
 use crate::diagnostics::{
@@ -18,11 +20,20 @@ use crate::diagnostics::{
     RenderResourceDiagnostics,
 };
 use crate::error::RenderResult;
-use crate::vk_helpers::{ImageBarrierDesc, cmd_transition_images};
+use crate::vk_helpers::{BufferBarrierDesc, ImageBarrierDesc, cmd_transition_images};
 
+pub use aliasing::{
+    AliasedAllocation, AliasedHeapPlan, DEFAULT_BUFFER_MEMORY_POOL_KEY,
+    DEFAULT_IMAGE_MEMORY_POOL_KEY, DEFAULT_TRANSIENT_BUFFER_ALIGNMENT,
+    DEFAULT_TRANSIENT_IMAGE_ALIGNMENT, MemoryAliasingInput, MemoryAliasingPlan,
+    MemoryAliasingStats, PlannedAliasBarrier, TransientResourceKind, TransientResourceLifetime,
+    align_up, byte_ranges_overlap, canvas_format_bytes_per_pixel,
+    estimate_canvas_memory_requirements, lifetimes_overlap, plan_transient_memory_aliasing,
+};
 pub use canvas_pool::{
-    CanvasPool, CanvasResourceSpec, ResolvedCanvas, TransientSlotKey, canvas_format_aspect,
-    canvas_format_to_vk, canvas_msaa_to_vk, canvas_usage_to_vk,
+    CanvasPool, CanvasResourceSpec, ResolvedCanvas, TransientSlotAllocationRequest,
+    TransientSlotKey, canvas_format_aspect, canvas_format_to_vk, canvas_msaa_to_vk,
+    canvas_usage_to_vk,
 };
 pub use capture::{
     CapturedCanvas, CapturedCanvasSummary, CapturedFrameReport, CapturedFrameSummary,
@@ -278,6 +289,146 @@ impl ResourceState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BufferResourceState {
+    Undefined,
+    External,
+    ComputeShaderRead,
+    ComputeShaderWrite,
+    ComputeShaderReadWrite,
+    GraphicsShaderRead,
+    GraphicsShaderWrite,
+    GraphicsShaderReadWrite,
+    ShaderRead,
+    IndirectCommandRead,
+    VertexOrIndexRead,
+    TransferSrc,
+    TransferDst,
+}
+
+impl BufferResourceState {
+    #[must_use]
+    pub const fn is_write(self) -> bool {
+        matches!(
+            self,
+            Self::ComputeShaderWrite
+                | Self::ComputeShaderReadWrite
+                | Self::GraphicsShaderWrite
+                | Self::GraphicsShaderReadWrite
+                | Self::TransferDst
+        )
+    }
+
+    #[must_use]
+    pub const fn is_read_only(self) -> bool {
+        !self.is_write() && !matches!(self, Self::Undefined | Self::External)
+    }
+
+    #[must_use]
+    pub const fn is_read_write(self) -> bool {
+        matches!(
+            self,
+            Self::ComputeShaderReadWrite | Self::GraphicsShaderReadWrite
+        )
+    }
+
+    #[must_use]
+    pub const fn from_pass_buffer_access(pass_kind: PassKind, access: PassBufferAccess) -> Self {
+        match (pass_kind, access) {
+            (PassKind::Compute, PassBufferAccess::ShaderRead) => Self::ComputeShaderRead,
+            (PassKind::Compute, PassBufferAccess::ShaderWrite) => Self::ComputeShaderWrite,
+            (PassKind::Compute, PassBufferAccess::ShaderReadWrite) => Self::ComputeShaderReadWrite,
+            (PassKind::Graphics, PassBufferAccess::ShaderRead) => Self::GraphicsShaderRead,
+            (PassKind::Graphics, PassBufferAccess::ShaderWrite) => Self::GraphicsShaderWrite,
+            (PassKind::Graphics, PassBufferAccess::ShaderReadWrite) => {
+                Self::GraphicsShaderReadWrite
+            }
+            (_, PassBufferAccess::IndirectCommandRead) => Self::IndirectCommandRead,
+            (_, PassBufferAccess::VertexOrIndexRead) => Self::VertexOrIndexRead,
+            (_, PassBufferAccess::TransferSrc) => Self::TransferSrc,
+            (_, PassBufferAccess::TransferDst) => Self::TransferDst,
+        }
+    }
+
+    #[must_use]
+    pub const fn to_vk_sync(self) -> (vk::PipelineStageFlags2, vk::AccessFlags2) {
+        match self {
+            Self::Undefined | Self::External => {
+                (vk::PipelineStageFlags2::TOP_OF_PIPE, vk::AccessFlags2::NONE)
+            }
+            Self::ComputeShaderRead => (
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_STORAGE_READ,
+            ),
+            Self::ComputeShaderWrite => (
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_STORAGE_WRITE,
+            ),
+            Self::ComputeShaderReadWrite => (
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::from_raw(
+                    vk::AccessFlags2::SHADER_STORAGE_READ.as_raw()
+                        | vk::AccessFlags2::SHADER_STORAGE_WRITE.as_raw(),
+                ),
+            ),
+            Self::GraphicsShaderRead => (
+                vk::PipelineStageFlags2::from_raw(
+                    vk::PipelineStageFlags2::VERTEX_SHADER.as_raw()
+                        | vk::PipelineStageFlags2::FRAGMENT_SHADER.as_raw(),
+                ),
+                vk::AccessFlags2::SHADER_STORAGE_READ,
+            ),
+            Self::GraphicsShaderWrite => (
+                vk::PipelineStageFlags2::from_raw(
+                    vk::PipelineStageFlags2::VERTEX_SHADER.as_raw()
+                        | vk::PipelineStageFlags2::FRAGMENT_SHADER.as_raw(),
+                ),
+                vk::AccessFlags2::SHADER_STORAGE_WRITE,
+            ),
+            Self::GraphicsShaderReadWrite => (
+                vk::PipelineStageFlags2::from_raw(
+                    vk::PipelineStageFlags2::VERTEX_SHADER.as_raw()
+                        | vk::PipelineStageFlags2::FRAGMENT_SHADER.as_raw(),
+                ),
+                vk::AccessFlags2::from_raw(
+                    vk::AccessFlags2::SHADER_STORAGE_READ.as_raw()
+                        | vk::AccessFlags2::SHADER_STORAGE_WRITE.as_raw(),
+                ),
+            ),
+            Self::ShaderRead => (
+                vk::PipelineStageFlags2::from_raw(
+                    vk::PipelineStageFlags2::VERTEX_SHADER.as_raw()
+                        | vk::PipelineStageFlags2::FRAGMENT_SHADER.as_raw()
+                        | vk::PipelineStageFlags2::COMPUTE_SHADER.as_raw(),
+                ),
+                vk::AccessFlags2::SHADER_STORAGE_READ,
+            ),
+            Self::IndirectCommandRead => (
+                vk::PipelineStageFlags2::DRAW_INDIRECT,
+                vk::AccessFlags2::INDIRECT_COMMAND_READ,
+            ),
+            Self::VertexOrIndexRead => (
+                vk::PipelineStageFlags2::from_raw(
+                    vk::PipelineStageFlags2::VERTEX_ATTRIBUTE_INPUT.as_raw()
+                        | vk::PipelineStageFlags2::INDEX_INPUT.as_raw(),
+                ),
+                vk::AccessFlags2::from_raw(
+                    vk::AccessFlags2::VERTEX_ATTRIBUTE_READ.as_raw()
+                        | vk::AccessFlags2::INDEX_READ.as_raw(),
+                ),
+            ),
+            Self::TransferSrc => (
+                vk::PipelineStageFlags2::ALL_TRANSFER,
+                vk::AccessFlags2::TRANSFER_READ,
+            ),
+            Self::TransferDst => (
+                vk::PipelineStageFlags2::ALL_TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RenderGraphError {
     EmptyResourceName,
@@ -335,6 +486,34 @@ pub enum RenderGraphError {
         resource: Option<String>,
         state: ResourceState,
         reason: String,
+    },
+    ResourceKindMismatch {
+        pass: String,
+        resource: String,
+        expected: &'static str,
+        actual: &'static str,
+    },
+    InvalidBufferStateTransition {
+        pass: String,
+        resource: String,
+        from: BufferResourceState,
+        to: BufferResourceState,
+    },
+    ConflictingBufferAccess {
+        pass: String,
+        resource: String,
+        first: BufferResourceState,
+        second: BufferResourceState,
+    },
+    InvalidBufferAccessMode {
+        pass: String,
+        resource: String,
+        state: BufferResourceState,
+        declared_write: bool,
+    },
+    MissingBufferBinding {
+        pass: String,
+        resource: String,
     },
 }
 
@@ -449,6 +628,57 @@ impl fmt::Display for RenderGraphError {
                     "invalid external initial state {state:?} for canvas {canvas}: {reason}"
                 ),
             },
+            Self::ResourceKindMismatch {
+                pass,
+                resource,
+                expected,
+                actual,
+            } => {
+                write!(
+                    f,
+                    "render graph pass '{pass}' expected {expected} resource for '{resource}', found {actual}"
+                )
+            }
+            Self::InvalidBufferStateTransition {
+                pass,
+                resource,
+                from,
+                to,
+            } => {
+                write!(
+                    f,
+                    "invalid buffer state transition in pass '{pass}' for '{resource}': {from:?} -> {to:?}"
+                )
+            }
+            Self::ConflictingBufferAccess {
+                pass,
+                resource,
+                first,
+                second,
+            } => {
+                write!(
+                    f,
+                    "render graph pass '{pass}' has conflicting buffer access on '{resource}': {first:?} vs {second:?}"
+                )
+            }
+            Self::InvalidBufferAccessMode {
+                pass,
+                resource,
+                state,
+                declared_write,
+            } => {
+                let mode = if *declared_write { "write" } else { "read" };
+                write!(
+                    f,
+                    "render graph pass '{pass}' declared buffer {mode} access on '{resource}' with mismatched state {state:?}"
+                )
+            }
+            Self::MissingBufferBinding { pass, resource } => {
+                write!(
+                    f,
+                    "missing non-null Vulkan buffer binding in pass '{pass}' for graph-managed buffer '{resource}'"
+                )
+            }
         }
     }
 }
@@ -463,13 +693,44 @@ pub struct PassExecutionStats {
 }
 
 #[derive(Debug, Clone)]
+enum ResourceKind {
+    Image {
+        aspect: vk::ImageAspectFlags,
+        initial_state: ResourceState,
+        canvas_spec: Option<CanvasResourceSpec>,
+    },
+    Buffer {
+        size_bytes: u64,
+        alignment_bytes: u64,
+        initial_state: BufferResourceState,
+        bindless_handle: Option<BindlessBufferHandle>,
+    },
+}
+
+#[derive(Debug, Clone)]
 struct ResourceDecl {
     name: String,
-    aspect: vk::ImageAspectFlags,
-    initial_state: ResourceState,
     imported: bool,
     external_barriers: bool,
-    canvas_spec: Option<CanvasResourceSpec>,
+    kind: ResourceKind,
+}
+
+impl ResourceDecl {
+    fn has_initial_data(&self) -> bool {
+        match &self.kind {
+            ResourceKind::Image { initial_state, .. } => *initial_state != ResourceState::Undefined,
+            ResourceKind::Buffer { initial_state, .. } => {
+                *initial_state != BufferResourceState::Undefined
+            }
+        }
+    }
+
+    fn transient_kind(&self) -> TransientResourceKind {
+        match &self.kind {
+            ResourceKind::Image { .. } => TransientResourceKind::Image,
+            ResourceKind::Buffer { .. } => TransientResourceKind::Buffer,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -479,11 +740,21 @@ struct ResourceAccess {
     is_write: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BufferAccess {
+    resource: ResourceId,
+    state: BufferResourceState,
+    is_write: bool,
+    offset_bytes: u64,
+    size_bytes: u64,
+}
+
 #[derive(Debug, Clone)]
 struct PassDecl {
     name: String,
     kind: PassKind,
     accesses: Vec<ResourceAccess>,
+    buffer_accesses: Vec<BufferAccess>,
     side_effect: bool,
 }
 
@@ -567,12 +838,46 @@ impl PlannedBarrier {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlannedBufferBarrier {
+    pub resource: ResourceId,
+    pub bindless_handle: Option<BindlessBufferHandle>,
+    pub old_state: BufferResourceState,
+    pub new_state: BufferResourceState,
+    pub src_stage: vk::PipelineStageFlags2,
+    pub src_access: vk::AccessFlags2,
+    pub dst_stage: vk::PipelineStageFlags2,
+    pub dst_access: vk::AccessFlags2,
+    pub offset_bytes: u64,
+    pub size_bytes: u64,
+}
+
+impl PlannedBufferBarrier {
+    #[must_use]
+    pub const fn to_buffer_barrier_desc(self, buffer: vk::Buffer) -> BufferBarrierDesc {
+        BufferBarrierDesc {
+            buffer,
+            src_stage: self.src_stage,
+            src_access: self.src_access,
+            dst_stage: self.dst_stage,
+            dst_access: self.dst_access,
+            offset: self.offset_bytes,
+            size: if self.size_bytes == 0 {
+                vk::WHOLE_SIZE
+            } else {
+                self.size_bytes
+            },
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct RenderGraphBuilder {
     resources: Vec<ResourceDecl>,
     passes: Vec<PassDecl>,
     canvas_to_resource: BTreeMap<CanvasId, ResourceId>,
     history_prev_to_resource: BTreeMap<CanvasId, ResourceId>,
+    bindless_buffer_to_resource: BTreeMap<BindlessBufferHandle, ResourceId>,
     pinned_to_end_resources: BTreeSet<ResourceId>,
 }
 
@@ -591,11 +896,13 @@ impl RenderGraphBuilder {
         let id = ResourceId(self.resources.len() as u32);
         self.resources.push(ResourceDecl {
             name: name.into(),
-            aspect,
-            initial_state,
             imported: true,
             external_barriers: false,
-            canvas_spec: None,
+            kind: ResourceKind::Image {
+                aspect,
+                initial_state,
+                canvas_spec: None,
+            },
         });
         id
     }
@@ -609,11 +916,13 @@ impl RenderGraphBuilder {
         let id = ResourceId(self.resources.len() as u32);
         self.resources.push(ResourceDecl {
             name: name.into(),
-            aspect,
-            initial_state,
             imported: true,
             external_barriers: true,
-            canvas_spec: None,
+            kind: ResourceKind::Image {
+                aspect,
+                initial_state,
+                canvas_spec: None,
+            },
         });
         id
     }
@@ -626,11 +935,81 @@ impl RenderGraphBuilder {
         let id = ResourceId(self.resources.len() as u32);
         self.resources.push(ResourceDecl {
             name: name.into(),
-            aspect,
-            initial_state: ResourceState::Undefined,
             imported: false,
             external_barriers: false,
-            canvas_spec: None,
+            kind: ResourceKind::Image {
+                aspect,
+                initial_state: ResourceState::Undefined,
+                canvas_spec: None,
+            },
+        });
+        id
+    }
+
+    pub fn import_buffer(
+        &mut self,
+        name: impl Into<String>,
+        size_bytes: u64,
+        initial_state: BufferResourceState,
+    ) -> ResourceId {
+        let id = ResourceId(self.resources.len() as u32);
+        self.resources.push(ResourceDecl {
+            name: name.into(),
+            imported: true,
+            external_barriers: false,
+            kind: ResourceKind::Buffer {
+                size_bytes,
+                alignment_bytes: DEFAULT_TRANSIENT_BUFFER_ALIGNMENT,
+                initial_state,
+                bindless_handle: None,
+            },
+        });
+        id
+    }
+
+    pub fn import_bindless_buffer(
+        &mut self,
+        name: impl Into<String>,
+        handle: BindlessBufferHandle,
+        size_bytes: u64,
+        initial_state: BufferResourceState,
+    ) -> ResourceId {
+        if let Some(&existing) = self.bindless_buffer_to_resource.get(&handle) {
+            return existing;
+        }
+        let id = ResourceId(self.resources.len() as u32);
+        self.resources.push(ResourceDecl {
+            name: name.into(),
+            imported: true,
+            external_barriers: false,
+            kind: ResourceKind::Buffer {
+                size_bytes,
+                alignment_bytes: DEFAULT_TRANSIENT_BUFFER_ALIGNMENT,
+                initial_state,
+                bindless_handle: Some(handle),
+            },
+        });
+        self.bindless_buffer_to_resource.insert(handle, id);
+        id
+    }
+
+    pub fn create_transient_buffer(
+        &mut self,
+        name: impl Into<String>,
+        size_bytes: u64,
+        alignment_bytes: u64,
+    ) -> ResourceId {
+        let id = ResourceId(self.resources.len() as u32);
+        self.resources.push(ResourceDecl {
+            name: name.into(),
+            imported: false,
+            external_barriers: false,
+            kind: ResourceKind::Buffer {
+                size_bytes,
+                alignment_bytes: alignment_bytes.max(DEFAULT_TRANSIENT_BUFFER_ALIGNMENT),
+                initial_state: BufferResourceState::Undefined,
+                bindless_handle: None,
+            },
         });
         id
     }
@@ -669,11 +1048,13 @@ impl RenderGraphBuilder {
         let is_prev = spec.is_history_prev;
         self.resources.push(ResourceDecl {
             name,
-            aspect,
-            initial_state,
             imported,
             external_barriers: false,
-            canvas_spec: Some(spec),
+            kind: ResourceKind::Image {
+                aspect,
+                initial_state,
+                canvas_spec: Some(spec),
+            },
         });
         if is_prev {
             self.history_prev_to_resource.insert(canvas_id, id);
@@ -698,6 +1079,7 @@ impl RenderGraphBuilder {
                 name: name.into(),
                 kind,
                 accesses: Vec::new(),
+                buffer_accesses: Vec::new(),
                 side_effect: false,
             },
         }
@@ -724,12 +1106,18 @@ impl RenderGraphBuilder {
             if !seen_resource_names.insert(res.name.as_str()) {
                 return Err(RenderGraphError::DuplicateResourceName(res.name.clone()));
             }
-            if !res.initial_state.is_compatible_with_aspect(res.aspect) {
+            if let ResourceKind::Image {
+                aspect,
+                initial_state,
+                ..
+            } = &res.kind
+                && !initial_state.is_compatible_with_aspect(*aspect)
+            {
                 return Err(RenderGraphError::IncompatibleResourceAspectState {
                     pass: "<initial_state>".to_owned(),
                     resource: res.name.clone(),
-                    aspect: res.aspect,
-                    state: res.initial_state,
+                    aspect: *aspect,
+                    state: *initial_state,
                 });
             }
         }
@@ -759,19 +1147,32 @@ impl RenderGraphBuilder {
                         resource: acc.resource,
                     });
                 };
+                let ResourceKind::Image {
+                    aspect,
+                    initial_state,
+                    ..
+                } = &res_decl.kind
+                else {
+                    return Err(RenderGraphError::ResourceKindMismatch {
+                        pass: pass.name.clone(),
+                        resource: res_decl.name.clone(),
+                        expected: "image",
+                        actual: "buffer",
+                    });
+                };
                 if acc.state == ResourceState::Undefined {
                     return Err(RenderGraphError::InvalidStateTransition {
                         pass: pass.name.clone(),
                         resource: res_decl.name.clone(),
-                        from: res_decl.initial_state,
+                        from: *initial_state,
                         to: acc.state,
                     });
                 }
-                if !acc.state.is_compatible_with_aspect(res_decl.aspect) {
+                if !acc.state.is_compatible_with_aspect(*aspect) {
                     return Err(RenderGraphError::IncompatibleResourceAspectState {
                         pass: pass.name.clone(),
                         resource: res_decl.name.clone(),
-                        aspect: res_decl.aspect,
+                        aspect: *aspect,
                         state: acc.state,
                     });
                 }
@@ -788,6 +1189,55 @@ impl RenderGraphBuilder {
                         && (prev.state != acc.state || prev.is_write != acc.is_write)
                     {
                         return Err(RenderGraphError::ConflictingResourceAccess {
+                            pass: pass.name.clone(),
+                            resource: res_decl.name.clone(),
+                            first: prev.state,
+                            second: acc.state,
+                        });
+                    }
+                }
+            }
+
+            for (idx, acc) in pass.buffer_accesses.iter().enumerate() {
+                let res_idx = acc.resource.0 as usize;
+                let Some(res_decl) = self.resources.get(res_idx) else {
+                    return Err(RenderGraphError::InvalidResourceId {
+                        pass: pass.name.clone(),
+                        resource: acc.resource,
+                    });
+                };
+                let ResourceKind::Buffer { initial_state, .. } = &res_decl.kind else {
+                    return Err(RenderGraphError::ResourceKindMismatch {
+                        pass: pass.name.clone(),
+                        resource: res_decl.name.clone(),
+                        expected: "buffer",
+                        actual: "image",
+                    });
+                };
+                if matches!(
+                    acc.state,
+                    BufferResourceState::Undefined | BufferResourceState::External
+                ) {
+                    return Err(RenderGraphError::InvalidBufferStateTransition {
+                        pass: pass.name.clone(),
+                        resource: res_decl.name.clone(),
+                        from: *initial_state,
+                        to: acc.state,
+                    });
+                }
+                if acc.is_write != acc.state.is_write() {
+                    return Err(RenderGraphError::InvalidBufferAccessMode {
+                        pass: pass.name.clone(),
+                        resource: res_decl.name.clone(),
+                        state: acc.state,
+                        declared_write: acc.is_write,
+                    });
+                }
+                for prev in &pass.buffer_accesses[..idx] {
+                    if prev.resource == acc.resource
+                        && (prev.state != acc.state || prev.is_write != acc.is_write)
+                    {
+                        return Err(RenderGraphError::ConflictingBufferAccess {
                             pass: pass.name.clone(),
                             resource: res_decl.name.clone(),
                             first: prev.state,
@@ -817,6 +1267,15 @@ impl RenderGraphBuilder {
                         }
                     }
                 }
+                for acc in &pass.buffer_accesses {
+                    if acc.resource == res_id {
+                        if acc.is_write {
+                            writes_res = true;
+                        } else {
+                            reads_res = true;
+                        }
+                    }
+                }
                 if writes_res {
                     writers.push(pass_idx);
                 }
@@ -827,8 +1286,7 @@ impl RenderGraphBuilder {
 
             if writers.len() == 1 {
                 let w = writers[0];
-                let has_initial_data =
-                    self.resources[res_idx].initial_state != ResourceState::Undefined;
+                let has_initial_data = self.resources[res_idx].has_initial_data();
                 for &r in &readers {
                     if r != w {
                         if has_initial_data && r < w {
@@ -904,9 +1362,11 @@ impl RenderGraphBuilder {
         let mut queue = VecDeque::new();
         for (idx, pass) in self.passes.iter().enumerate() {
             let writes_pinned = !self.pinned_to_end_resources.is_empty()
-                && pass.accesses.iter().any(|acc| {
+                && (pass.accesses.iter().any(|acc| {
                     acc.is_write && self.pinned_to_end_resources.contains(&acc.resource)
-                });
+                }) || pass.buffer_accesses.iter().any(|acc| {
+                    acc.is_write && self.pinned_to_end_resources.contains(&acc.resource)
+                }));
             if pass.side_effect || writes_pinned {
                 active[idx] = true;
                 queue.push_back(idx);
@@ -921,14 +1381,62 @@ impl RenderGraphBuilder {
             }
         }
 
+        #[derive(Debug, Clone, Copy)]
+        struct BufferTracker {
+            state: BufferResourceState,
+            stage: vk::PipelineStageFlags2,
+            access: vk::AccessFlags2,
+            was_write: bool,
+            has_synced_access: bool,
+        }
+
         let mut execution_order = Vec::new();
         let mut exec_pos_of_pass: Vec<Option<u32>> = vec![None; pass_count];
         let mut pass_barriers: Vec<Vec<PlannedBarrier>> = vec![Vec::new(); pass_count];
-        let mut current_states: Vec<ResourceState> =
-            self.resources.iter().map(|r| r.initial_state).collect();
+        let mut pass_buffer_barriers: Vec<Vec<PlannedBufferBarrier>> = vec![Vec::new(); pass_count];
+        let mut current_states: Vec<ResourceState> = self
+            .resources
+            .iter()
+            .map(|r| match &r.kind {
+                ResourceKind::Image { initial_state, .. } => *initial_state,
+                ResourceKind::Buffer { .. } => ResourceState::Undefined,
+            })
+            .collect();
+        let mut buffer_trackers: Vec<BufferTracker> = self
+            .resources
+            .iter()
+            .map(|r| match &r.kind {
+                ResourceKind::Buffer { initial_state, .. } => {
+                    let (stage, access) = initial_state.to_vk_sync();
+                    let was_write = initial_state.is_write();
+                    let has_synced_access = !matches!(
+                        initial_state,
+                        BufferResourceState::Undefined | BufferResourceState::External
+                    );
+                    BufferTracker {
+                        state: *initial_state,
+                        stage,
+                        access,
+                        was_write,
+                        has_synced_access,
+                    }
+                }
+                ResourceKind::Image { .. } => BufferTracker {
+                    state: BufferResourceState::Undefined,
+                    stage: vk::PipelineStageFlags2::TOP_OF_PIPE,
+                    access: vk::AccessFlags2::NONE,
+                    was_write: false,
+                    has_synced_access: false,
+                },
+            })
+            .collect();
         let mut res_first_pass: Vec<Option<u32>> = vec![None; res_count];
         let mut res_last_pass: Vec<Option<u32>> = vec![None; res_count];
         let mut res_written: Vec<bool> = vec![false; res_count];
+        let mut res_first_sync: Vec<Option<(vk::PipelineStageFlags2, vk::AccessFlags2)>> =
+            vec![None; res_count];
+        let mut res_last_sync: Vec<Option<(vk::PipelineStageFlags2, vk::AccessFlags2, bool)>> =
+            vec![None; res_count];
 
         let active_order: Vec<usize> = topo_order
             .into_iter()
@@ -948,6 +1456,9 @@ impl RenderGraphBuilder {
                     continue;
                 }
                 let res_decl = &self.resources[res_idx];
+                let ResourceKind::Image { aspect, .. } = &res_decl.kind else {
+                    continue;
+                };
                 let prev_state = current_states[res_idx];
 
                 if (!acc.is_write
@@ -966,7 +1477,7 @@ impl RenderGraphBuilder {
                     });
                 }
 
-                if !acc.is_write && acc.state.is_read_only() {
+                let effective_state = if !acc.is_write && acc.state.is_read_only() {
                     let mut merged_state = acc.state;
                     for &future_pass_idx in &active_order[order_pos + 1..] {
                         let future_pass = &self.passes[future_pass_idx];
@@ -990,20 +1501,21 @@ impl RenderGraphBuilder {
                         if !res_decl.external_barriers {
                             pass_barriers[pass_idx].push(PlannedBarrier {
                                 resource: acc.resource,
-                                aspect: res_decl.aspect,
+                                aspect: *aspect,
                                 old_state: prev_state,
                                 new_state: merged_state,
                             });
                         }
                         current_states[res_idx] = merged_state;
                     }
+                    merged_state
                 } else {
                     if !res_decl.external_barriers
                         && (prev_state != acc.state || (prev_state.is_write() && acc.is_write))
                     {
                         pass_barriers[pass_idx].push(PlannedBarrier {
                             resource: acc.resource,
-                            aspect: res_decl.aspect,
+                            aspect: *aspect,
                             old_state: prev_state,
                             new_state: acc.state,
                         });
@@ -1012,12 +1524,92 @@ impl RenderGraphBuilder {
                     if acc.is_write {
                         res_written[res_idx] = true;
                     }
-                }
+                    acc.state
+                };
 
+                let (_, eff_stage, eff_access) = effective_state.to_vk_sync();
                 if res_first_pass[res_idx].is_none() {
                     res_first_pass[res_idx] = Some(exec_idx);
+                    res_first_sync[res_idx] = Some((eff_stage, eff_access));
                 }
                 res_last_pass[res_idx] = Some(exec_idx);
+                res_last_sync[res_idx] = Some((eff_stage, eff_access, effective_state.is_write()));
+            }
+
+            let mut processed_buf_in_pass = BTreeSet::new();
+            for acc in &pass.buffer_accesses {
+                let res_idx = acc.resource.0 as usize;
+                if !processed_buf_in_pass.insert(res_idx) {
+                    continue;
+                }
+                let res_decl = &self.resources[res_idx];
+                let ResourceKind::Buffer {
+                    bindless_handle, ..
+                } = &res_decl.kind
+                else {
+                    continue;
+                };
+                let tracker = buffer_trackers[res_idx];
+
+                if (!acc.is_write || acc.state.is_read_write())
+                    && tracker.state == BufferResourceState::Undefined
+                {
+                    return Err(RenderGraphError::InvalidBufferStateTransition {
+                        pass: pass.name.clone(),
+                        resource: res_decl.name.clone(),
+                        from: tracker.state,
+                        to: acc.state,
+                    });
+                }
+
+                let (dst_stage, dst_access) = acc.state.to_vk_sync();
+                let needs_barrier =
+                    tracker.has_synced_access && (tracker.was_write || acc.is_write);
+                if needs_barrier && !res_decl.external_barriers {
+                    let src_access = if tracker.was_write {
+                        tracker.access
+                    } else {
+                        vk::AccessFlags2::NONE
+                    };
+                    pass_buffer_barriers[pass_idx].push(PlannedBufferBarrier {
+                        resource: acc.resource,
+                        bindless_handle: *bindless_handle,
+                        old_state: tracker.state,
+                        new_state: acc.state,
+                        src_stage: tracker.stage,
+                        src_access,
+                        dst_stage,
+                        dst_access,
+                        offset_bytes: acc.offset_bytes,
+                        size_bytes: acc.size_bytes,
+                    });
+                }
+
+                if acc.is_write || tracker.was_write || !tracker.has_synced_access {
+                    buffer_trackers[res_idx] = BufferTracker {
+                        state: acc.state,
+                        stage: dst_stage,
+                        access: dst_access,
+                        was_write: acc.is_write,
+                        has_synced_access: true,
+                    };
+                } else {
+                    buffer_trackers[res_idx].stage |= dst_stage;
+                    buffer_trackers[res_idx].access |= dst_access;
+                    buffer_trackers[res_idx].state =
+                        merge_readonly_buffer_state(tracker.state, acc.state);
+                }
+
+                if acc.is_write {
+                    res_written[res_idx] = true;
+                }
+                if res_first_pass[res_idx].is_none() {
+                    res_first_pass[res_idx] = Some(exec_idx);
+                    res_first_sync[res_idx] = Some((dst_stage, dst_access));
+                }
+                res_last_pass[res_idx] = Some(exec_idx);
+                let updated = buffer_trackers[res_idx];
+                res_last_sync[res_idx] = Some((updated.stage, updated.access, updated.was_write));
             }
         }
 
@@ -1029,28 +1621,35 @@ impl RenderGraphBuilder {
             }
         }
 
-        let mut active_transients: Vec<(u32, usize)> = Vec::new();
+        let mut active_transient_images: Vec<(u32, usize)> = Vec::new();
         for i in 0..res_count {
             if self.resources[i].imported {
                 continue;
             }
+            if !matches!(self.resources[i].kind, ResourceKind::Image { .. }) {
+                continue;
+            }
             if let Some(first) = res_first_pass[i] {
-                active_transients.push((first, i));
+                active_transient_images.push((first, i));
             }
         }
-        active_transients.sort_unstable();
+        active_transient_images.sort_unstable();
 
         let mut alias_slots: Vec<(AliasCompatKey, Vec<(u32, u32)>)> = Vec::new();
         let mut slot_member_counts: Vec<usize> = Vec::new();
         let mut res_alias_slot: Vec<Option<u32>> = vec![None; res_count];
 
-        for (first, res_idx) in active_transients {
+        for (first, res_idx) in active_transient_images {
             let Some(last) = res_last_pass[res_idx] else {
                 continue;
             };
-            let compat = match &self.resources[res_idx].canvas_spec {
-                Some(spec) => AliasCompatKey::Canvas(spec.alias_compatibility_key()),
-                None => AliasCompatKey::LegacyAspect(self.resources[res_idx].aspect),
+            let compat = match &self.resources[res_idx].kind {
+                ResourceKind::Image {
+                    canvas_spec: Some(spec),
+                    ..
+                } => AliasCompatKey::Canvas(spec.alias_compatibility_key()),
+                ResourceKind::Image { aspect, .. } => AliasCompatKey::LegacyAspect(*aspect),
+                ResourceKind::Buffer { .. } => continue,
             };
 
             let mut assigned = None;
@@ -1079,14 +1678,100 @@ impl RenderGraphBuilder {
             res_alias_slot[res_idx] = Some(slot_id);
         }
 
+        let mut aliasing_inputs: Vec<MemoryAliasingInput> = Vec::new();
+        for i in 0..res_count {
+            if self.resources[i].imported {
+                continue;
+            }
+            let (Some(first), Some(last)) = (res_first_pass[i], res_last_pass[i]) else {
+                continue;
+            };
+            let (size_bytes, alignment_bytes, memory_pool_key) = match &self.resources[i].kind {
+                ResourceKind::Image {
+                    canvas_spec: Some(spec),
+                    ..
+                } => {
+                    let (sz, align) = estimate_canvas_memory_requirements(spec);
+                    (sz, align, DEFAULT_IMAGE_MEMORY_POOL_KEY)
+                }
+                ResourceKind::Image {
+                    canvas_spec: None, ..
+                } => (
+                    DEFAULT_TRANSIENT_IMAGE_ALIGNMENT,
+                    DEFAULT_TRANSIENT_IMAGE_ALIGNMENT,
+                    DEFAULT_IMAGE_MEMORY_POOL_KEY,
+                ),
+                ResourceKind::Buffer {
+                    size_bytes,
+                    alignment_bytes,
+                    ..
+                } => (
+                    (*size_bytes).max(DEFAULT_TRANSIENT_BUFFER_ALIGNMENT),
+                    (*alignment_bytes).max(DEFAULT_TRANSIENT_BUFFER_ALIGNMENT),
+                    DEFAULT_BUFFER_MEMORY_POOL_KEY,
+                ),
+            };
+            aliasing_inputs.push(MemoryAliasingInput {
+                resource: ResourceId(i as u32),
+                name: self.resources[i].name.clone(),
+                kind: self.resources[i].transient_kind(),
+                first_pass: first,
+                last_pass: last,
+                size_bytes,
+                alignment_bytes,
+                memory_type_bits: 1_u32,
+                memory_pool_key,
+            });
+        }
+
+        let memory_aliasing_plan = plan_transient_memory_aliasing(&aliasing_inputs);
+
+        let mut pass_alias_barriers: Vec<Vec<PlannedAliasBarrier>> = vec![Vec::new(); pass_count];
+        for alloc in &memory_aliasing_plan.allocations {
+            if alloc.aliased_predecessors.is_empty() {
+                continue;
+            }
+            let Some(&first_pass_idx) = active_order.get(alloc.first_pass as usize) else {
+                continue;
+            };
+            let Some((dst_stage, dst_access)) = res_first_sync[alloc.resource.0 as usize] else {
+                continue;
+            };
+            for &pred_res in &alloc.aliased_predecessors {
+                let Some((pred_stage, pred_access, pred_was_write)) =
+                    res_last_sync[pred_res.0 as usize]
+                else {
+                    continue;
+                };
+                let src_access = if pred_was_write {
+                    pred_access
+                } else {
+                    vk::AccessFlags2::NONE
+                };
+                pass_alias_barriers[first_pass_idx].push(PlannedAliasBarrier {
+                    acquired_resource: alloc.resource,
+                    previous_resource: pred_res,
+                    heap_id: alloc.heap_id,
+                    src_stage: pred_stage,
+                    src_access,
+                    dst_stage,
+                    dst_access,
+                });
+            }
+        }
+
         let mut res_aliased = vec![false; res_count];
         for i in 0..res_count {
-            if let Some(slot_id) = res_alias_slot[i]
-                && slot_member_counts[slot_id as usize] >= 2
-            {
+            let slot_aliased =
+                res_alias_slot[i].is_some_and(|slot_id| slot_member_counts[slot_id as usize] >= 2);
+            let mem_aliased = memory_aliasing_plan.is_memory_aliased(ResourceId(i as u32));
+            if slot_aliased || mem_aliased {
                 res_aliased[i] = true;
             }
         }
+
+        let res_final_buffer_state: Vec<BufferResourceState> =
+            buffer_trackers.into_iter().map(|t| t.state).collect();
 
         Ok(CompiledRenderGraph {
             resources: self.resources,
@@ -1094,15 +1779,43 @@ impl RenderGraphBuilder {
             execution_order,
             exec_pos_of_pass,
             pass_barriers,
+            pass_buffer_barriers,
+            pass_alias_barriers,
             res_first_pass,
             res_last_pass,
             res_aliased,
             res_alias_slot,
             res_final_state: current_states,
+            res_final_buffer_state,
             res_written,
+            memory_aliasing_plan,
             canvas_to_resource: self.canvas_to_resource,
             history_prev_to_resource: self.history_prev_to_resource,
+            bindless_buffer_to_resource: self.bindless_buffer_to_resource,
         })
+    }
+}
+
+const fn merge_readonly_buffer_state(
+    first: BufferResourceState,
+    second: BufferResourceState,
+) -> BufferResourceState {
+    match (first, second) {
+        (BufferResourceState::ComputeShaderRead, BufferResourceState::ComputeShaderRead) => {
+            BufferResourceState::ComputeShaderRead
+        }
+        (BufferResourceState::GraphicsShaderRead, BufferResourceState::GraphicsShaderRead) => {
+            BufferResourceState::GraphicsShaderRead
+        }
+        (
+            BufferResourceState::ComputeShaderRead
+            | BufferResourceState::GraphicsShaderRead
+            | BufferResourceState::ShaderRead,
+            BufferResourceState::ComputeShaderRead
+            | BufferResourceState::GraphicsShaderRead
+            | BufferResourceState::ShaderRead,
+        ) => BufferResourceState::ShaderRead,
+        _ => second,
     }
 }
 
@@ -1139,6 +1852,69 @@ impl PassBuilder<'_> {
         self
     }
 
+    pub fn read_buffer(self, resource: ResourceId, state: BufferResourceState) -> Self {
+        self.read_buffer_range(resource, state, 0, 0)
+    }
+
+    pub fn read_buffer_range(
+        mut self,
+        resource: ResourceId,
+        state: BufferResourceState,
+        offset_bytes: u64,
+        size_bytes: u64,
+    ) -> Self {
+        self.decl.buffer_accesses.push(BufferAccess {
+            resource,
+            state,
+            is_write: false,
+            offset_bytes,
+            size_bytes,
+        });
+        self
+    }
+
+    pub fn write_buffer(self, resource: ResourceId, state: BufferResourceState) -> Self {
+        self.write_buffer_range(resource, state, 0, 0)
+    }
+
+    pub fn write_buffer_range(
+        mut self,
+        resource: ResourceId,
+        state: BufferResourceState,
+        offset_bytes: u64,
+        size_bytes: u64,
+    ) -> Self {
+        self.decl.buffer_accesses.push(BufferAccess {
+            resource,
+            state,
+            is_write: true,
+            offset_bytes,
+            size_bytes,
+        });
+        self
+    }
+
+    pub fn read_write_buffer(self, resource: ResourceId, state: BufferResourceState) -> Self {
+        self.read_write_buffer_range(resource, state, 0, 0)
+    }
+
+    pub fn read_write_buffer_range(
+        mut self,
+        resource: ResourceId,
+        state: BufferResourceState,
+        offset_bytes: u64,
+        size_bytes: u64,
+    ) -> Self {
+        self.decl.buffer_accesses.push(BufferAccess {
+            resource,
+            state,
+            is_write: true,
+            offset_bytes,
+            size_bytes,
+        });
+        self
+    }
+
     pub fn side_effect(mut self) -> Self {
         self.decl.side_effect = true;
         self
@@ -1158,14 +1934,19 @@ pub struct CompiledRenderGraph {
     execution_order: Vec<PassId>,
     exec_pos_of_pass: Vec<Option<u32>>,
     pass_barriers: Vec<Vec<PlannedBarrier>>,
+    pass_buffer_barriers: Vec<Vec<PlannedBufferBarrier>>,
+    pass_alias_barriers: Vec<Vec<PlannedAliasBarrier>>,
     res_first_pass: Vec<Option<u32>>,
     res_last_pass: Vec<Option<u32>>,
     res_aliased: Vec<bool>,
     res_alias_slot: Vec<Option<u32>>,
     res_final_state: Vec<ResourceState>,
+    res_final_buffer_state: Vec<BufferResourceState>,
     res_written: Vec<bool>,
+    memory_aliasing_plan: MemoryAliasingPlan,
     canvas_to_resource: BTreeMap<CanvasId, ResourceId>,
     history_prev_to_resource: BTreeMap<CanvasId, ResourceId>,
+    bindless_buffer_to_resource: BTreeMap<BindlessBufferHandle, ResourceId>,
 }
 
 impl CompiledRenderGraph {
@@ -1277,6 +2058,8 @@ impl CompiledRenderGraph {
         }
 
         let mut history_prev_res_ids: BTreeMap<CanvasId, ResourceId> = BTreeMap::new();
+        let mut bindless_buffer_res_ids: BTreeMap<BindlessBufferHandle, ResourceId> =
+            BTreeMap::new();
         for pass in &plan.passes {
             for binding in &pass.accesses {
                 if binding.access != PassResourceAccess::HistoryPreviousRead {
@@ -1313,11 +2096,25 @@ impl CompiledRenderGraph {
                         builder.declare_canvas(prev_spec, initial_state)
                     });
             }
+            for buf_binding in &pass.buffer_accesses {
+                bindless_buffer_res_ids
+                    .entry(buf_binding.buffer)
+                    .or_insert_with(|| {
+                        builder.import_bindless_buffer(
+                            format!("bindless_buffer_{}", buf_binding.buffer.raw()),
+                            buf_binding.buffer,
+                            buf_binding.size_bytes,
+                            BufferResourceState::External,
+                        )
+                    });
+            }
         }
 
         for pass in &plan.passes {
             let mut pb = builder.add_pass_with_kind(pass.name.clone(), pass.kind);
             let mut recorded_pairs: Vec<(ResourceId, ResourceState)> = Vec::new();
+            let mut recorded_buffers: BTreeMap<ResourceId, (BufferResourceState, u64, u64)> =
+                BTreeMap::new();
             let mut writes_output = false;
 
             for binding in &pass.accesses {
@@ -1342,6 +2139,49 @@ impl CompiledRenderGraph {
                         pb.read(res_id, state)
                     };
                 }
+            }
+
+            for buf_binding in &pass.buffer_accesses {
+                let Some(&buf_res_id) = bindless_buffer_res_ids.get(&buf_binding.buffer) else {
+                    continue;
+                };
+                let state =
+                    BufferResourceState::from_pass_buffer_access(pass.kind, buf_binding.access);
+                recorded_buffers
+                    .entry(buf_res_id)
+                    .and_modify(|(existing_state, existing_offset, existing_size)| {
+                        if *existing_state != state {
+                            if existing_state.is_write() || state.is_write() {
+                                *existing_state = match pass.kind {
+                                    PassKind::Compute => {
+                                        BufferResourceState::ComputeShaderReadWrite
+                                    }
+                                    PassKind::Graphics => {
+                                        BufferResourceState::GraphicsShaderReadWrite
+                                    }
+                                };
+                            } else {
+                                *existing_state =
+                                    merge_readonly_buffer_state(*existing_state, state);
+                            }
+                        }
+                        if *existing_offset != buf_binding.offset_bytes
+                            || *existing_size != buf_binding.size_bytes
+                        {
+                            *existing_offset = 0;
+                            *existing_size = 0;
+                        }
+                    })
+                    .or_insert((state, buf_binding.offset_bytes, buf_binding.size_bytes));
+            }
+            for (buf_res_id, (state, offset_bytes, size_bytes)) in recorded_buffers {
+                pb = if state.is_read_write() {
+                    pb.read_write_buffer_range(buf_res_id, state, offset_bytes, size_bytes)
+                } else if state.is_write() {
+                    pb.write_buffer_range(buf_res_id, state, offset_bytes, size_bytes)
+                } else {
+                    pb.read_buffer_range(buf_res_id, state, offset_bytes, size_bytes)
+                };
             }
 
             if pass.kind == PassKind::Graphics {
@@ -1455,7 +2295,10 @@ impl CompiledRenderGraph {
     pub fn canvas_spec(&self, resource: ResourceId) -> Option<&CanvasResourceSpec> {
         self.resources
             .get(resource.0 as usize)
-            .and_then(|r| r.canvas_spec.as_ref())
+            .and_then(|r| match &r.kind {
+                ResourceKind::Image { canvas_spec, .. } => canvas_spec.as_ref(),
+                ResourceKind::Buffer { .. } => None,
+            })
     }
 
     #[must_use]
@@ -1469,11 +2312,45 @@ impl CompiledRenderGraph {
     }
 
     #[must_use]
+    pub fn bindless_buffer_resource_id(&self, handle: BindlessBufferHandle) -> Option<ResourceId> {
+        self.bindless_buffer_to_resource.get(&handle).copied()
+    }
+
+    #[must_use]
     pub fn alias_slot_of(&self, resource: ResourceId) -> Option<u32> {
         self.res_alias_slot
             .get(resource.0 as usize)
             .copied()
             .flatten()
+    }
+
+    #[must_use]
+    pub const fn memory_aliasing_plan(&self) -> &MemoryAliasingPlan {
+        &self.memory_aliasing_plan
+    }
+
+    #[must_use]
+    pub fn transient_lifetimes(&self) -> Vec<TransientResourceLifetime> {
+        self.memory_aliasing_plan
+            .allocations
+            .iter()
+            .map(|alloc| {
+                let mem_bits = self
+                    .memory_aliasing_plan
+                    .heap_of(alloc.heap_id)
+                    .map_or(1, |h| h.memory_type_bits);
+                TransientResourceLifetime {
+                    resource: alloc.resource,
+                    name: alloc.name.clone(),
+                    kind: alloc.kind,
+                    first_pass: alloc.first_pass,
+                    last_pass: alloc.last_pass,
+                    size_bytes: alloc.size_bytes,
+                    alignment_bytes: alloc.alignment_bytes,
+                    memory_type_bits: mem_bits,
+                }
+            })
+            .collect()
     }
 
     #[must_use]
@@ -1571,7 +2448,10 @@ impl CompiledRenderGraph {
     pub fn initial_state_of(&self, resource: ResourceId) -> ResourceState {
         self.resources
             .get(resource.0 as usize)
-            .map_or(ResourceState::Undefined, |r| r.initial_state)
+            .map_or(ResourceState::Undefined, |r| match &r.kind {
+                ResourceKind::Image { initial_state, .. } => *initial_state,
+                ResourceKind::Buffer { .. } => ResourceState::Undefined,
+            })
     }
 
     #[must_use]
@@ -1580,6 +2460,14 @@ impl CompiledRenderGraph {
             .get(resource.0 as usize)
             .copied()
             .unwrap_or(ResourceState::Undefined)
+    }
+
+    #[must_use]
+    pub fn final_buffer_state_of(&self, resource: ResourceId) -> BufferResourceState {
+        self.res_final_buffer_state
+            .get(resource.0 as usize)
+            .copied()
+            .unwrap_or(BufferResourceState::Undefined)
     }
 
     #[must_use]
@@ -1659,6 +2547,20 @@ impl CompiledRenderGraph {
             .map_or(&[], Vec::as_slice)
     }
 
+    #[must_use]
+    pub fn buffer_barriers_for_pass(&self, pass: PassId) -> &[PlannedBufferBarrier] {
+        self.pass_buffer_barriers
+            .get(pass.0 as usize)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    #[must_use]
+    pub fn alias_barriers_for_pass(&self, pass: PassId) -> &[PlannedAliasBarrier] {
+        self.pass_alias_barriers
+            .get(pass.0 as usize)
+            .map_or(&[], Vec::as_slice)
+    }
+
     pub fn resolve_barriers_for_pass(
         &self,
         pass: PassId,
@@ -1678,9 +2580,7 @@ impl CompiledRenderGraph {
                 && image != vk::Image::null()
             {
                 let (mip_levels, array_layers) = self
-                    .resources
-                    .get(barrier.resource.0 as usize)
-                    .and_then(|r| r.canvas_spec.as_ref())
+                    .canvas_spec(barrier.resource)
                     .map_or((1, 1), |s| (s.mip_levels, s.array_layers));
                 descs.push(barrier.to_image_barrier_desc_with_subresource(
                     image,
@@ -1701,6 +2601,39 @@ impl CompiledRenderGraph {
         Ok(descs)
     }
 
+    pub fn resolve_buffer_barriers_for_pass(
+        &self,
+        pass: PassId,
+        bindings: &[(ResourceId, vk::Buffer)],
+    ) -> Result<Vec<BufferBarrierDesc>, RenderGraphError> {
+        let planned = self.buffer_barriers_for_pass(pass);
+        if planned.is_empty() {
+            return Ok(Vec::new());
+        }
+        let pass_name = self
+            .passes
+            .get(pass.0 as usize)
+            .map_or("<unknown>", |p| p.name.as_str());
+        let mut descs = Vec::with_capacity(planned.len());
+        for barrier in planned {
+            if let Some(&(_, buffer)) = bindings.iter().find(|(id, _)| *id == barrier.resource)
+                && buffer != vk::Buffer::null()
+            {
+                descs.push(barrier.to_buffer_barrier_desc(buffer));
+            } else {
+                let resource_name = self
+                    .resources
+                    .get(barrier.resource.0 as usize)
+                    .map_or("<unknown>", |r| r.name.as_str());
+                return Err(RenderGraphError::MissingBufferBinding {
+                    pass: pass_name.to_owned(),
+                    resource: resource_name.to_owned(),
+                });
+            }
+        }
+        Ok(descs)
+    }
+
     pub fn emit_barriers_for_pass(
         &self,
         device: &ash::Device,
@@ -1709,8 +2642,70 @@ impl CompiledRenderGraph {
         bindings: &[(ResourceId, vk::Image)],
     ) -> Result<(), RenderGraphError> {
         let descs = self.resolve_barriers_for_pass(pass, bindings)?;
-        if !descs.is_empty() {
-            cmd_transition_images(device, cmd, &descs);
+        let alias_planned = self.alias_barriers_for_pass(pass);
+        if alias_planned.is_empty() {
+            if !descs.is_empty() {
+                cmd_transition_images(device, cmd, &descs);
+            }
+            return Ok(());
+        }
+
+        let memory_barriers: Vec<vk::MemoryBarrier2<'_>> = alias_planned
+            .iter()
+            .map(|b| b.to_vk_memory_barrier2())
+            .collect();
+        let planned_img = self.barriers_for_pass(pass);
+        let image_barriers: Vec<vk::ImageMemoryBarrier2<'_>> = descs
+            .iter()
+            .enumerate()
+            .map(|(idx, desc)| {
+                let mut src_stage = desc.src_stage;
+                let mut src_access = desc.src_access;
+                if desc.old_layout == vk::ImageLayout::UNDEFINED
+                    && let Some(pb) = planned_img.get(idx)
+                {
+                    let mut merged_stage = vk::PipelineStageFlags2::empty();
+                    let mut merged_access = vk::AccessFlags2::empty();
+                    for alias_b in alias_planned {
+                        if alias_b.acquired_resource == pb.resource {
+                            merged_stage |= alias_b.src_stage;
+                            merged_access |= alias_b.src_access;
+                        }
+                    }
+                    if !merged_stage.is_empty() {
+                        src_stage = if src_stage == vk::PipelineStageFlags2::TOP_OF_PIPE {
+                            merged_stage
+                        } else {
+                            src_stage | merged_stage
+                        };
+                        src_access |= merged_access;
+                    }
+                }
+                vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(src_stage)
+                    .src_access_mask(src_access)
+                    .dst_stage_mask(desc.dst_stage)
+                    .dst_access_mask(desc.dst_access)
+                    .old_layout(desc.old_layout)
+                    .new_layout(desc.new_layout)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(desc.image)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: desc.aspect,
+                        base_mip_level: 0,
+                        level_count: desc.mip_levels.max(1),
+                        base_array_layer: 0,
+                        layer_count: desc.array_layers.max(1),
+                    })
+            })
+            .collect();
+
+        let dep_info = vk::DependencyInfo::default()
+            .memory_barriers(&memory_barriers)
+            .image_memory_barriers(&image_barriers);
+        unsafe {
+            device.cmd_pipeline_barrier2(cmd, &dep_info);
         }
         Ok(())
     }
@@ -1777,6 +2772,14 @@ impl CompiledRenderGraph {
             let mut reads = Vec::new();
             let mut writes = Vec::new();
             for acc in &pass.accesses {
+                let res_name = self.resources[acc.resource.0 as usize].name.clone();
+                if acc.is_write {
+                    writes.push(res_name);
+                } else {
+                    reads.push(res_name);
+                }
+            }
+            for acc in &pass.buffer_accesses {
                 let res_name = self.resources[acc.resource.0 as usize].name.clone();
                 if acc.is_write {
                     writes.push(res_name);
@@ -2018,8 +3021,8 @@ mod tests {
     use crate::contract::strategy::StrategyFramePlan;
     use crate::diagnostics::{CullingDiagnostics, RenderPassStatus};
     use crate::render_graph::{
-        CompiledRenderGraph, PassExecutionStats, PassId, PlannedBarrier, RenderGraphBuilder,
-        RenderGraphError, ResourceId, ResourceState,
+        BufferResourceState, CompiledRenderGraph, PassExecutionStats, PassId, PlannedBarrier,
+        RenderGraphBuilder, RenderGraphError, ResourceId, ResourceState,
     };
 
     #[test]
@@ -3171,6 +4174,258 @@ mod tests {
                 .iter()
                 .any(|b| b.resource == ddgi_res),
             "external read-only canvas already in FragmentShaderRead must not emit redundant Undefined transition"
+        );
+    }
+
+    #[test]
+    fn transient_memory_aliasing_plan_computes_lifetimes_savings_and_alias_barriers() {
+        let mut builder = RenderGraphBuilder::new();
+        let stage_a = builder.create_transient_image("stage_a", vk::ImageAspectFlags::COLOR);
+        let stage_b = builder.create_transient_image("stage_b", vk::ImageAspectFlags::COLOR);
+        let output = builder.import_image(
+            "output",
+            vk::ImageAspectFlags::COLOR,
+            ResourceState::Undefined,
+        );
+
+        let p0 = builder
+            .add_pass("write_a")
+            .write(stage_a, ResourceState::ColorAttachmentWrite)
+            .build();
+        let p1 = builder
+            .add_pass("consume_a_write_b")
+            .read(stage_a, ResourceState::FragmentShaderRead)
+            .write(stage_b, ResourceState::ColorAttachmentWrite)
+            .build();
+        let p2 = builder
+            .add_pass("consume_b_write_out")
+            .read(stage_b, ResourceState::FragmentShaderRead)
+            .write(output, ResourceState::ColorAttachmentWrite)
+            .side_effect()
+            .build();
+
+        let compiled = builder.compile().expect("graph must compile");
+        assert_eq!(compiled.execution_order(), &[p0, p1, p2]);
+        assert_eq!(compiled.resource_lifetime(stage_a), Some((0, 1)));
+        assert_eq!(compiled.resource_lifetime(stage_b), Some((1, 2)));
+        assert!(
+            !compiled.memory_aliasing_plan().is_memory_aliased(stage_a),
+            "overlapping lifetimes [0,1] and [1,2] must not alias"
+        );
+
+        let mut builder2 = RenderGraphBuilder::new();
+        let a = builder2.create_transient_image("a", vk::ImageAspectFlags::COLOR);
+        let mid = builder2.create_transient_image("mid", vk::ImageAspectFlags::COLOR);
+        let c = builder2.create_transient_image("c", vk::ImageAspectFlags::COLOR);
+        let out =
+            builder2.import_image("out", vk::ImageAspectFlags::COLOR, ResourceState::Undefined);
+
+        let q0 = builder2
+            .add_pass("p0")
+            .write(a, ResourceState::ColorAttachmentWrite)
+            .build();
+        let q1 = builder2
+            .add_pass("p1")
+            .read(a, ResourceState::FragmentShaderRead)
+            .write(mid, ResourceState::ColorAttachmentWrite)
+            .build();
+        let q2 = builder2
+            .add_pass("p2")
+            .read(mid, ResourceState::FragmentShaderRead)
+            .write(c, ResourceState::ColorAttachmentWrite)
+            .build();
+        let q3 = builder2
+            .add_pass("p3")
+            .read(c, ResourceState::FragmentShaderRead)
+            .write(out, ResourceState::ColorAttachmentWrite)
+            .side_effect()
+            .build();
+
+        let compiled2 = builder2.compile().expect("aliased graph must compile");
+        assert_eq!(compiled2.execution_order(), &[q0, q1, q2, q3]);
+        assert_eq!(compiled2.resource_lifetime(a), Some((0, 1)));
+        assert_eq!(compiled2.resource_lifetime(mid), Some((1, 2)));
+        assert_eq!(compiled2.resource_lifetime(c), Some((2, 3)));
+
+        let plan = compiled2.memory_aliasing_plan();
+        assert_eq!(plan.stats.transient_resource_count, 3);
+        assert!(plan.stats.saved_bytes > 0, "a [0,1] and c [2,3] must alias");
+        assert!(plan.is_memory_aliased(a));
+        assert!(plan.is_memory_aliased(c));
+        assert_eq!(plan.predecessors_of(c), &[a]);
+
+        let alias_barriers = compiled2.alias_barriers_for_pass(q2);
+        assert_eq!(alias_barriers.len(), 1);
+        assert_eq!(alias_barriers[0].acquired_resource, c);
+        assert_eq!(alias_barriers[0].previous_resource, a);
+        assert_eq!(
+            alias_barriers[0].src_stage,
+            vk::PipelineStageFlags2::FRAGMENT_SHADER
+        );
+        assert_eq!(alias_barriers[0].src_access, vk::AccessFlags2::NONE);
+        assert_eq!(
+            alias_barriers[0].dst_stage,
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
+        );
+    }
+
+    #[test]
+    fn buffer_dag_orders_raw_war_waw_and_emits_compiled_buffer_barriers() {
+        let mut builder = RenderGraphBuilder::new();
+        let buf = builder.create_transient_buffer("cluster_buf", 4096, 256);
+        let out =
+            builder.import_image("out", vk::ImageAspectFlags::COLOR, ResourceState::Undefined);
+
+        let p_consume = builder
+            .add_pass("consume_buf")
+            .read_buffer(buf, BufferResourceState::GraphicsShaderRead)
+            .write(out, ResourceState::ColorAttachmentWrite)
+            .side_effect()
+            .build();
+        let p_produce = builder
+            .add_pass("produce_buf")
+            .write_buffer(buf, BufferResourceState::ComputeShaderWrite)
+            .build();
+        let unused_buf = builder.create_transient_buffer("unused_buf", 1024, 256);
+        let p_dead = builder
+            .add_pass("dead_pass")
+            .write_buffer(unused_buf, BufferResourceState::ComputeShaderWrite)
+            .build();
+
+        let compiled = builder.compile().expect("buffer DAG must compile");
+        assert_eq!(compiled.execution_order(), &[p_produce, p_consume]);
+        assert!(!compiled.is_pass_executed(p_dead));
+        assert_eq!(compiled.resource_lifetime(buf), Some((0, 1)));
+
+        let barriers = compiled.buffer_barriers_for_pass(p_consume);
+        assert_eq!(barriers.len(), 1);
+        assert_eq!(barriers[0].resource, buf);
+        assert_eq!(
+            barriers[0].old_state,
+            BufferResourceState::ComputeShaderWrite
+        );
+        assert_eq!(
+            barriers[0].new_state,
+            BufferResourceState::GraphicsShaderRead
+        );
+        assert_eq!(
+            compiled.final_buffer_state_of(buf),
+            BufferResourceState::GraphicsShaderRead
+        );
+    }
+
+    #[test]
+    fn buffer_dag_detects_uninitialized_transient_read_and_cycles() {
+        let mut uninit = RenderGraphBuilder::new();
+        let buf = uninit.create_transient_buffer("uninit_buf", 1024, 256);
+        uninit
+            .add_pass("bad_reader")
+            .read_buffer(buf, BufferResourceState::ComputeShaderRead)
+            .side_effect()
+            .build();
+        let err = uninit
+            .compile()
+            .expect_err("uninitialized transient buffer read must fail");
+        assert!(matches!(
+            err,
+            RenderGraphError::InvalidBufferStateTransition { .. }
+        ));
+
+        let mut cyc = RenderGraphBuilder::new();
+        let b0 = cyc.create_transient_buffer("b0", 1024, 256);
+        let b1 = cyc.create_transient_buffer("b1", 1024, 256);
+        cyc.add_pass("a")
+            .read_buffer(b1, BufferResourceState::ComputeShaderRead)
+            .write_buffer(b0, BufferResourceState::ComputeShaderWrite)
+            .side_effect()
+            .build();
+        cyc.add_pass("b")
+            .read_buffer(b0, BufferResourceState::ComputeShaderRead)
+            .write_buffer(b1, BufferResourceState::ComputeShaderWrite)
+            .side_effect()
+            .build();
+        let cyc_err = cyc.compile().expect_err("buffer cycle must fail");
+        assert!(matches!(cyc_err, RenderGraphError::CycleDetected { .. }));
+    }
+
+    #[test]
+    fn strategy_plan_buffer_accesses_drive_dag_and_compiled_barriers() {
+        use crate::contract::bindless::BindlessBufferHandle;
+        use crate::contract::pass_desc::{PassBufferAccess, PassBufferBinding};
+
+        let mut plan = StrategyFramePlan::new(CanvasDesc {
+            name: "out".to_owned(),
+            format: CanvasFormat::Rgba8Unorm,
+            dimension: CanvasDimension::D2,
+            extent: CanvasExtent::FULL_VIEWPORT,
+            mip_levels: 1,
+            msaa_samples: 1,
+            lifetime: CanvasLifetime::Transient,
+            usage: CanvasUsage::COLOR_ATTACHMENT,
+        });
+        let out_id = plan.output_canvas;
+        let cluster_buf = BindlessBufferHandle(7);
+
+        plan.add_pass(PassDesc {
+            name: "cull_clusters".to_owned(),
+            kind: PassKind::Compute,
+            accesses: Vec::new(),
+            buffer_accesses: vec![PassBufferBinding {
+                buffer: cluster_buf,
+                access: PassBufferAccess::ShaderWrite,
+                offset_bytes: 0,
+                size_bytes: 0,
+            }],
+            color_attachments: Vec::new(),
+            depth_stencil_attachment: None,
+            side_effect: false,
+            capture_output: false,
+            commands: Vec::new(),
+        });
+        plan.add_pass(PassDesc {
+            name: "shade_with_clusters".to_owned(),
+            kind: PassKind::Graphics,
+            accesses: vec![PassResourceBinding {
+                canvas: out_id,
+                access: PassResourceAccess::ColorAttachmentWrite,
+            }],
+            buffer_accesses: vec![PassBufferBinding {
+                buffer: cluster_buf,
+                access: PassBufferAccess::ShaderRead,
+                offset_bytes: 0,
+                size_bytes: 0,
+            }],
+            color_attachments: vec![ColorAttachmentDesc {
+                canvas: out_id,
+                load_op: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                store_op: StoreOp::Store,
+                resolve_target: None,
+            }],
+            depth_stencil_attachment: None,
+            side_effect: true,
+            capture_output: true,
+            commands: Vec::new(),
+        });
+
+        let compiled = CompiledRenderGraph::from_strategy_plan(&plan, 128, 128, &BTreeMap::new())
+            .expect("strategy plan with buffer_accesses must compile");
+        assert_eq!(
+            compiled.executed_pass_names(),
+            vec!["cull_clusters", "shade_with_clusters"]
+        );
+        let buf_res = compiled
+            .bindless_buffer_resource_id(cluster_buf)
+            .expect("cluster buffer resource must be registered");
+        let barriers = compiled.buffer_barriers_for_pass(PassId(1));
+        assert_eq!(barriers.len(), 1);
+        assert_eq!(barriers[0].resource, buf_res);
+        assert_eq!(
+            barriers[0].old_state,
+            BufferResourceState::ComputeShaderWrite
+        );
+        assert_eq!(
+            barriers[0].new_state,
+            BufferResourceState::GraphicsShaderRead
         );
     }
 }

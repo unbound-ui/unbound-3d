@@ -5,14 +5,16 @@ use ash::vk;
 
 use crate::contract::bindless::BindlessBufferHandle;
 use crate::contract::pass_desc::{
-    CanvasDimension, CanvasFormat, CanvasId, CanvasLifetime, HistoryResetReason, LoadOp,
-    PassBufferAccess, PassDesc, PassKind, PassResourceAccess, StoreOp,
+    CanvasDimension, CanvasFormat, CanvasId, CanvasLifetime, HistoryResetReason, LoadOp, PassDesc,
+    PassKind, PassResourceAccess, StoreOp,
 };
 use crate::contract::strategy::StrategyFramePlan;
 use crate::diagnostics::{CullingDiagnostics, RenderDiagnosticsSnapshot};
 use crate::error::{RenderError, RenderResult};
+use crate::render_graph::aliasing::MemoryAliasingPlan;
 use crate::render_graph::canvas_pool::{
-    CanvasPool, CanvasResourceSpec, ResolvedCanvas, TransientSlotKey, canvas_usage_to_vk,
+    CanvasPool, CanvasResourceSpec, ResolvedCanvas, TransientSlotAllocationRequest,
+    TransientSlotKey, canvas_usage_to_vk,
 };
 use crate::render_graph::capture::{
     CapturedFrameReport, PassCaptureTarget, PendingCaptureReadback, canvas_capture_format_info,
@@ -25,8 +27,7 @@ use crate::render_graph::{
     CompiledRenderGraph, PassExecutionStats, PassId, RenderGraphError, ResourceId, ResourceState,
 };
 use crate::vk_helpers::{
-    BufferBarrierDesc, DeviceContext, GpuBuffer, ImageBarrierDesc, cmd_pipeline_buffer_barriers,
-    cmd_transition_image, cmd_transition_images, submit_one_time,
+    DeviceContext, GpuBuffer, ImageBarrierDesc, cmd_transition_image, submit_one_time,
 };
 
 pub struct PassExecutionContext<'a> {
@@ -80,6 +81,8 @@ pub struct RenderGraphExecutor {
     canvas_pool: CanvasPool,
     last_diagnostics: RenderDiagnosticsSnapshot,
     last_canvas_final_states: BTreeMap<CanvasId, ResourceState>,
+    last_compiled_aliasing_plan: MemoryAliasingPlan,
+    last_unaliased_transient_vram_bytes: u64,
     frame_count: u64,
     active_inspection: Option<PassInspectionTarget>,
     inspect_blit: Option<DebugInspectBlitRenderer>,
@@ -93,6 +96,8 @@ impl RenderGraphExecutor {
             canvas_pool: CanvasPool::new(),
             last_diagnostics: RenderDiagnosticsSnapshot::default(),
             last_canvas_final_states: BTreeMap::new(),
+            last_compiled_aliasing_plan: MemoryAliasingPlan::default(),
+            last_unaliased_transient_vram_bytes: 0,
             frame_count: 0,
             active_inspection: None,
             inspect_blit: None,
@@ -147,6 +152,26 @@ impl RenderGraphExecutor {
     #[must_use]
     pub fn vram_bytes(&self) -> u64 {
         self.canvas_pool.vram_bytes()
+    }
+
+    #[must_use]
+    pub const fn unaliased_transient_vram_bytes(&self) -> u64 {
+        self.last_unaliased_transient_vram_bytes
+    }
+
+    #[must_use]
+    pub fn transient_heap_count(&self) -> usize {
+        self.canvas_pool.transient_heap_count()
+    }
+
+    #[must_use]
+    pub const fn last_compiled_aliasing_plan(&self) -> &MemoryAliasingPlan {
+        &self.last_compiled_aliasing_plan
+    }
+
+    #[must_use]
+    pub const fn last_memory_aliasing_plan(&self) -> &MemoryAliasingPlan {
+        self.canvas_pool.transient_aliasing_plan()
     }
 
     #[must_use]
@@ -566,8 +591,10 @@ impl RenderGraphExecutor {
             captures_by_pass.entry(cap.pass_id).or_default().push(cap);
         }
 
-        let mut slot_specs: BTreeMap<u32, (TransientSlotKey, vk::ImageUsageFlags)> =
+        let mut slot_specs: BTreeMap<u32, (TransientSlotKey, vk::ImageUsageFlags, u32, u32)> =
             BTreeMap::new();
+        let mut slot_members: BTreeMap<u32, Vec<ResourceId>> = BTreeMap::new();
+        let mut res_to_slot: BTreeMap<ResourceId, u32> = BTreeMap::new();
         for res_idx in 0..compiled.resource_count() {
             let res_id = ResourceId(res_idx as u32);
             let Some(spec) = compiled.canvas_spec(res_id) else {
@@ -580,6 +607,7 @@ impl RenderGraphExecutor {
             let Some(slot_id) = compiled.alias_slot_of(res_id) else {
                 continue;
             };
+            let (first_pass, last_pass) = compiled.resource_lifetime(res_id).unwrap_or((0, 0));
             let key = spec.alias_compatibility_key();
             let mut usage = canvas_usage_to_vk(spec.desc.usage);
             if captured_canvas_ids.contains(&spec.canvas_id) {
@@ -596,21 +624,41 @@ impl RenderGraphExecutor {
             }
             slot_specs
                 .entry(slot_id)
-                .and_modify(|(_, acc_usage)| *acc_usage |= usage)
-                .or_insert((key, usage));
+                .and_modify(|(_, acc_usage, acc_first, acc_last)| {
+                    *acc_usage |= usage;
+                    *acc_first = (*acc_first).min(first_pass);
+                    *acc_last = (*acc_last).max(last_pass);
+                })
+                .or_insert((key, usage, first_pass, last_pass));
+            slot_members.entry(slot_id).or_default().push(res_id);
+            res_to_slot.insert(res_id, slot_id);
         }
 
-        let mut active_slot_ids = Vec::with_capacity(slot_specs.len());
-        let mut slot_resolved: BTreeMap<u32, ResolvedCanvas> = BTreeMap::new();
-        for (slot_id, (key, usage)) in slot_specs {
-            let resolved = self
-                .canvas_pool
-                .ensure_transient_slot(&self.ctx, slot_id, key, usage)?;
-            active_slot_ids.push(slot_id);
-            slot_resolved.insert(slot_id, resolved);
-        }
-        self.canvas_pool
-            .retain_transient_slots(&self.ctx.device, &active_slot_ids);
+        let slot_requests: Vec<TransientSlotAllocationRequest> = slot_specs
+            .into_iter()
+            .map(
+                |(slot_id, (key, usage, first_pass, last_pass))| TransientSlotAllocationRequest {
+                    slot_id,
+                    key,
+                    usage,
+                    first_pass,
+                    last_pass,
+                },
+            )
+            .collect();
+        let slot_resolved = self
+            .canvas_pool
+            .sync_aliased_transient_slots(&self.ctx, &slot_requests)?;
+        let unaliased_transient_vram_bytes: u64 = slot_members
+            .iter()
+            .map(|(&slot_id, members)| {
+                let slot_bytes = self
+                    .canvas_pool
+                    .transient_slot_vram_bytes(slot_id)
+                    .unwrap_or(0);
+                slot_bytes.saturating_mul(members.len() as u64)
+            })
+            .sum();
 
         let mut resource_map: BTreeMap<ResourceId, ResolvedCanvas> = BTreeMap::new();
         let mut canvas_map: BTreeMap<CanvasId, ResolvedCanvas> = BTreeMap::new();
@@ -675,61 +723,22 @@ impl RenderGraphExecutor {
 
         let buffer_map: BTreeMap<BindlessBufferHandle, vk::Buffer> =
             buffer_bindings.iter().copied().collect();
-        let mut buffer_last_state: BTreeMap<
-            BindlessBufferHandle,
-            (vk::PipelineStageFlags2, vk::AccessFlags2, bool),
-        > = BTreeMap::new();
+        let mut resource_to_vk_buffer: BTreeMap<ResourceId, vk::Buffer> = BTreeMap::new();
+        for (&handle, &vk_buf) in &buffer_map {
+            if let Some(res_id) = compiled.bindless_buffer_resource_id(handle) {
+                resource_to_vk_buffer.insert(res_id, vk_buf);
+            }
+        }
         let mut pass_stats = Vec::with_capacity(compiled.execution_order().len());
         let mut indexed_pending: Vec<(usize, PendingCaptureReadback)> =
             Vec::with_capacity(captures.len());
 
-        for &pass_id in compiled.execution_order() {
-            let planned = compiled.barriers_for_pass(pass_id);
-            if !planned.is_empty() {
-                let mut barrier_descs: Vec<ImageBarrierDesc> = Vec::with_capacity(planned.len());
-                for barrier in planned {
-                    let Some(resolved) = resource_map.get(&barrier.resource) else {
-                        destroy_indexed_pending(&self.ctx.device, indexed_pending);
-                        let pass_name = compiled.pass_name(pass_id).unwrap_or("<unknown>");
-                        let res_name = compiled
-                            .resource_name(barrier.resource)
-                            .unwrap_or("<unknown>");
-                        return Err(RenderGraphError::MissingImageBinding {
-                            pass: pass_name.to_owned(),
-                            resource: res_name.to_owned(),
-                        }
-                        .into());
-                    };
-                    if resolved.image == vk::Image::null() {
-                        destroy_indexed_pending(&self.ctx.device, indexed_pending);
-                        let pass_name = compiled.pass_name(pass_id).unwrap_or("<unknown>");
-                        let res_name = compiled
-                            .resource_name(barrier.resource)
-                            .unwrap_or("<unknown>");
-                        return Err(RenderGraphError::MissingImageBinding {
-                            pass: pass_name.to_owned(),
-                            resource: res_name.to_owned(),
-                        }
-                        .into());
-                    }
-                    barrier_descs.push(barrier.to_image_barrier_desc_with_subresource(
-                        resolved.image,
-                        resolved.mip_levels.max(1),
-                        resolved.array_layers,
-                    ));
-                }
-                cmd_transition_images(&self.ctx.device, cmd, &barrier_descs);
-            }
-
+        for (exec_idx, &pass_id) in compiled.execution_order().iter().enumerate() {
             let pass_desc = plan.passes.get(pass_id.0 as usize);
             let pass_kind = compiled.pass_kind(pass_id);
             let pass_name = compiled.pass_name(pass_id).unwrap_or("<unknown>");
 
-            if let Some(desc) = pass_desc
-                && !desc.buffer_accesses.is_empty()
-            {
-                let mut buf_barriers: Vec<BufferBarrierDesc> =
-                    Vec::with_capacity(desc.buffer_accesses.len());
+            if let Some(desc) = pass_desc {
                 for binding in &desc.buffer_accesses {
                     let Some(&vk_buf) = buffer_map.get(&binding.buffer) else {
                         destroy_indexed_pending(&self.ctx.device, indexed_pending);
@@ -745,44 +754,196 @@ impl RenderGraphExecutor {
                             binding.buffer
                         )));
                     }
-                    let (dst_stage, dst_access) =
-                        map_buffer_access_to_vk(pass_kind, binding.access);
-                    let is_write = binding.access.is_write();
-                    if let Some(&(src_stage, src_access, prev_was_write)) =
-                        buffer_last_state.get(&binding.buffer)
-                        && (prev_was_write || is_write)
-                    {
-                        buf_barriers.push(BufferBarrierDesc {
-                            buffer: vk_buf,
-                            src_stage,
-                            src_access: if prev_was_write {
-                                src_access
-                            } else {
-                                vk::AccessFlags2::NONE
-                            },
-                            dst_stage,
-                            dst_access,
-                            offset: binding.offset_bytes,
-                            size: if binding.size_bytes == 0 {
-                                vk::WHOLE_SIZE
-                            } else {
-                                binding.size_bytes
-                            },
-                        });
-                    }
-                    buffer_last_state
-                        .entry(binding.buffer)
-                        .and_modify(|entry| {
-                            if is_write || entry.2 {
-                                *entry = (dst_stage, dst_access, is_write);
-                            } else {
-                                entry.0 |= dst_stage;
-                                entry.1 |= dst_access;
-                            }
-                        })
-                        .or_insert((dst_stage, dst_access, is_write));
                 }
-                cmd_pipeline_buffer_barriers(&self.ctx.device, cmd, &buf_barriers);
+            }
+
+            let planned = compiled.barriers_for_pass(pass_id);
+            let planned_alias = compiled.alias_barriers_for_pass(pass_id);
+            let planned_buffers = compiled.buffer_barriers_for_pass(pass_id);
+
+            let mut memory_barriers: Vec<vk::MemoryBarrier2<'_>> =
+                Vec::with_capacity(planned_alias.len());
+            let mut alias_sync_by_res: BTreeMap<
+                ResourceId,
+                (vk::PipelineStageFlags2, vk::AccessFlags2),
+            > = BTreeMap::new();
+            for alias_b in planned_alias {
+                memory_barriers.push(alias_b.to_vk_memory_barrier2());
+                alias_sync_by_res
+                    .entry(alias_b.acquired_resource)
+                    .and_modify(|(s, a)| {
+                        *s |= alias_b.src_stage;
+                        *a |= alias_b.src_access;
+                    })
+                    .or_insert((alias_b.src_stage, alias_b.src_access));
+            }
+
+            for alloc in &self.canvas_pool.transient_aliasing_plan().allocations {
+                if alloc.first_pass != exec_idx as u32 || alloc.aliased_predecessors.is_empty() {
+                    continue;
+                }
+                let acquired_slot_id = alloc.resource.0;
+                let mut src_stage = vk::PipelineStageFlags2::empty();
+                let mut src_access = vk::AccessFlags2::empty();
+                for prev_slot_res in &alloc.aliased_predecessors {
+                    if let Some(prev_members) = slot_members.get(&prev_slot_res.0) {
+                        for &prev_res in prev_members {
+                            let prev_final = compiled.final_state_of(prev_res);
+                            if prev_final != ResourceState::Undefined {
+                                let (_, st, ac) = prev_final.to_vk_sync();
+                                src_stage |= st;
+                                if prev_final.is_write() {
+                                    src_access |= ac;
+                                }
+                            }
+                        }
+                    }
+                }
+                if src_stage.is_empty() {
+                    continue;
+                }
+                let mut dst_stage = vk::PipelineStageFlags2::empty();
+                let mut dst_access = vk::AccessFlags2::empty();
+                for barrier in planned {
+                    if res_to_slot.get(&barrier.resource) == Some(&acquired_slot_id) {
+                        let (_, st, ac) = barrier.new_state.to_vk_sync();
+                        dst_stage |= st;
+                        dst_access |= ac;
+                        alias_sync_by_res
+                            .entry(barrier.resource)
+                            .and_modify(|(s, a)| {
+                                *s |= src_stage;
+                                *a |= src_access;
+                            })
+                            .or_insert((src_stage, src_access));
+                    }
+                }
+                if !dst_stage.is_empty() {
+                    memory_barriers.push(
+                        vk::MemoryBarrier2::default()
+                            .src_stage_mask(src_stage)
+                            .src_access_mask(src_access)
+                            .dst_stage_mask(dst_stage)
+                            .dst_access_mask(dst_access),
+                    );
+                }
+            }
+
+            let mut image_barriers: Vec<vk::ImageMemoryBarrier2<'_>> =
+                Vec::with_capacity(planned.len());
+            for barrier in planned {
+                let Some(resolved) = resource_map.get(&barrier.resource) else {
+                    destroy_indexed_pending(&self.ctx.device, indexed_pending);
+                    let res_name = compiled
+                        .resource_name(barrier.resource)
+                        .unwrap_or("<unknown>");
+                    return Err(RenderGraphError::MissingImageBinding {
+                        pass: pass_name.to_owned(),
+                        resource: res_name.to_owned(),
+                    }
+                    .into());
+                };
+                if resolved.image == vk::Image::null() {
+                    destroy_indexed_pending(&self.ctx.device, indexed_pending);
+                    let res_name = compiled
+                        .resource_name(barrier.resource)
+                        .unwrap_or("<unknown>");
+                    return Err(RenderGraphError::MissingImageBinding {
+                        pass: pass_name.to_owned(),
+                        resource: res_name.to_owned(),
+                    }
+                    .into());
+                }
+                let desc = barrier.to_image_barrier_desc_with_subresource(
+                    resolved.image,
+                    resolved.mip_levels.max(1),
+                    resolved.array_layers,
+                );
+                let mut src_stage = desc.src_stage;
+                let mut src_access = desc.src_access;
+                if desc.old_layout == vk::ImageLayout::UNDEFINED
+                    && let Some(&(merged_stage, merged_access)) =
+                        alias_sync_by_res.get(&barrier.resource)
+                {
+                    src_stage = if src_stage == vk::PipelineStageFlags2::TOP_OF_PIPE {
+                        merged_stage
+                    } else {
+                        src_stage | merged_stage
+                    };
+                    src_access |= merged_access;
+                }
+                image_barriers.push(
+                    vk::ImageMemoryBarrier2::default()
+                        .src_stage_mask(src_stage)
+                        .src_access_mask(src_access)
+                        .dst_stage_mask(desc.dst_stage)
+                        .dst_access_mask(desc.dst_access)
+                        .old_layout(desc.old_layout)
+                        .new_layout(desc.new_layout)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(desc.image)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: desc.aspect,
+                            base_mip_level: 0,
+                            level_count: desc.mip_levels.max(1),
+                            base_array_layer: 0,
+                            layer_count: desc.array_layers.max(1),
+                        }),
+                );
+            }
+
+            let mut buffer_barriers: Vec<vk::BufferMemoryBarrier2<'_>> =
+                Vec::with_capacity(planned_buffers.len());
+            for barrier in planned_buffers {
+                let Some(&vk_buf) = resource_to_vk_buffer.get(&barrier.resource) else {
+                    destroy_indexed_pending(&self.ctx.device, indexed_pending);
+                    let res_name = compiled
+                        .resource_name(barrier.resource)
+                        .unwrap_or("<unknown>");
+                    return Err(RenderGraphError::MissingBufferBinding {
+                        pass: pass_name.to_owned(),
+                        resource: res_name.to_owned(),
+                    }
+                    .into());
+                };
+                if vk_buf == vk::Buffer::null() {
+                    destroy_indexed_pending(&self.ctx.device, indexed_pending);
+                    let res_name = compiled
+                        .resource_name(barrier.resource)
+                        .unwrap_or("<unknown>");
+                    return Err(RenderGraphError::MissingBufferBinding {
+                        pass: pass_name.to_owned(),
+                        resource: res_name.to_owned(),
+                    }
+                    .into());
+                }
+                let desc = barrier.to_buffer_barrier_desc(vk_buf);
+                buffer_barriers.push(
+                    vk::BufferMemoryBarrier2::default()
+                        .src_stage_mask(desc.src_stage)
+                        .src_access_mask(desc.src_access)
+                        .dst_stage_mask(desc.dst_stage)
+                        .dst_access_mask(desc.dst_access)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .buffer(desc.buffer)
+                        .offset(desc.offset)
+                        .size(desc.size),
+                );
+            }
+
+            if !memory_barriers.is_empty()
+                || !buffer_barriers.is_empty()
+                || !image_barriers.is_empty()
+            {
+                let dep_info = vk::DependencyInfo::default()
+                    .memory_barriers(&memory_barriers)
+                    .buffer_memory_barriers(&buffer_barriers)
+                    .image_memory_barriers(&image_barriers);
+                unsafe {
+                    self.ctx.device.cmd_pipeline_barrier2(cmd, &dep_info);
+                }
             }
 
             let pass_start = Instant::now();
@@ -992,6 +1153,8 @@ impl RenderGraphExecutor {
             final_states.insert(inspected_id, state);
         }
         self.last_canvas_final_states = final_states;
+        self.last_compiled_aliasing_plan = compiled.memory_aliasing_plan().clone();
+        self.last_unaliased_transient_vram_bytes = unaliased_transient_vram_bytes;
         self.last_diagnostics = snapshot.clone();
         self.frame_count = self.frame_count.saturating_add(1);
 
@@ -1011,42 +1174,6 @@ impl RenderGraphExecutor {
 impl Drop for RenderGraphExecutor {
     fn drop(&mut self) {
         self.destroy();
-    }
-}
-
-fn map_buffer_access_to_vk(
-    pass_kind: PassKind,
-    access: PassBufferAccess,
-) -> (vk::PipelineStageFlags2, vk::AccessFlags2) {
-    let shader_stage = match pass_kind {
-        PassKind::Compute => vk::PipelineStageFlags2::COMPUTE_SHADER,
-        PassKind::Graphics => {
-            vk::PipelineStageFlags2::VERTEX_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER
-        }
-    };
-    match access {
-        PassBufferAccess::ShaderRead => (shader_stage, vk::AccessFlags2::SHADER_STORAGE_READ),
-        PassBufferAccess::ShaderWrite => (shader_stage, vk::AccessFlags2::SHADER_STORAGE_WRITE),
-        PassBufferAccess::ShaderReadWrite => (
-            shader_stage,
-            vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
-        ),
-        PassBufferAccess::IndirectCommandRead => (
-            vk::PipelineStageFlags2::DRAW_INDIRECT,
-            vk::AccessFlags2::INDIRECT_COMMAND_READ,
-        ),
-        PassBufferAccess::VertexOrIndexRead => (
-            vk::PipelineStageFlags2::VERTEX_ATTRIBUTE_INPUT | vk::PipelineStageFlags2::INDEX_INPUT,
-            vk::AccessFlags2::VERTEX_ATTRIBUTE_READ | vk::AccessFlags2::INDEX_READ,
-        ),
-        PassBufferAccess::TransferSrc => (
-            vk::PipelineStageFlags2::TRANSFER,
-            vk::AccessFlags2::TRANSFER_READ,
-        ),
-        PassBufferAccess::TransferDst => (
-            vk::PipelineStageFlags2::TRANSFER,
-            vk::AccessFlags2::TRANSFER_WRITE,
-        ),
     }
 }
 
