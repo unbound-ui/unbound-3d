@@ -30,10 +30,19 @@ struct SsgiTracePushConstants {
 
 static const uint SSGI_FLAG_HISTORY_VALID = 1u << 0u;
 static const uint SSGI_FLAG_LINEAR_FALLBACK = 1u << 1u;
+static const uint SSGI_FLAG_IS_ORTHO = 1u << 2u;
+
+bool is_ortho_projection() {
+    uint mode_flags = uint(max(pc.view_row2_flags.w, 0.0) + 0.5);
+    return (mode_flags & SSGI_FLAG_IS_ORTHO) != 0u;
+}
 
 float linearize_reverse_z(float rz) {
     float n = max(pc.view_row0_near.w, 1e-5);
     float f = max(pc.view_row1_far.w, n + 1e-4);
+    if (is_ortho_projection()) {
+        return f - saturate(rz) * (f - n);
+    }
     float denom = n + saturate(rz) * (f - n);
     return (n * f) / max(denom, 1e-6);
 }
@@ -41,9 +50,10 @@ float linearize_reverse_z(float rz) {
 float3 reconstruct_view_pos(float2 uv, float rz) {
     float lin_z = linearize_reverse_z(rz);
     float2 ndc = uv * 2.0 - 1.0;
+    float xy_scale = is_ortho_projection() ? 1.0 : lin_z;
     return float3(
-        ndc.x * pc.proj_params.z * lin_z,
-        ndc.y * pc.proj_params.w * lin_z,
+        ndc.x * pc.proj_params.z * xy_scale,
+        ndc.y * pc.proj_params.w * xy_scale,
         -lin_z
     );
 }
@@ -52,6 +62,11 @@ float3 project_view_to_screen(float3 vp) {
     float n = max(pc.view_row0_near.w, 1e-5);
     float f = max(pc.view_row1_far.w, n + 1e-4);
     float lin_z = max(-vp.z, n);
+    if (is_ortho_projection()) {
+        float2 ndc = float2(vp.x * pc.proj_params.x, vp.y * pc.proj_params.y);
+        float rz = (f - lin_z) / max(f - n, 1e-5);
+        return float3(ndc * 0.5 + 0.5, rz);
+    }
     float2 ndc = float2(vp.x * pc.proj_params.x, vp.y * pc.proj_params.y) / lin_z;
     float rz = ((n * f) / lin_z - n) / max(f - n, 1e-5);
     return float3(ndc * 0.5 + 0.5, rz);

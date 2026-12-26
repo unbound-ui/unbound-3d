@@ -31,6 +31,14 @@ const SSR_FLAG_HISTORY_VALID: u32 = 1 << 0;
 
 const SSR_FLAG_LINEAR_BINARY: u32 = 1 << 1;
 
+const SSR_FLAG_IS_ORTHO: u32 = 1 << 2;
+
+#[inline]
+#[must_use]
+fn is_orthographic_projection(proj: &[[f32; 4]; 4]) -> bool {
+    proj[3][3].abs() > 0.5 && proj[2][3].abs() < 0.5
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum SsrTraceMode {
     #[default]
@@ -400,6 +408,9 @@ impl SsrPart {
         if self.config.trace_mode == SsrTraceMode::LinearBinary {
             mode_flags |= SSR_FLAG_LINEAR_BINARY;
         }
+        if is_orthographic_projection(&frame.proj) {
+            mode_flags |= SSR_FLAG_IS_ORTHO;
+        }
 
         let proj_00 = frame.proj[0][0];
         let proj_11 = frame.proj[1][1];
@@ -635,8 +646,8 @@ mod tests {
     };
 
     use super::{
-        SsrConfig, SsrFrameParams, SsrInputs, SsrPart, SsrTracePushConstants,
-        composite_ssr_energy_conserving_cpu,
+        SSR_FLAG_HISTORY_VALID, SSR_FLAG_IS_ORTHO, SsrConfig, SsrFrameParams, SsrInputs, SsrPart,
+        SsrTracePushConstants, composite_ssr_energy_conserving_cpu,
     };
 
     #[test]
@@ -802,6 +813,100 @@ mod tests {
             } else {
                 baseline_proj_params = Some(pc.proj_params);
             }
+            assert_eq!(
+                (pc.view_row2_flags[3] as u32) & SSR_FLAG_IS_ORTHO,
+                0,
+                "perspective camera {idx} must not set SSR_FLAG_IS_ORTHO"
+            );
         }
+    }
+
+    #[test]
+    fn ssr_orthographic_camera_sets_is_ortho_flag_and_roundtrips_projection() {
+        assert_eq!(core::mem::size_of::<SsrTracePushConstants>(), 128);
+        assert_eq!(core::mem::size_of::<SsrTracePushConstants>() % 16, 0);
+
+        let part = SsrPart::new(SsrConfig::standard()).expect("valid standard ssr cfg");
+        let width = 1920_u32;
+        let height = 1080_u32;
+        let aspect = viewport_aspect(width as f32, height as f32);
+        let half_height = 5.0_f32;
+        let half_width = half_height * aspect;
+        let near = 0.5_f32;
+        let far = 150.0_f32;
+
+        let ortho_cam = CameraState {
+            position: [3.0, 4.0, 10.0],
+            target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            projection: CameraProjection::Orthographic { half_height },
+            near,
+            far,
+        };
+        let params = SsrFrameParams::from_camera(&ortho_cam, width, height, 6, true);
+        assert_eq!(params.proj, camera_projection(&ortho_cam, aspect));
+
+        let mut plan = StrategyFramePlan::new(CanvasDesc {
+            name: "output".to_owned(),
+            format: CanvasFormat::Rgba16Float,
+            dimension: CanvasDimension::D2,
+            extent: CanvasExtent::FULL_VIEWPORT,
+            msaa_samples: 1,
+            mip_levels: 1,
+            lifetime: CanvasLifetime::Transient,
+            usage: CanvasUsage::COLOR_ATTACHMENT,
+        });
+        let dummy_canvas = |plan: &mut StrategyFramePlan, name: &str| {
+            plan.add_canvas(CanvasDesc {
+                name: name.to_owned(),
+                format: CanvasFormat::Rgba16Float,
+                dimension: CanvasDimension::D2,
+                extent: CanvasExtent::FULL_VIEWPORT,
+                msaa_samples: 1,
+                mip_levels: 1,
+                lifetime: CanvasLifetime::Transient,
+                usage: CanvasUsage::SAMPLED,
+            })
+        };
+        let inputs = SsrInputs {
+            hiz_depth: dummy_canvas(&mut plan, "hiz_depth"),
+            prepass_normal: dummy_canvas(&mut plan, "prepass_normal"),
+            motion_vectors: dummy_canvas(&mut plan, "motion_vectors"),
+            prev_hdr: Some(dummy_canvas(&mut plan, "prev_hdr")),
+            prev_hdr_is_history: false,
+            scene_hdr: dummy_canvas(&mut plan, "scene_hdr"),
+            spec_ibl_after_probe: dummy_canvas(&mut plan, "spec_ibl_after_probe"),
+        };
+        part.attach(&mut plan, inputs, params, width, height)
+            .expect("attach ssr pass")
+            .expect("ssr enabled");
+
+        let trace_pass = plan
+            .passes
+            .iter()
+            .find(|p| p.name == "ssr_trace")
+            .expect("ssr_trace pass");
+        let PassCommand::DispatchCompute(dispatch) = &trace_pass.commands[0] else {
+            panic!("expected DispatchCompute in ssr_trace pass");
+        };
+        let pc: &SsrTracePushConstants = bytemuck::from_bytes(&dispatch.push_constants);
+        let flags = pc.view_row2_flags[3] as u32;
+        assert_ne!(flags & SSR_FLAG_HISTORY_VALID, 0);
+        assert_ne!(flags & SSR_FLAG_IS_ORTHO, 0);
+        assert!((pc.proj_params[0] - (1.0 / half_width)).abs() < 1e-6);
+        assert!((pc.proj_params[1] - (1.0 / half_height)).abs() < 1e-6);
+        assert!((pc.proj_params[2] - half_width).abs() < 1e-5);
+        assert!((pc.proj_params[3] - half_height).abs() < 1e-5);
+
+        let sample_vp = [2.25_f32, -1.75_f32, -37.5_f32];
+        let rz = (far - (-sample_vp[2])) / (far - near);
+        let uv_x = sample_vp[0] * pc.proj_params[0] * 0.5 + 0.5;
+        let uv_y = sample_vp[1] * pc.proj_params[1] * 0.5 + 0.5;
+        let rec_lin_z = far - rz.clamp(0.0, 1.0) * (far - near);
+        let rec_x = (uv_x * 2.0 - 1.0) * pc.proj_params[2];
+        let rec_y = (uv_y * 2.0 - 1.0) * pc.proj_params[3];
+        assert!((rec_x - sample_vp[0]).abs() < 1e-5);
+        assert!((rec_y - sample_vp[1]).abs() < 1e-5);
+        assert!((-rec_lin_z - sample_vp[2]).abs() < 1e-4);
     }
 }
