@@ -1054,19 +1054,23 @@ mod tests {
 
     #[test]
     fn parses_import_and_include_directives_ignoring_comments() {
-        let src = r#"
-// import ignored.commented_out;
-/*
-   #include "also_ignored.slangh"
-   import ignored.block_comment;
-*/
-import unbound.camera;
-exported import unbound.lighting;
-__exported import custom.toon_helper;
-import "local/palette.slang";
-#include "shared/noise.slangh"
-#include <unbound/common.slangh>
-"#;
+        let src = concat!(
+            "\n",
+            "/",
+            "/ import ignored.commented_out;\n",
+            "/",
+            "*\n",
+            "   #include \"also_ignored.slangh\"\n",
+            "   import ignored.block_comment;\n",
+            "*",
+            "/\n",
+            "import unbound.camera;\n",
+            "exported import unbound.lighting;\n",
+            "__exported import custom.toon_helper;\n",
+            "import \"local/palette.slang\";\n",
+            "#include \"shared/noise.slangh\"\n",
+            "#include <unbound/common.slangh>\n",
+        );
         let parsed = parse_slang_dependency_directives(src);
         assert_eq!(
             parsed,
