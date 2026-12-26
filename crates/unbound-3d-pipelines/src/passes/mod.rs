@@ -25,6 +25,8 @@ pub mod taa;
 mod taa_shaders_spv;
 pub mod transparent_refraction;
 mod transparent_shaders_spv;
+pub mod volumetric_cloud;
+mod volumetric_cloud_spv;
 pub mod volumetric_fog;
 mod volumetric_fog_spv;
 
@@ -128,6 +130,21 @@ pub use transparent_refraction::{
     TransparentDrawInput, TransparentHeightFogHook, TransparentRefractionConfig,
     TransparentRefractionMaterialParams, TransparentRefractionOutputs, TransparentRefractionPart,
     TransparentRefractionPushConstants, transparent_pbr_vertex_layout,
+};
+pub use volumetric_cloud::{
+    BAYER_2X2_OFFSETS, BAYER_4X4_OFFSETS, CLOUD_DETAIL_NOISE_BYTES, CLOUD_DETAIL_NOISE_DIM,
+    CLOUD_SHAPE_NOISE_BYTES, CLOUD_SHAPE_NOISE_DIM, CLOUD_TOTAL_NOISE_BYTES,
+    CLOUD_WEATHER_MAP_BYTES, CLOUD_WEATHER_MAP_DIM, DEFAULT_CLOUD_BILATERAL_DEPTH_SIGMA,
+    DEFAULT_CLOUD_MAX_MARCH_DISTANCE_M, DEFAULT_CLOUD_SHELL_MAX_M, DEFAULT_CLOUD_SHELL_MIN_M,
+    DEFAULT_CLOUD_SKY_DEPTH_THRESHOLD, DEFAULT_PLANET_RADIUS_M,
+    VOLUMETRIC_CLOUD_NOISE_WORKGROUP_SIZE, VOLUMETRIC_CLOUD_TRACE_WORKGROUP_SIZE,
+    VolumetricCloudAtmosphereInput, VolumetricCloudBindlessHandles,
+    VolumetricCloudCompositePushConstants, VolumetricCloudConfig, VolumetricCloudFrameInput,
+    VolumetricCloudInputs, VolumetricCloudNoiseHandles, VolumetricCloudNoisePushConstants,
+    VolumetricCloudNoiseResources, VolumetricCloudOutputs, VolumetricCloudPart,
+    VolumetricCloudQuality, VolumetricCloudTracePushConstants, VolumetricCloudUniform,
+    bayer_offset_cpu, cloud_history_memory_bytes, compute_cloud_shell_interval_cpu,
+    dual_lobe_phase_cpu, intersect_shifted_sphere_cpu,
 };
 pub use volumetric_fog::{
     FogMode, VOLUMETRIC_FOG_BYTES_PER_VOXEL, VOLUMETRIC_FOG_DEFAULT_EXTINCTION_SCALE,
