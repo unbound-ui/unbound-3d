@@ -12,38 +12,81 @@
 use std::collections::BTreeMap;
 
 use ash::vk;
-use unbound_3d_core::{MaterialHandle, RenderLayerMask};
+use unbound_3d_core::{AlphaMode, MaterialHandle, RenderLayerMask};
 
 use crate::batching::{DrawSortKey, RenderPassBucket};
 use crate::contract::bindless::BindlessBufferHandle;
 use crate::contract::pass_desc::{
-    DispatchComputeCommand, DrawCommand, DrawPrimitive, DrawSortMode,
+    AlphaModeFilter, DispatchComputeCommand, DrawCommand, DrawPrimitive, DrawSortMode,
 };
 use crate::error::{RenderError, RenderResult};
 use crate::instancing::{MeshId, SceneInstance};
 use crate::shader_pipeline::CompiledPipelineInfo;
 
-/// 可渲染实例的附加三队列分桶与量化深度元数据（供 [`DrawPrimitive::FilteredSortedInstances`] 使用）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// 可渲染实例的附加三队列分桶、阴影投射、透明模式与量化深度元数据（供声明式过滤绘制原语使用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SortedInstanceMetadata {
     /// 实例所属三队列渲染排序桶（`Opaque` / `AlphaTest` / `Transparent`）。
     pub pass_bucket: RenderPassBucket,
     /// 相机视距量化深度（`[0, 65535]`，由 [`DrawSortKey::quantize_depth_u16`] 生成）。
     pub quantized_depth: u16,
+    /// 是否参与阴影深度 Pass 投射（默认 `true`，与 [`SceneInstance::cast_shadow`] 一致）。
+    pub cast_shadow: bool,
+    /// 实例材质对应的透明模式类别（`Opaque` / `Mask` / `Blend`）。
+    pub alpha_mode: AlphaModeFilter,
+}
+
+impl Default for SortedInstanceMetadata {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            pass_bucket: RenderPassBucket::Opaque,
+            quantized_depth: 0,
+            cast_shadow: true,
+            alpha_mode: AlphaModeFilter::Opaque,
+        }
+    }
 }
 
 impl SortedInstanceMetadata {
-    /// 构造指定排序桶与量化深度的实例排序元数据。
+    /// 构造指定排序桶与量化深度的实例排序元数据（默认投射阴影并按排序桶推导透明模式）。
     #[inline]
     #[must_use]
     pub const fn new(pass_bucket: RenderPassBucket, quantized_depth: u16) -> Self {
         Self {
             pass_bucket,
             quantized_depth,
+            cast_shadow: true,
+            alpha_mode: AlphaModeFilter::from_pass_bucket(pass_bucket),
         }
     }
 
-    /// 由 [`SceneInstance`] 的世界平移位置与相机位置确定性计算排序元数据。
+    /// 设置实例是否投射阴影。
+    #[inline]
+    #[must_use]
+    pub const fn with_cast_shadow(mut self, cast_shadow: bool) -> Self {
+        self.cast_shadow = cast_shadow;
+        self
+    }
+
+    /// 按核心材质 [`AlphaMode`] 同步设置透明模式类别与对应的三队列排序桶。
+    #[inline]
+    #[must_use]
+    pub const fn with_alpha_mode(mut self, mode: AlphaMode) -> Self {
+        self.alpha_mode = AlphaModeFilter::from_alpha_mode(mode);
+        self.pass_bucket = RenderPassBucket::from_alpha_mode(mode);
+        self
+    }
+
+    /// 显式设置透明模式过滤类别。
+    #[inline]
+    #[must_use]
+    pub const fn with_alpha_mode_filter(mut self, alpha_mode: AlphaModeFilter) -> Self {
+        self.alpha_mode = alpha_mode;
+        self
+    }
+
+    /// 由 [`SceneInstance`] 的世界平移位置、阴影标记、排序桶与相机位置确定性计算过滤与排序元数据。
     #[must_use]
     pub fn from_scene_instance(
         instance: &SceneInstance,
@@ -60,7 +103,92 @@ impl SortedInstanceMetadata {
         Self {
             pass_bucket: instance.pass_bucket,
             quantized_depth: DrawSortKey::quantize_depth_u16(distance, max_distance),
+            cast_shadow: instance.cast_shadow,
+            alpha_mode: AlphaModeFilter::from_pass_bucket(instance.pass_bucket),
         }
+    }
+}
+
+/// 声明式实例过滤与排序统一条件（覆盖 `RenderLayerMask`、`cast_shadow_only`、`alpha_filter`、三队列桶与排序模式）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstanceFilterCriteria {
+    /// Pass 过滤掩码（仅保留 `instance.mask & layer_mask != 0` 的实例）。
+    pub layer_mask: RenderLayerMask,
+    /// 可选通用材质覆盖句柄（`None` 表示沿用实例自身材质句柄）。
+    pub material_override: Option<MaterialHandle>,
+    /// 可选三队列渲染桶过滤（`None` 表示保留全部桶）。
+    pub pass_bucket: Option<RenderPassBucket>,
+    /// 确定性绘制排序模式。
+    pub sort_mode: DrawSortMode,
+    /// 是否仅保留 `cast_shadow == true` 的实例。
+    pub cast_shadow_only: bool,
+    /// 可选透明模式过滤条件（`None` 表示保留全部透明模式）。
+    pub alpha_filter: Option<AlphaModeFilter>,
+}
+
+impl Default for InstanceFilterCriteria {
+    #[inline]
+    fn default() -> Self {
+        Self::new(RenderLayerMask::ALL)
+    }
+}
+
+impl InstanceFilterCriteria {
+    /// 构造默认状态合批优先的层过滤条件。
+    #[inline]
+    #[must_use]
+    pub const fn new(layer_mask: RenderLayerMask) -> Self {
+        Self {
+            layer_mask,
+            material_override: None,
+            pass_bucket: None,
+            sort_mode: DrawSortMode::BatchCoherent,
+            cast_shadow_only: false,
+            alpha_filter: None,
+        }
+    }
+
+    /// 设置材质覆盖句柄。
+    #[inline]
+    #[must_use]
+    pub const fn with_material_override(
+        mut self,
+        material_override: Option<MaterialHandle>,
+    ) -> Self {
+        self.material_override = material_override;
+        self
+    }
+
+    /// 设置三队列排序桶过滤条件。
+    #[inline]
+    #[must_use]
+    pub const fn with_pass_bucket(mut self, pass_bucket: Option<RenderPassBucket>) -> Self {
+        self.pass_bucket = pass_bucket;
+        self
+    }
+
+    /// 设置确定性排序模式。
+    #[inline]
+    #[must_use]
+    pub const fn with_sort_mode(mut self, sort_mode: DrawSortMode) -> Self {
+        self.sort_mode = sort_mode;
+        self
+    }
+
+    /// 设置是否仅保留投射阴影的实例。
+    #[inline]
+    #[must_use]
+    pub const fn with_cast_shadow_only(mut self, cast_shadow_only: bool) -> Self {
+        self.cast_shadow_only = cast_shadow_only;
+        self
+    }
+
+    /// 设置透明模式过滤条件。
+    #[inline]
+    #[must_use]
+    pub const fn with_alpha_filter(mut self, alpha_filter: Option<AlphaModeFilter>) -> Self {
+        self.alpha_filter = alpha_filter;
+        self
     }
 }
 
@@ -160,7 +288,28 @@ pub fn filter_and_sort_instances(
     pass_bucket: Option<RenderPassBucket>,
     sort_mode: DrawSortMode,
 ) -> FilteredInstancePlan {
-    if entries.is_empty() || layer_mask.is_empty() {
+    let criteria = InstanceFilterCriteria::new(layer_mask)
+        .with_material_override(material_override)
+        .with_pass_bucket(pass_bucket)
+        .with_sort_mode(sort_mode);
+    filter_and_sort_instances_with_criteria(entries, metadata, &criteria)
+}
+
+/// 纯 CPU 按完整 [`InstanceFilterCriteria`]（`RenderLayerMask` + `cast_shadow_only` + `alpha_filter`
+/// + `pass_bucket` + `sort_mode`）确定性筛选、排序并合批。
+///
+/// 规则：
+/// - 仅保留同时满足 `entry.visible`、`entry.layer_mask.intersects(criteria.layer_mask)`、
+///   `!criteria.cast_shadow_only || meta.cast_shadow`、`pass_bucket` 与 `alpha_filter` 的实例；
+/// - 若 `metadata` 为 `None` 或长度不足，缺失条目默认按 `Opaque` 桶、`cast_shadow = true`、`quantized_depth = 0` 处理；
+/// - 所有排序模式均采用严格全序决胜，对输入切片排列顺序比特级无关。
+#[must_use]
+pub fn filter_and_sort_instances_with_criteria(
+    entries: &[RenderableInstanceEntry],
+    metadata: Option<&[SortedInstanceMetadata]>,
+    criteria: &InstanceFilterCriteria,
+) -> FilteredInstancePlan {
+    if entries.is_empty() || criteria.layer_mask.is_empty() {
         return FilteredInstancePlan {
             matched_entries: Vec::new(),
             batches: Vec::new(),
@@ -180,20 +329,26 @@ pub fn filter_and_sort_instances(
             .and_then(|slice| slice.get(idx).copied())
             .unwrap_or_default();
         if !entry.visible
-            || !entry.layer_mask.intersects(layer_mask)
-            || pass_bucket.is_some_and(|required| meta.pass_bucket != required)
+            || !entry.layer_mask.intersects(criteria.layer_mask)
+            || (criteria.cast_shadow_only && !meta.cast_shadow)
+            || criteria
+                .pass_bucket
+                .is_some_and(|required| meta.pass_bucket != required)
+            || criteria
+                .alpha_filter
+                .is_some_and(|required| !required.matches_category(meta.alpha_mode))
         {
             filtered_out = filtered_out.saturating_add(1);
             continue;
         }
-        let effective_mat = material_override.unwrap_or(entry.material);
+        let effective_mat = criteria.material_override.unwrap_or(entry.material);
         matched.push((entry, effective_mat, meta));
     }
 
     matched.sort_unstable_by(|(a, mat_a, meta_a), (b, mat_b, meta_b)| {
         let mat_a_u16 = (mat_a.raw() & 0xFFFF) as u16;
         let mat_b_u16 = (mat_b.raw() & 0xFFFF) as u16;
-        match sort_mode {
+        match criteria.sort_mode {
             DrawSortMode::BatchCoherent => meta_a
                 .pass_bucket
                 .cmp(&meta_b.pass_bucket)
@@ -287,13 +442,30 @@ pub fn filter_scene_instances_by_layer(
     instances: &[SceneInstance],
     layer_mask: RenderLayerMask,
 ) -> Vec<SceneInstance> {
+    filter_scene_instances_by_layer_and_shadow(instances, layer_mask, false, None)
+}
+
+/// 纯 CPU 按 64 位 [`RenderLayerMask`]、`cast_shadow_only` 与 [`AlphaModeFilter`] 联合过滤 [`SceneInstance`]。
+#[must_use]
+pub fn filter_scene_instances_by_layer_and_shadow(
+    instances: &[SceneInstance],
+    layer_mask: RenderLayerMask,
+    cast_shadow_only: bool,
+    alpha_filter: Option<AlphaModeFilter>,
+) -> Vec<SceneInstance> {
     if instances.is_empty() || layer_mask.is_empty() {
         return Vec::new();
     }
     let mut out: Vec<SceneInstance> = instances
         .iter()
         .copied()
-        .filter(|inst| inst.visible && inst.layer_mask.intersects(layer_mask))
+        .filter(|inst| {
+            inst.visible
+                && inst.layer_mask.intersects(layer_mask)
+                && (!cast_shadow_only || inst.cast_shadow)
+                && alpha_filter
+                    .is_none_or(|required| required.matches_pass_bucket(inst.pass_bucket))
+        })
         .collect();
     out.sort_unstable_by(|a, b| {
         a.mesh_id
@@ -764,42 +936,36 @@ pub fn record_draw_primitive(
         DrawPrimitive::FilteredInstances {
             layer_mask,
             material_override,
-        } => record_filtered_instances_draw(
-            device,
-            cmd,
-            resolver,
-            layer_mask,
-            material_override,
-            None,
-            DrawSortMode::BatchCoherent,
-        ),
+        } => {
+            let criteria =
+                InstanceFilterCriteria::new(layer_mask).with_material_override(material_override);
+            record_filtered_instances_draw(device, cmd, resolver, &criteria)
+        }
         DrawPrimitive::FilteredSortedInstances {
             layer_mask,
             material_override,
             pass_bucket,
             sort_mode,
-        } => record_filtered_instances_draw(
-            device,
-            cmd,
-            resolver,
-            layer_mask,
-            material_override,
-            pass_bucket,
-            sort_mode,
-        ),
+            cast_shadow_only,
+            alpha_filter,
+        } => {
+            let criteria = InstanceFilterCriteria::new(layer_mask)
+                .with_material_override(material_override)
+                .with_pass_bucket(pass_bucket)
+                .with_sort_mode(sort_mode)
+                .with_cast_shadow_only(cast_shadow_only)
+                .with_alpha_filter(alpha_filter);
+            record_filtered_instances_draw(device, cmd, resolver, &criteria)
+        }
     }
 }
 
 /// 统一执行 [`DrawPrimitive::FilteredInstances`] 与 [`DrawPrimitive::FilteredSortedInstances`] 的合批绘制录制。
-#[allow(clippy::too_many_arguments)]
 fn record_filtered_instances_draw(
     device: &ash::Device,
     cmd: vk::CommandBuffer,
     resolver: &dyn DrawResourceResolver,
-    layer_mask: RenderLayerMask,
-    material_override: Option<MaterialHandle>,
-    pass_bucket: Option<RenderPassBucket>,
-    sort_mode: DrawSortMode,
+    criteria: &InstanceFilterCriteria,
 ) -> RenderResult<DrawExecutionStats> {
     let source = resolver.filtered_instances().ok_or_else(|| {
         RenderError::InvalidInput(
@@ -807,13 +973,10 @@ fn record_filtered_instances_draw(
                 .to_owned(),
         )
     })?;
-    let plan = filter_and_sort_instances(
+    let plan = filter_and_sort_instances_with_criteria(
         source.entries,
         resolver.filtered_instance_metadata(),
-        layer_mask,
-        material_override,
-        pass_bucket,
-        sort_mode,
+        criteria,
     );
     if plan.matched_entries.is_empty() {
         return Ok(DrawExecutionStats {

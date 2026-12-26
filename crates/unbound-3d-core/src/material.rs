@@ -1,6 +1,8 @@
-//! 通用材质句柄（[`MaterialHandle`]）及 Metallic-Roughness PBR 材质模型、贴图色彩空间与 UV 寻址模式定义。
+//! 通用材质句柄（[`MaterialHandle`]）、材质着色标记（[`SurfaceShadingFlags`]）、
+//! 受光权重（[`MaterialReceptionWeights`]）、卡通材质（[`ToonMaterial`]）及 Metallic-Roughness PBR 材质模型定义。
 
 use core::fmt;
+use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 
 use bytemuck::{Pod, Zeroable};
 use serde::{Deserialize, Serialize};
@@ -183,6 +185,690 @@ impl TextureSlot {
         self.address_mode_u = u;
         self.address_mode_v = v;
         self
+    }
+}
+
+/// 材质级受光与风格化特性位掩码（零扩展 96B `GpuInstanceData`，由材质 Uniform 承载）。
+///
+/// 与 CPU/场景级 64 位 [`crate::RenderLayerMask`] 正交分工：
+/// - `RenderLayerMask` 负责 Pass 级几何路由与分桶；
+/// - `SurfaceShadingFlags` 与 [`MaterialReceptionWeights`] 负责单材质对共享 CSM、GTAO、雾效、IBL、局部光源与描边的参与控制。
+#[repr(transparent)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Pod, Zeroable, Serialize, Deserialize,
+)]
+pub struct SurfaceShadingFlags(pub u32);
+
+impl SurfaceShadingFlags {
+    /// 空标记：关闭全部可选环境与阴影接收。
+    pub const EMPTY: Self = Self(0);
+    /// 接收共享方向光 CSM 阴影。
+    pub const RECEIVE_SHADOWS: Self = Self(1 << 0);
+    /// 接收共享屏幕空间 GTAO 环境遮蔽。
+    pub const RECEIVE_AO: Self = Self(1 << 1);
+    /// 接收共享高度雾与大气散射。
+    pub const RECEIVE_FOG: Self = Self(1 << 2);
+    /// 接收基于图像的环境光照（IBL）。
+    pub const RECEIVE_IBL: Self = Self(1 << 3);
+    /// 接收场景局部光源（点光源与聚光灯）。
+    pub const RECEIVE_LOCAL_LIGHTS: Self = Self(1 << 4);
+    /// 允许参与反面外扩描边 Pass。
+    pub const CAST_OUTLINE: Self = Self(1 << 5);
+
+    /// 写实 PBR 材质默认标记：接收阴影、AO、雾效、IBL 与局部光源。
+    pub const DEFAULT_PBR: Self = Self(
+        Self::RECEIVE_SHADOWS.0
+            | Self::RECEIVE_AO.0
+            | Self::RECEIVE_FOG.0
+            | Self::RECEIVE_IBL.0
+            | Self::RECEIVE_LOCAL_LIGHTS.0,
+    );
+
+    /// 卡通 Toon 材质默认标记：接收阴影、AO、雾效、局部光源并启用描边。
+    pub const DEFAULT_TOON: Self = Self(
+        Self::RECEIVE_SHADOWS.0
+            | Self::RECEIVE_AO.0
+            | Self::RECEIVE_FOG.0
+            | Self::RECEIVE_LOCAL_LIGHTS.0
+            | Self::CAST_OUTLINE.0,
+    );
+
+    /// 全部已知标记位的并集。
+    pub const ALL: Self = Self(Self::DEFAULT_PBR.0 | Self::CAST_OUTLINE.0);
+
+    /// 从原始 `u32` 位掩码构造（仅保留已知有效位）。
+    #[inline]
+    #[must_use]
+    pub const fn from_bits_truncate(bits: u32) -> Self {
+        Self(bits & Self::ALL.0)
+    }
+
+    /// 返回底层 `u32` 位掩码。
+    #[inline]
+    #[must_use]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// 判断是否为空标记。
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// 判断是否完整包含 `other` 的全部标记位。
+    #[inline]
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// 判断是否与 `other` 存在任意交集。
+    #[inline]
+    #[must_use]
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    /// 启用指定标记位并返回新掩码。
+    #[inline]
+    #[must_use]
+    pub const fn with(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// 清除指定标记位并返回新掩码。
+    #[inline]
+    #[must_use]
+    pub const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    /// 清除未知保留位，返回确定性消毒后的标记掩码。
+    #[inline]
+    #[must_use]
+    pub const fn sanitized(self) -> Self {
+        Self::from_bits_truncate(self.0)
+    }
+}
+
+impl Default for SurfaceShadingFlags {
+    /// 默认返回 [`Self::DEFAULT_PBR`]，保持写实 PBR 全量接收语义。
+    #[inline]
+    fn default() -> Self {
+        Self::DEFAULT_PBR
+    }
+}
+
+impl BitOr for SurfaceShadingFlags {
+    type Output = Self;
+
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl BitOrAssign for SurfaceShadingFlags {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl BitAnd for SurfaceShadingFlags {
+    type Output = Self;
+
+    #[inline]
+    fn bitand(self, rhs: Self) -> Self::Output {
+        Self(self.0 & rhs.0)
+    }
+}
+
+impl BitAndAssign for SurfaceShadingFlags {
+    #[inline]
+    fn bitand_assign(&mut self, rhs: Self) {
+        self.0 &= rhs.0;
+    }
+}
+
+/// 单材质对共享阴影、环境遮蔽（AO）与雾效的接收权重（范围 `[0.0, 1.0]`）。
+///
+/// 典型同屏混搭用法：
+/// - 写实 PBR 场景：[`Self::FULL`]（`shadow = 1.0, ao = 1.0, fog = 1.0`）；
+/// - 卡通角色脸部：[`Self::TOON_FACE`]（`shadow = 0.0, ao = 0.0, fog = 1.0`）保持通透洁净；
+/// - 卡通角色服饰/头发：[`Self::TOON_CLOTH`]（`shadow = 0.7, ao = 0.25, fog = 1.0`）保留接触层次。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MaterialReceptionWeights {
+    /// 共享 CSM 阴影接收权重（`[0.0, 1.0]`，`0.0` 表示完全不受外部阴影压暗）。
+    pub shadow: f32,
+    /// 共享 GTAO 环境遮蔽接收权重（`[0.0, 1.0]`，`0.0` 表示完全忽略 AO 暗角）。
+    pub ao: f32,
+    /// 共享高度雾/大气雾接收权重（`[0.0, 1.0]`，`0.0` 表示完全免疫雾效）。
+    pub fog: f32,
+}
+
+impl MaterialReceptionWeights {
+    /// 全量接收共享阴影、AO 与雾效（`1.0, 1.0, 1.0`）。
+    pub const FULL: Self = Self {
+        shadow: 1.0,
+        ao: 1.0,
+        fog: 1.0,
+    };
+
+    /// 完全关闭共享阴影、AO 与雾效接收（`0.0, 0.0, 0.0`）。
+    pub const NONE: Self = Self {
+        shadow: 0.0,
+        ao: 0.0,
+        fog: 0.0,
+    };
+
+    /// 卡通角色脸部预设：免疫阴影与 AO 脏斑，保留环境雾融入（`0.0, 0.0, 1.0`）。
+    pub const TOON_FACE: Self = Self {
+        shadow: 0.0,
+        ao: 0.0,
+        fog: 1.0,
+    };
+
+    /// 卡通角色服饰/头发预设：适度接收阴影与轻微 AO 层次（`0.7, 0.25, 1.0`）。
+    pub const TOON_CLOTH: Self = Self {
+        shadow: 0.7,
+        ao: 0.25,
+        fog: 1.0,
+    };
+
+    /// 显式构造材质接收权重。
+    #[inline]
+    #[must_use]
+    pub const fn new(shadow: f32, ao: f32, fog: f32) -> Self {
+        Self { shadow, ao, fog }
+    }
+
+    /// 设置阴影接收权重。
+    #[inline]
+    #[must_use]
+    pub const fn with_shadow(mut self, shadow: f32) -> Self {
+        self.shadow = shadow;
+        self
+    }
+
+    /// 设置环境遮蔽（AO）接收权重。
+    #[inline]
+    #[must_use]
+    pub const fn with_ao(mut self, ao: f32) -> Self {
+        self.ao = ao;
+        self
+    }
+
+    /// 设置雾效接收权重。
+    #[inline]
+    #[must_use]
+    pub const fn with_fog(mut self, fog: f32) -> Self {
+        self.fog = fog;
+        self
+    }
+
+    /// 返回钳制至 `[0.0, 1.0]` 的阴影接收权重（非有限值回退至 `1.0`）。
+    #[inline]
+    #[must_use]
+    pub fn clamped_shadow(&self) -> f32 {
+        sanitize_unit(self.shadow, 1.0)
+    }
+
+    /// 返回钳制至 `[0.0, 1.0]` 的 AO 接收权重（非有限值回退至 `1.0`）。
+    #[inline]
+    #[must_use]
+    pub fn clamped_ao(&self) -> f32 {
+        sanitize_unit(self.ao, 1.0)
+    }
+
+    /// 返回钳制至 `[0.0, 1.0]` 的雾效接收权重（非有限值回退至 `1.0`）。
+    #[inline]
+    #[must_use]
+    pub fn clamped_fog(&self) -> f32 {
+        sanitize_unit(self.fog, 1.0)
+    }
+
+    /// 校验全部权重是否有限且位于 `[0.0, 1.0]` 区间。
+    #[inline]
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.shadow.is_finite()
+            && (0.0..=1.0).contains(&self.shadow)
+            && self.ao.is_finite()
+            && (0.0..=1.0).contains(&self.ao)
+            && self.fog.is_finite()
+            && (0.0..=1.0).contains(&self.fog)
+    }
+
+    /// 返回全部权重经 `[0.0, 1.0]` 钳制且消除 `-0.0` 后的确定性副本。
+    #[inline]
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        Self {
+            shadow: self.clamped_shadow(),
+            ao: self.clamped_ao(),
+            fog: self.clamped_fog(),
+        }
+    }
+
+    /// 结合 [`SurfaceShadingFlags`] 计算生效权重（关闭对应接收位时自动归零）。
+    #[inline]
+    #[must_use]
+    pub fn effective_with_flags(self, flags: SurfaceShadingFlags) -> Self {
+        let s = self.sanitized();
+        Self {
+            shadow: if flags.contains(SurfaceShadingFlags::RECEIVE_SHADOWS) {
+                s.shadow
+            } else {
+                0.0
+            },
+            ao: if flags.contains(SurfaceShadingFlags::RECEIVE_AO) {
+                s.ao
+            } else {
+                0.0
+            },
+            fog: if flags.contains(SurfaceShadingFlags::RECEIVE_FOG) {
+                s.fog
+            } else {
+                0.0
+            },
+        }
+    }
+
+    /// 打包为与 Slang `float4 reception_weights` 对齐的 `[shadow, ao, fog, flags_bits_as_f32]` 向量。
+    #[inline]
+    #[must_use]
+    pub fn pack_gpu_vec4(self, flags: SurfaceShadingFlags) -> [f32; 4] {
+        let eff = self.effective_with_flags(flags);
+        [
+            eff.shadow,
+            eff.ao,
+            eff.fog,
+            f32::from_bits(flags.sanitized().bits()),
+        ]
+    }
+}
+
+impl Default for MaterialReceptionWeights {
+    #[inline]
+    fn default() -> Self {
+        Self::FULL
+    }
+}
+
+/// 风格化卡通（Toon / Cel Shading）材质描述。
+///
+/// 支持多段 Cel Ramp、阶梯高光、视角边缘光、反面外扩描边及独立 [`SurfaceShadingFlags`] /
+/// [`MaterialReceptionWeights`] 调制，直接对接共享无绑定 `unbound/toon_shading.slang` 模块。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToonMaterial {
+    /// 基础反照率乘子（线性 RGBA）。
+    pub base_color: [f32; 4],
+    /// 暗部阴影染色乘子（线性 RGB，默认偏冷色避免暗部发灰）。
+    pub shadow_tint: [f32; 3],
+    /// Cel Ramp 色阶分段数（合法范围 `[2, 8]`，默认 `2`）。
+    pub cel_bands: u32,
+    /// 主色阶明暗交界阈值（`[0.0, 1.0]`，默认 `0.5`）。
+    pub cel_threshold: f32,
+    /// 色阶交界抗锯齿过渡平滑宽度（`[0.0, 1.0]`，默认 `0.04`）。
+    pub cel_smoothness: f32,
+    /// 阶梯高光线性颜色（RGB）。
+    pub specular_color: [f32; 3],
+    /// 阶梯高光光斑覆盖尺寸（`[0.0, 1.0]`，默认 `0.15`）。
+    pub specular_size: f32,
+    /// 阶梯高光边缘平滑宽度（`[0.0, 1.0]`，默认 `0.02`）。
+    pub specular_smoothness: f32,
+    /// 阶梯高光强度倍率（`>= 0.0`，默认 `0.35`）。
+    pub specular_intensity: f32,
+    /// 视角边缘光（Rim Light）线性颜色（RGB）。
+    pub rim_color: [f32; 3],
+    /// 边缘光 Fresnel 幂次（`[0.1, 64.0]`，默认 `3.0`）。
+    pub rim_power: f32,
+    /// 边缘光阶梯阈值（`[0.0, 1.0]`，默认 `0.5`）。
+    pub rim_threshold: f32,
+    /// 边缘光阶梯边缘平滑宽度（`[0.0, 1.0]`，默认 `0.08`）。
+    pub rim_smoothness: f32,
+    /// 边缘光强度倍率（`>= 0.0`，默认 `0.4`）。
+    pub rim_intensity: f32,
+    /// 反面外扩描边颜色（线性 RGBA）。
+    pub outline_color: [f32; 4],
+    /// 反面外扩描边基础宽度（世界单位，`>= 0.0`，默认 `0.015`）。
+    pub outline_width: f32,
+    /// 描边视距自适应缩放下界（世界单位，`>= 0.0`，默认 `0.5`）。
+    pub outline_min_distance: f32,
+    /// 描边视距自适应缩放上界（世界单位，`>= outline_min_distance`，默认 `25.0`）。
+    pub outline_max_distance: f32,
+    /// 材质级受光与特性位掩码（默认 [`SurfaceShadingFlags::DEFAULT_TOON`]）。
+    pub shading_flags: SurfaceShadingFlags,
+    /// 材质级共享阴影/AO/雾效接收权重（默认 [`MaterialReceptionWeights::FULL`]）。
+    pub reception_weights: MaterialReceptionWeights,
+    /// 透明裁剪与混合模式（默认 [`AlphaMode::Opaque`]）。
+    pub alpha_mode: AlphaMode,
+    /// 是否关闭背面剔除进行双面渲染。
+    pub double_sided: bool,
+    /// sRGB `BaseColor` 纹理槽位。
+    pub base_color_texture: Option<TextureSlot>,
+    /// sRGB Cel Ramp 查找表纹理槽位（可选，未绑定时由数学多段 Ramp 计算）。
+    pub ramp_texture: Option<TextureSlot>,
+    /// 线性切线空间 `Normal` 纹理槽位。
+    pub normal_texture: Option<TextureSlot>,
+}
+
+impl Default for ToonMaterial {
+    fn default() -> Self {
+        Self {
+            base_color: [1.0, 1.0, 1.0, 1.0],
+            shadow_tint: [0.55, 0.52, 0.65],
+            cel_bands: 2,
+            cel_threshold: 0.5,
+            cel_smoothness: 0.04,
+            specular_color: [1.0, 1.0, 1.0],
+            specular_size: 0.15,
+            specular_smoothness: 0.02,
+            specular_intensity: 0.35,
+            rim_color: [1.0, 1.0, 1.0],
+            rim_power: 3.0,
+            rim_threshold: 0.5,
+            rim_smoothness: 0.08,
+            rim_intensity: 0.4,
+            outline_color: [0.08, 0.06, 0.1, 1.0],
+            outline_width: 0.015,
+            outline_min_distance: 0.5,
+            outline_max_distance: 25.0,
+            shading_flags: SurfaceShadingFlags::DEFAULT_TOON,
+            reception_weights: MaterialReceptionWeights::FULL,
+            alpha_mode: AlphaMode::Opaque,
+            double_sided: false,
+            base_color_texture: None,
+            ramp_texture: None,
+            normal_texture: None,
+        }
+    }
+}
+
+impl ToonMaterial {
+    /// 合法 Cel Ramp 最小分段数。
+    pub const MIN_CEL_BANDS: u32 = 2;
+    /// 合法 Cel Ramp 最大分段数。
+    pub const MAX_CEL_BANDS: u32 = 8;
+
+    /// 设置基础反照率 RGBA 因子。
+    #[must_use]
+    pub const fn with_base_color(mut self, base_color: [f32; 4]) -> Self {
+        self.base_color = base_color;
+        self
+    }
+
+    /// 设置暗部阴影染色 RGB 乘子。
+    #[must_use]
+    pub const fn with_shadow_tint(mut self, shadow_tint: [f32; 3]) -> Self {
+        self.shadow_tint = shadow_tint;
+        self
+    }
+
+    /// 设置 Cel Ramp 分段数、主交界阈值与平滑宽度。
+    #[must_use]
+    pub const fn with_cel_ramp(mut self, bands: u32, threshold: f32, smoothness: f32) -> Self {
+        self.cel_bands = bands;
+        self.cel_threshold = threshold;
+        self.cel_smoothness = smoothness;
+        self
+    }
+
+    /// 设置阶梯高光颜色、尺寸、平滑度与强度。
+    #[must_use]
+    pub const fn with_specular(
+        mut self,
+        color: [f32; 3],
+        size: f32,
+        smoothness: f32,
+        intensity: f32,
+    ) -> Self {
+        self.specular_color = color;
+        self.specular_size = size;
+        self.specular_smoothness = smoothness;
+        self.specular_intensity = intensity;
+        self
+    }
+
+    /// 设置视角边缘光颜色、幂次、阈值、平滑度与强度。
+    #[must_use]
+    pub const fn with_rim(
+        mut self,
+        color: [f32; 3],
+        power: f32,
+        threshold: f32,
+        smoothness: f32,
+        intensity: f32,
+    ) -> Self {
+        self.rim_color = color;
+        self.rim_power = power;
+        self.rim_threshold = threshold;
+        self.rim_smoothness = smoothness;
+        self.rim_intensity = intensity;
+        self
+    }
+
+    /// 设置反面外扩描边颜色、基础宽度与视距钳制区间。
+    #[must_use]
+    pub const fn with_outline(
+        mut self,
+        color: [f32; 4],
+        width: f32,
+        min_distance: f32,
+        max_distance: f32,
+    ) -> Self {
+        self.outline_color = color;
+        self.outline_width = width;
+        self.outline_min_distance = min_distance;
+        self.outline_max_distance = max_distance;
+        self
+    }
+
+    /// 设置材质级受光与特性位掩码。
+    #[must_use]
+    pub const fn with_shading_flags(mut self, flags: SurfaceShadingFlags) -> Self {
+        self.shading_flags = flags;
+        self
+    }
+
+    /// 设置材质级共享阴影/AO/雾效接收权重。
+    #[must_use]
+    pub const fn with_reception_weights(mut self, weights: MaterialReceptionWeights) -> Self {
+        self.reception_weights = weights;
+        self
+    }
+
+    /// 设置透明裁剪与混合模式。
+    #[must_use]
+    pub const fn with_alpha_mode(mut self, alpha_mode: AlphaMode) -> Self {
+        self.alpha_mode = alpha_mode;
+        self
+    }
+
+    /// 设置是否双面渲染。
+    #[must_use]
+    pub const fn with_double_sided(mut self, double_sided: bool) -> Self {
+        self.double_sided = double_sided;
+        self
+    }
+
+    /// 绑定 `BaseColor` 纹理（自动规范为 [`TextureColorSpace::Srgb`]）。
+    #[must_use]
+    pub const fn with_base_color_texture(mut self, mut slot: TextureSlot) -> Self {
+        slot.color_space = TextureColorSpace::Srgb;
+        self.base_color_texture = Some(slot);
+        self
+    }
+
+    /// 绑定 Cel Ramp 查找表纹理（自动规范为 [`TextureColorSpace::Srgb`]）。
+    #[must_use]
+    pub const fn with_ramp_texture(mut self, mut slot: TextureSlot) -> Self {
+        slot.color_space = TextureColorSpace::Srgb;
+        self.ramp_texture = Some(slot);
+        self
+    }
+
+    /// 绑定切线空间 `Normal` 纹理（自动规范为 [`TextureColorSpace::Linear`]）。
+    #[must_use]
+    pub const fn with_normal_texture(mut self, mut slot: TextureSlot) -> Self {
+        slot.color_space = TextureColorSpace::Linear;
+        self.normal_texture = Some(slot);
+        self
+    }
+
+    /// 返回钳制至 `[2, 8]` 的 Cel Ramp 分段数。
+    #[inline]
+    #[must_use]
+    pub const fn clamped_cel_bands(&self) -> u32 {
+        if self.cel_bands < Self::MIN_CEL_BANDS {
+            Self::MIN_CEL_BANDS
+        } else if self.cel_bands > Self::MAX_CEL_BANDS {
+            Self::MAX_CEL_BANDS
+        } else {
+            self.cel_bands
+        }
+    }
+
+    /// 结合自身 [`Self::shading_flags`] 返回最终生效的阴影/AO/雾效接收权重。
+    #[inline]
+    #[must_use]
+    pub fn effective_reception_weights(&self) -> MaterialReceptionWeights {
+        self.reception_weights
+            .effective_with_flags(self.shading_flags)
+    }
+
+    /// 校验全部标量、颜色、描边视距区间、受光权重与透明模式是否有限且位于合法区间。
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.base_color[0].is_finite()
+            && self.base_color[0] >= 0.0
+            && self.base_color[1].is_finite()
+            && self.base_color[1] >= 0.0
+            && self.base_color[2].is_finite()
+            && self.base_color[2] >= 0.0
+            && self.base_color[3].is_finite()
+            && (0.0..=1.0).contains(&self.base_color[3])
+            && self
+                .shadow_tint
+                .iter()
+                .all(|c| c.is_finite() && (0.0..=1.0).contains(c))
+            && (Self::MIN_CEL_BANDS..=Self::MAX_CEL_BANDS).contains(&self.cel_bands)
+            && self.cel_threshold.is_finite()
+            && (0.0..=1.0).contains(&self.cel_threshold)
+            && self.cel_smoothness.is_finite()
+            && (0.0..=1.0).contains(&self.cel_smoothness)
+            && self
+                .specular_color
+                .iter()
+                .all(|c| c.is_finite() && *c >= 0.0)
+            && self.specular_size.is_finite()
+            && (0.0..=1.0).contains(&self.specular_size)
+            && self.specular_smoothness.is_finite()
+            && (0.0..=1.0).contains(&self.specular_smoothness)
+            && self.specular_intensity.is_finite()
+            && self.specular_intensity >= 0.0
+            && self.rim_color.iter().all(|c| c.is_finite() && *c >= 0.0)
+            && self.rim_power.is_finite()
+            && (0.1..=64.0).contains(&self.rim_power)
+            && self.rim_threshold.is_finite()
+            && (0.0..=1.0).contains(&self.rim_threshold)
+            && self.rim_smoothness.is_finite()
+            && (0.0..=1.0).contains(&self.rim_smoothness)
+            && self.rim_intensity.is_finite()
+            && self.rim_intensity >= 0.0
+            && self.outline_color[0].is_finite()
+            && self.outline_color[0] >= 0.0
+            && self.outline_color[1].is_finite()
+            && self.outline_color[1] >= 0.0
+            && self.outline_color[2].is_finite()
+            && self.outline_color[2] >= 0.0
+            && self.outline_color[3].is_finite()
+            && (0.0..=1.0).contains(&self.outline_color[3])
+            && self.outline_width.is_finite()
+            && self.outline_width >= 0.0
+            && self.outline_min_distance.is_finite()
+            && self.outline_min_distance >= 0.0
+            && self.outline_max_distance.is_finite()
+            && self.outline_max_distance >= self.outline_min_distance
+            && self.shading_flags == self.shading_flags.sanitized()
+            && self.reception_weights.is_valid()
+            && self.alpha_mode.is_valid()
+    }
+
+    /// 确定性消毒全部卡通材质参数、描边视距区间、受光权重与贴图色彩空间约定。
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        let min_dist = sanitize_non_negative(self.outline_min_distance, 0.5);
+        let max_dist = sanitize_non_negative(self.outline_max_distance, 25.0).max(min_dist);
+        let rim_power = if self.rim_power.is_finite() {
+            canonicalize_f32(self.rim_power.clamp(0.1, 64.0))
+        } else {
+            3.0
+        };
+        Self {
+            base_color: [
+                sanitize_non_negative(self.base_color[0], 1.0),
+                sanitize_non_negative(self.base_color[1], 1.0),
+                sanitize_non_negative(self.base_color[2], 1.0),
+                sanitize_unit(self.base_color[3], 1.0),
+            ],
+            shadow_tint: [
+                sanitize_unit(self.shadow_tint[0], 0.55),
+                sanitize_unit(self.shadow_tint[1], 0.52),
+                sanitize_unit(self.shadow_tint[2], 0.65),
+            ],
+            cel_bands: self.clamped_cel_bands(),
+            cel_threshold: sanitize_unit(self.cel_threshold, 0.5),
+            cel_smoothness: sanitize_unit(self.cel_smoothness, 0.04),
+            specular_color: [
+                sanitize_non_negative(self.specular_color[0], 1.0),
+                sanitize_non_negative(self.specular_color[1], 1.0),
+                sanitize_non_negative(self.specular_color[2], 1.0),
+            ],
+            specular_size: sanitize_unit(self.specular_size, 0.15),
+            specular_smoothness: sanitize_unit(self.specular_smoothness, 0.02),
+            specular_intensity: sanitize_non_negative(self.specular_intensity, 0.35),
+            rim_color: [
+                sanitize_non_negative(self.rim_color[0], 1.0),
+                sanitize_non_negative(self.rim_color[1], 1.0),
+                sanitize_non_negative(self.rim_color[2], 1.0),
+            ],
+            rim_power,
+            rim_threshold: sanitize_unit(self.rim_threshold, 0.5),
+            rim_smoothness: sanitize_unit(self.rim_smoothness, 0.08),
+            rim_intensity: sanitize_non_negative(self.rim_intensity, 0.4),
+            outline_color: [
+                sanitize_non_negative(self.outline_color[0], 0.08),
+                sanitize_non_negative(self.outline_color[1], 0.06),
+                sanitize_non_negative(self.outline_color[2], 0.1),
+                sanitize_unit(self.outline_color[3], 1.0),
+            ],
+            outline_width: sanitize_non_negative(self.outline_width, 0.015),
+            outline_min_distance: min_dist,
+            outline_max_distance: canonicalize_f32(max_dist),
+            shading_flags: self.shading_flags.sanitized(),
+            reception_weights: self.reception_weights.sanitized(),
+            alpha_mode: self.alpha_mode.sanitized(),
+            double_sided: self.double_sided,
+            base_color_texture: self.base_color_texture.map(|mut slot| {
+                slot.color_space = TextureColorSpace::Srgb;
+                slot
+            }),
+            ramp_texture: self.ramp_texture.map(|mut slot| {
+                slot.color_space = TextureColorSpace::Srgb;
+                slot
+            }),
+            normal_texture: self.normal_texture.map(|mut slot| {
+                slot.color_space = TextureColorSpace::Linear;
+                slot
+            }),
+        }
     }
 }
 
