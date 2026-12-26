@@ -7,10 +7,12 @@ use unbound_3d_render::vk_helpers::{
     DeviceContext, GpuBuffer, GpuImage, ImageBarrierDesc, ImageDesc, cmd_transition_image,
 };
 use unbound_3d_render::{
-    HeadlessDevice, MeshId, RenderDiagnosticsSnapshot, RenderError, RenderResult, SceneInstance,
-    TextureRgba8,
+    BindlessPoolStats, BindlessReclaimStats, HeadlessDevice, MeshId, RenderDiagnosticsSnapshot,
+    RenderError, RenderResult, SceneInstance, TextureRgba8,
 };
 
+use crate::hdri::HdriImage;
+use crate::ibl_bake::IblRuntime;
 use crate::renderer::{PbrRenderer, RenderPassInput};
 
 struct OffscreenTarget {
@@ -117,6 +119,58 @@ impl HeadlessPbrRenderer {
     #[must_use]
     pub const fn renderer(&self) -> &PbrRenderer {
         &self.renderer
+    }
+
+    /// 返回内部 [`PbrRenderer`] 可变引用。
+    #[must_use]
+    pub const fn renderer_mut(&mut self) -> &mut PbrRenderer {
+        &mut self.renderer
+    }
+
+    /// 返回内部 GPU Compute IBL 运行时只读引用。
+    #[must_use]
+    pub const fn ibl_runtime(&self) -> &IblRuntime {
+        self.renderer.ibl_runtime()
+    }
+
+    /// 返回全局 Bindless 资源池统计信息。
+    #[must_use]
+    pub fn bindless_pool_stats(&self) -> BindlessPoolStats {
+        self.renderer.bindless_pool_stats()
+    }
+
+    /// 解码 `.hdr` / `.exr` 字节流、执行 GPU Compute IBL 烘焙并立即切换环境光。
+    pub fn load_hdri_bytes(&mut self, bytes: &[u8]) -> RenderResult<HdriImage> {
+        self.renderer.load_hdri_bytes(bytes)
+    }
+
+    /// 从线性 [`HdriImage`] 执行 GPU Compute IBL 烘焙并立即切换环境光。
+    pub fn load_hdri_image(&mut self, hdri: &HdriImage) -> RenderResult<()> {
+        self.renderer.load_hdri_image(hdri)
+    }
+
+    /// 从线性 [`HdriImage`] 烘焙新环境光并装入双槽位过渡槽 B（`pending`）。
+    pub fn stage_pending_hdri_image(
+        &mut self,
+        hdri: &HdriImage,
+        initial_blend: f32,
+    ) -> RenderResult<()> {
+        self.renderer.stage_pending_hdri_image(hdri, initial_blend)
+    }
+
+    /// 更新双槽位环境光平滑过渡权重（`0.0..=1.0`）。
+    pub fn set_ibl_blend(&mut self, blend: f32) -> RenderResult<()> {
+        self.renderer.set_ibl_blend(blend)
+    }
+
+    /// 晋升双槽位过渡槽 B 为主环境槽 A，并将旧环境排入 `FrameGeneration` 延迟销毁。
+    pub fn commit_pending_ibl(&mut self) -> RenderResult<()> {
+        self.renderer.commit_pending_ibl()
+    }
+
+    /// 推进 Bindless 帧世代并立即回收已完成的延迟销毁资源。
+    pub fn reclaim_bindless(&mut self) -> RenderResult<BindlessReclaimStats> {
+        self.renderer.reclaim_bindless()
     }
 
     /// 返回最近一帧的纯数据渲染诊断快照。
@@ -297,6 +351,144 @@ impl HeadlessPbrRenderer {
             .readback
             .read_bytes(&ctx.device, byte_len)
     }
+
+    /// 执行前向 PBR 主通道并直接回读未 Tonemap 的线性 HDR 像素（`R16G16B16A16_SFLOAT` 解码为 `[f32; 4]`），
+    /// 供白炉能量守恒测试直接校验精确线性辐射度与零 NaN / Inf。
+    pub fn render_hdr_linear_f32(
+        &mut self,
+        input: &RenderPassInput,
+    ) -> RenderResult<Vec<[f32; 4]>> {
+        let w = input.target_width;
+        let h = input.target_height;
+        if w == 0 || h == 0 {
+            return Err(RenderError::InvalidInput(
+                "offscreen target dimensions must be non-zero".to_owned(),
+            ));
+        }
+        let ctx = self.device.device_context().clone();
+        let renderer = &mut self.renderer;
+        self.device
+            .submit_one_time(|cmd| renderer.pre_render(cmd, input))?;
+
+        let (hdr_image, hdr_w, hdr_h) =
+            self.renderer.hdr_resolved_color_image().ok_or_else(|| {
+                RenderError::InvalidInput(
+                    "hdr resolved target unavailable after pre_render".to_owned(),
+                )
+            })?;
+        let byte_len = (hdr_w as usize)
+            .checked_mul(hdr_h as usize)
+            .and_then(|px| px.checked_mul(8))
+            .ok_or_else(|| {
+                RenderError::InvalidInput("hdr linear readback byte length overflow".to_owned())
+            })?;
+        let mut readback = GpuBuffer::new(
+            &ctx,
+            byte_len as vk::DeviceSize,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )?;
+        let readback_buf = readback.buffer;
+
+        self.device.submit_one_time(|cmd| {
+            cmd_transition_image(
+                &ctx.device,
+                cmd,
+                ImageBarrierDesc {
+                    image: hdr_image,
+                    aspect: vk::ImageAspectFlags::COLOR,
+                    src_stage: vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    src_access: vk::AccessFlags2::SHADER_SAMPLED_READ,
+                    dst_stage: vk::PipelineStageFlags2::COPY,
+                    dst_access: vk::AccessFlags2::TRANSFER_READ,
+                    old_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    new_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    mip_levels: 1,
+                    array_layers: 1,
+                },
+            );
+            let region = vk::BufferImageCopy::default()
+                .buffer_offset(0)
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_extent(vk::Extent3D {
+                    width: hdr_w,
+                    height: hdr_h,
+                    depth: 1,
+                });
+            unsafe {
+                ctx.device.cmd_copy_image_to_buffer(
+                    cmd,
+                    hdr_image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    readback_buf,
+                    std::slice::from_ref(&region),
+                );
+            }
+            cmd_transition_image(
+                &ctx.device,
+                cmd,
+                ImageBarrierDesc {
+                    image: hdr_image,
+                    aspect: vk::ImageAspectFlags::COLOR,
+                    src_stage: vk::PipelineStageFlags2::COPY,
+                    src_access: vk::AccessFlags2::TRANSFER_READ,
+                    dst_stage: vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    dst_access: vk::AccessFlags2::SHADER_SAMPLED_READ,
+                    old_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    mip_levels: 1,
+                    array_layers: 1,
+                },
+            );
+            Ok(())
+        })?;
+
+        let raw = readback.read_bytes(&ctx.device, byte_len)?;
+        readback.destroy(&ctx.device);
+
+        let mut pixels = Vec::with_capacity((hdr_w as usize) * (hdr_h as usize));
+        for chunk in raw.as_chunks::<8>().0 {
+            let r = f16_bits_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+            let g = f16_bits_to_f32(u16::from_le_bytes([chunk[2], chunk[3]]));
+            let b = f16_bits_to_f32(u16::from_le_bytes([chunk[4], chunk[5]]));
+            let a = f16_bits_to_f32(u16::from_le_bytes([chunk[6], chunk[7]]));
+            pixels.push([r, g, b, a]);
+        }
+        Ok(pixels)
+    }
+}
+
+/// IEEE 754 binary16（`R16G16B16A16_SFLOAT`）按位解码为 `f32`（保留 NaN / Inf 以供白炉零异常校验）。
+fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits >> 15) << 31;
+    let exp = u32::from((bits >> 10) & 0x1F);
+    let mant = u32::from(bits & 0x03FF);
+    let f32_bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            // 次正规数归一化。
+            let mut m = mant;
+            let mut e: i32 = -14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03FF;
+            sign | (((e + 127) as u32) << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        // Inf 或 NaN。
+        sign | (0xFF << 23) | (mant << 13)
+    } else {
+        sign | ((exp + 112) << 23) | (mant << 13)
+    };
+    f32::from_bits(f32_bits)
 }
 
 impl Drop for HeadlessPbrRenderer {

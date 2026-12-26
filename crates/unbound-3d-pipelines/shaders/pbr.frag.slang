@@ -1,6 +1,8 @@
 // PBR 主通道片元着色器（Slang）：支持完整 PBR + IBL + CSM 多级联 PCF 阴影 + 多光源（点光/聚光）+ 12 种诊断着色模式。
 
+import unbound.bindless;
 import unbound.csm_shadow;
+import unbound.gi;
 import unbound.lighting;
 
 import unbound.pbr_extensions;
@@ -26,12 +28,6 @@ struct PbrPushConstants {
 [[vk::binding(0, 0)]]
 ConstantBuffer<FrameUniform> frame_ubo;
 
-[[vk::binding(1, 0)]]
-Sampler2D u_brdf_lut;
-
-[[vk::binding(2, 0)]]
-SamplerCube u_prefilter_env;
-
 [[vk::binding(3, 0)]]
 Sampler2D u_shadow_map;
 
@@ -43,6 +39,9 @@ ConstantBuffer<CsmShadowUniform> csm_ubo;
 
 [[vk::binding(7, 0)]]
 ConstantBuffer<LightBuffer> light_ubo;
+
+[[vk::binding(8, 0)]]
+ConstantBuffer<EnvironmentConstants> env_ubo;
 
 [[vk::binding(0, 1)]]
 ConstantBuffer<PbrMaterialSlot> mat_ubo;
@@ -59,6 +58,18 @@ Sampler2D u_orm_tex;
 [[vk::binding(4, 1)]]
 Sampler2D u_emissive_tex;
 
+[[vk::binding(0, 2)]]
+Texture2D bindless_textures[];
+
+[[vk::binding(1, 2)]]
+SamplerState bindless_samplers[];
+
+[[vk::binding(2, 2)]]
+StructuredBuffer<GpuSh9Probe> bindless_sh9_probes[];
+
+[[vk::binding(4, 2)]]
+TextureCube bindless_cubemaps[];
+
 [[vk::push_constant]]
 PbrPushConstants pc;
 
@@ -73,7 +84,65 @@ struct FsInput {
 };
 
 static const float PI = 3.14159265359;
-static const float MAX_PREFILTER_LOD = 4.0;
+
+// 通过全局 Bindless Set 2 采样双槽位预滤波镜面反射 Cubemap，并在 `env_blend > 0` 时平滑过渡。
+float3 sample_ibl_prefilter(float3 dir, float roughness) {
+    float max_lod = max(env_ubo.max_prefilter_lod, 0.0);
+    float lod = clamp(roughness, 0.0, 1.0) * max_lod;
+    float3 pre_a = sample_bindless_cube_lod(
+        bindless_cubemaps,
+        bindless_samplers,
+        env_ubo.env_id_a,
+        env_ubo.env_sampler_id,
+        dir,
+        lod,
+        float4(0.0, 0.0, 0.0, 1.0)
+    ).rgb;
+    float blend = saturate(env_ubo.env_blend);
+    if (blend > 1e-4 && is_valid_handle(env_ubo.env_id_b)) {
+        float3 pre_b = sample_bindless_cube_lod(
+            bindless_cubemaps,
+            bindless_samplers,
+            env_ubo.env_id_b,
+            env_ubo.env_sampler_id,
+            dir,
+            lod,
+            float4(0.0, 0.0, 0.0, 1.0)
+        ).rgb;
+        return lerp(pre_a, pre_b, blend);
+    }
+    return pre_a;
+}
+
+// 通过全局 Bindless Set 2 SSBO 评估双槽位 L2 球谐漫反射辐照度 `E(n)`。
+float3 sample_ibl_irradiance(float3 normal) {
+    float3 irr_a = float3(0.0);
+    if (is_valid_handle(env_ubo.sh9_id_a)) {
+        GpuSh9Probe probe_a = bindless_sh9_probes[NonUniformResourceIndex(env_ubo.sh9_id_a)][0];
+        irr_a = eval_sh9_irradiance(probe_a, normal);
+    }
+    float blend = saturate(env_ubo.env_blend);
+    if (blend > 1e-4 && is_valid_handle(env_ubo.sh9_id_b)) {
+        GpuSh9Probe probe_b = bindless_sh9_probes[NonUniformResourceIndex(env_ubo.sh9_id_b)][0];
+        float3 irr_b = eval_sh9_irradiance(probe_b, normal);
+        return lerp(irr_a, irr_b, blend);
+    }
+    return irr_a;
+}
+
+// 通过全局 Bindless Set 2 采样单例 Split-Sum BRDF LUT。
+float2 sample_ibl_brdf_lut(float ndotv, float roughness) {
+    float2 uv = float2(clamp(ndotv, 1e-4, 1.0), clamp(roughness, 1e-3, 1.0));
+    return sample_bindless_2d_lod(
+        bindless_textures,
+        bindless_samplers,
+        env_ubo.brdf_lut_id,
+        env_ubo.brdf_sampler_id,
+        uv,
+        0.0,
+        float4(1.0, 0.0, 0.0, 1.0)
+    ).rg;
+}
 
 // 与 GLSL mod(x, y) 语义保持一致（非截断取余，避免负 UV 棋盘格翻转）。
 float glsl_mod(float x, float y) {
@@ -433,15 +502,17 @@ float4 main(
     float3 n_env = rotate_y(n, env_rot);
     float3 r_env = rotate_y(reflect(-v, n), env_rot);
 
-    float3 f_ibl = fresnel_schlick_roughness(ndotv, f0, roughness);
-    float3 kd_ibl = (float3(1.0) - f_ibl) * (1.0 - metallic);
-    float3 irradiance = u_prefilter_env.SampleLevel(n_env, MAX_PREFILTER_LOD).rgb;
-    float3 ibl_diffuse = kd_ibl * irradiance * albedo;
-
-    float3 prefiltered = u_prefilter_env.SampleLevel(r_env, roughness * MAX_PREFILTER_LOD).rgb;
-    float2 env_brdf = u_brdf_lut.Sample(float2(ndotv, roughness)).rg;
-    float3 ibl_specular = prefiltered * (f_ibl * env_brdf.x + env_brdf.y);
-    float3 ambient = (ibl_diffuse + ibl_specular) * env_intensity * ao;
+    float3 irradiance = sample_ibl_irradiance(n_env);
+    float3 prefiltered = sample_ibl_prefilter(r_env, roughness);
+    float2 env_brdf = sample_ibl_brdf_lut(ndotv, roughness);
+    float3 ambient = eval_ibl_multiscatter_brdf(
+        f0,
+        metallic,
+        albedo,
+        env_brdf,
+        irradiance,
+        prefiltered
+    ) * env_intensity * ao;
 
     // 高级 PBR 材质扩展独立钩子（普通材质 has_pbr_ext == false 时零读取、零 ALU 早退）。
     if (has_pbr_ext) {
@@ -473,8 +544,8 @@ float4 main(
             float cc_roughness = clamp(mat_ubo.clearcoat_params.y, 0.045, 1.0);
             float cc_ndotv = max(dot(n_geom, v), 1e-4);
             float3 r_cc_env = rotate_y(reflect(-v, n_geom), env_rot);
-            float3 cc_prefiltered = u_prefilter_env.SampleLevel(r_cc_env, cc_roughness * MAX_PREFILTER_LOD).rgb;
-            float2 cc_env_brdf = u_brdf_lut.Sample(float2(cc_ndotv, cc_roughness)).rg;
+            float3 cc_prefiltered = sample_ibl_prefilter(r_cc_env, cc_roughness);
+            float2 cc_env_brdf = sample_ibl_brdf_lut(cc_ndotv, cc_roughness);
             float3 cc_tint = max(mat_ubo.clearcoat_tint_pad.rgb, float3(0.0));
             float3 cc_ibl = cc_prefiltered
                 * (cc.view_fresnel * cc_env_brdf.x + saturate(mat_ubo.clearcoat_params.x) * cc_env_brdf.y)

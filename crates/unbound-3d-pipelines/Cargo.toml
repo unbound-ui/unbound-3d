@@ -8,6 +8,7 @@ description = "Equal-citizen official rendering strategies (DefaultPbrStrategy),
 [dependencies]
 ash.workspace = true
 bytemuck.workspace = true
+exr.workspace = true
 glam.workspace = true
 serde.workspace = true
 serde_json.workspace = true
