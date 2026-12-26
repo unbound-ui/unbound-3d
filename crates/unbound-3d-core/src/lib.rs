@@ -5,6 +5,7 @@ pub mod camera;
 pub mod config;
 pub mod culling;
 pub mod geometry;
+pub mod lod;
 pub mod material;
 pub mod math;
 pub mod mesh;
@@ -25,16 +26,20 @@ pub use config::{
 pub use culling::{
     BoundingSphere, FRUSTUM_PLANE_BOTTOM, FRUSTUM_PLANE_FAR, FRUSTUM_PLANE_LEFT,
     FRUSTUM_PLANE_NEAR, FRUSTUM_PLANE_RIGHT, FRUSTUM_PLANE_TOP, Frustum, FrustumIntersection,
-    Plane,
+    FrustumPlanes, Plane, ViewFrustumPlanes,
 };
 pub use geometry::{
-    GeometryError, fallback_tangent_for_normal, generate_tangents, is_degenerate_triangle,
+    GeometryError, append_aligned_prism, append_cylinder, append_ground_quad, append_octahedron,
+    append_oriented_box, append_pyramid, append_ring, compute_tangent, fallback_tangent_for_normal,
+    generate_tangents, is_degenerate_triangle, safe_normalize,
 };
+pub use lod::LodHysteresisSelector;
 pub use material::{
     AlphaMode, MaterialHandle, PbrMaterial, TextureColorSpace, TextureSlot, WrapMode,
+    linear_channel_to_srgb, linear_to_srgb, sanitize_linear_color,
 };
 pub use math::{
-    Mat3, Mat4, Quat, Vec2, Vec3, Vec4, compose_trs, mat4_from_cols_array_2d,
+    Mat3, Mat4, Quat, Vec2, Vec3, Vec4, canonical_f32_bits, compose_trs, mat4_from_cols_array_2d,
     mat4_to_cols_array_2d, transform_aabb, vec3_from_array, vec3_to_array, vec4_from_array,
     vec4_to_array,
 };
@@ -304,5 +309,69 @@ mod tests {
         assert_eq!(verts[0].position, [1.0, 2.0, 3.0]);
         assert_eq!(verts[1].normal, [1.0, 0.0, 0.0]);
         assert_eq!(verts[1].tangent, [0.0, 1.0, 0.0, -1.0]);
+    }
+
+    #[test]
+    fn color_helpers_primitives_and_view_frustum_planes_work_deterministically() {
+        assert_eq!(
+            crate::canonical_f32_bits(-0.0),
+            crate::canonical_f32_bits(0.0)
+        );
+        assert_eq!(
+            crate::canonical_f32_bits(f32::NAN),
+            crate::canonical_f32_bits(-f32::NAN)
+        );
+
+        assert_eq!(crate::linear_channel_to_srgb(0.0), 0.0);
+        assert!((crate::linear_channel_to_srgb(1.0) - 1.0).abs() < 1e-5);
+        assert!(crate::linear_to_srgb([0.2, 0.2, 0.2])[0] > 0.4);
+        assert_eq!(
+            crate::sanitize_linear_color([f32::NAN, -0.5, 2.5]),
+            [0.0, 0.0, 1.0]
+        );
+
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        crate::append_oriented_box(
+            &mut vertices,
+            &mut indices,
+            [0.0, 0.5, 0.0],
+            [0.5, 0.5, 0.5],
+            0.3,
+            [0.8, 0.8, 0.8],
+        );
+        crate::append_cylinder(
+            &mut vertices,
+            &mut indices,
+            [2.0, 0.0, 0.0],
+            0.4,
+            1.2,
+            8,
+            [0.6, 0.7, 0.9],
+        );
+        crate::append_ring(
+            &mut vertices,
+            &mut indices,
+            [0.0, 0.05, 0.0],
+            0.8,
+            1.0,
+            16,
+            [1.0, 0.2, 0.2],
+        );
+        crate::append_ground_quad(
+            &mut vertices,
+            &mut indices,
+            [0.0, 0.0, 0.0],
+            4.0,
+            4.0,
+            [0.2, 0.2, 0.25],
+        );
+        assert!(!vertices.is_empty());
+        assert!(indices.iter().all(|&i| (i as usize) < vertices.len()));
+
+        let invalid = crate::ViewFrustumPlanes::from_view_proj(crate::Mat4::ZERO);
+        assert!(!invalid.is_valid());
+        assert!(!invalid.contains_point(crate::Vec3::ZERO));
+        assert!(invalid.to_frustum().is_none());
     }
 }

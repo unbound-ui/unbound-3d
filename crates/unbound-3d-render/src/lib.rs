@@ -9,8 +9,10 @@
 //! - `slangc` 离线/热重载编译、反射导出与可选 `unbound.*` Slang 公共模块（[`shader_toolchain`]）；
 //! - 共享 Mesh / 骨骼 / 纹理基础显存设施与画风中立无头设备 [`HeadlessDevice`]（[`headless`]）。
 
+pub mod batching;
 pub mod bindless;
 pub mod contract;
+pub mod debug_draw;
 pub mod diagnostics;
 pub mod draw_primitives;
 pub mod error;
@@ -19,6 +21,7 @@ pub mod helpers;
 pub mod instancing;
 pub mod math;
 pub mod mesh_gpu;
+pub mod offscreen_qa;
 pub mod render_graph;
 pub mod shader_pipeline;
 pub mod shader_toolchain;
@@ -26,6 +29,10 @@ pub mod skinning;
 pub mod texture;
 pub mod vk_helpers;
 
+pub use batching::{
+    BatchPipelineStats, DrawSortKey, InstancedDrawBatch, MAX_LOD_LEVELS, RenderBatchPipeline,
+    RenderPassBucket, RenderableInstanceInput, SortedDrawItem,
+};
 pub use bindless::{
     BINDLESS_MATERIALS_BINDING, BINDLESS_SAMPLERS_BINDING, BINDLESS_SET_INDEX,
     BINDLESS_STORAGE_BUFFERS_BINDING, BINDLESS_TEXTURES_BINDING, BindlessDeviceCapabilities,
@@ -47,6 +54,7 @@ pub use contract::{
     StencilOp, StencilState, StoreOp, StrategyFrameInput, StrategyFramePlan, VertexAttributeDesc,
     VertexAttributeFormat, VertexBindingDesc, VertexInputLayout,
 };
+pub use debug_draw::{DEFAULT_DEBUG_LAYER, DebugWireframeQueue};
 pub use diagnostics::{
     CullingDiagnostics, RenderDiagnosticsSnapshot, RenderPassDiagnostics, RenderPassStatus,
     RenderResourceDiagnostics,
@@ -72,6 +80,10 @@ pub use math::{
     viewport_aspect,
 };
 pub use mesh_gpu::{DEFAULT_VBO_RING_LEN, GpuMesh, compute_submesh_draw_order};
+pub use offscreen_qa::{
+    FrameDiffConfig, FrameDiffReport, KeyframeSampleContract, OffscreenQaError, RgbaFrameBuffer,
+    compare_rgba_frames, render_debug_queue_reference_frame, render_wireframe_reference_frame,
+};
 pub use render_graph::{
     CanvasPool, CanvasResourceSpec, CapturedCanvas, CapturedCanvasSummary, CapturedFrameReport,
     CapturedFrameSummary, CompiledRenderGraph, OffscreenGraphSession, PassBuilder,

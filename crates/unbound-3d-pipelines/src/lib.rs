@@ -11,10 +11,12 @@
 pub mod capture;
 pub mod headless;
 pub mod ibl;
+pub mod light_culling;
 pub mod material;
 pub mod passes;
 mod pipeline;
 pub mod renderer;
+pub mod shadow_cascades;
 pub mod strategy;
 
 pub use capture::{
@@ -23,6 +25,11 @@ pub use capture::{
 };
 pub use headless::{HeadlessPbrRenderer, HeadlessRenderer};
 pub use ibl::{ProceduralIblResources, f32_to_f16};
+pub use light_culling::{
+    CulledLight, DEFAULT_MAX_DIRECTIONAL_LIGHTS, DEFAULT_MAX_LOCAL_LIGHTS,
+    DEFAULT_MAX_TOTAL_LIGHTS, LightCullingConfig, LightCullingPipeline, LightCullingStats,
+    LightInput, LightKind,
+};
 pub use material::{PbrMaterialHandle, PbrMaterialTextureFlags};
 pub use passes::{
     BloomTonemapConfig, BloomTonemapOutputs, BloomTonemapPart, CsmCascadeInfo, CsmCascadePlan,
@@ -35,5 +42,9 @@ pub use renderer::{
     FrameUniform, HelperLinesKey, MaterialUniform, PbrPushConstants, PbrRenderer, RenderPassInput,
     TonemapPushConstants, build_main_viewport_and_scissor, build_standard_viewport_and_scissor,
     compute_light_view_proj, compute_shadow_normal_bias, resolve_hdr_extent, sanitize_clear_color,
+};
+pub use shadow_cascades::{
+    CsmCameraInput, CsmCascadeSet, CsmConfig, MAX_SHADOW_CASCADES, ShadowCascade,
+    compute_practical_splits,
 };
 pub use strategy::{DEFAULT_PBR_STRATEGY_NAME, DefaultPbrConfig, DefaultPbrStrategy};
