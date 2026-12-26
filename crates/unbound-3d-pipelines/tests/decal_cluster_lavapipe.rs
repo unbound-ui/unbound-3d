@@ -1,0 +1,2133 @@
+use std::ffi::{CStr, c_void};
+use std::mem::{offset_of, size_of};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use ash::vk;
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Quat, Vec3};
+use unbound_3d_core::{CameraProjection, CameraState};
+use unbound_3d_pipelines::passes::{
+    CLUSTER_DIM, DECAL_BLEND_ALPHA, DECAL_BLEND_EMISSIVE, DECAL_BLEND_MULTIPLY,
+    DECAL_BLEND_NORMAL_ONLY, DECAL_CLUSTER_COUNT, DECAL_FLAG_AFFECT_ALBEDO,
+    DECAL_FLAG_AFFECT_NORMAL, DECAL_FLAG_TOON_MODULATE, DecalBlendMode, DecalClusterConfig,
+    DecalClusterCullPushConstants, DecalClusterHeader, DecalClusterPart, GpuDecalData,
+    INVALID_DECAL_HANDLE, MAX_ACTIVE_DECALS, MAX_DECALS_PER_CLUSTER, STENCIL_RECEIVE_DECALS,
+    compute_decal_cluster_index_cpu,
+};
+use unbound_3d_render::vk_helpers::submit_one_time;
+use unbound_3d_render::{
+    BindlessPoolConfig, CanvasDesc, CanvasDimension, CanvasExtent, CanvasFormat, CanvasLifetime,
+    CanvasUsage, CompareOp, DeviceContext, MAT_FLAG_RECEIVE_DECALS, PbrMaterialSlot, ShaderStage,
+    SlangOptimizationLevel, SlangcCompileRequest, SlangcToolchain, StencilOp, StrategyFramePlan,
+    VulkanBindlessPool, builtin_slang_module_root,
+    math::{camera_view_and_proj, viewport_aspect},
+    query_bindless_support, required_bindless_vulkan12_features,
+    validate_bindless_vulkan12_features,
+};
+
+static TEMP_SHADER_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct ValidationCapture {
+    errors: Mutex<Vec<String>>,
+}
+
+unsafe extern "system" fn debug_utils_callback(
+    severity: vk::DebugUtilsMessageSeverityFlagsEXT,
+    _ty: vk::DebugUtilsMessageTypeFlagsEXT,
+    callback_data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
+    user_data: *mut c_void,
+) -> vk::Bool32 {
+    if callback_data.is_null() || user_data.is_null() {
+        return vk::FALSE;
+    }
+    if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) {
+        // SAFETY: Vulkan guarantees callback_data and user_data remain valid during the callback.
+        let data = unsafe { &*callback_data };
+        let msg = if data.p_message.is_null() {
+            "<null validation message>".to_owned()
+        } else {
+            // SAFETY: Vulkan guarantees p_message is a valid NUL-terminated C string.
+            unsafe { CStr::from_ptr(data.p_message) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        // SAFETY: user_data points to the pinned ValidationCapture owned by DecalVulkanHarness.
+        let capture = unsafe { &*(user_data.cast::<ValidationCapture>()) };
+        if let Ok(mut guard) = capture.errors.lock() {
+            guard.push(msg);
+        }
+    }
+    vk::FALSE
+}
+
+fn gpu_test_env_requested() -> Option<String> {
+    std::env::var("UNBOUND_TEST_GPU")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+struct DecalVulkanHarness {
+    _entry: ash::Entry,
+    instance: ash::Instance,
+    debug_utils: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
+    validation_capture: Box<ValidationCapture>,
+    ctx: DeviceContext,
+    command_pool: vk::CommandPool,
+    cull_pipeline_layout: vk::PipelineLayout,
+    cull_pipeline: vk::Pipeline,
+    cull_shader_module: vk::ShaderModule,
+    destroyed: bool,
+}
+
+impl DecalVulkanHarness {
+    fn try_new() -> Option<(Self, VulkanBindlessPool)> {
+        let env_gpu = gpu_test_env_requested();
+        let force_cpu = env_gpu
+            .as_deref()
+            .map(|v| v.eq_ignore_ascii_case("cpu"))
+            .unwrap_or(false);
+
+        // SAFETY: Loading the Vulkan loader shared library is safe when handled on error.
+        let entry = match unsafe { ash::Entry::load() } {
+            Ok(e) => e,
+            Err(err) => {
+                if env_gpu.is_some() {
+                    panic!("UNBOUND_TEST_GPU is set, failed to load Vulkan loader: {err}");
+                }
+                eprintln!("[skip] Vulkan loader unavailable without UNBOUND_TEST_GPU: {err}");
+                return None;
+            }
+        };
+
+        let validation_layer = c"VK_LAYER_KHRONOS_validation";
+        // SAFETY: Entry is validly loaded.
+        let available_layers =
+            unsafe { entry.enumerate_instance_layer_properties() }.unwrap_or_default();
+        let has_validation_layer = available_layers.iter().any(|layer| {
+            // SAFETY: layer_name is a NUL-terminated fixed-size C array from Vulkan.
+            let name = unsafe { CStr::from_ptr(layer.layer_name.as_ptr()) };
+            name == validation_layer
+        });
+
+        // SAFETY: Entry is validly loaded.
+        let available_exts =
+            unsafe { entry.enumerate_instance_extension_properties(None) }.unwrap_or_default();
+        let has_debug_utils = available_exts.iter().any(|ext| {
+            // SAFETY: extension_name is a NUL-terminated fixed-size C array from Vulkan.
+            let name = unsafe { CStr::from_ptr(ext.extension_name.as_ptr()) };
+            name == ash::ext::debug_utils::NAME
+        });
+
+        let enable_validation = has_validation_layer && has_debug_utils;
+        let enabled_layers: Vec<*const std::ffi::c_char> = if enable_validation {
+            vec![validation_layer.as_ptr()]
+        } else {
+            Vec::new()
+        };
+        let enabled_exts: Vec<*const std::ffi::c_char> = if enable_validation {
+            vec![ash::ext::debug_utils::NAME.as_ptr()]
+        } else {
+            Vec::new()
+        };
+
+        let app_info = vk::ApplicationInfo::default()
+            .application_name(c"unbound-3d-decal-cluster-lavapipe")
+            .api_version(vk::API_VERSION_1_3);
+        let instance_info = vk::InstanceCreateInfo::default()
+            .application_info(&app_info)
+            .enabled_layer_names(&enabled_layers)
+            .enabled_extension_names(&enabled_exts);
+
+        // SAFETY: InstanceCreateInfo pointers remain valid for the duration of create_instance.
+        let instance = match unsafe { entry.create_instance(&instance_info, None) } {
+            Ok(inst) => inst,
+            Err(vk::Result::ERROR_INCOMPATIBLE_DRIVER) if env_gpu.is_none() => {
+                eprintln!("[skip] Vulkan ICD unavailable (ERROR_INCOMPATIBLE_DRIVER)");
+                return None;
+            }
+            Err(err) => panic!("failed to create Vulkan 1.3 instance: {err:?}"),
+        };
+
+        let validation_capture = Box::new(ValidationCapture {
+            errors: Mutex::new(Vec::new()),
+        });
+        let debug_utils = if enable_validation {
+            let loader = ash::ext::debug_utils::Instance::new(&entry, &instance);
+            let messenger_info = vk::DebugUtilsMessengerCreateInfoEXT::default()
+                .message_severity(
+                    vk::DebugUtilsMessageSeverityFlagsEXT::ERROR
+                        | vk::DebugUtilsMessageSeverityFlagsEXT::WARNING,
+                )
+                .message_type(
+                    vk::DebugUtilsMessageTypeFlagsEXT::GENERAL
+                        | vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
+                        | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE,
+                )
+                .pfn_user_callback(Some(debug_utils_callback))
+                .user_data(
+                    (&*validation_capture as *const ValidationCapture)
+                        .cast_mut()
+                        .cast(),
+                );
+            // SAFETY: messenger_info and validation_capture outlive the debug messenger.
+            let messenger = unsafe { loader.create_debug_utils_messenger(&messenger_info, None) }
+                .expect("create debug utils messenger");
+            Some((loader, messenger))
+        } else {
+            None
+        };
+
+        // SAFETY: instance is validly created.
+        let devices = match unsafe { instance.enumerate_physical_devices() } {
+            Ok(d) => d,
+            Err(err) if env_gpu.is_none() => {
+                eprintln!("[skip] failed to enumerate Vulkan devices: {err:?}");
+                if let Some((loader, messenger)) = debug_utils {
+                    // SAFETY: messenger belongs to instance.
+                    unsafe { loader.destroy_debug_utils_messenger(messenger, None) };
+                }
+                // SAFETY: instance is no longer used.
+                unsafe { instance.destroy_instance(None) };
+                return None;
+            }
+            Err(err) => panic!("enumerate physical devices failed: {err:?}"),
+        };
+
+        let selected = devices
+            .into_iter()
+            .filter_map(|pd| {
+                // SAFETY: pd is a valid physical device from instance.
+                let props = unsafe { instance.get_physical_device_properties(pd) };
+                if props.api_version < vk::API_VERSION_1_3 {
+                    return None;
+                }
+                if force_cpu && props.device_type != vk::PhysicalDeviceType::CPU {
+                    return None;
+                }
+                let mut vk12 = vk::PhysicalDeviceVulkan12Features::default();
+                let mut vk13 = vk::PhysicalDeviceVulkan13Features::default();
+                let mut features2 = vk::PhysicalDeviceFeatures2::default()
+                    .push_next(&mut vk12)
+                    .push_next(&mut vk13);
+                // SAFETY: pd is a valid physical device.
+                unsafe { instance.get_physical_device_features2(pd, &mut features2) };
+                if vk13.dynamic_rendering == vk::FALSE
+                    || vk13.synchronization2 == vk::FALSE
+                    || validate_bindless_vulkan12_features(&vk12).is_err()
+                {
+                    return None;
+                }
+                // SAFETY: pd is a valid physical device.
+                let queues = unsafe { instance.get_physical_device_queue_family_properties(pd) };
+                let family = queues.iter().position(|q| {
+                    q.queue_flags
+                        .contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
+                })?;
+                let score = match props.device_type {
+                    vk::PhysicalDeviceType::CPU if force_cpu => 100,
+                    vk::PhysicalDeviceType::DISCRETE_GPU => 90,
+                    vk::PhysicalDeviceType::INTEGRATED_GPU => 70,
+                    vk::PhysicalDeviceType::CPU => 50,
+                    _ => 20,
+                };
+                Some((score, pd, family as u32))
+            })
+            .max_by_key(|(score, ..)| *score)
+            .map(|(_, pd, q)| (pd, q));
+
+        let Some((physical_device, queue_family)) = selected else {
+            if env_gpu.is_some() {
+                panic!("UNBOUND_TEST_GPU is set, no suitable Vulkan 1.3 Bindless device found");
+            }
+            eprintln!("[skip] no suitable Vulkan 1.3 Bindless device found");
+            if let Some((loader, messenger)) = debug_utils {
+                // SAFETY: messenger belongs to instance.
+                unsafe { loader.destroy_debug_utils_messenger(messenger, None) };
+            }
+            // SAFETY: instance is no longer used.
+            unsafe { instance.destroy_instance(None) };
+            return None;
+        };
+
+        // SAFETY: instance and physical_device are valid.
+        let caps = unsafe { query_bindless_support(&instance, physical_device) }
+            .expect("query bindless support");
+        assert!(caps.supported);
+
+        let priorities = [1.0_f32];
+        let queue_info = vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(queue_family)
+            .queue_priorities(&priorities);
+        let mut vk11_features =
+            vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(true);
+        let mut vk12_features = required_bindless_vulkan12_features();
+        let mut vk13_features = vk::PhysicalDeviceVulkan13Features::default()
+            .dynamic_rendering(true)
+            .synchronization2(true);
+        let device_info = vk::DeviceCreateInfo::default()
+            .push_next(&mut vk11_features)
+            .push_next(&mut vk12_features)
+            .push_next(&mut vk13_features)
+            .queue_create_infos(std::slice::from_ref(&queue_info));
+        // SAFETY: device_info and feature structs remain valid during create_device.
+        let device = unsafe { instance.create_device(physical_device, &device_info, None) }
+            .expect("create Vulkan 1.3 logical device");
+        // SAFETY: queue_family and index 0 were requested in DeviceCreateInfo.
+        let queue = unsafe { device.get_device_queue(queue_family, 0) };
+
+        // SAFETY: instance, physical_device, device, and queue are valid and belong together.
+        let ctx = unsafe {
+            DeviceContext::from_vulkan(
+                &instance,
+                physical_device,
+                device.clone(),
+                queue,
+                queue_family,
+            )
+        };
+
+        let pool = VulkanBindlessPool::new(ctx.clone(), BindlessPoolConfig::standard())
+            .expect("create VulkanBindlessPool");
+
+        let pool_info = vk::CommandPoolCreateInfo::default()
+            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
+            .queue_family_index(queue_family);
+        // SAFETY: device is valid.
+        let command_pool =
+            unsafe { device.create_command_pool(&pool_info, None) }.expect("create command pool");
+
+        let shader_info =
+            vk::ShaderModuleCreateInfo::default().code(DecalClusterPart::cull_shader_spirv());
+        // SAFETY: DECAL_CLUSTER_CULL_COMP_SPV is valid SPIR-V 1.6 code.
+        let cull_shader_module = unsafe { ctx.device.create_shader_module(&shader_info, None) }
+            .expect("create decal cluster cull shader module");
+
+        let set_layouts = [pool.descriptor_set_layout()];
+        let push_range = vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .offset(0)
+            .size(size_of::<DecalClusterCullPushConstants>() as u32);
+        let layout_info = vk::PipelineLayoutCreateInfo::default()
+            .set_layouts(&set_layouts)
+            .push_constant_ranges(std::slice::from_ref(&push_range));
+        // SAFETY: set_layouts and push_range remain valid during create_pipeline_layout.
+        let cull_pipeline_layout = unsafe { ctx.device.create_pipeline_layout(&layout_info, None) }
+            .expect("create cull pipeline layout");
+
+        let stage_info = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(cull_shader_module)
+            .name(c"main");
+        let pipe_info = vk::ComputePipelineCreateInfo::default()
+            .stage(stage_info)
+            .layout(cull_pipeline_layout);
+        // SAFETY: shader module and pipeline layout are valid.
+        let cull_pipeline = unsafe {
+            ctx.device
+                .create_compute_pipelines(vk::PipelineCache::null(), &[pipe_info], None)
+        }
+        .expect("create decal cluster cull compute pipeline")[0];
+
+        Some((
+            Self {
+                _entry: entry,
+                instance,
+                debug_utils,
+                validation_capture,
+                ctx,
+                command_pool,
+                cull_pipeline_layout,
+                cull_pipeline,
+                cull_shader_module,
+                destroyed: false,
+            },
+            pool,
+        ))
+    }
+
+    fn dispatch_cull(
+        &self,
+        pool: &VulkanBindlessPool,
+        pc: &DecalClusterCullPushConstants,
+        groups: [u32; 3],
+    ) {
+        let descriptor_set = pool.descriptor_set();
+        let pc_bytes = bytemuck::bytes_of(pc);
+        submit_one_time(&self.ctx, self.command_pool, |cmd| {
+            // SAFETY: Command buffer is in recording state and pipeline/set are valid.
+            unsafe {
+                self.ctx.device.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.cull_pipeline,
+                );
+                self.ctx.device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.cull_pipeline_layout,
+                    0,
+                    &[descriptor_set],
+                    &[],
+                );
+                self.ctx.device.cmd_push_constants(
+                    cmd,
+                    self.cull_pipeline_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    pc_bytes,
+                );
+                self.ctx
+                    .device
+                    .cmd_dispatch(cmd, groups[0], groups[1], groups[2]);
+
+                let barrier = vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                    .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+                    .dst_stage_mask(
+                        vk::PipelineStageFlags2::HOST | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    )
+                    .dst_access_mask(
+                        vk::AccessFlags2::HOST_READ | vk::AccessFlags2::SHADER_STORAGE_READ,
+                    );
+                let dep =
+                    vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&barrier));
+                self.ctx.device.cmd_pipeline_barrier2(cmd, &dep);
+            }
+            Ok(())
+        })
+        .expect("submit decal cluster cull compute pass");
+    }
+
+    fn finish_and_assert_zero_vvl_errors(mut self, pool: VulkanBindlessPool) {
+        // SAFETY: Wait for all GPU work to finish before destroying resources.
+        unsafe {
+            let _ = self.ctx.device.device_wait_idle();
+        }
+        drop(pool);
+        // SAFETY: All GPU work has completed; resources belong to self.ctx.device.
+        unsafe {
+            self.ctx.device.destroy_pipeline(self.cull_pipeline, None);
+            self.ctx
+                .device
+                .destroy_pipeline_layout(self.cull_pipeline_layout, None);
+            self.ctx
+                .device
+                .destroy_shader_module(self.cull_shader_module, None);
+            self.ctx
+                .device
+                .destroy_command_pool(self.command_pool, None);
+            self.ctx.device.destroy_device(None);
+            if let Some((loader, messenger)) = self.debug_utils.take() {
+                loader.destroy_debug_utils_messenger(messenger, None);
+            }
+            self.instance.destroy_instance(None);
+        }
+        self.destroyed = true;
+
+        let errors = self
+            .validation_capture
+            .errors
+            .lock()
+            .expect("lock validation errors")
+            .clone();
+        assert!(
+            errors.is_empty(),
+            "expected 0 Vulkan validation errors, got {}:\n{}",
+            errors.len(),
+            errors.join("\n---\n")
+        );
+    }
+}
+
+impl Drop for DecalVulkanHarness {
+    fn drop(&mut self) {
+        if !self.destroyed {
+            // SAFETY: Best-effort cleanup on panic unwind.
+            unsafe {
+                let _ = self.ctx.device.device_wait_idle();
+                self.ctx.device.destroy_pipeline(self.cull_pipeline, None);
+                self.ctx
+                    .device
+                    .destroy_pipeline_layout(self.cull_pipeline_layout, None);
+                self.ctx
+                    .device
+                    .destroy_shader_module(self.cull_shader_module, None);
+                self.ctx
+                    .device
+                    .destroy_command_pool(self.command_pool, None);
+                self.ctx.device.destroy_device(None);
+                if let Some((loader, messenger)) = self.debug_utils.take() {
+                    loader.destroy_debug_utils_messenger(messenger, None);
+                }
+                self.instance.destroy_instance(None);
+            }
+            self.destroyed = true;
+        }
+    }
+}
+
+fn find_memory_type(ctx: &DeviceContext, type_bits: u32, required: vk::MemoryPropertyFlags) -> u32 {
+    let props = ctx.memory_properties;
+    (0..props.memory_type_count)
+        .find(|&idx| {
+            (type_bits & (1 << idx)) != 0
+                && props.memory_types[idx as usize]
+                    .property_flags
+                    .contains(required)
+        })
+        .expect("find matching Vulkan memory type")
+}
+
+struct TestImage {
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    view: vk::ImageView,
+    width: u32,
+    height: u32,
+}
+
+impl TestImage {
+    fn new(
+        ctx: &DeviceContext,
+        width: u32,
+        height: u32,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+        aspect: vk::ImageAspectFlags,
+    ) -> Self {
+        let info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        // SAFETY: Device is valid.
+        let image = unsafe { ctx.device.create_image(&info, None) }.expect("create test image");
+        // SAFETY: Image belongs to device.
+        let req = unsafe { ctx.device.get_image_memory_requirements(image) };
+        let mem_idx = find_memory_type(
+            ctx,
+            req.memory_type_bits,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        );
+        let alloc = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(mem_idx);
+        // SAFETY: Allocation info is valid.
+        let memory = unsafe { ctx.device.allocate_memory(&alloc, None) }.expect("alloc image mem");
+        // SAFETY: Memory matches image requirements.
+        unsafe { ctx.device.bind_image_memory(image, memory, 0) }.expect("bind image mem");
+
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(format)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: aspect,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+        // SAFETY: Image is bound to memory.
+        let view = unsafe { ctx.device.create_image_view(&view_info, None) }
+            .expect("create test image view");
+
+        Self {
+            image,
+            memory,
+            view,
+            width,
+            height,
+        }
+    }
+
+    fn destroy(self, device: &ash::Device) {
+        // SAFETY: Caller ensures GPU work referencing the image has completed.
+        unsafe {
+            device.destroy_image_view(self.view, None);
+            device.destroy_image(self.image, None);
+            device.free_memory(self.memory, None);
+        }
+    }
+}
+
+struct ReadbackBuffer {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    byte_len: usize,
+}
+
+impl ReadbackBuffer {
+    fn new(ctx: &DeviceContext, byte_len: usize) -> Self {
+        let info = vk::BufferCreateInfo::default()
+            .size(byte_len as u64)
+            .usage(vk::BufferUsageFlags::TRANSFER_DST)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        // SAFETY: Device is valid.
+        let buffer = unsafe { ctx.device.create_buffer(&info, None) }.expect("create readback buf");
+        // SAFETY: Buffer belongs to device.
+        let req = unsafe { ctx.device.get_buffer_memory_requirements(buffer) };
+        let mem_idx = find_memory_type(
+            ctx,
+            req.memory_type_bits,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        );
+        let alloc = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(mem_idx);
+        // SAFETY: Allocation info is valid.
+        let memory = unsafe { ctx.device.allocate_memory(&alloc, None) }.expect("alloc readback");
+        // SAFETY: Memory matches buffer requirements.
+        unsafe { ctx.device.bind_buffer_memory(buffer, memory, 0) }.expect("bind readback");
+        Self {
+            buffer,
+            memory,
+            byte_len,
+        }
+    }
+
+    fn read_bytes(&self, device: &ash::Device) -> Vec<u8> {
+        let mut out = vec![0u8; self.byte_len];
+        // SAFETY: Memory is HOST_VISIBLE | HOST_COHERENT and large enough for byte_len.
+        unsafe {
+            let ptr = device
+                .map_memory(
+                    self.memory,
+                    0,
+                    self.byte_len as u64,
+                    vk::MemoryMapFlags::empty(),
+                )
+                .expect("map readback buffer");
+            core::ptr::copy_nonoverlapping(ptr.cast::<u8>(), out.as_mut_ptr(), self.byte_len);
+            device.unmap_memory(self.memory);
+        }
+        out
+    }
+
+    fn destroy(self, device: &ash::Device) {
+        // SAFETY: Caller ensures GPU work referencing the buffer has completed.
+        unsafe {
+            device.destroy_buffer(self.buffer, None);
+            device.free_memory(self.memory, None);
+        }
+    }
+}
+
+fn compile_inline_slang(source: &str, stage: ShaderStage, label: &str) -> Option<Vec<u32>> {
+    let Ok(toolchain) = SlangcToolchain::discover() else {
+        return None;
+    };
+    let unique = TEMP_SHADER_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp_dir = std::env::temp_dir().join(format!(
+        "unbound_3d_decal_test_{}_{}",
+        std::process::id(),
+        unique
+    ));
+    std::fs::create_dir_all(&temp_dir).expect("create temp shader dir");
+    let source_path = temp_dir.join(format!("{label}.slang"));
+    std::fs::write(&source_path, source).expect("write temp slang shader");
+    let req = SlangcCompileRequest {
+        source_path,
+        entry_point: "main".to_owned(),
+        stage,
+        source_label: label.to_owned(),
+        include_dirs: vec![builtin_slang_module_root()],
+        defines: Vec::new(),
+        optimization: SlangOptimizationLevel::Default,
+        validate_spirv: false,
+    };
+    let compiled = toolchain
+        .compile_to_module(&req)
+        .unwrap_or_else(|err| panic!("failed to compile {label}: {err}"));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    Some(compiled.module.spirv_words)
+}
+
+fn test_camera() -> CameraState {
+    CameraState {
+        position: [0.0, 0.0, 0.0],
+        target: [0.0, 0.0, -1.0],
+        up: [0.0, 1.0, 0.0],
+        near: 0.1,
+        far: 100.0,
+        projection: CameraProjection::Perspective {
+            fov_y_rad: 60.0_f32.to_radians(),
+        },
+    }
+}
+
+fn make_world_box_decal(center: Vec3, scale: Vec3, rotation: Quat) -> GpuDecalData {
+    let decal_to_world = Mat4::from_scale_rotation_translation(scale, rotation, center);
+    GpuDecalData::from_decal_to_world(decal_to_world)
+}
+
+#[test]
+fn decal_layout_and_bindless_ssbo_roundtrip() {
+    assert_eq!(size_of::<GpuDecalData>(), 128);
+    assert_eq!(offset_of!(GpuDecalData, world_to_decal_row0), 0);
+    assert_eq!(offset_of!(GpuDecalData, world_to_decal_row1), 16);
+    assert_eq!(offset_of!(GpuDecalData, world_to_decal_row2), 32);
+    assert_eq!(offset_of!(GpuDecalData, albedo_tint), 48);
+    assert_eq!(offset_of!(GpuDecalData, emissive_strength), 64);
+    assert_eq!(offset_of!(GpuDecalData, tex_handles), 80);
+    assert_eq!(offset_of!(GpuDecalData, surface_params), 96);
+    assert_eq!(offset_of!(GpuDecalData, meta), 112);
+
+    assert_eq!(size_of::<DecalClusterHeader>(), 8);
+    assert_eq!(offset_of!(DecalClusterHeader, offset), 0);
+    assert_eq!(offset_of!(DecalClusterHeader, count), 4);
+    assert_eq!(CLUSTER_DIM, [16, 9, 24]);
+    assert_eq!(DECAL_CLUSTER_COUNT, 3456);
+    assert_eq!(MAX_DECALS_PER_CLUSTER, 32);
+    assert_eq!(MAX_ACTIVE_DECALS, 512);
+    assert_eq!(STENCIL_RECEIVE_DECALS, 0x01);
+
+    let recv = DecalClusterPart::stencil_receive_state();
+    assert!(recv.enabled);
+    assert_eq!(recv.front.write_mask, 0x01);
+    assert_eq!(recv.front.reference, 0x01);
+    assert_eq!(recv.front.pass_op, StencilOp::Replace);
+    assert_eq!(recv.front.compare_op, CompareOp::Always);
+    let excl = DecalClusterPart::stencil_exclude_state();
+    assert_eq!(excl.front.write_mask, 0x01);
+    assert_eq!(excl.front.reference, 0x00);
+
+    let part = DecalClusterPart::new(DecalClusterConfig::standard()).expect("valid config");
+    assert_eq!(part.dispatch_groups(), [4, 3, 6]);
+    let mut plan = StrategyFramePlan::new(CanvasDesc {
+        name: "output".to_owned(),
+        format: CanvasFormat::Rgba8Srgb,
+        dimension: CanvasDimension::D2,
+        extent: CanvasExtent::FULL_VIEWPORT,
+        msaa_samples: 1,
+        mip_levels: 1,
+        lifetime: CanvasLifetime::Transient,
+        usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::TRANSFER_SRC,
+    });
+    let pc = DecalClusterCullPushConstants {
+        inv_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+        decal_buffer_handle: 0,
+        cluster_header_buffer_handle: 1,
+        cluster_index_buffer_handle: 2,
+        decal_count: 1,
+        near_plane: 0.1,
+        far_plane: 100.0,
+        cluster_dim_x: CLUSTER_DIM[0],
+        cluster_dim_y: CLUSTER_DIM[1],
+        cluster_dim_z: CLUSTER_DIM[2],
+        max_decals_per_cluster: MAX_DECALS_PER_CLUSTER,
+        _pad0: 0,
+        _pad1: 0,
+    };
+    let outputs = part
+        .attach(&mut plan, pc)
+        .expect("attach decal cluster pass")
+        .expect("enabled decal cluster pass");
+    assert_eq!(outputs.total_clusters, 3456);
+    assert_eq!(plan.passes.len(), 1);
+    assert_eq!(plan.passes[0].name, "decal_cluster_cull");
+
+    let Some((harness, mut pool)) = DecalVulkanHarness::try_new() else {
+        return;
+    };
+
+    let sample_decals = vec![
+        make_world_box_decal(Vec3::new(1.0, -2.0, -5.0), Vec3::splat(2.0), Quat::IDENTITY)
+            .with_albedo_tint([0.8, 0.2, 0.1, 0.75])
+            .with_emissive([0.1, 0.9, 0.3], 2.5)
+            .with_tex_handles(3, 4, 5, 1)
+            .with_fade_angle_cos(0.35)
+            .with_normal_blend_weight(0.9)
+            .with_orm_overrides(0.4, 0.1)
+            .with_target_layer_mask(0x0000_0005)
+            .with_blend_mode(DecalBlendMode::Multiply)
+            .with_sort_priority(42)
+            .with_flags(DECAL_FLAG_AFFECT_ALBEDO | DECAL_FLAG_TOON_MODULATE),
+        make_world_box_decal(
+            Vec3::new(-3.0, 0.5, -12.0),
+            Vec3::new(1.5, 0.5, 3.0),
+            Quat::from_rotation_y(0.5),
+        )
+        .with_blend_mode(DecalBlendMode::Emissive)
+        .with_sort_priority(99),
+    ];
+
+    let decal_handle = pool
+        .create_storage_buffer_from_slice(&sample_decals)
+        .expect("create decal ssbo");
+    let raw_before = pool
+        .read_storage_buffer(
+            decal_handle,
+            sample_decals.len() * size_of::<GpuDecalData>(),
+        )
+        .expect("read decal ssbo");
+    let roundtrip_before: &[GpuDecalData] = bytemuck::cast_slice(&raw_before);
+    assert_eq!(roundtrip_before, sample_decals.as_slice());
+
+    let updated = vec![
+        sample_decals[1].with_sort_priority(7),
+        sample_decals[0].with_blend_mode(DecalBlendMode::NormalOnly),
+    ];
+    pool.update_storage_buffer(decal_handle, bytemuck::cast_slice(&updated))
+        .expect("update decal ssbo");
+    let raw_after = pool
+        .read_storage_buffer(decal_handle, updated.len() * size_of::<GpuDecalData>())
+        .expect("read updated decal ssbo");
+    let roundtrip_after: &[GpuDecalData] = bytemuck::cast_slice(&raw_after);
+    assert_eq!(roundtrip_after, updated.as_slice());
+
+    pool.destroy_storage_buffer(decal_handle)
+        .expect("destroy decal ssbo");
+    harness.finish_and_assert_zero_vvl_errors(pool);
+}
+
+#[test]
+fn decal_cluster_cull_128_decals_and_32_clamp_lavapipe() {
+    let Some((harness, mut pool)) = DecalVulkanHarness::try_new() else {
+        return;
+    };
+
+    let cam = test_camera();
+    let (view, proj) = camera_view_and_proj(&cam, viewport_aspect(1280.0, 720.0));
+    let view_proj = Mat4::from_cols_array_2d(&proj) * Mat4::from_cols_array_2d(&view);
+    let inv_view_proj = view_proj.inverse();
+
+    let mut decals = Vec::with_capacity(128);
+    for i in 0u32..48u32 {
+        let priority = (47 - i) * 10 + 5;
+        decals.push(
+            make_world_box_decal(Vec3::new(0.0, 0.0, -4.0), Vec3::splat(0.4), Quat::IDENTITY)
+                .with_sort_priority(priority),
+        );
+    }
+    for i in 0u32..80u32 {
+        let x = -2.2 - (i % 5) as f32 * 0.25;
+        let y = 1.1 + ((i / 5) % 4) as f32 * 0.2;
+        let z = -6.0 - (i / 20) as f32 * 1.5;
+        decals.push(
+            make_world_box_decal(Vec3::new(x, y, z), Vec3::splat(0.35), Quat::IDENTITY)
+                .with_sort_priority(500 + i),
+        );
+    }
+    assert_eq!(decals.len(), 128);
+
+    let total_clusters = DECAL_CLUSTER_COUNT as usize;
+    let total_indices = total_clusters * (MAX_DECALS_PER_CLUSTER as usize);
+    let zero_headers = vec![DecalClusterHeader::default(); total_clusters];
+    let sentinel_indices = vec![INVALID_DECAL_HANDLE; total_indices];
+
+    let decal_handle = pool
+        .create_storage_buffer_from_slice(&decals)
+        .expect("create decal buffer");
+    let header_handle = pool
+        .create_storage_buffer_from_slice(&zero_headers)
+        .expect("create header buffer");
+    let index_handle = pool
+        .create_storage_buffer_from_slice(&sentinel_indices)
+        .expect("create index buffer");
+
+    let pc = DecalClusterCullPushConstants {
+        inv_view_proj: inv_view_proj.to_cols_array_2d(),
+        decal_buffer_handle: decal_handle.raw(),
+        cluster_header_buffer_handle: header_handle.raw(),
+        cluster_index_buffer_handle: index_handle.raw(),
+        decal_count: decals.len() as u32,
+        near_plane: cam.near,
+        far_plane: cam.far,
+        cluster_dim_x: CLUSTER_DIM[0],
+        cluster_dim_y: CLUSTER_DIM[1],
+        cluster_dim_z: CLUSTER_DIM[2],
+        max_decals_per_cluster: MAX_DECALS_PER_CLUSTER,
+        _pad0: 0,
+        _pad1: 0,
+    };
+
+    let part = DecalClusterPart::new(DecalClusterConfig::standard()).expect("valid config");
+    harness.dispatch_cull(&pool, &pc, part.dispatch_groups());
+
+    let header_bytes = pool
+        .read_storage_buffer(
+            header_handle,
+            total_clusters * size_of::<DecalClusterHeader>(),
+        )
+        .expect("readback headers");
+    let index_bytes = pool
+        .read_storage_buffer(index_handle, total_indices * size_of::<u32>())
+        .expect("readback indices");
+    let headers: &[DecalClusterHeader] = bytemuck::cast_slice(&header_bytes);
+    let indices: &[u32] = bytemuck::cast_slice(&index_bytes);
+
+    let center_cluster =
+        compute_decal_cluster_index_cpu([0.5, 0.5], 4.0, cam.near, cam.far, CLUSTER_DIM) as usize;
+    let center_header = headers[center_cluster];
+    assert_eq!(
+        center_header.count, MAX_DECALS_PER_CLUSTER,
+        "center cluster with 48 overlapping decals must clamp strictly to 32"
+    );
+    assert_eq!(
+        center_header.offset,
+        (center_cluster as u32) * MAX_DECALS_PER_CLUSTER
+    );
+
+    let mut prev_priority = 0u32;
+    for k in 0..(center_header.count as usize) {
+        let decal_idx = indices[(center_header.offset as usize) + k];
+        assert!(
+            decal_idx < 48,
+            "expected overlapping decal index < 48, got {decal_idx}"
+        );
+        let prio = decals[decal_idx as usize].meta[2];
+        assert!(
+            prio >= prev_priority,
+            "indices must be sorted by ascending sort_priority: {prio} < {prev_priority}"
+        );
+        prev_priority = prio;
+    }
+    let min_expected_prio = 5;
+    let first_decal_idx = indices[center_header.offset as usize];
+    assert_eq!(decals[first_decal_idx as usize].meta[2], min_expected_prio);
+
+    let empty_cluster =
+        compute_decal_cluster_index_cpu([0.92, 0.92], 25.0, cam.near, cam.far, CLUSTER_DIM)
+            as usize;
+    assert_eq!(
+        headers[empty_cluster].count, 0,
+        "empty bottom-right far cluster must have count == 0"
+    );
+
+    let non_empty_clusters = headers.iter().filter(|h| h.count > 0).count();
+    let empty_clusters = headers.iter().filter(|h| h.count == 0).count();
+    assert!(non_empty_clusters >= 4, "expected multiple hit clusters");
+    assert!(
+        empty_clusters > total_clusters / 2,
+        "expected majority of frustum empty"
+    );
+
+    for (cid, h) in headers.iter().enumerate() {
+        assert!(h.count <= MAX_DECALS_PER_CLUSTER);
+        assert_eq!(h.offset, (cid as u32) * MAX_DECALS_PER_CLUSTER);
+        for k in 0..(h.count as usize) {
+            let idx = indices[(h.offset as usize) + k];
+            assert!(
+                idx < 128,
+                "out-of-bounds decal index {idx} in cluster {cid}"
+            );
+        }
+    }
+
+    pool.destroy_storage_buffer(index_handle)
+        .expect("destroy index buffer");
+    pool.destroy_storage_buffer(header_handle)
+        .expect("destroy header buffer");
+    pool.destroy_storage_buffer(decal_handle)
+        .expect("destroy decal buffer");
+    harness.finish_and_assert_zero_vvl_errors(pool);
+}
+
+const DECAL_EVAL_VERT_SLANG: &str = r#"
+struct VsOut {
+    float4 position : SV_Position;
+    float2 uv : TEXCOORD0;
+};
+
+[shader("vertex")]
+VsOut main(uint vid : SV_VertexID) {
+    float2 pos = float2(
+        (vid == 1u) ? 3.0 : -1.0,
+        (vid == 2u) ? 3.0 : -1.0
+    );
+    VsOut o;
+    o.position = float4(pos, 0.5, 1.0);
+    o.uv = pos * 0.5 + 0.5;
+    return o;
+}
+"#;
+
+const DECAL_EVAL_FRAG_SLANG: &str = r#"
+import unbound.camera;
+import unbound.decal_cluster;
+import unbound.pbr_extensions;
+
+struct EvalPushConstants {
+    float4 world_pos_linear_z;
+    float4 base_albedo_pad;
+    float4 base_normal_pad;
+    uint decal_buffer_handle;
+    uint header_buffer_handle;
+    uint index_buffer_handle;
+    uint material_flags;
+    uint instance_layer_mask;
+    float near_plane;
+    float far_plane;
+    uint _pad0;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<EvalPushConstants> pc;
+
+[[vk::binding(0, 0)]]
+Texture2D bindless_textures[];
+
+[[vk::binding(1, 0)]]
+SamplerState bindless_samplers[];
+
+[[vk::binding(2, 0)]]
+StructuredBuffer<GpuDecalData> bindless_decals[];
+
+[[vk::binding(2, 0)]]
+StructuredBuffer<DecalClusterHeader> bindless_headers[];
+
+[[vk::binding(2, 0)]]
+StructuredBuffer<uint> bindless_indices[];
+
+struct FsOut {
+    float4 out_albedo_weight : SV_Target0;
+    float4 out_normal_pad : SV_Target1;
+    float4 out_emissive_toon_r : SV_Target2;
+};
+
+[shader("fragment")]
+FsOut main(float4 frag_pos : SV_Position, float2 uv : TEXCOORD0) {
+    DecalSurfaceState surface = make_decal_surface_state(
+        pc.base_albedo_pad.xyz,
+        pc.base_normal_pad.xyz,
+        0.5,
+        0.0,
+        1.0,
+        float3(0.0, 0.0, 0.0)
+    );
+
+    DecalSurfaceState evaluated = evaluate_cluster_decals(
+        surface,
+        pc.world_pos_linear_z.xyz,
+        uv,
+        pc.world_pos_linear_z.w,
+        pc.near_plane,
+        pc.far_plane,
+        pc.material_flags,
+        pc.instance_layer_mask,
+        bindless_decals[NonUniformResourceIndex(pc.decal_buffer_handle)],
+        bindless_headers[NonUniformResourceIndex(pc.header_buffer_handle)],
+        bindless_indices[NonUniformResourceIndex(pc.index_buffer_handle)],
+        bindless_textures,
+        bindless_samplers
+    );
+
+    FsOut o;
+    o.out_albedo_weight = float4(evaluated.albedo, evaluated.toon_modulate_weight);
+    o.out_normal_pad = float4(evaluated.world_normal, evaluated.toon_modulate.z);
+    o.out_emissive_toon_r = float4(evaluated.emissive, evaluated.toon_modulate.x);
+    return o;
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct EvalFragPushConstants {
+    world_pos_linear_z: [f32; 4],
+    base_albedo_pad: [f32; 4],
+    base_normal_pad: [f32; 4],
+    decal_buffer_handle: u32,
+    header_buffer_handle: u32,
+    index_buffer_handle: u32,
+    material_flags: u32,
+    instance_layer_mask: u32,
+    near_plane: f32,
+    far_plane: f32,
+    _pad0: u32,
+}
+
+#[test]
+fn decal_blend_modes_sort_priority_and_triple_gates_fragment_lavapipe() {
+    let Some(vert_spv) = compile_inline_slang(
+        DECAL_EVAL_VERT_SLANG,
+        ShaderStage::Vertex,
+        "decal_eval_test.vert",
+    ) else {
+        eprintln!("[skip] slangc not found for fragment decal evaluation test");
+        return;
+    };
+    let Some(frag_spv) = compile_inline_slang(
+        DECAL_EVAL_FRAG_SLANG,
+        ShaderStage::Fragment,
+        "decal_eval_test.frag",
+    ) else {
+        return;
+    };
+
+    let Some((harness, mut pool)) = DecalVulkanHarness::try_new() else {
+        return;
+    };
+
+    let cam = test_camera();
+    let (view, proj) = camera_view_and_proj(&cam, viewport_aspect(64.0, 64.0));
+    let view_proj = Mat4::from_cols_array_2d(&proj) * Mat4::from_cols_array_2d(&view);
+    let inv_view_proj = view_proj.inverse();
+    let target_world = Vec3::new(0.0, 0.0, -4.0);
+
+    let set_layouts = [pool.descriptor_set_layout()];
+    let push_range = vk::PushConstantRange::default()
+        .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+        .offset(0)
+        .size(size_of::<EvalFragPushConstants>() as u32);
+    let layout_info = vk::PipelineLayoutCreateInfo::default()
+        .set_layouts(&set_layouts)
+        .push_constant_ranges(std::slice::from_ref(&push_range));
+    // SAFETY: Device and descriptor set layout are valid.
+    let gfx_layout = unsafe {
+        harness
+            .ctx
+            .device
+            .create_pipeline_layout(&layout_info, None)
+    }
+    .expect("create eval graphics layout");
+
+    let vert_mod = unsafe {
+        harness
+            .ctx
+            .device
+            .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&vert_spv), None)
+    }
+    .expect("create vert shader module");
+    let frag_mod = unsafe {
+        harness
+            .ctx
+            .device
+            .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&frag_spv), None)
+    }
+    .expect("create frag shader module");
+
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(vert_mod)
+            .name(c"main"),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(frag_mod)
+            .name(c"main"),
+    ];
+    let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+    let input_asm = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let viewport = vk::Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: 16.0,
+        height: 16.0,
+        min_depth: 0.0,
+        max_depth: 1.0,
+    };
+    let scissor = vk::Rect2D {
+        offset: vk::Offset2D { x: 0, y: 0 },
+        extent: vk::Extent2D {
+            width: 16,
+            height: 16,
+        },
+    };
+    let vp_state = vk::PipelineViewportStateCreateInfo::default()
+        .viewports(std::slice::from_ref(&viewport))
+        .scissors(std::slice::from_ref(&scissor));
+    let raster = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::NONE)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+        .line_width(1.0);
+    let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let blend_att = vk::PipelineColorBlendAttachmentState::default()
+        .color_write_mask(vk::ColorComponentFlags::RGBA);
+    let blend_atts = [blend_att, blend_att, blend_att];
+    let color_blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_atts);
+    let color_formats = [
+        vk::Format::R32G32B32A32_SFLOAT,
+        vk::Format::R32G32B32A32_SFLOAT,
+        vk::Format::R32G32B32A32_SFLOAT,
+    ];
+    let mut rendering_info =
+        vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&color_formats);
+    let pipe_info = vk::GraphicsPipelineCreateInfo::default()
+        .push_next(&mut rendering_info)
+        .stages(&stages)
+        .vertex_input_state(&vertex_input)
+        .input_assembly_state(&input_asm)
+        .viewport_state(&vp_state)
+        .rasterization_state(&raster)
+        .multisample_state(&multisample)
+        .color_blend_state(&color_blend)
+        .layout(gfx_layout);
+    // SAFETY: All referenced structs and shader modules remain valid during pipeline creation.
+    let gfx_pipeline = unsafe {
+        harness
+            .ctx
+            .device
+            .create_graphics_pipelines(vk::PipelineCache::null(), &[pipe_info], None)
+    }
+    .expect("create eval graphics pipeline")[0];
+
+    let img_albedo = TestImage::new(
+        &harness.ctx,
+        16,
+        16,
+        vk::Format::R32G32B32A32_SFLOAT,
+        vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+        vk::ImageAspectFlags::COLOR,
+    );
+    let img_normal = TestImage::new(
+        &harness.ctx,
+        16,
+        16,
+        vk::Format::R32G32B32A32_SFLOAT,
+        vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+        vk::ImageAspectFlags::COLOR,
+    );
+    let img_emissive = TestImage::new(
+        &harness.ctx,
+        16,
+        16,
+        vk::Format::R32G32B32A32_SFLOAT,
+        vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+        vk::ImageAspectFlags::COLOR,
+    );
+    let rb_albedo = ReadbackBuffer::new(&harness.ctx, 16 * 16 * 16);
+    let rb_normal = ReadbackBuffer::new(&harness.ctx, 16 * 16 * 16);
+    let rb_emissive = ReadbackBuffer::new(&harness.ctx, 16 * 16 * 16);
+
+    let total_clusters = DECAL_CLUSTER_COUNT as usize;
+    let total_indices = total_clusters * (MAX_DECALS_PER_CLUSTER as usize);
+    let header_handle = pool
+        .create_storage_buffer_from_slice(&vec![DecalClusterHeader::default(); total_clusters])
+        .expect("create eval headers");
+    let index_handle = pool
+        .create_storage_buffer_from_slice(&vec![INVALID_DECAL_HANDLE; total_indices])
+        .expect("create eval indices");
+    let decal_handle = pool
+        .create_storage_buffer_from_slice(&vec![GpuDecalData::default(); 4])
+        .expect("create eval decals");
+
+    let part = DecalClusterPart::new(DecalClusterConfig::standard()).expect("valid config");
+
+    let run_case = |pool: &mut VulkanBindlessPool,
+                    decals: &[GpuDecalData],
+                    base_albedo: [f32; 3],
+                    base_normal: [f32; 3],
+                    material_flags: u32,
+                    instance_layer_mask: u32|
+     -> ([f32; 4], [f32; 4], [f32; 4]) {
+        let mut padded = vec![GpuDecalData::default(); 4];
+        padded[..decals.len()].copy_from_slice(decals);
+        pool.update_storage_buffer(decal_handle, bytemuck::cast_slice(&padded))
+            .expect("update case decals");
+
+        let cull_pc = DecalClusterCullPushConstants {
+            inv_view_proj: inv_view_proj.to_cols_array_2d(),
+            decal_buffer_handle: decal_handle.raw(),
+            cluster_header_buffer_handle: header_handle.raw(),
+            cluster_index_buffer_handle: index_handle.raw(),
+            decal_count: decals.len() as u32,
+            near_plane: cam.near,
+            far_plane: cam.far,
+            cluster_dim_x: CLUSTER_DIM[0],
+            cluster_dim_y: CLUSTER_DIM[1],
+            cluster_dim_z: CLUSTER_DIM[2],
+            max_decals_per_cluster: MAX_DECALS_PER_CLUSTER,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        harness.dispatch_cull(pool, &cull_pc, part.dispatch_groups());
+
+        let frag_pc = EvalFragPushConstants {
+            world_pos_linear_z: [target_world.x, target_world.y, target_world.z, 4.0],
+            base_albedo_pad: [base_albedo[0], base_albedo[1], base_albedo[2], 0.0],
+            base_normal_pad: [base_normal[0], base_normal[1], base_normal[2], 0.0],
+            decal_buffer_handle: decal_handle.raw(),
+            header_buffer_handle: header_handle.raw(),
+            index_buffer_handle: index_handle.raw(),
+            material_flags,
+            instance_layer_mask,
+            near_plane: cam.near,
+            far_plane: cam.far,
+            _pad0: 0,
+        };
+        let descriptor_set = pool.descriptor_set();
+
+        submit_one_time(&harness.ctx, harness.command_pool, |cmd| {
+            let subresource = vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            };
+            let to_color = [img_albedo.image, img_normal.image, img_emissive.image].map(|image| {
+                vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                    .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .image(image)
+                    .subresource_range(subresource)
+            });
+            let dep_start = vk::DependencyInfo::default().image_memory_barriers(&to_color);
+            // SAFETY: Command buffer is in recording state.
+            unsafe {
+                harness.ctx.device.cmd_pipeline_barrier2(cmd, &dep_start);
+            }
+
+            let color_atts = [img_albedo.view, img_normal.view, img_emissive.view].map(|view| {
+                vk::RenderingAttachmentInfo::default()
+                    .image_view(view)
+                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .load_op(vk::AttachmentLoadOp::CLEAR)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .clear_value(vk::ClearValue {
+                        color: vk::ClearColorValue {
+                            float32: [0.0, 0.0, 0.0, 0.0],
+                        },
+                    })
+            });
+            let render_info = vk::RenderingInfo::default()
+                .render_area(vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent: vk::Extent2D {
+                        width: 16,
+                        height: 16,
+                    },
+                })
+                .layer_count(1)
+                .color_attachments(&color_atts);
+
+            // SAFETY: Dynamic rendering attachments and pipeline match color_formats.
+            unsafe {
+                harness.ctx.device.cmd_begin_rendering(cmd, &render_info);
+                harness.ctx.device.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    gfx_pipeline,
+                );
+                harness.ctx.device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    gfx_layout,
+                    0,
+                    &[descriptor_set],
+                    &[],
+                );
+                harness.ctx.device.cmd_push_constants(
+                    cmd,
+                    gfx_layout,
+                    vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    bytemuck::bytes_of(&frag_pc),
+                );
+                harness.ctx.device.cmd_draw(cmd, 3, 1, 0, 0);
+                harness.ctx.device.cmd_end_rendering(cmd);
+            }
+
+            let to_src = [img_albedo.image, img_normal.image, img_emissive.image].map(|image| {
+                vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                    .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                    .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                    .image(image)
+                    .subresource_range(subresource)
+            });
+            let dep_copy = vk::DependencyInfo::default().image_memory_barriers(&to_src);
+            let region = vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_extent(vk::Extent3D {
+                    width: 16,
+                    height: 16,
+                    depth: 1,
+                });
+            // SAFETY: Images are transitioned to TRANSFER_SRC_OPTIMAL and readback buffers fit 16x16 RGBA32F.
+            unsafe {
+                harness.ctx.device.cmd_pipeline_barrier2(cmd, &dep_copy);
+                harness.ctx.device.cmd_copy_image_to_buffer(
+                    cmd,
+                    img_albedo.image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    rb_albedo.buffer,
+                    &[region],
+                );
+                harness.ctx.device.cmd_copy_image_to_buffer(
+                    cmd,
+                    img_normal.image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    rb_normal.buffer,
+                    &[region],
+                );
+                harness.ctx.device.cmd_copy_image_to_buffer(
+                    cmd,
+                    img_emissive.image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    rb_emissive.buffer,
+                    &[region],
+                );
+            }
+            Ok(())
+        })
+        .expect("submit fragment decal eval pass");
+
+        let a_bytes = rb_albedo.read_bytes(&harness.ctx.device);
+        let n_bytes = rb_normal.read_bytes(&harness.ctx.device);
+        let e_bytes = rb_emissive.read_bytes(&harness.ctx.device);
+        let a_px: &[[f32; 4]] = bytemuck::cast_slice(&a_bytes);
+        let n_px: &[[f32; 4]] = bytemuck::cast_slice(&n_bytes);
+        let e_px: &[[f32; 4]] = bytemuck::cast_slice(&e_bytes);
+
+        for px in a_px.iter().chain(n_px.iter()).chain(e_px.iter()) {
+            for &ch in px {
+                assert!(ch.is_finite(), "NaN/Inf detected in decal fragment output");
+            }
+        }
+
+        let center = 8 * 16 + 8;
+        (a_px[center], n_px[center], e_px[center])
+    };
+
+    let base_albedo = [0.4, 0.4, 0.4];
+    let base_normal = [0.0, 1.0, 0.0];
+    let receive_flags = PbrMaterialSlot::default()
+        .with_receive_decals(true)
+        .material_flags();
+    assert_ne!(receive_flags & MAT_FLAG_RECEIVE_DECALS, 0);
+
+    let alpha_decal = make_world_box_decal(target_world, Vec3::splat(2.0), Quat::IDENTITY)
+        .with_albedo_tint([1.0, 0.0, 0.0, 0.5])
+        .with_blend_mode(DecalBlendMode::Alpha)
+        .with_flags(DECAL_FLAG_AFFECT_ALBEDO);
+    let (a, _n, _e) = run_case(
+        &mut pool,
+        &[alpha_decal],
+        base_albedo,
+        base_normal,
+        receive_flags,
+        0x1,
+    );
+    assert!(
+        (a[0] - 0.7).abs() < 1e-3,
+        "Alpha R expected 0.7, got {}",
+        a[0]
+    );
+    assert!(
+        (a[1] - 0.2).abs() < 1e-3,
+        "Alpha G expected 0.2, got {}",
+        a[1]
+    );
+    assert!(
+        (a[2] - 0.2).abs() < 1e-3,
+        "Alpha B expected 0.2, got {}",
+        a[2]
+    );
+
+    let mult_decal = make_world_box_decal(target_world, Vec3::splat(2.0), Quat::IDENTITY)
+        .with_albedo_tint([1.0, 0.5, 0.0, 1.0])
+        .with_blend_mode(DecalBlendMode::Multiply)
+        .with_flags(DECAL_FLAG_AFFECT_ALBEDO);
+    let (a, _n, _e) = run_case(
+        &mut pool,
+        &[mult_decal],
+        [0.8, 0.8, 0.8],
+        base_normal,
+        receive_flags,
+        0x1,
+    );
+    assert!(
+        (a[0] - 0.8).abs() < 1e-3,
+        "Multiply R expected 0.8, got {}",
+        a[0]
+    );
+    assert!(
+        (a[1] - 0.4).abs() < 1e-3,
+        "Multiply G expected 0.4, got {}",
+        a[1]
+    );
+    assert!(a[2].abs() < 1e-3, "Multiply B expected 0.0, got {}", a[2]);
+
+    let normal_decal =
+        make_world_box_decal(target_world, Vec3::splat(2.0), Quat::from_rotation_z(-0.7))
+            .with_albedo_tint([1.0, 0.0, 0.0, 1.0])
+            .with_normal_blend_weight(1.0)
+            .with_blend_mode(DecalBlendMode::NormalOnly)
+            .with_flags(DECAL_FLAG_AFFECT_NORMAL);
+    let (a, n, _e) = run_case(
+        &mut pool,
+        &[normal_decal],
+        base_albedo,
+        base_normal,
+        receive_flags,
+        0x1,
+    );
+    assert!((a[0] - 0.4).abs() < 1e-3, "NormalOnly must preserve albedo");
+    assert!(
+        n[0].abs() > 0.3,
+        "NormalOnly must tilt world normal X, got {n:?}"
+    );
+
+    let emissive_decal = make_world_box_decal(target_world, Vec3::splat(2.0), Quat::IDENTITY)
+        .with_emissive([0.0, 1.0, 0.25], 2.0)
+        .with_blend_mode(DecalBlendMode::Emissive)
+        .with_flags(DECAL_FLAG_AFFECT_ALBEDO);
+    let (a, _n, e) = run_case(
+        &mut pool,
+        &[emissive_decal],
+        base_albedo,
+        base_normal,
+        receive_flags,
+        0x1,
+    );
+    assert!((a[0] - 0.4).abs() < 1e-3, "Emissive must preserve albedo");
+    assert!(
+        (e[1] - 2.0).abs() < 1e-3,
+        "Emissive G expected 2.0, got {}",
+        e[1]
+    );
+    assert!(
+        (e[2] - 0.5).abs() < 1e-3,
+        "Emissive B expected 0.5, got {}",
+        e[2]
+    );
+
+    let high_prio_blue = make_world_box_decal(target_world, Vec3::splat(2.0), Quat::IDENTITY)
+        .with_albedo_tint([0.0, 0.0, 1.0, 1.0])
+        .with_blend_mode(DecalBlendMode::Alpha)
+        .with_sort_priority(20)
+        .with_flags(DECAL_FLAG_AFFECT_ALBEDO | DECAL_FLAG_TOON_MODULATE);
+    let low_prio_red = make_world_box_decal(target_world, Vec3::splat(2.0), Quat::IDENTITY)
+        .with_albedo_tint([1.0, 0.0, 0.0, 1.0])
+        .with_blend_mode(DecalBlendMode::Alpha)
+        .with_sort_priority(10)
+        .with_flags(DECAL_FLAG_AFFECT_ALBEDO | DECAL_FLAG_TOON_MODULATE);
+    let (a, n, _e) = run_case(
+        &mut pool,
+        &[high_prio_blue, low_prio_red],
+        base_albedo,
+        base_normal,
+        receive_flags,
+        0x1,
+    );
+    assert!(
+        a[2] > 0.99 && a[0] < 0.01,
+        "higher sort_priority must overwrite lower, got {a:?}"
+    );
+    assert!(
+        a[3] > 0.99,
+        "toon_modulate_weight expected 1.0, got {}",
+        a[3]
+    );
+    assert!(n[3] > 0.99, "toon_modulate.z expected 1.0, got {}", n[3]);
+
+    let no_receive_flags = PbrMaterialSlot::default()
+        .with_receive_decals(false)
+        .material_flags();
+    assert_eq!(no_receive_flags & MAT_FLAG_RECEIVE_DECALS, 0);
+    let (a, _n, _e) = run_case(
+        &mut pool,
+        &[alpha_decal],
+        base_albedo,
+        base_normal,
+        no_receive_flags,
+        0x1,
+    );
+    assert!(
+        (a[0] - base_albedo[0]).abs() < 1e-4 && (a[1] - base_albedo[1]).abs() < 1e-4,
+        "MAT_FLAG_RECEIVE_DECALS == 0 must skip all decals, got {a:?}"
+    );
+
+    let layer2_decal = alpha_decal.with_target_layer_mask(1 << 2);
+    let (a, _n, _e) = run_case(
+        &mut pool,
+        &[layer2_decal],
+        base_albedo,
+        base_normal,
+        receive_flags,
+        1 << 0,
+    );
+    assert!(
+        (a[0] - base_albedo[0]).abs() < 1e-4 && (a[1] - base_albedo[1]).abs() < 1e-4,
+        "mismatched target_layer_mask must skip decal, got {a:?}"
+    );
+
+    let steep_decal = alpha_decal.with_fade_angle_cos(0.8);
+    let grazing_normal = Vec3::new(0.866_025_4, 0.5, 0.0).normalize().to_array();
+    let (a, _n, _e) = run_case(
+        &mut pool,
+        &[steep_decal],
+        base_albedo,
+        grazing_normal,
+        receive_flags,
+        0x1,
+    );
+    assert!(
+        (a[0] - base_albedo[0]).abs() < 1e-4 && (a[1] - base_albedo[1]).abs() < 1e-4,
+        "grazing angle below fade_angle_cos must skip decal, got {a:?}"
+    );
+
+    assert_eq!(DECAL_BLEND_ALPHA, 0);
+    assert_eq!(DECAL_BLEND_MULTIPLY, 1);
+    assert_eq!(DECAL_BLEND_NORMAL_ONLY, 2);
+    assert_eq!(DECAL_BLEND_EMISSIVE, 3);
+
+    // SAFETY: Wait idle before destroying test graphics resources.
+    unsafe {
+        let _ = harness.ctx.device.device_wait_idle();
+        harness.ctx.device.destroy_pipeline(gfx_pipeline, None);
+        harness.ctx.device.destroy_pipeline_layout(gfx_layout, None);
+        harness.ctx.device.destroy_shader_module(vert_mod, None);
+        harness.ctx.device.destroy_shader_module(frag_mod, None);
+    }
+    img_albedo.destroy(&harness.ctx.device);
+    img_normal.destroy(&harness.ctx.device);
+    img_emissive.destroy(&harness.ctx.device);
+    rb_albedo.destroy(&harness.ctx.device);
+    rb_normal.destroy(&harness.ctx.device);
+    rb_emissive.destroy(&harness.ctx.device);
+    pool.destroy_storage_buffer(index_handle)
+        .expect("destroy eval indices");
+    pool.destroy_storage_buffer(header_handle)
+        .expect("destroy eval headers");
+    pool.destroy_storage_buffer(decal_handle)
+        .expect("destroy eval decals");
+    harness.finish_and_assert_zero_vvl_errors(pool);
+}
+
+const STENCIL_TEST_VERT_SLANG: &str = r#"
+struct Pc {
+    float4 rect_ndc;
+    float4 color;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<Pc> pc;
+
+[shader("vertex")]
+float4 main(uint vid : SV_VertexID) : SV_Position {
+    float2 corners[6] = {
+        float2(pc.rect_ndc.x, pc.rect_ndc.y),
+        float2(pc.rect_ndc.z, pc.rect_ndc.y),
+        float2(pc.rect_ndc.z, pc.rect_ndc.w),
+        float2(pc.rect_ndc.x, pc.rect_ndc.y),
+        float2(pc.rect_ndc.z, pc.rect_ndc.w),
+        float2(pc.rect_ndc.x, pc.rect_ndc.w)
+    };
+    return float4(corners[vid], 0.5, 1.0);
+}
+"#;
+
+const STENCIL_TEST_FRAG_SLANG: &str = r#"
+struct Pc {
+    float4 rect_ndc;
+    float4 color;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<Pc> pc;
+
+[shader("fragment")]
+float4 main() : SV_Target0 {
+    return pc.color;
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct StencilQuadPc {
+    rect_ndc: [f32; 4],
+    color: [f32; 4],
+}
+
+fn to_vk_stencil_op(op: StencilOp) -> vk::StencilOp {
+    match op {
+        StencilOp::Keep => vk::StencilOp::KEEP,
+        StencilOp::Zero => vk::StencilOp::ZERO,
+        StencilOp::Replace => vk::StencilOp::REPLACE,
+        StencilOp::IncrementClamp => vk::StencilOp::INCREMENT_AND_CLAMP,
+        StencilOp::DecrementClamp => vk::StencilOp::DECREMENT_AND_CLAMP,
+        StencilOp::Invert => vk::StencilOp::INVERT,
+        StencilOp::IncrementWrap => vk::StencilOp::INCREMENT_AND_WRAP,
+        StencilOp::DecrementWrap => vk::StencilOp::DECREMENT_AND_WRAP,
+    }
+}
+
+fn to_vk_compare_op(op: CompareOp) -> vk::CompareOp {
+    match op {
+        CompareOp::Never => vk::CompareOp::NEVER,
+        CompareOp::Less => vk::CompareOp::LESS,
+        CompareOp::Equal => vk::CompareOp::EQUAL,
+        CompareOp::LessOrEqual => vk::CompareOp::LESS_OR_EQUAL,
+        CompareOp::Greater => vk::CompareOp::GREATER,
+        CompareOp::NotEqual => vk::CompareOp::NOT_EQUAL,
+        CompareOp::GreaterOrEqual => vk::CompareOp::GREATER_OR_EQUAL,
+        CompareOp::Always => vk::CompareOp::ALWAYS,
+    }
+}
+
+#[test]
+fn decal_stencil_receive_bit_non_destructive_lavapipe() {
+    let Some(vert_spv) = compile_inline_slang(
+        STENCIL_TEST_VERT_SLANG,
+        ShaderStage::Vertex,
+        "decal_stencil_test.vert",
+    ) else {
+        eprintln!("[skip] slangc not found for stencil bit test");
+        return;
+    };
+    let Some(frag_spv) = compile_inline_slang(
+        STENCIL_TEST_FRAG_SLANG,
+        ShaderStage::Fragment,
+        "decal_stencil_test.frag",
+    ) else {
+        return;
+    };
+
+    let Some((harness, pool)) = DecalVulkanHarness::try_new() else {
+        return;
+    };
+
+    let push_range = vk::PushConstantRange::default()
+        .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
+        .offset(0)
+        .size(size_of::<StencilQuadPc>() as u32);
+    let layout_info = vk::PipelineLayoutCreateInfo::default()
+        .push_constant_ranges(std::slice::from_ref(&push_range));
+    // SAFETY: Device is valid.
+    let layout = unsafe {
+        harness
+            .ctx
+            .device
+            .create_pipeline_layout(&layout_info, None)
+    }
+    .expect("create stencil test layout");
+
+    let vert_mod = unsafe {
+        harness
+            .ctx
+            .device
+            .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&vert_spv), None)
+    }
+    .expect("create stencil vert module");
+    let frag_mod = unsafe {
+        harness
+            .ctx
+            .device
+            .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&frag_spv), None)
+    }
+    .expect("create stencil frag module");
+
+    let build_pipe = |stencil_op: vk::StencilOpState| -> vk::Pipeline {
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(vert_mod)
+                .name(c"main"),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(frag_mod)
+                .name(c"main"),
+        ];
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+        let input_asm = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let viewport = vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 16.0,
+            height: 16.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        let scissor = vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D {
+                width: 16,
+                height: 16,
+            },
+        };
+        let vp_state = vk::PipelineViewportStateCreateInfo::default()
+            .viewports(std::slice::from_ref(&viewport))
+            .scissors(std::slice::from_ref(&scissor));
+        let raster = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(vk::CullModeFlags::NONE)
+            .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+            .line_width(1.0);
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let ds_state = vk::PipelineDepthStencilStateCreateInfo::default()
+            .depth_test_enable(false)
+            .depth_write_enable(false)
+            .stencil_test_enable(true)
+            .front(stencil_op)
+            .back(stencil_op);
+        let blend_att = vk::PipelineColorBlendAttachmentState::default()
+            .color_write_mask(vk::ColorComponentFlags::RGBA);
+        let color_blend = vk::PipelineColorBlendStateCreateInfo::default()
+            .attachments(std::slice::from_ref(&blend_att));
+        let color_formats = [vk::Format::R8G8B8A8_UNORM];
+        let mut rendering_info = vk::PipelineRenderingCreateInfo::default()
+            .color_attachment_formats(&color_formats)
+            .depth_attachment_format(vk::Format::D32_SFLOAT_S8_UINT)
+            .stencil_attachment_format(vk::Format::D32_SFLOAT_S8_UINT);
+        let pipe_info = vk::GraphicsPipelineCreateInfo::default()
+            .push_next(&mut rendering_info)
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&input_asm)
+            .viewport_state(&vp_state)
+            .rasterization_state(&raster)
+            .multisample_state(&multisample)
+            .depth_stencil_state(&ds_state)
+            .color_blend_state(&color_blend)
+            .layout(layout);
+        // SAFETY: All referenced structs and shader modules remain valid during creation.
+        unsafe {
+            harness.ctx.device.create_graphics_pipelines(
+                vk::PipelineCache::null(),
+                &[pipe_info],
+                None,
+            )
+        }
+        .expect("create stencil test pipeline")[0]
+    };
+
+    let recv = DecalClusterPart::stencil_receive_state().front;
+    let excl = DecalClusterPart::stencil_exclude_state().front;
+    let pipe_write_recv = build_pipe(
+        vk::StencilOpState::default()
+            .fail_op(to_vk_stencil_op(recv.fail_op))
+            .pass_op(to_vk_stencil_op(recv.pass_op))
+            .depth_fail_op(to_vk_stencil_op(recv.depth_fail_op))
+            .compare_op(to_vk_compare_op(recv.compare_op))
+            .compare_mask(u32::from(recv.compare_mask))
+            .write_mask(u32::from(recv.write_mask))
+            .reference(u32::from(recv.reference)),
+    );
+    let pipe_write_excl = build_pipe(
+        vk::StencilOpState::default()
+            .fail_op(to_vk_stencil_op(excl.fail_op))
+            .pass_op(to_vk_stencil_op(excl.pass_op))
+            .depth_fail_op(to_vk_stencil_op(excl.depth_fail_op))
+            .compare_op(to_vk_compare_op(excl.compare_op))
+            .compare_mask(u32::from(excl.compare_mask))
+            .write_mask(u32::from(excl.write_mask))
+            .reference(u32::from(excl.reference)),
+    );
+    let pipe_verify_07 = build_pipe(
+        vk::StencilOpState::default()
+            .fail_op(vk::StencilOp::KEEP)
+            .pass_op(vk::StencilOp::KEEP)
+            .depth_fail_op(vk::StencilOp::KEEP)
+            .compare_op(vk::CompareOp::EQUAL)
+            .compare_mask(0xFF)
+            .write_mask(0x00)
+            .reference(0x07),
+    );
+    let pipe_verify_06 = build_pipe(
+        vk::StencilOpState::default()
+            .fail_op(vk::StencilOp::KEEP)
+            .pass_op(vk::StencilOp::KEEP)
+            .depth_fail_op(vk::StencilOp::KEEP)
+            .compare_op(vk::CompareOp::EQUAL)
+            .compare_mask(0xFF)
+            .write_mask(0x00)
+            .reference(0x06),
+    );
+
+    let color_img = TestImage::new(
+        &harness.ctx,
+        16,
+        16,
+        vk::Format::R8G8B8A8_UNORM,
+        vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+        vk::ImageAspectFlags::COLOR,
+    );
+    let ds_img = TestImage::new(
+        &harness.ctx,
+        16,
+        16,
+        vk::Format::D32_SFLOAT_S8_UINT,
+        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+        vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+    );
+    let readback = ReadbackBuffer::new(&harness.ctx, 16 * 16 * 4);
+
+    submit_one_time(&harness.ctx, harness.command_pool, |cmd| {
+        let color_sub = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let ds_sub = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let init_barriers = [
+            vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .image(color_img.image)
+                .subresource_range(color_sub),
+            vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+                .dst_stage_mask(
+                    vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                )
+                .dst_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                .image(ds_img.image)
+                .subresource_range(ds_sub),
+        ];
+        let dep_init = vk::DependencyInfo::default().image_memory_barriers(&init_barriers);
+        // SAFETY: Command buffer is in recording state.
+        unsafe { harness.ctx.device.cmd_pipeline_barrier2(cmd, &dep_init) };
+
+        let color_att = vk::RenderingAttachmentInfo::default()
+            .image_view(color_img.view)
+            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .clear_value(vk::ClearValue {
+                color: vk::ClearColorValue {
+                    float32: [0.0, 0.0, 0.0, 1.0],
+                },
+            });
+        let ds_att_clear = vk::RenderingAttachmentInfo::default()
+            .image_view(ds_img.view)
+            .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .clear_value(vk::ClearValue {
+                depth_stencil: vk::ClearDepthStencilValue {
+                    depth: 0.0,
+                    stencil: 0x06,
+                },
+            });
+        let pass1 = vk::RenderingInfo::default()
+            .render_area(vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: vk::Extent2D {
+                    width: 16,
+                    height: 16,
+                },
+            })
+            .layer_count(1)
+            .color_attachments(std::slice::from_ref(&color_att))
+            .depth_attachment(&ds_att_clear)
+            .stencil_attachment(&ds_att_clear);
+
+        let left_pc = StencilQuadPc {
+            rect_ndc: [-1.0, -1.0, 0.0, 1.0],
+            color: [0.0, 0.0, 0.0, 1.0],
+        };
+        let right_pc = StencilQuadPc {
+            rect_ndc: [0.0, -1.0, 1.0, 1.0],
+            color: [0.0, 0.0, 0.0, 1.0],
+        };
+
+        // SAFETY: Pipelines and attachments match dynamic rendering formats.
+        unsafe {
+            harness.ctx.device.cmd_begin_rendering(cmd, &pass1);
+            harness.ctx.device.cmd_bind_pipeline(
+                cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                pipe_write_recv,
+            );
+            harness.ctx.device.cmd_push_constants(
+                cmd,
+                layout,
+                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                0,
+                bytemuck::bytes_of(&left_pc),
+            );
+            harness.ctx.device.cmd_draw(cmd, 6, 1, 0, 0);
+
+            harness.ctx.device.cmd_bind_pipeline(
+                cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                pipe_write_excl,
+            );
+            harness.ctx.device.cmd_push_constants(
+                cmd,
+                layout,
+                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                0,
+                bytemuck::bytes_of(&right_pc),
+            );
+            harness.ctx.device.cmd_draw(cmd, 6, 1, 0, 0);
+            harness.ctx.device.cmd_end_rendering(cmd);
+        }
+
+        let ds_barrier = vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS)
+            .src_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS)
+            .dst_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ)
+            .old_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+            .new_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+            .image(ds_img.image)
+            .subresource_range(ds_sub);
+        let dep_mid =
+            vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&ds_barrier));
+        // SAFETY: Command buffer is in recording state.
+        unsafe { harness.ctx.device.cmd_pipeline_barrier2(cmd, &dep_mid) };
+
+        let ds_att_load = vk::RenderingAttachmentInfo::default()
+            .image_view(ds_img.view)
+            .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::LOAD)
+            .store_op(vk::AttachmentStoreOp::STORE);
+        let pass2 = vk::RenderingInfo::default()
+            .render_area(vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: vk::Extent2D {
+                    width: 16,
+                    height: 16,
+                },
+            })
+            .layer_count(1)
+            .color_attachments(std::slice::from_ref(&color_att))
+            .depth_attachment(&ds_att_load)
+            .stencil_attachment(&ds_att_load);
+
+        let full_green = StencilQuadPc {
+            rect_ndc: [-1.0, -1.0, 1.0, 1.0],
+            color: [0.0, 1.0, 0.0, 1.0],
+        };
+        let full_blue = StencilQuadPc {
+            rect_ndc: [-1.0, -1.0, 1.0, 1.0],
+            color: [0.0, 0.0, 1.0, 1.0],
+        };
+
+        // SAFETY: Pipelines and attachments match dynamic rendering formats.
+        unsafe {
+            harness.ctx.device.cmd_begin_rendering(cmd, &pass2);
+            harness.ctx.device.cmd_bind_pipeline(
+                cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                pipe_verify_07,
+            );
+            harness.ctx.device.cmd_push_constants(
+                cmd,
+                layout,
+                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                0,
+                bytemuck::bytes_of(&full_green),
+            );
+            harness.ctx.device.cmd_draw(cmd, 6, 1, 0, 0);
+
+            harness.ctx.device.cmd_bind_pipeline(
+                cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                pipe_verify_06,
+            );
+            harness.ctx.device.cmd_push_constants(
+                cmd,
+                layout,
+                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                0,
+                bytemuck::bytes_of(&full_blue),
+            );
+            harness.ctx.device.cmd_draw(cmd, 6, 1, 0, 0);
+            harness.ctx.device.cmd_end_rendering(cmd);
+        }
+
+        let to_src = vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+            .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+            .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+            .image(color_img.image)
+            .subresource_range(color_sub);
+        let dep_copy =
+            vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_src));
+        let region = vk::BufferImageCopy::default()
+            .image_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .image_extent(vk::Extent3D {
+                width: color_img.width,
+                height: color_img.height,
+                depth: 1,
+            });
+        // SAFETY: Image layout is TRANSFER_SRC_OPTIMAL and readback buffer fits 16x16 RGBA8.
+        unsafe {
+            harness.ctx.device.cmd_pipeline_barrier2(cmd, &dep_copy);
+            harness.ctx.device.cmd_copy_image_to_buffer(
+                cmd,
+                color_img.image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                readback.buffer,
+                &[region],
+            );
+        }
+        Ok(())
+    })
+    .expect("submit stencil verification pass");
+
+    let pixels = readback.read_bytes(&harness.ctx.device);
+    let left_px = &pixels[(8 * 16 + 4) * 4..(8 * 16 + 4) * 4 + 4];
+    let right_px = &pixels[(8 * 16 + 12) * 4..(8 * 16 + 12) * 4 + 4];
+    assert_eq!(
+        left_px,
+        &[0, 255, 0, 255],
+        "receive region must preserve 0x06 and set bit0 -> 0x07"
+    );
+    assert_eq!(
+        right_px,
+        &[0, 0, 255, 255],
+        "exclude region must preserve 0x06 and clear bit0 -> 0x06"
+    );
+
+    // SAFETY: Wait idle before destroying stencil test resources.
+    unsafe {
+        let _ = harness.ctx.device.device_wait_idle();
+        harness.ctx.device.destroy_pipeline(pipe_write_recv, None);
+        harness.ctx.device.destroy_pipeline(pipe_write_excl, None);
+        harness.ctx.device.destroy_pipeline(pipe_verify_07, None);
+        harness.ctx.device.destroy_pipeline(pipe_verify_06, None);
+        harness.ctx.device.destroy_pipeline_layout(layout, None);
+        harness.ctx.device.destroy_shader_module(vert_mod, None);
+        harness.ctx.device.destroy_shader_module(frag_mod, None);
+    }
+    color_img.destroy(&harness.ctx.device);
+    ds_img.destroy(&harness.ctx.device);
+    readback.destroy(&harness.ctx.device);
+    harness.finish_and_assert_zero_vvl_errors(pool);
+}
