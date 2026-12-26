@@ -7,7 +7,7 @@ use unbound_3d_render::{
     PassDesc, PassKind, PassResourceAccess, PassResourceBinding, RenderError, RenderResult,
     ShaderBindingDesc, ShaderBindingKind, ShaderModuleDesc, ShaderPipelineDesc,
     ShaderPipelineHandle, ShaderReflectionDesc, ShaderStage, StrategyFramePlan,
-    math::{camera_view_and_proj, viewport_aspect},
+    math::{camera_view_and_projection, viewport_aspect},
 };
 
 use crate::passes::ssgi_spv::{
@@ -233,7 +233,7 @@ impl SsgiFrameParams {
         frame_index: u32,
     ) -> Self {
         let aspect = viewport_aspect(viewport_width as f32, viewport_height as f32);
-        let (view, proj) = camera_view_and_proj(camera, aspect);
+        let (view, proj) = camera_view_and_projection(camera, aspect);
         Self {
             view,
             proj,
@@ -906,5 +906,81 @@ mod tests {
         assert_eq!(outputs.blur_pass_name, "ssgi_bilateral_blur");
         assert_eq!(outputs.composite_pass_name, "ssgi_composite");
         assert_eq!(plan.passes.len(), 3);
+    }
+
+    #[test]
+    fn ssgi_proj_params_focal_lengths_are_invariant_to_camera_rotation() {
+        let part = SsgiPart::new(SsgiConfig::standard()).expect("valid standard ssgi cfg");
+        let width = 1920_u32;
+        let height = 1080_u32;
+        let aspect = viewport_aspect(width as f32, height as f32);
+        let fov_y_rad = core::f32::consts::FRAC_PI_3;
+        let expected_f = (fov_y_rad * 0.5).tan().recip();
+        let expected_proj00 = expected_f / aspect;
+        let expected_proj11 = expected_f;
+        let expected_inv_proj00 = 1.0 / expected_proj00;
+        let expected_inv_proj11 = 1.0 / expected_proj11;
+
+        let pitch_30 = 30.0_f32.to_radians();
+        let cameras = [
+            CameraState {
+                position: [0.0, 0.0, 5.0],
+                target: [0.0, 0.0, 0.0],
+                up: [0.0, 1.0, 0.0],
+                projection: unbound_3d_core::CameraProjection::Perspective { fov_y_rad },
+                near: 0.1,
+                far: 200.0,
+            },
+            CameraState {
+                position: [2.0, 1.0, -3.0],
+                target: [3.0, 1.0, -3.0],
+                up: [0.0, 1.0, 0.0],
+                projection: unbound_3d_core::CameraProjection::Perspective { fov_y_rad },
+                near: 0.1,
+                far: 200.0,
+            },
+            CameraState {
+                position: [-4.0, 2.5, 1.0],
+                target: [-4.0 + pitch_30.cos(), 2.5 + pitch_30.sin(), 1.0],
+                up: [0.0, 1.0, 0.0],
+                projection: unbound_3d_core::CameraProjection::Perspective { fov_y_rad },
+                near: 0.1,
+                far: 200.0,
+            },
+        ];
+
+        let mut baseline_proj_params: Option<[f32; 4]> = None;
+        for (idx, cam) in cameras.iter().enumerate() {
+            let params = SsgiFrameParams::from_camera(cam, width, height, 6, true, idx as u32);
+            let pc = part.build_trace_push_constants(&params, width, height);
+            assert!(
+                (pc.proj_params[0] - expected_proj00).abs() < 1e-6,
+                "camera {idx} proj00 mismatch: got {}, expected {expected_proj00}",
+                pc.proj_params[0]
+            );
+            assert!(
+                (pc.proj_params[1] - expected_proj11).abs() < 1e-6,
+                "camera {idx} proj11 mismatch: got {}, expected {expected_proj11}",
+                pc.proj_params[1]
+            );
+            assert!(
+                (pc.proj_params[2] - expected_inv_proj00).abs() < 1e-6,
+                "camera {idx} inv_proj00 mismatch: got {}, expected {expected_inv_proj00}",
+                pc.proj_params[2]
+            );
+            assert!(
+                (pc.proj_params[3] - expected_inv_proj11).abs() < 1e-6,
+                "camera {idx} inv_proj11 mismatch: got {}, expected {expected_inv_proj11}",
+                pc.proj_params[3]
+            );
+            if let Some(base) = baseline_proj_params {
+                assert_eq!(
+                    pc.proj_params, base,
+                    "camera {idx} proj_params drifted with rotation"
+                );
+            } else {
+                baseline_proj_params = Some(pc.proj_params);
+            }
+        }
     }
 }

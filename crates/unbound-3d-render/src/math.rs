@@ -404,17 +404,32 @@ pub fn linearize_reverse_z_depth(ndc_z: f32, near: f32, far: f32) -> f32 {
     canonicalize_zero(out)
 }
 
+/// Returns the pure reverse-Z projection matrix (`proj`) for `camera` without multiplying by the view matrix.
 #[must_use]
-pub fn camera_view_and_proj(camera: &CameraState, aspect: f32) -> (Mat4Array, Mat4Array) {
-    let view = look_at_rh(camera.position, camera.target, camera.up);
-    let proj = match camera.projection {
+pub fn camera_projection(camera: &CameraState, aspect: f32) -> Mat4Array {
+    match camera.projection {
         CameraProjection::Perspective { fov_y_rad } => {
             perspective_rh_zo_reverse_z(fov_y_rad, aspect, camera.near, camera.far)
         }
         CameraProjection::Orthographic { half_height } => {
             orthographic_rh_zo_reverse_z(half_height, aspect, camera.near, camera.far)
         }
-    };
+    }
+}
+
+/// Returns `(view, proj)` where `proj` is the pure reverse-Z projection matrix (not premultiplied by `view`).
+#[must_use]
+pub fn camera_view_and_projection(camera: &CameraState, aspect: f32) -> (Mat4Array, Mat4Array) {
+    let view = look_at_rh(camera.position, camera.target, camera.up);
+    let proj = camera_projection(camera, aspect);
+    (view, proj)
+}
+
+/// Returns `(view, view_proj)` where `view_proj = mul_mat4(proj, view)`.
+/// Callers needing the pure projection matrix should use `camera_projection` or `camera_view_and_projection`.
+#[must_use]
+pub fn camera_view_and_proj(camera: &CameraState, aspect: f32) -> (Mat4Array, Mat4Array) {
+    let (view, proj) = camera_view_and_projection(camera, aspect);
     (view, mul_mat4(proj, view))
 }
 
@@ -1053,5 +1068,36 @@ mod tests {
         assert_eq!(bytes.len(), 384);
         let roundtrip: &super::CameraUniform = bytemuck::from_bytes(bytes);
         assert_eq!(*roundtrip, cam);
+    }
+
+    #[test]
+    fn camera_projection_is_pure_and_independent_of_view_rotation() {
+        let fov_y = core::f32::consts::FRAC_PI_3;
+        let aspect = 16.0 / 9.0;
+        let expected_proj = perspective_rh_zo_reverse_z(fov_y, aspect, 0.1, 200.0);
+
+        let cam_yaw_90_pitch_30 = unbound_3d_core::CameraState {
+            position: [2.0, 1.5, -3.0],
+            target: [
+                2.0 + 30.0_f32.to_radians().cos(),
+                1.5 + 30.0_f32.to_radians().sin(),
+                -3.0,
+            ],
+            up: [0.0, 1.0, 0.0],
+            projection: unbound_3d_core::CameraProjection::Perspective { fov_y_rad: fov_y },
+            near: 0.1,
+            far: 200.0,
+        };
+
+        let pure_proj = super::camera_projection(&cam_yaw_90_pitch_30, aspect);
+        assert_eq!(pure_proj, expected_proj);
+
+        let (view, proj) = super::camera_view_and_projection(&cam_yaw_90_pitch_30, aspect);
+        assert_eq!(proj, expected_proj);
+
+        let (view_legacy, view_proj) = super::camera_view_and_proj(&cam_yaw_90_pitch_30, aspect);
+        assert_eq!(view_legacy, view);
+        assert_eq!(view_proj, super::mul_mat4(expected_proj, view));
+        assert!(view_proj[0][0].abs() < 1e-5);
     }
 }
