@@ -1,16 +1,23 @@
+use core::mem::{offset_of, size_of};
+
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4};
 use serde::{Deserialize, Serialize};
-use unbound_3d_core::{CullMode, FrontFace, RenderLayerMask, SurfaceShadingFlags};
+use unbound_3d_core::{CullMode, FrontFace, PbrVertex, RenderLayerMask, SurfaceShadingFlags};
 use unbound_3d_render::{
-    BlendState, CanvasDesc, CanvasDimension, CanvasExtent, CanvasFormat, CanvasId, CanvasLifetime,
-    CanvasUsage, ColorAttachmentDesc, CompareOp, DepthState, DepthStencilAttachmentDesc,
-    DrawCommand, DrawPrimitive, GraphicsPipelineDesc, LoadOp, PassCommand, PassDesc, PassKind,
+    BindlessBufferHandle, BlendState, CanvasDesc, CanvasDimension, CanvasExtent, CanvasFormat,
+    CanvasId, CanvasLifetime, CanvasUsage, ColorAttachmentDesc, CompareOp, DepthState,
+    DepthStencilAttachmentDesc, DrawCommand, DrawPrimitive, GpuInstanceData, GraphicsPipelineDesc,
+    LoadOp, MeshId, PassBufferAccess, PassBufferBinding, PassCommand, PassDesc, PassKind,
     PassResourceAccess, PassResourceBinding, PolygonMode, PrimitiveTopology, RenderError,
     RenderResult, ShaderModuleDesc, ShaderPipelineDesc, ShaderPipelineHandle, ShaderReflectionDesc,
-    ShaderStage, StencilState, StoreOp, StrategyFramePlan,
+    ShaderStage, StencilState, StoreOp, StrategyFramePlan, VertexAttributeDesc,
+    VertexAttributeFormat, VertexBindingDesc, VertexInputLayout,
 };
 
+use crate::passes::hiz_occlusion_cull_spv::{
+    PREPASS_INSTANCED_FRAG_SPV, PREPASS_INSTANCED_VERT_SPV,
+};
 use crate::passes::shaders_spv::{PREPASS_DEPTH_NORMAL_FRAG_SPV, PREPASS_DEPTH_NORMAL_VERT_SPV};
 use crate::passes::standard_pbr_vertex_layout;
 
@@ -28,6 +35,113 @@ struct OctPrepassPushConstants {
     normal_col0_roughness: [f32; 4],
     normal_col1_flags: [f32; 4],
     normal_col2_pad: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct InstancedPrepassPushConstants {
+    pub view_proj: [[f32; 4]; 4],
+    pub default_roughness: f32,
+    pub packed_surface_flags: f32,
+    pub encoding_mode: u32,
+    pub _pad0: u32,
+}
+
+const _: () = {
+    assert!(size_of::<InstancedPrepassPushConstants>() == 80);
+    assert!(size_of::<InstancedPrepassPushConstants>() <= 128);
+    assert!(offset_of!(InstancedPrepassPushConstants, view_proj) == 0);
+    assert!(offset_of!(InstancedPrepassPushConstants, default_roughness) == 64);
+    assert!(offset_of!(InstancedPrepassPushConstants, packed_surface_flags) == 68);
+    assert!(offset_of!(InstancedPrepassPushConstants, encoding_mode) == 72);
+};
+
+#[must_use]
+pub fn instanced_prepass_vertex_layout() -> VertexInputLayout {
+    VertexInputLayout {
+        bindings: vec![
+            VertexBindingDesc {
+                binding: 0,
+                stride: size_of::<PbrVertex>() as u32,
+                per_instance: false,
+            },
+            VertexBindingDesc {
+                binding: 1,
+                stride: size_of::<GpuInstanceData>() as u32,
+                per_instance: true,
+            },
+        ],
+        attributes: vec![
+            VertexAttributeDesc {
+                location: 0,
+                binding: 0,
+                offset: offset_of!(PbrVertex, position) as u32,
+                format: VertexAttributeFormat::Float3,
+            },
+            VertexAttributeDesc {
+                location: 1,
+                binding: 0,
+                offset: offset_of!(PbrVertex, normal) as u32,
+                format: VertexAttributeFormat::Float3,
+            },
+            VertexAttributeDesc {
+                location: 5,
+                binding: 1,
+                offset: offset_of!(GpuInstanceData, model_col0) as u32,
+                format: VertexAttributeFormat::Float4,
+            },
+            VertexAttributeDesc {
+                location: 6,
+                binding: 1,
+                offset: offset_of!(GpuInstanceData, model_col1) as u32,
+                format: VertexAttributeFormat::Float4,
+            },
+            VertexAttributeDesc {
+                location: 7,
+                binding: 1,
+                offset: offset_of!(GpuInstanceData, model_col2) as u32,
+                format: VertexAttributeFormat::Float4,
+            },
+            VertexAttributeDesc {
+                location: 8,
+                binding: 1,
+                offset: offset_of!(GpuInstanceData, model_col3) as u32,
+                format: VertexAttributeFormat::Float4,
+            },
+            VertexAttributeDesc {
+                location: 9,
+                binding: 1,
+                offset: offset_of!(GpuInstanceData, color_tint) as u32,
+                format: VertexAttributeFormat::Float4,
+            },
+            VertexAttributeDesc {
+                location: 10,
+                binding: 1,
+                offset: offset_of!(GpuInstanceData, material_params) as u32,
+                format: VertexAttributeFormat::Float4,
+            },
+        ],
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DepthNormalIndirectBucket {
+    pub mesh_id: MeshId,
+    pub indirect_buffer: BindlessBufferHandle,
+    pub indirect_offset_bytes: u64,
+    pub count_buffer: BindlessBufferHandle,
+    pub count_offset_bytes: u64,
+    pub max_draw_count: u32,
+    pub stride_bytes: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DepthNormalPrepassTarget {
+    ClearNewCanvases,
+    LoadExisting {
+        depth_canvas: CanvasId,
+        normal_canvas: CanvasId,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -422,6 +536,250 @@ impl DepthNormalPrepassPart {
 
         Ok(DepthNormalPrepassOutputs {
             pass_name: self.config.pass_name.clone(),
+            depth_canvas,
+            normal_canvas,
+            pipeline,
+        })
+    }
+
+    #[must_use]
+    pub const fn instanced_vert_spirv() -> &'static [u32] {
+        PREPASS_INSTANCED_VERT_SPV
+    }
+
+    #[must_use]
+    pub const fn instanced_frag_spirv() -> &'static [u32] {
+        PREPASS_INSTANCED_FRAG_SPV
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attach_instanced_indirect_count(
+        &self,
+        plan: &mut StrategyFramePlan,
+        pass_name: impl Into<String>,
+        target: DepthNormalPrepassTarget,
+        view_proj: [[f32; 4]; 4],
+        instance_buffer: BindlessBufferHandle,
+        buckets: &[DepthNormalIndirectBucket],
+        roughness: f32,
+        surface_flags: SurfaceShadingFlags,
+    ) -> RenderResult<DepthNormalPrepassOutputs> {
+        let pass_name = pass_name.into();
+        if pass_name.is_empty() {
+            return Err(RenderError::InvalidInput(
+                "instanced depth/normal prepass pass_name must not be empty".to_owned(),
+            ));
+        }
+        if !instance_buffer.is_valid() {
+            return Err(RenderError::InvalidInput(
+                "instanced depth/normal prepass requires a valid instance_buffer handle".to_owned(),
+            ));
+        }
+
+        let (depth_canvas, normal_canvas, load_existing) = match target {
+            DepthNormalPrepassTarget::ClearNewCanvases => {
+                let depth_canvas = plan.add_canvas(CanvasDesc {
+                    name: self.config.depth_canvas_name.clone(),
+                    format: self.config.depth_format,
+                    dimension: CanvasDimension::D2,
+                    extent: CanvasExtent::FULL_VIEWPORT,
+                    msaa_samples: 1,
+                    mip_levels: 1,
+                    lifetime: CanvasLifetime::Transient,
+                    usage: CanvasUsage::DEPTH_STENCIL_ATTACHMENT
+                        | CanvasUsage::SAMPLED
+                        | CanvasUsage::TRANSFER_SRC,
+                });
+                let normal_canvas = plan.add_canvas(CanvasDesc {
+                    name: self.config.normal_canvas_name.clone(),
+                    format: self.config.normal_format,
+                    dimension: CanvasDimension::D2,
+                    extent: CanvasExtent::FULL_VIEWPORT,
+                    msaa_samples: 1,
+                    mip_levels: 1,
+                    lifetime: CanvasLifetime::Transient,
+                    usage: CanvasUsage::COLOR_ATTACHMENT
+                        | CanvasUsage::SAMPLED
+                        | CanvasUsage::TRANSFER_SRC,
+                });
+                (depth_canvas, normal_canvas, false)
+            }
+            DepthNormalPrepassTarget::LoadExisting {
+                depth_canvas,
+                normal_canvas,
+            } => {
+                if !depth_canvas.is_valid() || !normal_canvas.is_valid() {
+                    return Err(RenderError::InvalidInput(
+                        "LoadExisting target requires valid depth_canvas and normal_canvas"
+                            .to_owned(),
+                    ));
+                }
+                (depth_canvas, normal_canvas, true)
+            }
+        };
+
+        let depth_state = if self.config.reverse_z {
+            DepthState::REVERSE_Z_READ_WRITE
+        } else {
+            DepthState {
+                test_enabled: true,
+                write_enabled: true,
+                compare_op: CompareOp::LessOrEqual,
+            }
+        };
+
+        let safe_rough = if roughness.is_finite() {
+            roughness.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let encoding_mode = match self.config.encoding {
+            DepthNormalEncoding::LegacyRgb => 0,
+            DepthNormalEncoding::OctahedralRoughnessFlags => 1,
+        };
+        let payload = InstancedPrepassPushConstants {
+            view_proj,
+            default_roughness: safe_rough,
+            packed_surface_flags: pack_surface_shading_flags(surface_flags),
+            encoding_mode,
+            _pad0: 0,
+        };
+        let push_size = size_of::<InstancedPrepassPushConstants>() as u32;
+        let push_bytes = bytemuck::bytes_of(&payload).to_vec();
+
+        let pipeline = plan.add_pipeline(ShaderPipelineDesc::graphics(GraphicsPipelineDesc {
+            vertex_shader: ShaderModuleDesc {
+                stage: ShaderStage::Vertex,
+                entry_point: "main".to_owned(),
+                spirv_words: PREPASS_INSTANCED_VERT_SPV.to_vec(),
+                source_label: "pluggable_prepass_instanced.vert".to_owned(),
+                reflection: ShaderReflectionDesc {
+                    push_constant_size: push_size,
+                    workgroup_size: [0, 0, 0],
+                    bindings: Vec::new(),
+                },
+            },
+            fragment_shader: Some(ShaderModuleDesc {
+                stage: ShaderStage::Fragment,
+                entry_point: "main".to_owned(),
+                spirv_words: PREPASS_INSTANCED_FRAG_SPV.to_vec(),
+                source_label: "pluggable_prepass_instanced.frag".to_owned(),
+                reflection: ShaderReflectionDesc {
+                    push_constant_size: push_size,
+                    workgroup_size: [0, 0, 0],
+                    bindings: Vec::new(),
+                },
+            }),
+            vertex_layout: instanced_prepass_vertex_layout(),
+            topology: PrimitiveTopology::TriangleList,
+            polygon_mode: PolygonMode::Fill,
+            cull_mode: self.config.cull_mode,
+            front_face: self.config.front_face,
+            depth_state,
+            stencil_state: StencilState::default(),
+            blend_states: vec![BlendState::OPAQUE],
+            color_formats: vec![self.config.normal_format],
+            depth_stencil_format: Some(self.config.depth_format),
+            msaa_samples: 1,
+            push_constant_size: push_size,
+        }));
+
+        let mut buffer_accesses = vec![PassBufferBinding::whole(
+            instance_buffer,
+            PassBufferAccess::VertexOrIndexRead,
+        )];
+        let mut commands = Vec::with_capacity(buckets.len());
+        for bucket in buckets {
+            if !bucket.indirect_buffer.is_valid() || !bucket.count_buffer.is_valid() {
+                return Err(RenderError::InvalidInput(
+                    "DepthNormalIndirectBucket requires valid indirect_buffer and count_buffer"
+                        .to_owned(),
+                ));
+            }
+            if !buffer_accesses.iter().any(|b| {
+                b.buffer == bucket.indirect_buffer
+                    && b.access == PassBufferAccess::IndirectCommandRead
+            }) {
+                buffer_accesses.push(PassBufferBinding::whole(
+                    bucket.indirect_buffer,
+                    PassBufferAccess::IndirectCommandRead,
+                ));
+            }
+            if !buffer_accesses.iter().any(|b| {
+                b.buffer == bucket.count_buffer && b.access == PassBufferAccess::IndirectCommandRead
+            }) {
+                buffer_accesses.push(PassBufferBinding::whole(
+                    bucket.count_buffer,
+                    PassBufferAccess::IndirectCommandRead,
+                ));
+            }
+            commands.push(PassCommand::Draw(DrawCommand {
+                pipeline,
+                push_constants: push_bytes.clone(),
+                primitive: DrawPrimitive::IndirectCount {
+                    mesh_id: bucket.mesh_id,
+                    indirect_buffer: bucket.indirect_buffer,
+                    indirect_offset_bytes: bucket.indirect_offset_bytes,
+                    count_buffer: bucket.count_buffer,
+                    count_offset_bytes: bucket.count_offset_bytes,
+                    max_draw_count: bucket.max_draw_count,
+                    stride_bytes: bucket.stride_bytes,
+                },
+            }));
+        }
+
+        let clear_depth = if self.config.reverse_z { 0.0 } else { 1.0 };
+        let color_load_op = if load_existing {
+            LoadOp::Load
+        } else {
+            LoadOp::Clear([0.0, 0.0, 0.0, 0.0])
+        };
+        let depth_load_op = if load_existing {
+            LoadOp::Load
+        } else {
+            LoadOp::Clear(clear_depth)
+        };
+        let stencil_load_op = if load_existing {
+            LoadOp::Load
+        } else {
+            LoadOp::Clear(0)
+        };
+
+        plan.add_pass(PassDesc {
+            name: pass_name.clone(),
+            kind: PassKind::Graphics,
+            accesses: vec![
+                PassResourceBinding {
+                    canvas: normal_canvas,
+                    access: PassResourceAccess::ColorAttachmentWrite,
+                },
+                PassResourceBinding {
+                    canvas: depth_canvas,
+                    access: PassResourceAccess::DepthStencilWrite,
+                },
+            ],
+            buffer_accesses,
+            color_attachments: vec![ColorAttachmentDesc {
+                canvas: normal_canvas,
+                load_op: color_load_op,
+                store_op: StoreOp::Store,
+                resolve_target: None,
+            }],
+            depth_stencil_attachment: Some(DepthStencilAttachmentDesc {
+                canvas: depth_canvas,
+                depth_load_op,
+                depth_store_op: StoreOp::Store,
+                stencil_load_op,
+                stencil_store_op: StoreOp::Store,
+                read_only: false,
+            }),
+            side_effect: self.config.side_effect,
+            capture_output: self.config.capture_output,
+            commands,
+        });
+
+        Ok(DepthNormalPrepassOutputs {
+            pass_name,
             depth_canvas,
             normal_canvas,
             pipeline,
