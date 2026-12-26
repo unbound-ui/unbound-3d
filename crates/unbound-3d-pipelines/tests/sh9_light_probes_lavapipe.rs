@@ -1288,7 +1288,11 @@ void main(uint3 gid : SV_DispatchThreadID) {
     for (idx, (probe, out)) in probes.iter().zip(outputs.iter()).enumerate() {
         let cpu_dom = probe.eval_dominant_direction();
         let gpu_dom = Vec3::new(out.dom_default[0], out.dom_default[1], out.dom_default[2]);
-        let gpu_fb = Vec3::new(out.dom_fallback[0], out.dom_fallback[1], out.dom_fallback[2]);
+        let gpu_fb = Vec3::new(
+            out.dom_fallback[0],
+            out.dom_fallback[1],
+            out.dom_fallback[2],
+        );
         assert!(
             (gpu_dom - gpu_fb).length() < 1e-6,
             "probe {idx}: eval_sh9_dominant_direction {gpu_dom:?} != fallback {gpu_fb:?}"
