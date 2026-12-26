@@ -20,6 +20,8 @@ struct InjectPushConstants {
 };
 
 static const uint VOL_FOG_FLAG_USE_DDGI = 1u << 4u;
+static const uint VOL_FOG_FLAG_USE_CLOUD_SHADOW = 1u << 5u;
+static const uint CLOUD_SHADOW_FLAG_ENABLED = 1u << 0u;
 static const uint DDGI_COUPLING_FLAG_VALID = 1u << 0u;
 static const uint DDGI_COUPLING_FLAG_HAS_PROBE_META = 1u << 1u;
 
@@ -35,6 +37,59 @@ struct VolumetricFogDdgiCouplingParams {
 };
 
 [[vk::push_constant]] InjectPushConstants pc;
+
+float sample_volumetric_cloud_shadow(uint binding_buf_handle, float3 world_pos) {
+    if (!is_valid_handle(binding_buf_handle)) {
+        return 1.0;
+    }
+    ByteAddressBuffer buf = g_buffers[NonUniformResourceIndex(binding_buf_handle)];
+    uint4 tail = buf.Load4(128u);
+    uint shadow_tex_handle = tail.x;
+    uint linear_sampler_handle = tail.y;
+    uint cs_flags = tail.z;
+    float intensity = saturate(asfloat(tail.w));
+    if ((cs_flags & CLOUD_SHADOW_FLAG_ENABLED) == 0u
+        || !is_valid_handle(shadow_tex_handle)
+        || !is_valid_handle(linear_sampler_handle)
+        || !isfinite(intensity)
+        || intensity <= 0.0) {
+        return 1.0;
+    }
+
+    float4 c0 = asfloat(buf.Load4(0u));
+    float4 c1 = asfloat(buf.Load4(16u));
+    float4 c2 = asfloat(buf.Load4(32u));
+    float4 c3 = asfloat(buf.Load4(48u));
+    float2 uv = float2(
+        c0.x * world_pos.x + c1.x * world_pos.y + c2.x * world_pos.z + c3.x,
+        c0.y * world_pos.x + c1.y * world_pos.y + c2.y * world_pos.z + c3.y
+    );
+    if (uv.x <= 0.0 || uv.x >= 1.0 || uv.y <= 0.0 || uv.y >= 1.0) {
+        return 1.0;
+    }
+
+    float raw_t = sample_bindless_2d_lod(
+        g_textures_2d,
+        g_samplers,
+        shadow_tex_handle,
+        linear_sampler_handle,
+        uv,
+        0.0,
+        float4(1.0, 0.0, 1.0, 1.0)
+    ).r;
+    if (!isfinite(raw_t)) {
+        return 1.0;
+    }
+
+    float4 basis_right_and_edge_fade = asfloat(buf.Load4(80u));
+    float4 sun_dir_and_min_t = asfloat(buf.Load4(112u));
+    float min_t = saturate(sun_dir_and_min_t.w);
+    float edge_fade = clamp(basis_right_and_edge_fade.w, 1e-4, 0.5);
+    float edge_dist = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    float edge_weight = smoothstep(0.0, edge_fade, edge_dist);
+    float clamped_t = clamp(raw_t, min_t, 1.0);
+    return lerp(1.0, clamped_t, edge_weight * intensity);
+}
 
 float linear_depth_to_reverse_z(CameraUniform cam, float linear_depth) {
     float n = max(cam.clip_and_viewport.x, 1e-5);
@@ -125,6 +180,9 @@ void main(uint3 tid : SV_DispatchThreadID) {
             && is_valid_handle(csm_buf)
             && is_valid_handle(csm_atlas_tex)
             && is_valid_handle(shadow_sampler);
+        uint cloud_shadow_buf = fog_p.handle_and_flags.y;
+        bool use_cloud_shadow = (fog_p.handle_and_flags.w & VOL_FOG_FLAG_USE_CLOUD_SHADOW) != 0u
+            && is_valid_handle(cloud_shadow_buf);
 
         for (uint i = 0u; i < max_dir; ++i) {
             DirectionalLight dl = lb.Load<DirectionalLight>(16u + i * 32u);
@@ -139,6 +197,9 @@ void main(uint3 tid : SV_DispatchThreadID) {
                     world_pos,
                     linear_z
                 );
+            }
+            if (i == 0u && use_cloud_shadow) {
+                vis *= sample_volumetric_cloud_shadow(cloud_shadow_buf, world_pos);
             }
             float cos_theta = dot(ray_dir, s.dir_to_light);
             float phase = volumetric_fog_henyey_greenstein(cos_theta, phase_g);

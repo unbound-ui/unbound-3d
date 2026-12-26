@@ -43,6 +43,7 @@ pub const VOLUMETRIC_FOG_FLAG_USE_CSM: u32 = 1 << 1;
 pub const VOLUMETRIC_FOG_FLAG_USE_NOISE: u32 = 1 << 2;
 pub const VOLUMETRIC_FOG_FLAG_DISTANT_HEIGHT_FOG: u32 = 1 << 3;
 pub const VOLUMETRIC_FOG_FLAG_USE_DDGI: u32 = 1 << 4;
+pub const VOLUMETRIC_FOG_FLAG_USE_CLOUD_SHADOW: u32 = 1 << 5;
 pub const VOLUMETRIC_FOG_INVALID_HANDLE: u32 = u32::MAX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -366,6 +367,24 @@ impl VolumetricFogConfig {
             ],
         }
     }
+
+    #[must_use]
+    pub fn build_uniform_with_cloud_shadow(
+        &self,
+        camera_near: f32,
+        scatter_tex_handle: u32,
+        history_prev_handle: u32,
+        noise_tex_handle: u32,
+        cloud_shadow_binding_buf_handle: u32,
+    ) -> VolumetricFogUniform {
+        self.build_uniform(
+            camera_near,
+            scatter_tex_handle,
+            history_prev_handle,
+            noise_tex_handle,
+        )
+        .with_cloud_shadow_binding_buf(cloud_shadow_binding_buf_handle)
+    }
 }
 
 #[repr(C)]
@@ -384,6 +403,37 @@ const _: () = {
     assert!(offset_of!(VolumetricFogUniform, handle_and_flags) == 32);
     assert!(offset_of!(VolumetricFogUniform, blend_params) == 48);
 };
+
+impl VolumetricFogUniform {
+    #[must_use]
+    pub const fn with_cloud_shadow_binding_buf(
+        mut self,
+        cloud_shadow_binding_buf_handle: u32,
+    ) -> Self {
+        if cloud_shadow_binding_buf_handle != VOLUMETRIC_FOG_INVALID_HANDLE {
+            self.handle_and_flags[1] = cloud_shadow_binding_buf_handle;
+            self.handle_and_flags[3] |= VOLUMETRIC_FOG_FLAG_USE_CLOUD_SHADOW;
+        } else {
+            self.handle_and_flags[3] &= !VOLUMETRIC_FOG_FLAG_USE_CLOUD_SHADOW;
+        }
+        self
+    }
+
+    #[must_use]
+    pub const fn cloud_shadow_binding_buf_handle(&self) -> u32 {
+        if (self.handle_and_flags[3] & VOLUMETRIC_FOG_FLAG_USE_CLOUD_SHADOW) != 0 {
+            self.handle_and_flags[1]
+        } else {
+            VOLUMETRIC_FOG_INVALID_HANDLE
+        }
+    }
+
+    #[must_use]
+    pub const fn uses_cloud_shadow(&self) -> bool {
+        (self.handle_and_flags[3] & VOLUMETRIC_FOG_FLAG_USE_CLOUD_SHADOW) != 0
+            && self.handle_and_flags[1] != VOLUMETRIC_FOG_INVALID_HANDLE
+    }
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
@@ -1244,5 +1294,35 @@ mod tests {
         assert_eq!(e0, [0.0, 0.0, 0.0]);
         assert!(e1[0] > 0.0 && e2[0] > e1[0]);
         assert!((e2[0] / e1[0] - 3.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn volumetric_fog_cloud_shadow_binding_defaults_and_opt_in() {
+        let cfg = VolumetricFogConfig::for_tier(VolumetricFogTier::LavapipeCi);
+        let default_ubo = cfg.build_uniform(0.1, 1, 2, 3);
+        assert!(!default_ubo.uses_cloud_shadow());
+        assert_eq!(
+            default_ubo.cloud_shadow_binding_buf_handle(),
+            VOLUMETRIC_FOG_INVALID_HANDLE
+        );
+        assert_eq!(
+            default_ubo.handle_and_flags[3] & VOLUMETRIC_FOG_FLAG_USE_CLOUD_SHADOW,
+            0
+        );
+
+        let bound_ubo = cfg.build_uniform_with_cloud_shadow(0.1, 1, 2, 3, 29);
+        assert!(bound_ubo.uses_cloud_shadow());
+        assert_eq!(bound_ubo.cloud_shadow_binding_buf_handle(), 29);
+        assert_ne!(
+            bound_ubo.handle_and_flags[3] & VOLUMETRIC_FOG_FLAG_USE_CLOUD_SHADOW,
+            0
+        );
+
+        let unbound_ubo = bound_ubo.with_cloud_shadow_binding_buf(VOLUMETRIC_FOG_INVALID_HANDLE);
+        assert!(!unbound_ubo.uses_cloud_shadow());
+        assert_eq!(
+            unbound_ubo.cloud_shadow_binding_buf_handle(),
+            VOLUMETRIC_FOG_INVALID_HANDLE
+        );
     }
 }

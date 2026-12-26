@@ -23,6 +23,7 @@ use unbound_3d_render::{
     VulkanBindlessPool,
 };
 
+use crate::ibl_bake::EnvironmentConstants;
 use crate::passes::shaders_spv::FULLSCREEN_UV_VERT_SPV;
 use crate::passes::sky_atmosphere::{SkyAtmosphereConfig, SkyAtmosphereCouplingParams};
 use crate::passes::volumetric_cloud_spv::{
@@ -41,6 +42,9 @@ pub const DEFAULT_CLOUD_SHADOW_STRENGTH: f32 = 1.0;
 pub const DEFAULT_CLOUD_SHADOW_MIN_TRANSMITTANCE: f32 = 0.15;
 pub const DEFAULT_CLOUD_SHADOW_MARCH_STEPS: u32 = 8;
 pub const MIN_CLOUD_SHADOW_SUN_ELEVATION: f32 = 0.08;
+pub const VOLUMETRIC_CLOUD_SHADOW_INVALID_HANDLE: u32 = u32::MAX;
+pub const VOLUMETRIC_CLOUD_SHADOW_BINDING_FLAG_ENABLED: u32 = 1 << 0;
+pub const ENVIRONMENT_FLAG_CLOUD_SHADOW: u32 = 1 << 16;
 
 pub const CLOUD_SHAPE_NOISE_DIM: u32 = 64;
 pub const CLOUD_DETAIL_NOISE_DIM: u32 = 32;
@@ -908,6 +912,127 @@ pub struct VolumetricCloudShadowOutputs {
     pub shadow_extent: [u32; 2],
     pub dispatch_groups: [u32; 3],
     pub projection: VolumetricCloudShadowProjection,
+}
+
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct VolumetricCloudShadowConsumerUniform {
+    pub projection: VolumetricCloudShadowProjection,
+    pub shadow_tex_handle: u32,
+    pub linear_sampler_handle: u32,
+    pub flags: u32,
+    pub intensity: f32,
+}
+
+const _: () = {
+    assert!(size_of::<VolumetricCloudShadowConsumerUniform>() == 144);
+    assert!(offset_of!(VolumetricCloudShadowConsumerUniform, projection) == 0);
+    assert!(offset_of!(VolumetricCloudShadowConsumerUniform, shadow_tex_handle) == 128);
+    assert!(offset_of!(VolumetricCloudShadowConsumerUniform, linear_sampler_handle) == 132);
+    assert!(offset_of!(VolumetricCloudShadowConsumerUniform, flags) == 136);
+    assert!(offset_of!(VolumetricCloudShadowConsumerUniform, intensity) == 140);
+};
+
+impl VolumetricCloudShadowConsumerUniform {
+    #[must_use]
+    pub fn disabled() -> Self {
+        Self {
+            projection: VolumetricCloudShadowProjection::zeroed(),
+            shadow_tex_handle: VOLUMETRIC_CLOUD_SHADOW_INVALID_HANDLE,
+            linear_sampler_handle: VOLUMETRIC_CLOUD_SHADOW_INVALID_HANDLE,
+            flags: 0,
+            intensity: 0.0,
+        }
+    }
+
+    pub fn new(
+        projection: VolumetricCloudShadowProjection,
+        shadow_tex_handle: u32,
+        linear_sampler_handle: u32,
+        intensity: f32,
+    ) -> RenderResult<Self> {
+        if !intensity.is_finite() || !(0.0..=1.0).contains(&intensity) {
+            return Err(RenderError::InvalidInput(format!(
+                "volumetric cloud shadow intensity must be in [0.0, 1.0], got {intensity}"
+            )));
+        }
+        let handles_valid = shadow_tex_handle != VOLUMETRIC_CLOUD_SHADOW_INVALID_HANDLE
+            && linear_sampler_handle != VOLUMETRIC_CLOUD_SHADOW_INVALID_HANDLE;
+        let flags = if handles_valid && intensity > 0.0 {
+            VOLUMETRIC_CLOUD_SHADOW_BINDING_FLAG_ENABLED
+        } else {
+            0
+        };
+        Ok(Self {
+            projection,
+            shadow_tex_handle,
+            linear_sampler_handle,
+            flags,
+            intensity,
+        })
+    }
+
+    pub fn from_shadow_outputs(
+        outputs: &VolumetricCloudShadowOutputs,
+        shadow_tex_handle: BindlessTextureHandle,
+        linear_sampler_handle: BindlessSamplerHandle,
+        intensity: f32,
+    ) -> RenderResult<Self> {
+        Self::new(
+            outputs.projection,
+            shadow_tex_handle.raw(),
+            linear_sampler_handle.raw(),
+            intensity,
+        )
+    }
+
+    #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        (self.flags & VOLUMETRIC_CLOUD_SHADOW_BINDING_FLAG_ENABLED) != 0
+            && self.shadow_tex_handle != VOLUMETRIC_CLOUD_SHADOW_INVALID_HANDLE
+            && self.linear_sampler_handle != VOLUMETRIC_CLOUD_SHADOW_INVALID_HANDLE
+    }
+
+    #[must_use]
+    pub const fn apply_to_environment(
+        mut env: EnvironmentConstants,
+        consumer_buf_handle: u32,
+    ) -> EnvironmentConstants {
+        if consumer_buf_handle != VOLUMETRIC_CLOUD_SHADOW_INVALID_HANDLE {
+            env.flags |= ENVIRONMENT_FLAG_CLOUD_SHADOW;
+            env._pad0 = consumer_buf_handle;
+        } else {
+            env.flags &= !ENVIRONMENT_FLAG_CLOUD_SHADOW;
+            env._pad0 = 0;
+        }
+        env
+    }
+
+    #[must_use]
+    pub const fn clear_from_environment(mut env: EnvironmentConstants) -> EnvironmentConstants {
+        env.flags &= !ENVIRONMENT_FLAG_CLOUD_SHADOW;
+        env._pad0 = 0;
+        env
+    }
+
+    #[must_use]
+    pub fn evaluate_cpu(&self, world_pos: [f32; 3], sampled_transmittance: f32) -> f32 {
+        if !self.is_enabled() || !self.intensity.is_finite() || self.intensity <= 0.0 {
+            return 1.0;
+        }
+        let uv = self.projection.project_world_to_uv(world_pos);
+        if uv[0] <= 0.0 || uv[0] >= 1.0 || uv[1] <= 0.0 || uv[1] >= 1.0 {
+            return 1.0;
+        }
+        if !sampled_transmittance.is_finite() {
+            return 1.0;
+        }
+        let min_t = self.projection.sun_dir_and_min_transmittance[3].clamp(0.0, 1.0);
+        let edge_weight = self.projection.evaluate_edge_fade(uv);
+        let clamped_t = sampled_transmittance.clamp(min_t, 1.0);
+        let weight = edge_weight * self.intensity.clamp(0.0, 1.0);
+        1.0 + (clamped_t - 1.0) * weight
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2217,5 +2342,42 @@ mod tests {
         let coupling = SkyAtmosphereConfig::noon().to_coupling_params();
         let adapted = VolumetricCloudAtmosphereInput::from_sky_coupling(&coupling);
         assert!(adapted.validate().is_ok());
+    }
+
+    #[test]
+    fn cloud_shadow_consumer_uniform_binding_and_cpu_eval() {
+        let shadow_cfg = VolumetricCloudShadowConfig::lavapipe_ci();
+        let proj = VolumetricCloudShadowProjection::from_anchor_and_sun(
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            &shadow_cfg,
+        )
+        .expect("valid projection");
+
+        let disabled = VolumetricCloudShadowConsumerUniform::disabled();
+        assert!(!disabled.is_enabled());
+        assert!((disabled.evaluate_cpu([0.0, 0.0, 0.0], 0.2) - 1.0).abs() < 1e-6);
+
+        let enabled = VolumetricCloudShadowConsumerUniform::new(proj, 17, 3, 1.0)
+            .expect("valid consumer uniform");
+        assert!(enabled.is_enabled());
+        let center = enabled.evaluate_cpu([0.0, 0.0, 0.0], 0.25);
+        assert!((center - 0.25).abs() < 1e-6);
+        let outside = enabled.evaluate_cpu([100_000.0, 0.0, 0.0], 0.25);
+        assert!((outside - 1.0).abs() < 1e-6);
+
+        let zero_int = VolumetricCloudShadowConsumerUniform::new(proj, 17, 3, 0.0)
+            .expect("zero intensity consumer uniform");
+        assert!(!zero_int.is_enabled());
+        assert!((zero_int.evaluate_cpu([0.0, 0.0, 0.0], 0.25) - 1.0).abs() < 1e-6);
+        assert!(VolumetricCloudShadowConsumerUniform::new(proj, 17, 3, 1.5).is_err());
+
+        let base_env = EnvironmentConstants::zeroed();
+        let bound_env = VolumetricCloudShadowConsumerUniform::apply_to_environment(base_env, 42);
+        assert_ne!(bound_env.flags & ENVIRONMENT_FLAG_CLOUD_SHADOW, 0);
+        assert_eq!(bound_env._pad0, 42);
+        let cleared_env = VolumetricCloudShadowConsumerUniform::clear_from_environment(bound_env);
+        assert_eq!(cleared_env.flags & ENVIRONMENT_FLAG_CLOUD_SHADOW, 0);
+        assert_eq!(cleared_env._pad0, 0);
     }
 }
