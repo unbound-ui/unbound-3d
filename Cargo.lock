@@ -2836,6 +2836,7 @@ dependencies = [
  "serde",
  "serde_json",
  "unbound-3d-core",
+ "unbound-3d-render",
 ]
 
 [[package]]
