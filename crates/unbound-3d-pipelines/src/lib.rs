@@ -26,7 +26,7 @@ pub use capture::{
     compute_rgba8_channel_stats,
 };
 pub use headless::{HeadlessPbrRenderer, HeadlessRenderer};
-pub use ibl::{ProceduralIblResources, f32_to_f16};
+pub use ibl::{ProceduralIblResources, SkyIblParams, f32_to_f16};
 pub use light_culling::{
     CulledLight, DEFAULT_MAX_DIRECTIONAL_LIGHTS, DEFAULT_MAX_LOCAL_LIGHTS,
     DEFAULT_MAX_TOTAL_LIGHTS, GpuLightPackStats, LightCullingConfig, LightCullingPipeline,
@@ -39,6 +39,7 @@ pub use mixed_style::{
     MIXED_STYLE_STRATEGY_NAME, MixedStyleConfig, MixedStyleFrameTopology, MixedStyleLayerConfig,
     MixedStylePassCounts, MixedStylePbrSettings, MixedStyleStrategy, ToonLayerOverride,
 };
+pub use passes::csm_shadow::{CsmAtlasTile, CsmPcfKernel, CsmShadowUniform};
 pub use passes::{
     AntiAliasingOutputs, AntiAliasingPart, AntiAliasingPassConfig, BloomTonemapConfig,
     BloomTonemapOutputs, BloomTonemapPart, CsmCascadeInfo, CsmCascadePlan, CsmShadowConfig,
@@ -48,11 +49,12 @@ pub use passes::{
     HeightFogEvalCpu, HeightFogOutputs, HeightFogPart, HeightFogPassConfig, HeightFogUniform,
     MAX_SMAA_SEARCH_STEPS, MotionVectorDynamicInstanceGpu, MotionVectorsConfig,
     MotionVectorsFrameParams, MotionVectorsOutputs, MotionVectorsPart, SceneSnapshotConfig,
-    SceneSnapshotOutputs, SceneSnapshotPart, TransparentDrawInput, TransparentHeightFogHook,
-    TransparentRefractionConfig, TransparentRefractionMaterialParams, TransparentRefractionOutputs,
-    TransparentRefractionPart, TransparentRefractionPushConstants, apply_height_fog_cpu,
-    compute_csm_cascades, compute_motion_vector_cpu, eval_fog_inscattering_color_cpu,
-    eval_height_fog_cpu, eval_sky_horizon_fog_cpu, pack_dynamic_motion_instances,
+    SceneSnapshotOutputs, SceneSnapshotPart, SkyAtmosphereConfig, SkyAtmosphereOutputs,
+    SkyAtmospherePart, TransparentDrawInput, TransparentHeightFogHook, TransparentRefractionConfig,
+    TransparentRefractionMaterialParams, TransparentRefractionOutputs, TransparentRefractionPart,
+    TransparentRefractionPushConstants, apply_height_fog_cpu, compute_csm_cascades,
+    compute_motion_vector_cpu, eval_fog_inscattering_color_cpu, eval_height_fog_cpu,
+    eval_sky_horizon_fog_cpu, evaluate_sky_radiance, pack_dynamic_motion_instances,
     standard_pbr_vertex_layout, transparent_pbr_vertex_layout,
 };
 pub use pipeline::{PbrPipelineKey, PbrPipelineVariant, resolve_pbr_pipeline_key};

@@ -113,6 +113,7 @@ const NODE_MAT_ACTIONS_ROW: u64 = 2_090;
 const BTN_PRESET_TORUS: u64 = 3_001;
 const BTN_PRESET_SPHERE: u64 = 3_002;
 const BTN_PRESET_CUBE: u64 = 3_003;
+const BTN_PRESET_LOOKDEV: u64 = 3_004;
 const BTN_SHADING_PREV: u64 = 3_010;
 const BTN_SHADING_NEXT: u64 = 3_011;
 const BTN_QUALITY_PREVIEW: u64 = 3_020;
@@ -149,6 +150,7 @@ const BTN_SHADING_DIRECT_BASE: u64 = 4_010;
 const BTN_TOP_PRESET_TORUS: u64 = 4_031;
 const BTN_TOP_PRESET_SPHERE: u64 = 4_032;
 const BTN_TOP_PRESET_CUBE: u64 = 4_033;
+const BTN_TOP_PRESET_LOOKDEV: u64 = 4_034;
 const BTN_TOP_UNDO: u64 = 4_040;
 const BTN_TOP_REDO: u64 = 4_041;
 const BTN_TOP_INSPECTOR_TOGGLE: u64 = 4_042;
@@ -715,6 +717,10 @@ impl ShowcaseApp {
                 state.load_preset(GeometryPreset::BeveledCube, &self.host);
                 true
             }
+            BTN_TOP_PRESET_LOOKDEV | BTN_PRESET_LOOKDEV => {
+                state.load_preset(GeometryPreset::LookDevR1, &self.host);
+                true
+            }
             BTN_TOP_UNDO => {
                 if state.viewport.undo() {
                     state.active_notice.show(NoticeDescriptor::Undone {
@@ -1214,6 +1220,13 @@ impl ShowcaseApp {
                         ButtonDesc::toggle_button(
                             GeometryPreset::BeveledCube.label_for_locale(locale),
                             state.preset == GeometryPreset::BeveledCube,
+                        ),
+                    );
+                    row.button(
+                        BTN_PRESET_LOOKDEV,
+                        ButtonDesc::toggle_button(
+                            GeometryPreset::LookDevR1.label_for_locale(locale),
+                            state.preset == GeometryPreset::LookDevR1,
                         ),
                     );
                 });
@@ -2198,6 +2211,14 @@ impl Application for ShowcaseApp {
                                 )
                                 .compact(),
                             );
+                            bar.button(
+                                BTN_TOP_PRESET_LOOKDEV,
+                                ButtonDesc::toggle_button(
+                                    GeometryPreset::LookDevR1.label_for_locale(locale),
+                                    state.preset == GeometryPreset::LookDevR1,
+                                )
+                                .compact(),
+                            );
                         }
                         bar.button(
                             BTN_TOP_RESET_CAM,
@@ -2475,8 +2496,13 @@ mod tests {
             let mesh = build_preset_scene(preset);
             assert!(!mesh.vertices.is_empty());
             assert!(!mesh.indices.is_empty());
-            assert_eq!(mesh.submeshes.len(), 3);
-            assert_eq!(mesh.materials.len(), 3);
+            let expected = if preset == GeometryPreset::LookDevR1 {
+                14
+            } else {
+                3
+            };
+            assert_eq!(mesh.submeshes.len(), expected);
+            assert_eq!(mesh.materials.len(), expected);
             assert!(mesh.bounds.is_some());
         }
     }

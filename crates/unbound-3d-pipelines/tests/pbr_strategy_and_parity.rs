@@ -34,22 +34,45 @@ fn default_pbr_strategy_plans_all_quality_tiers_and_debug_modes() {
 
     let input = StrategyFrameInput::new(1280, 720);
 
-    // Preview 档关闭阴影 Pass，仅输出 main_hdr_pbr -> tonemap。
+    // Preview 档关闭 CSM 阴影与 Bloom，输出 main_hdr_pbr -> sky_atmosphere -> post_tonemap。
     strategy.set_quality_tier(RenderQualityTier::Preview);
     let preview_plan = strategy
         .build_frame_plan(&input)
         .expect("Preview strategy plan must validate");
-    assert_eq!(preview_plan.passes.len(), 2);
-    assert_eq!(preview_plan.passes[0].name, "main_hdr_pbr");
-    assert_eq!(preview_plan.passes[1].name, "tonemap");
+    let preview_names: Vec<&str> = preview_plan
+        .passes
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(
+        preview_names,
+        vec!["main_hdr_pbr", "sky_atmosphere", "post_tonemap"]
+    );
+    assert_eq!(strategy.effective_csm_cascade_count(), 0);
+    assert!(!strategy.effective_bloom_enabled());
 
-    // Studio 档启用 1024^2 shadow_depth -> main_hdr_pbr -> tonemap。
+    // Studio 档启用 3 级联 1024^2 CSM -> main_hdr_pbr -> sky_atmosphere -> HDR Bloom + Tonemap。
     strategy.set_quality_tier(RenderQualityTier::Studio);
     let studio_plan = strategy
         .build_frame_plan(&input)
         .expect("Studio strategy plan must validate");
-    assert_eq!(studio_plan.passes.len(), 3);
-    assert_eq!(studio_plan.passes[0].name, "shadow_depth");
+    assert_eq!(strategy.effective_csm_cascade_count(), 3);
+    assert!(strategy.effective_bloom_enabled());
+    assert_eq!(studio_plan.passes[0].name, "csm_shadow_cascade_0");
+    assert_eq!(studio_plan.passes[1].name, "csm_shadow_cascade_1");
+    assert_eq!(studio_plan.passes[2].name, "csm_shadow_cascade_2");
+    assert_eq!(studio_plan.passes[3].name, "main_hdr_pbr");
+    assert_eq!(studio_plan.passes[4].name, "sky_atmosphere");
+    assert!(
+        studio_plan
+            .passes
+            .iter()
+            .any(|p| p.name == "post_bloom_extract")
+    );
+    assert_eq!(
+        studio_plan.passes.last().map(|p| p.name.as_str()),
+        Some("post_tonemap")
+    );
     assert_eq!(
         studio_plan.canvases[1].extent,
         CanvasExtent::Absolute {
@@ -58,12 +81,15 @@ fn default_pbr_strategy_plans_all_quality_tiers_and_debug_modes() {
         }
     );
 
-    // Ultra 档启用 2048^2 shadow_depth -> main_hdr_pbr -> tonemap。
+    // Ultra 档启用 4 级联 2048^2 CSM -> main_hdr_pbr -> sky_atmosphere -> 5+ 级 HDR Bloom + Tonemap。
     strategy.set_quality_tier(RenderQualityTier::Ultra);
     let ultra_plan = strategy
         .build_frame_plan(&input)
         .expect("Ultra strategy plan must validate");
-    assert_eq!(ultra_plan.passes.len(), 3);
+    assert_eq!(strategy.effective_csm_cascade_count(), 4);
+    assert_eq!(ultra_plan.passes[0].name, "csm_shadow_cascade_0");
+    assert_eq!(ultra_plan.passes[3].name, "csm_shadow_cascade_3");
+    assert_eq!(ultra_plan.passes[4].name, "main_hdr_pbr");
     assert_eq!(
         ultra_plan.canvases[1].extent,
         CanvasExtent::Absolute {
@@ -82,12 +108,19 @@ fn default_pbr_strategy_plans_all_quality_tiers_and_debug_modes() {
         assert!(plan.validate().is_ok());
     }
 
-    // 显式关闭阴影后应回退为 2 Pass。
+    // 显式关闭阴影后（回到 SolidLit 模式）应跳过所有 CSM Pass。
+    strategy.set_debug_mode(DebugShadingMode::SolidLit);
     strategy.set_shadows_enabled(false);
     let no_shadow_plan = strategy
         .build_frame_plan(&input)
         .expect("shadow-disabled plan must validate");
-    assert_eq!(no_shadow_plan.passes.len(), 2);
+    assert!(
+        !no_shadow_plan
+            .passes
+            .iter()
+            .any(|p| p.name.starts_with("csm_shadow_"))
+    );
+    assert_eq!(no_shadow_plan.passes[0].name, "main_hdr_pbr");
 
     strategy.on_detach();
     assert_eq!(strategy.last_extent(), None);

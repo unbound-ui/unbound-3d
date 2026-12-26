@@ -2785,8 +2785,10 @@ dependencies = [
 name = "unbound-3d-sandbox"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "unbound-3d-core",
  "unbound-3d-host",
+ "unbound-3d-pipelines",
  "unbound-3d-render",
  "unbound-3d-ui",
  "unbound-app",

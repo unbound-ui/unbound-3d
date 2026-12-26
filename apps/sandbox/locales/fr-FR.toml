@@ -9,6 +9,7 @@ diag_line_2 = "VRAM : {vram} Ko | Images : {frames} | Haut : {up_axis}"
 preset_torus_knot = "Nœud torique"
 preset_uv_sphere = "Sphère UV"
 preset_beveled_cube = "Cube biseauté"
+preset_lookdev_r1 = "Studio LookDev"
 
 btn_prev_mode = "Mode préc."
 btn_next_mode = "Suivant : {mode}"

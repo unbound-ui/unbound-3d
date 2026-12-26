@@ -1,4 +1,7 @@
-// PBR 主通道片元着色器（Slang）：支持完整 PBR + IBL + 主光 PCF 阴影、每实例颜色/材质调制及多种诊断着色模式。
+// PBR 主通道片元着色器（Slang）：支持完整 PBR + IBL + CSM 多级联 PCF 阴影 + 多光源（点光/聚光）+ 12 种诊断着色模式。
+
+import unbound.csm_shadow;
+import unbound.lighting;
 
 import unbound.pbr_extensions;
 
@@ -35,6 +38,12 @@ Sampler2D u_shadow_map;
 [[vk::binding(4, 0)]]
 Sampler2D u_matcap_tex;
 
+[[vk::binding(6, 0)]]
+ConstantBuffer<CsmShadowUniform> csm_ubo;
+
+[[vk::binding(7, 0)]]
+ConstantBuffer<LightBuffer> light_ubo;
+
 [[vk::binding(0, 1)]]
 ConstantBuffer<PbrMaterialSlot> mat_ubo;
 
@@ -65,11 +74,6 @@ struct FsInput {
 
 static const float PI = 3.14159265359;
 static const float MAX_PREFILTER_LOD = 4.0;
-
-float3 safe_normalize(float3 v, float3 fallback) {
-    float len = length(v);
-    return (len > 1e-5) ? (v / len) : fallback;
-}
 
 // 与 GLSL mod(x, y) 语义保持一致（非截断取余，避免负 UV 棋盘格翻转）。
 float glsl_mod(float x, float y) {
@@ -106,18 +110,97 @@ float geometry_smith(float ndotv, float ndotl, float roughness) {
     return geometry_schlick_ggx(ndotv, roughness) * geometry_schlick_ggx(ndotl, roughness);
 }
 
-float3 fresnel_schlick(float cos_theta, float3 f0) {
-    return f0 + (float3(1.0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
-}
-
 float3 fresnel_schlick_roughness(float cos_theta, float3 f0, float roughness) {
     return f0 + (max(float3(1.0 - roughness), f0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
 }
 
-float sample_shadow_pcf(float3 world_pos, float3 n_geom, float ndotl) {
+// 计算单盏光源的 Cook-Torrance GGX 直接光贡献（复用 `unbound.lighting` 的 Fresnel 与安全归一化）。
+float3 eval_pbr_direct(
+    float3 n,
+    float3 v,
+    float3 l,
+    float3 radiance,
+    float3 albedo,
+    float metallic,
+    float roughness,
+    float3 f0
+) {
+    float ndotl = lambert_diffuse(n, l);
+    if (ndotl <= 0.0) {
+        return float3(0.0);
+    }
+    float3 h = safe_normalize(v + l, l);
+    float ndotv = max(dot(n, v), 1e-4);
+    float ndoth = max(dot(n, h), 0.0);
+    float hdotv = max(dot(h, v), 0.0);
+
+    float d = distribution_ggx(ndoth, roughness);
+    float g = geometry_smith(ndotv, ndotl, roughness);
+    float3 f = fresnel_schlick(hdotv, f0);
+
+    float3 specular = (d * g * f) / max(4.0 * ndotv * ndotl, 1e-4);
+    float3 kd = (float3(1.0) - f) * (1.0 - metallic);
+    float3 diffuse = kd * albedo / PI;
+    return (diffuse + specular) * radiance * ndotl;
+}
+
+// 在合并采样器 `u_shadow_map` 上执行画风中立 `unbound.csm_shadow` 单级联 2D Atlas PCF 采样。
+float sample_csm_cascade_combined(
+    uint cascade_idx,
+    float3 world_pos,
+    float3 world_normal,
+    float ndotl
+) {
+    uint safe_idx = min(cascade_idx, csm_active_cascade_count(csm_ubo) - 1u);
+    float3 biased_pos = csm_apply_normal_bias(csm_ubo, safe_idx, world_pos, world_normal, ndotl);
+    float3 proj = csm_project_to_cascade_local(csm_ubo, safe_idx, biased_pos);
+
+    if (proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0 || proj.z <= 0.0 || proj.z >= 1.0) {
+        return 1.0;
+    }
+
+    float compare_depth = proj.z - csm_compute_depth_bias(csm_ubo, ndotl);
+    int half_w = csm_pcf_half_width(csm_ubo);
+    if (half_w == 0) {
+        float2 atlas_uv = csm_local_uv_to_atlas_uv(csm_ubo, safe_idx, proj.xy);
+        float map_depth = u_shadow_map.SampleLevel(atlas_uv, 0.0).r;
+        return (compare_depth <= map_depth) ? 1.0 : 0.0;
+    }
+
+    float step_local = max(csm_ubo.filter_params.x, 0.0) * max(csm_ubo.filter_params.y, 0.0);
+    float lit = 0.0;
+    float total_taps = 0.0;
+    for (int dy = -half_w; dy <= half_w; ++dy) {
+        for (int dx = -half_w; dx <= half_w; ++dx) {
+            float2 local_uv = saturate(proj.xy + float2(float(dx), float(dy)) * step_local);
+            float2 atlas_uv = csm_local_uv_to_atlas_uv(csm_ubo, safe_idx, local_uv);
+            float map_depth = u_shadow_map.SampleLevel(atlas_uv, 0.0).r;
+            lit += (compare_depth <= map_depth) ? 1.0 : 0.0;
+            total_taps += 1.0;
+        }
+    }
+    return lit / max(total_taps, 1.0);
+}
+
+// 主光 CSM 级联阴影采样（自动级联选择、级联过渡带平滑混合，并保留单级联向后兼容回退）。
+float sample_shadow_pcf(float3 world_pos, float3 n_geom, float ndotl, float linear_view_depth) {
     if (frame_ubo.shadow_params.x < 0.5) {
         return 1.0;
     }
+
+    if (csm_ubo.filter_params.z >= 1.0) {
+        CsmCascadeSelection sel = csm_select_cascade(csm_ubo, linear_view_depth);
+        if (!sel.in_range) {
+            return 1.0;
+        }
+        float vis_primary = sample_csm_cascade_combined(sel.cascade_index, world_pos, n_geom, ndotl);
+        if (sel.blend_weight <= 1e-4 || sel.next_cascade_index == sel.cascade_index) {
+            return vis_primary;
+        }
+        float vis_next = sample_csm_cascade_combined(sel.next_cascade_index, world_pos, n_geom, ndotl);
+        return lerp(vis_primary, vis_next, sel.blend_weight);
+    }
+
     float normal_bias = frame_ubo.shadow_params.w;
     float4 light_clip = mul(frame_ubo.light_view_proj, float4(world_pos + n_geom * normal_bias, 1.0));
     float3 proj = light_clip.xyz / max(light_clip.w, 1e-5);
@@ -133,7 +216,7 @@ float sample_shadow_pcf(float3 world_pos, float3 n_geom, float ndotl) {
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
             float2 offset = float2(float(dx), float(dy)) * texel_step;
-            float map_depth = u_shadow_map.Sample(uv + offset).r;
+            float map_depth = u_shadow_map.SampleLevel(uv + offset, 0.0).r;
             lit += ((proj.z - slope_bias) <= map_depth) ? 1.0 : 0.0;
         }
     }
@@ -266,7 +349,7 @@ float4 main(
         return float4(mc, alpha);
     }
 
-    // 0 (SolidLit) / 5 (SolidWithWireframe 首遍): 完整 PBR + IBL + 主光阴影。
+    // 0 (SolidLit) / 5 (SolidWithWireframe 首遍): 完整 PBR + IBL + CSM 主光阴影 + 多点光/聚光直接光照。
     float metallic = clamp(mat_ubo.pbr_params.x + input.v_inst_mat_params.y, 0.0, 1.0);
     float roughness = clamp(mat_ubo.pbr_params.y * max(input.v_inst_mat_params.x, 0.0), 0.04, 1.0);
     float occlusion_strength = clamp(mat_ubo.pbr_params.w, 0.0, 1.0);
@@ -288,12 +371,10 @@ float4 main(
     float3 v = safe_normalize(frame_ubo.camera_pos_exposure.xyz - input.v_world_pos, float3(0.0, 0.0, 1.0));
     float3 l = safe_normalize(frame_ubo.light_dir_intensity.xyz, float3(0.55, 0.78, 0.55));
     float3 h = safe_normalize(v + l, l);
-
     float ndotv = max(dot(n, v), 1e-4);
     float ndotl = max(dot(n, l), 0.0);
     float ndoth = max(dot(n, h), 0.0);
     float hdotv = max(dot(h, v), 0.0);
-
     float3 f0 = lerp(float3(0.04), albedo, metallic);
 
     uint mat_flags = pbr_material_flags(mat_ubo.extra_flags);
@@ -323,10 +404,29 @@ float4 main(
 
     float3 kd = (float3(1.0) - f) * (1.0 - metallic);
     float3 diffuse = kd * albedo / PI;
+    float4 view_pos = mul(frame_ubo.view, float4(input.v_world_pos, 1.0));
+    float linear_view_depth = max(-view_pos.z, 0.0);
+
     float3 radiance = max(frame_ubo.light_color_env_intensity.rgb, float3(0.0))
         * max(frame_ubo.light_dir_intensity.w, 0.0);
-    float shadow = sample_shadow_pcf(input.v_world_pos, n_geom, ndotl);
+    float shadow = sample_shadow_pcf(input.v_world_pos, n_geom, ndotl, linear_view_depth);
     float3 direct = (diffuse + specular) * radiance * ndotl * shadow;
+
+    // 累加多点光源与聚光灯直接 PBR 光照（复用 `unbound.lighting` 公共模块）。
+    uint point_count = min(light_ubo.header.point_count, MAX_POINT_LIGHTS);
+    for (uint i = 0u; i < point_count; ++i) {
+        LightSample s = sample_point_light(light_ubo.point_lights[i], input.v_world_pos);
+        if (s.attenuation > 0.0) {
+            direct += eval_pbr_direct(n, v, s.dir_to_light, s.radiance, albedo, metallic, roughness, f0);
+        }
+    }
+    uint spot_count = min(light_ubo.header.spot_count, MAX_SPOT_LIGHTS);
+    for (uint i = 0u; i < spot_count; ++i) {
+        LightSample s = sample_spot_light(light_ubo.spot_lights[i], input.v_world_pos);
+        if (s.attenuation > 0.0) {
+            direct += eval_pbr_direct(n, v, s.dir_to_light, s.radiance, albedo, metallic, roughness, f0);
+        }
+    }
 
     float env_intensity = max(frame_ubo.light_color_env_intensity.w, 0.0);
     float env_rot = frame_ubo.env_params.x;
