@@ -39,7 +39,7 @@ use unbound_3d_render::{
 };
 
 use crate::hdri::HdriImage;
-use crate::ibl_bake::{EnvironmentConstants, IblBakeConfig, IblRuntime};
+use crate::ibl_bake::{EnvironmentConstants, GiProbeBindings, IblBakeConfig, IblRuntime};
 use crate::passes::bloom_tonemap::{BloomTonemapConfig, BloomTonemapPart, MAX_BLOOM_MIP_LEVELS};
 use crate::passes::csm_shadow::{
     CsmAtlasTile, CsmPcfKernel, CsmShadowConfig, CsmShadowUniform, compute_csm_atlas_tiles,
@@ -834,6 +834,7 @@ pub struct PbrRenderer {
     pipeline_cache: vk::PipelineCache,
     bindless_pool: VulkanBindlessPool,
     ibl: IblRuntime,
+    gi_probe_bindings: GiProbeBindings,
     env_ubo: GpuBuffer,
     textures: TextureStore,
     mesh: Option<GpuMesh>,
@@ -1451,6 +1452,7 @@ impl PbrRenderer {
             pipeline_cache,
             bindless_pool,
             ibl,
+            gi_probe_bindings: GiProbeBindings::disabled(),
             env_ubo,
             textures,
             mesh: None,
@@ -1617,6 +1619,58 @@ impl PbrRenderer {
         self.bindless_pool.stats()
     }
 
+    /// Returns a read-only reference to the global Bindless resource pool.
+    #[must_use]
+    pub const fn bindless_pool(&self) -> &VulkanBindlessPool {
+        &self.bindless_pool
+    }
+
+    /// Returns a mutable reference to the global Bindless resource pool for uploading GI probes.
+    pub fn bindless_pool_mut(&mut self) -> &mut VulkanBindlessPool {
+        &mut self.bindless_pool
+    }
+
+    /// Returns the currently bound reflection probe and SH9 volume handles.
+    #[must_use]
+    pub const fn gi_probe_bindings(&self) -> GiProbeBindings {
+        self.gi_probe_bindings
+    }
+
+    /// Updates both reflection probe and SH9 light probe volume bindings in `EnvironmentConstants`.
+    pub fn set_gi_probe_bindings(&mut self, bindings: GiProbeBindings) -> RenderResult<()> {
+        self.gi_probe_bindings = bindings;
+        self.sync_env_ubo()
+    }
+
+    /// Binds a reflection probe SSBO handle and active probe count into `EnvironmentConstants`.
+    pub fn set_reflection_probe_buffer(
+        &mut self,
+        handle: unbound_3d_render::BindlessBufferHandle,
+        probe_count: u32,
+    ) -> RenderResult<()> {
+        self.gi_probe_bindings.reflection_probe_buffer = handle.raw();
+        self.gi_probe_bindings.reflection_probe_count = probe_count;
+        self.sync_env_ubo()
+    }
+
+    /// Binds an SH9 light probe volume descriptor SSBO handle and count into `EnvironmentConstants`.
+    pub fn set_sh9_volume_buffer(
+        &mut self,
+        handle: unbound_3d_render::BindlessBufferHandle,
+        volume_count: u32,
+    ) -> RenderResult<()> {
+        self.gi_probe_bindings.sh9_volume_buffer = handle.raw();
+        self.gi_probe_bindings.sh9_volume_count = volume_count;
+        self.sync_env_ubo()
+    }
+
+    /// Clears all GI probe bindings back to disabled (`INVALID_BINDLESS_HANDLE`, zero count).
+    pub fn clear_gi_probe_bindings(&mut self) -> RenderResult<()> {
+        self.gi_probe_bindings = GiProbeBindings::disabled();
+        self.sync_env_ubo()
+    }
+
+    /// Returns the resolved linear HDR color image and extent (for headless linear readback).
     #[must_use]
     pub fn hdr_resolved_color_image(&self) -> Option<(vk::Image, u32, u32)> {
         self.hdr_targets
@@ -1625,7 +1679,9 @@ impl PbrRenderer {
     }
 
     fn sync_env_ubo(&self) -> RenderResult<()> {
-        let constants = self.ibl.environment_constants();
+        let constants = self
+            .ibl
+            .environment_constants_with_probes(self.gi_probe_bindings);
         self.env_ubo
             .write_bytes(&self.ctx.device, bytemuck::bytes_of(&constants))
     }

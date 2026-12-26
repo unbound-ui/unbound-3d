@@ -20,6 +20,7 @@ use unbound_3d_render::{
     VertexAttributeFormat, VertexBindingDesc, VertexInputLayout,
 };
 
+use crate::ibl_bake::GiProbeBindings;
 use crate::mixed_style_spv::{
     MIXED_OUTLINE_FRAG_SPV, MIXED_OUTLINE_VERT_SPV, MIXED_PBR_FRAG_SPV, MIXED_PBR_VERT_SPV,
     MIXED_TOON_FRAG_SPV, MIXED_TOON_VERT_SPV,
@@ -27,7 +28,9 @@ use crate::mixed_style_spv::{
 use crate::passes::{
     BloomTonemapConfig, BloomTonemapPart, CsmShadowConfig, CsmShadowPart, DepthNormalPrepassConfig,
     DepthNormalPrepassPart, GtaoCameraParams, GtaoPart, GtaoPassConfig, HeightFogPart,
-    HeightFogPassConfig, SkyAtmosphereConfig, SkyAtmospherePart,
+    HeightFogPassConfig, HiZPyramidConfig, HiZPyramidPart, MotionVectorsConfig,
+    MotionVectorsFrameParams, MotionVectorsPart, SkyAtmosphereConfig, SkyAtmospherePart, SsrConfig,
+    SsrFrameParams, SsrInputs, SsrPart,
 };
 
 pub const MIXED_STYLE_STRATEGY_NAME: &str = "mixed_style";
@@ -176,8 +179,19 @@ pub struct MixedStyleConfig {
     pub sky_config: SkyAtmosphereConfig,
     pub height_fog_config: HeightFogPassConfig,
     pub bloom_tonemap_config: BloomTonemapConfig,
+    /// Whether `SkyAtmospherePart` is enabled (default `true`).
     pub sky_enabled: bool,
+    /// Whether core passes allow offscreen intermediate capture.
     pub capture_output: bool,
+    /// Optional Reflection Probe and SH9 Volume bindless handles forwarded into `EnvironmentConstants`.
+    #[serde(default)]
+    pub gi_probe_bindings: GiProbeBindings,
+    /// Optional Hi-Z depth pyramid configuration (`None` or `enabled == false` skips canvas and pass).
+    #[serde(default)]
+    pub hiz_config: Option<HiZPyramidConfig>,
+    /// Optional SSR configuration (`None` or `enabled == false` skips canvas and pass).
+    #[serde(default)]
+    pub ssr_config: Option<SsrConfig>,
 }
 
 impl Default for MixedStyleConfig {
@@ -232,6 +246,9 @@ impl Default for MixedStyleConfig {
             bloom_tonemap_config,
             sky_enabled: true,
             capture_output: true,
+            gi_probe_bindings: GiProbeBindings::disabled(),
+            hiz_config: None,
+            ssr_config: None,
         }
     }
 }
@@ -294,6 +311,12 @@ impl MixedStyleConfig {
         self.sky_config.validate()?;
         self.height_fog_config.validate()?;
         self.bloom_tonemap_config.validate()?;
+        if let Some(hiz) = &self.hiz_config {
+            hiz.validate()?;
+        }
+        if let Some(ssr) = &self.ssr_config {
+            ssr.validate()?;
+        }
         Ok(())
     }
 }
@@ -307,7 +330,15 @@ pub struct MixedStyleFrameTopology {
     pub gtao_compute_pass_name: Option<String>,
     pub gtao_blur_pass_name: Option<String>,
     pub hdr_color_canvas: CanvasId,
+    /// Post-fog linear HDR canvas handle.
     pub post_fog_hdr_canvas: CanvasId,
+    /// Optional Hi-Z pyramid compute pass name when enabled.
+    pub hiz_pass_name: Option<String>,
+    /// Optional SSR trace compute pass name when enabled.
+    pub ssr_trace_pass_name: Option<String>,
+    /// Optional SSR composite fragment pass name when enabled.
+    pub ssr_composite_pass_name: Option<String>,
+    /// Final bloom and tonemap pass names.
     pub bloom_tonemap_pass_names: Vec<String>,
 }
 
@@ -797,10 +828,100 @@ impl RenderStrategy for MixedStyleStrategy {
             });
         }
 
+        // Optional Stage 4d: Hi-Z depth pyramid and SSR energy-conserving composite.
+        // Skips all canvas allocations (including History canvases) when disabled.
+        let ssr_enabled = self.config.ssr_config.as_ref().is_some_and(|c| c.enabled);
+        let hiz_enabled = ssr_enabled || self.config.hiz_config.as_ref().is_some_and(|c| c.enabled);
+        let hiz_out = if hiz_enabled {
+            let mut hiz_cfg = self
+                .config
+                .hiz_config
+                .clone()
+                .unwrap_or_else(HiZPyramidConfig::standard);
+            hiz_cfg.enabled = true;
+            hiz_cfg.capture_output = self.config.capture_output;
+            let hiz_part = HiZPyramidPart::new(hiz_cfg)?;
+            hiz_part.attach(&mut plan, prepass_out.depth_canvas, width, height)?
+        } else {
+            None
+        };
+
+        let (post_ssr_hdr_canvas, ssr_trace_pass_name, ssr_composite_pass_name) = if ssr_enabled
+            && let Some(ssr_cfg) = &self.config.ssr_config
+            && let Some(ref hiz) = hiz_out
+        {
+            let camera_uniform = input.build_camera_uniform();
+            let mv_part = MotionVectorsPart::new(MotionVectorsConfig::standard())?;
+            let mv_params = MotionVectorsFrameParams::from_frame_input(view_proj, input);
+            let mv_out = mv_part.attach(&mut plan, prepass_out.depth_canvas, &mv_params, &[])?;
+
+            // Clear a transient Split-Specular-IBL canvas without expanding the 128B Push Constants.
+            let spec_ibl_canvas = plan.add_canvas(CanvasDesc {
+                name: "mixed_spec_ibl_after_probe".to_owned(),
+                format: CanvasFormat::Rgba16Float,
+                dimension: CanvasDimension::D2,
+                extent: CanvasExtent::FULL_VIEWPORT,
+                msaa_samples: 1,
+                mip_levels: 1,
+                lifetime: CanvasLifetime::Transient,
+                usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::SAMPLED,
+            });
+            plan.add_pass(PassDesc {
+                name: "mixed_ssr_spec_ibl_init".to_owned(),
+                kind: PassKind::Graphics,
+                accesses: vec![PassResourceBinding {
+                    canvas: spec_ibl_canvas,
+                    access: PassResourceAccess::ColorAttachmentWrite,
+                }],
+                color_attachments: vec![ColorAttachmentDesc {
+                    canvas: spec_ibl_canvas,
+                    load_op: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                    store_op: StoreOp::Store,
+                    resolve_target: None,
+                }],
+                depth_stencil_attachment: None,
+                side_effect: false,
+                capture_output: false,
+                commands: Vec::new(),
+            });
+
+            let ssr_part = SsrPart::new(ssr_cfg.clone())?;
+            let ssr_frame = SsrFrameParams::from_camera(
+                &input.camera,
+                width,
+                height,
+                hiz.mip_levels,
+                camera_uniform.is_history_valid(),
+            );
+            let ssr_inputs = SsrInputs {
+                hiz_depth: hiz.hiz_canvas,
+                prepass_normal: prepass_out.normal_canvas,
+                motion_vectors: mv_out.motion_canvas,
+                prev_hdr: None,
+                prev_hdr_is_history: false,
+                scene_hdr: hdr_color_canvas,
+                spec_ibl_after_probe: spec_ibl_canvas,
+            };
+            if let Some(ssr_out) =
+                ssr_part.attach(&mut plan, ssr_inputs, ssr_frame, width, height)?
+            {
+                (
+                    ssr_out.output_hdr_canvas,
+                    Some(ssr_out.trace_pass_name),
+                    Some(ssr_out.composite_pass_name),
+                )
+            } else {
+                (hdr_color_canvas, None, None)
+            }
+        } else {
+            (hdr_color_canvas, None, None)
+        };
+
+        // 5a. Shared procedural sky atmosphere (far-plane depth test, never occludes foreground).
         if self.config.sky_enabled {
             let _sky_out = self.sky.attach(
                 &mut plan,
-                hdr_color_canvas,
+                post_ssr_hdr_canvas,
                 Some(prepass_out.depth_canvas),
                 &input.camera,
                 width,
@@ -808,9 +929,10 @@ impl RenderStrategy for MixedStyleStrategy {
             )?;
         }
 
+        // 5b. Shared height fog post-process (consumes HDR color + prepass depth -> hdr_fog_color).
         let fog_out = self.height_fog.attach_transient(
             &mut plan,
-            hdr_color_canvas,
+            post_ssr_hdr_canvas,
             prepass_out.depth_canvas,
             &input.camera,
             sun_dir,
@@ -818,6 +940,7 @@ impl RenderStrategy for MixedStyleStrategy {
             height,
         )?;
 
+        // 5c. Shared Bloom + ACES Filmic Tonemap (strictly outputs SrgbEncodedUnorm8).
         let bloom_out = self.bloom_tonemap.attach(
             &mut plan,
             fog_out.output_canvas,
@@ -836,6 +959,9 @@ impl RenderStrategy for MixedStyleStrategy {
             gtao_blur_pass_name: gtao_out.blur_pass_name,
             hdr_color_canvas,
             post_fog_hdr_canvas: fog_out.output_canvas,
+            hiz_pass_name: hiz_out.map(|h| h.pass_name),
+            ssr_trace_pass_name,
+            ssr_composite_pass_name,
             bloom_tonemap_pass_names: bloom_out.pass_names,
         });
         Ok(plan)

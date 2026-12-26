@@ -46,17 +46,31 @@ impl HeadlessDevice {
             .queue_family_index(queue_family)
             .queue_priorities(&priorities);
 
-        let supported_features = unsafe { instance.get_physical_device_features(physical_device) };
+        let mut supported_vk11 = vk::PhysicalDeviceVulkan11Features::default();
+        let mut supported_vk13 = vk::PhysicalDeviceVulkan13Features::default();
+        let mut supported_features2 = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut supported_vk11)
+            .push_next(&mut supported_vk13);
+        unsafe {
+            instance.get_physical_device_features2(physical_device, &mut supported_features2);
+        }
+        let supported_features = supported_features2.features;
         let enabled_features = vk::PhysicalDeviceFeatures::default()
             .fill_mode_non_solid(supported_features.fill_mode_non_solid == vk::TRUE)
             .large_points(supported_features.large_points == vk::TRUE)
             .sampler_anisotropy(supported_features.sampler_anisotropy == vk::TRUE);
 
+        let mut vk11_features = vk::PhysicalDeviceVulkan11Features::default()
+            .shader_draw_parameters(supported_vk11.shader_draw_parameters == vk::TRUE);
         let mut vk12_features = required_bindless_vulkan12_features();
         let mut vk13_features = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
-            .synchronization2(true);
+            .synchronization2(true)
+            .shader_demote_to_helper_invocation(
+                supported_vk13.shader_demote_to_helper_invocation == vk::TRUE,
+            );
         let device_info = vk::DeviceCreateInfo::default()
+            .push_next(&mut vk11_features)
             .push_next(&mut vk12_features)
             .push_next(&mut vk13_features)
             .queue_create_infos(std::slice::from_ref(&queue_info))

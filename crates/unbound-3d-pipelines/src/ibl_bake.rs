@@ -103,25 +103,91 @@ impl IblBakeConfig {
     }
 }
 
+/// Bindless GI probe handles forwarded into `EnvironmentConstants` (Reflection Probes & SH9 Volumes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct GiProbeBindings {
+    /// Bindless `binding = 2` SSBO handle for `GpuReflectionProbe[]` (`u32::MAX` when disabled).
+    pub reflection_probe_buffer: u32,
+    /// Number of active reflection probes in `reflection_probe_buffer`.
+    pub reflection_probe_count: u32,
+    /// Bindless `binding = 2` SSBO handle for `GpuSh9VolumeDesc[]` (`u32::MAX` when disabled).
+    pub sh9_volume_buffer: u32,
+    /// Number of active SH9 light probe volumes in `sh9_volume_buffer`.
+    pub sh9_volume_count: u32,
+}
+
+impl Default for GiProbeBindings {
+    fn default() -> Self {
+        Self::disabled()
+    }
+}
+
+impl GiProbeBindings {
+    /// Returns disabled probe bindings (`u32::MAX` handles, zero counts) with zero shader overhead.
+    #[must_use]
+    pub const fn disabled() -> Self {
+        Self {
+            reflection_probe_buffer: u32::MAX,
+            reflection_probe_count: 0,
+            sh9_volume_buffer: u32::MAX,
+            sh9_volume_count: 0,
+        }
+    }
+
+    /// Returns whether any reflection probe buffer is actively bound.
+    #[must_use]
+    pub const fn has_reflection_probes(&self) -> bool {
+        self.reflection_probe_buffer != u32::MAX && self.reflection_probe_count > 0
+    }
+
+    /// Returns whether any SH9 light probe volume descriptor buffer is actively bound.
+    #[must_use]
+    pub const fn has_sh9_volumes(&self) -> bool {
+        self.sh9_volume_buffer != u32::MAX && self.sh9_volume_count > 0
+    }
+}
+
+/// 64-byte runtime environment bindless handles, dual-slot blend, and GI probe bindings
+/// (strictly matching Slang `unbound.gi::EnvironmentConstants`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct EnvironmentConstants {
+    /// Primary environment slot A bindless cubemap handle (`binding = 4`).
     pub env_id_a: u32,
+    /// Pending environment slot B bindless cubemap handle (`u32::MAX` when unused).
     pub env_id_b: u32,
+    /// Primary environment slot A bindless SH9 SSBO handle (`binding = 2`).
     pub sh9_id_a: u32,
+    /// Pending environment slot B bindless SH9 SSBO handle (`u32::MAX` when unused).
     pub sh9_id_b: u32,
+    /// Global singleton BRDF LUT bindless 2D texture handle (`binding = 0`).
     pub brdf_lut_id: u32,
+    /// Clamp-to-edge sampler handle for BRDF LUT (`binding = 1`).
     pub brdf_sampler_id: u32,
+    /// Trilinear sampler handle for prefiltered cubemaps (`binding = 1`).
     pub env_sampler_id: u32,
+    /// Reserved environment flags (currently `0`).
     pub flags: u32,
+    /// Dual-slot blend factor (`0.0` = slot A, `1.0` = slot B).
     pub env_blend: f32,
+    /// Maximum prefiltered specular mip LOD (default `5.0` for 6 mip levels).
     pub max_prefilter_lod: f32,
-    pub _pad0: f32,
-    pub _pad1: f32,
+    /// Bindless `binding = 2` SSBO handle for `GpuReflectionProbe[]` (`u32::MAX` when unused).
+    pub probe_buffer_handle: u32,
+    /// Active reflection probe count in `probe_buffer_handle`.
+    pub probe_count: u32,
+    /// Bindless `binding = 2` SSBO handle for `GpuSh9VolumeDesc[]` (`u32::MAX` when unused).
+    pub sh9_volume_buffer_handle: u32,
+    /// Active SH9 volume count in `sh9_volume_buffer_handle`.
+    pub sh9_volume_count: u32,
+    /// 16-byte alignment padding.
+    pub _pad0: u32,
+    /// 16-byte alignment padding.
+    pub _pad1: u32,
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<EnvironmentConstants>() == 48);
+    assert!(core::mem::size_of::<EnvironmentConstants>() == 64);
 };
 
 #[repr(C)]
@@ -516,8 +582,18 @@ impl IblRuntime {
         self.env_blend
     }
 
+    /// Builds the 64-byte [`EnvironmentConstants`] consumed by `pbr.frag.slang` and `toon.frag.slang` (`binding = 8`).
     #[must_use]
     pub fn environment_constants(&self) -> EnvironmentConstants {
+        self.environment_constants_with_probes(GiProbeBindings::disabled())
+    }
+
+    /// Builds the 64-byte [`EnvironmentConstants`] with explicit reflection probe and SH9 volume handles.
+    #[must_use]
+    pub fn environment_constants_with_probes(
+        &self,
+        probes: GiProbeBindings,
+    ) -> EnvironmentConstants {
         let (env_id_b, sh9_id_b, env_blend) = match &self.pending {
             Some(p) => (
                 p.prefilter_handle().raw(),
@@ -537,8 +613,12 @@ impl IblRuntime {
             flags: 0,
             env_blend,
             max_prefilter_lod: self.current.max_prefilter_lod(),
-            _pad0: 0.0,
-            _pad1: 0.0,
+            probe_buffer_handle: probes.reflection_probe_buffer,
+            probe_count: probes.reflection_probe_count,
+            sh9_volume_buffer_handle: probes.sh9_volume_buffer,
+            sh9_volume_count: probes.sh9_volume_count,
+            _pad0: 0,
+            _pad1: 0,
         }
     }
 

@@ -29,7 +29,8 @@ public struct GpuSh9Probe {
     public float4 rgb_l2_8_validity; // (R8, G8, B8, validity)
 };
 
-/// 48 字节运行时环境光 Bindless 索引与双槽位过渡常量（与 Rust 侧 `EnvironmentConstants` 100% 字节对齐）。
+/// 64-byte runtime environment bindless indices, dual-slot blend, and GI probe handles
+/// (byte-exact match with Rust `EnvironmentConstants`).
 public struct EnvironmentConstants {
     public uint env_id_a;
     public uint env_id_b;
@@ -41,8 +42,16 @@ public struct EnvironmentConstants {
     public uint flags;
     public float env_blend;
     public float max_prefilter_lod;
-    public float _pad0;
-    public float _pad1;
+    /// Bindless `binding = 2` SSBO handle for `GpuReflectionProbe[]` (`INVALID_BINDLESS_HANDLE` when unused).
+    public uint probe_buffer_handle;
+    /// Active reflection probe count stored in `probe_buffer_handle`.
+    public uint probe_count;
+    /// Bindless `binding = 2` SSBO handle for `GpuSh9VolumeDesc[]` (`INVALID_BINDLESS_HANDLE` when unused).
+    public uint sh9_volume_buffer_handle;
+    /// Active SH9 light probe volume count stored in `sh9_volume_buffer_handle`.
+    public uint sh9_volume_count;
+    public uint _pad0;
+    public uint _pad1;
 };
 
 /// 评估世界空间法线 `normal` 方向上的 L2 球谐漫反射辐照度 `E(n)`（非负钳制）。
@@ -86,9 +95,15 @@ public float3 eval_sh9_dominant_direction(GpuSh9Probe probe) {
     return dir * rsqrt(len_sq);
 }
 
-/// Fdez-Agüera (2019) 多散射能量守恒 Split-Sum IBL 组合：
-/// 在全粗糙度 `r in [0.04, 1.0]` 与任意金属度下均保持白炉能量守恒（理论值为 `1.0`）。
-public float3 eval_ibl_multiscatter_brdf(
+/// Split diffuse and specular results of Fdez-Aguera (2019) multi-scattering IBL evaluation.
+public struct IblSplitResult {
+    public float3 diffuse;
+    public float3 specular;
+};
+
+/// Evaluates Fdez-Aguera (2019) energy-conserving multi-scattering Split-Sum IBL,
+/// returning diffuse and specular contributions separately for Split-Specular-IBL SSR compositing.
+public IblSplitResult eval_ibl_multiscatter_brdf_split(
     float3 f0,
     float metallic,
     float3 albedo,
@@ -104,7 +119,28 @@ public float3 eval_ibl_multiscatter_brdf(
     float3 fms_ems = fss_ess * favg / max(float3(1.0) - favg * ems, float3(1e-4)) * ems;
     float3 kd = max(float3(1.0) - (fss_ess + fms_ems), float3(0.0)) * (1.0 - metallic);
 
-    float3 ibl_diffuse = kd * albedo * (max(irradiance, float3(0.0)) / GI_PI);
-    float3 ibl_specular = max(prefiltered, float3(0.0)) * (fss_ess + fms_ems);
-    return ibl_diffuse + ibl_specular;
+    IblSplitResult res;
+    res.diffuse = kd * albedo * (max(irradiance, float3(0.0)) / GI_PI);
+    res.specular = max(prefiltered, float3(0.0)) * (fss_ess + fms_ems);
+    return res;
+}
+
+/// Combined diffuse + specular Fdez-Aguera (2019) multi-scattering Split-Sum IBL evaluation.
+public float3 eval_ibl_multiscatter_brdf(
+    float3 f0,
+    float metallic,
+    float3 albedo,
+    float2 env_brdf,
+    float3 irradiance,
+    float3 prefiltered
+) {
+    IblSplitResult split = eval_ibl_multiscatter_brdf_split(
+        f0,
+        metallic,
+        albedo,
+        env_brdf,
+        irradiance,
+        prefiltered
+    );
+    return split.diffuse + split.specular;
 }

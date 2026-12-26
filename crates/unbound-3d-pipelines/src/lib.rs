@@ -27,8 +27,8 @@ pub use hdri::{
 pub use headless::{HeadlessPbrRenderer, HeadlessRenderer};
 pub use ibl::{ProceduralIblResources, SkyIblParams, f32_to_f16};
 pub use ibl_bake::{
-    BakedIblEnvironment, DEFAULT_MAX_PREFILTER_LOD, EnvironmentConstants, IblBakeConfig,
-    IblRuntime, synthesize_sky_hdri, synthesize_studio_hdri,
+    BakedIblEnvironment, DEFAULT_MAX_PREFILTER_LOD, EnvironmentConstants, GiProbeBindings,
+    IblBakeConfig, IblRuntime, synthesize_sky_hdri, synthesize_studio_hdri,
 };
 pub use light_culling::{
     CulledLight, DEFAULT_MAX_DIRECTIONAL_LIGHTS, DEFAULT_MAX_LOCAL_LIGHTS,

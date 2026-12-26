@@ -1,8 +1,11 @@
 // 卡通（Toon）不透明主着色片元着色器：零 PBR 硬编码，完整复用共享 CSM、GTAO、多光源与高度雾模块。
 
+import unbound.bindless;
 import unbound.camera;
 import unbound.lighting;
 import unbound.csm_shadow;
+import unbound.gi;
+import unbound.gi_sh9_volume;
 import unbound.gtao;
 import unbound.height_fog;
 import unbound.toon_shading;
@@ -32,6 +35,18 @@ SamplerState g_linear_sampler;
 [[vk::binding(7, 0)]]
 ConstantBuffer<HeightFogParams> g_height_fog;
 
+// Environment constants carrying Bindless SH9 Sky and SH9 Light Probe Volume handles
+// (never expands Push Constants beyond the 128B budget).
+[[vk::binding(8, 0)]]
+ConstantBuffer<EnvironmentConstants> g_env;
+
+// Global Bindless Set 2 SSBO arrays for SH9 probes and SH9 volume descriptors.
+[[vk::binding(2, 2)]]
+StructuredBuffer<GpuSh9Probe> bindless_sh9_probes[];
+
+[[vk::binding(2, 2)]]
+StructuredBuffer<GpuSh9VolumeDesc> bindless_sh9_volumes[];
+
 // Set 1：策略私有卡通材质布局（独立于写实 PBR 材质绑定）。
 [[vk::binding(0, 1)]]
 ConstantBuffer<ToonMaterialParams> g_toon_material;
@@ -57,6 +72,64 @@ struct FragmentInput {
     [[vk::location(4)]] float3 vertex_color : TEXCOORD4;
     [[vk::location(5)]] float  linear_depth : TEXCOORD5;
 };
+
+// Resolves the active SH9 probe for stylized Toon ambient lighting when RECEIVE_IBL is set.
+bool resolve_toon_sh9_probe(float3 world_pos, float3 world_normal, out GpuSh9Probe out_probe) {
+    out_probe = sh9_probe_zero();
+    bool has_sky = is_valid_handle(g_env.sh9_id_a);
+    if (has_sky) {
+        GpuSh9Probe sky_a = bindless_sh9_probes[NonUniformResourceIndex(g_env.sh9_id_a)][0];
+        float blend = saturate(g_env.env_blend);
+        if (blend > 1e-4 && is_valid_handle(g_env.sh9_id_b)) {
+            GpuSh9Probe sky_b = bindless_sh9_probes[NonUniformResourceIndex(g_env.sh9_id_b)][0];
+            out_probe = sh9_probe_lerp(sky_a, sky_b, blend);
+        } else {
+            out_probe = sky_a;
+        }
+    }
+
+    if (!is_valid_handle(g_env.sh9_volume_buffer_handle) || g_env.sh9_volume_count == 0u) {
+        return has_sky;
+    }
+
+    uint vol_count = min(g_env.sh9_volume_count, 8u);
+    int best_priority = -2147483647 - 1;
+    float best_edge = 0.0;
+    int best_idx = -1;
+
+    for (uint i = 0u; i < vol_count; ++i) {
+        GpuSh9VolumeDesc desc =
+            bindless_sh9_volumes[NonUniformResourceIndex(g_env.sh9_volume_buffer_handle)][i];
+        if (!is_valid_handle(desc.probe_buffer_handle)) {
+            continue;
+        }
+        float edge_w = sh9_volume_edge_weight(desc, world_pos);
+        if (edge_w <= 1e-6) {
+            continue;
+        }
+        if (best_idx < 0 || desc.priority > best_priority ||
+            (desc.priority == best_priority && edge_w > best_edge)) {
+            best_idx = int(i);
+            best_priority = desc.priority;
+            best_edge = edge_w;
+        }
+    }
+
+    if (best_idx < 0) {
+        return has_sky;
+    }
+
+    GpuSh9VolumeDesc chosen =
+        bindless_sh9_volumes[NonUniformResourceIndex(g_env.sh9_volume_buffer_handle)][uint(best_idx)];
+    out_probe = sample_sh9_volume(
+        chosen,
+        bindless_sh9_probes[NonUniformResourceIndex(chosen.probe_buffer_handle)],
+        world_pos,
+        world_normal,
+        out_probe
+    );
+    return true;
+}
 
 [shader("fragment")]
 float4 main(FragmentInput input) : SV_Target0 {
@@ -106,13 +179,24 @@ float4 main(FragmentInput input) : SV_Target0 {
         raw_ao = sample_screen_ao(g_gtao_texture, g_linear_sampler, screen_uv);
     }
 
-    // 主方向光卡通色阶、阶梯高光、边缘光与环境光着色。
-    float3 ambient_radiance = max(sun_radiance * 0.22, float3(0.08, 0.08, 0.10));
+    // Primary directional cel bands, stepped specular, rim lighting, and SH9-gated ambient.
+    float3 fallback_ambient = max(sun_radiance * 0.22, float3(0.08, 0.08, 0.10));
+    float3 ambient_radiance = fallback_ambient;
+    float3 effective_sun_dir = sun_dir;
+    if ((shading_flags & SURFACE_FLAG_RECEIVE_IBL) != 0u) {
+        GpuSh9Probe sh9_probe;
+        if (resolve_toon_sh9_probe(input.world_pos, n, sh9_probe)) {
+            ambient_radiance = eval_toon_sh9_ambient(sh9_probe, shading_flags, fallback_ambient);
+            if (g_lights.header.directional_count == 0u) {
+                effective_sun_dir = eval_sh9_dominant_direction_with_fallback(sh9_probe, sun_dir);
+            }
+        }
+    }
     float3 hdr_color = toon_shade_directional(
         mat,
         n,
         v,
-        sun_dir,
+        effective_sun_dir,
         sun_radiance,
         ambient_radiance,
         shadow_vis,
