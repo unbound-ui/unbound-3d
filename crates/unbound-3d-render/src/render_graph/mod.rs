@@ -57,6 +57,7 @@ pub enum ResourceState {
     GraphicsStorageRead,
     GraphicsStorageWrite,
     GraphicsStorageReadWrite,
+    StorageRead,
     TransferSrc,
     TransferDst,
     Present,
@@ -182,9 +183,18 @@ impl ResourceState {
                         | vk::AccessFlags2::SHADER_STORAGE_WRITE.as_raw(),
                 ),
             ),
+            Self::StorageRead => (
+                vk::ImageLayout::GENERAL,
+                vk::PipelineStageFlags2::from_raw(
+                    vk::PipelineStageFlags2::VERTEX_SHADER.as_raw()
+                        | vk::PipelineStageFlags2::FRAGMENT_SHADER.as_raw()
+                        | vk::PipelineStageFlags2::COMPUTE_SHADER.as_raw(),
+                ),
+                vk::AccessFlags2::SHADER_STORAGE_READ,
+            ),
             Self::TransferSrc => (
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                vk::PipelineStageFlags2::COPY,
+                vk::PipelineStageFlags2::ALL_TRANSFER,
                 vk::AccessFlags2::TRANSFER_READ,
             ),
             Self::TransferDst => (
@@ -197,6 +207,73 @@ impl ResourceState {
                 vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
                 vk::AccessFlags2::NONE,
             ),
+        }
+    }
+
+    #[must_use]
+    pub const fn is_read_only(self) -> bool {
+        !self.is_write() && !matches!(self, Self::Undefined | Self::Present)
+    }
+
+    #[must_use]
+    pub const fn image_layout(self) -> vk::ImageLayout {
+        self.to_vk_sync().0
+    }
+
+    #[must_use]
+    pub const fn is_compatible_with_aspect(self, aspect: vk::ImageAspectFlags) -> bool {
+        match self {
+            Self::ColorAttachmentWrite | Self::Present => {
+                aspect.contains(vk::ImageAspectFlags::COLOR)
+            }
+            Self::DepthAttachmentWrite
+            | Self::DepthStencilAttachmentWrite
+            | Self::DepthStencilRead => {
+                aspect.contains(vk::ImageAspectFlags::DEPTH)
+                    || aspect.contains(vk::ImageAspectFlags::STENCIL)
+            }
+            _ => true,
+        }
+    }
+
+    #[must_use]
+    pub const fn covers_readonly(self, needed: Self) -> bool {
+        if !self.is_read_only() || !needed.is_read_only() {
+            return false;
+        }
+        let (self_layout, self_stage, self_access) = self.to_vk_sync();
+        let (needed_layout, needed_stage, needed_access) = needed.to_vk_sync();
+        self_layout.as_raw() == needed_layout.as_raw()
+            && (self_stage.as_raw() & needed_stage.as_raw()) == needed_stage.as_raw()
+            && (self_access.as_raw() & needed_access.as_raw()) == needed_access.as_raw()
+    }
+
+    #[must_use]
+    pub const fn merge_readonly(self, other: Self) -> Option<Self> {
+        if !self.is_read_only() || !other.is_read_only() {
+            return None;
+        }
+        if self.to_vk_sync().0.as_raw() != other.to_vk_sync().0.as_raw() {
+            return None;
+        }
+        match (self, other) {
+            (Self::FragmentShaderRead, Self::FragmentShaderRead) => Some(Self::FragmentShaderRead),
+            (Self::ComputeShaderRead, Self::ComputeShaderRead) => Some(Self::ComputeShaderRead),
+            (
+                Self::FragmentShaderRead | Self::ComputeShaderRead | Self::ShaderRead,
+                Self::FragmentShaderRead | Self::ComputeShaderRead | Self::ShaderRead,
+            ) => Some(Self::ShaderRead),
+            (Self::ComputeStorageRead, Self::ComputeStorageRead) => Some(Self::ComputeStorageRead),
+            (Self::GraphicsStorageRead, Self::GraphicsStorageRead) => {
+                Some(Self::GraphicsStorageRead)
+            }
+            (
+                Self::ComputeStorageRead | Self::GraphicsStorageRead | Self::StorageRead,
+                Self::ComputeStorageRead | Self::GraphicsStorageRead | Self::StorageRead,
+            ) => Some(Self::StorageRead),
+            (Self::DepthStencilRead, Self::DepthStencilRead) => Some(Self::DepthStencilRead),
+            (Self::TransferSrc, Self::TransferSrc) => Some(Self::TransferSrc),
+            _ => None,
         }
     }
 }
@@ -240,6 +317,24 @@ pub enum RenderGraphError {
         kind: PassKind,
         resource: String,
         access: PassResourceAccess,
+    },
+    IncompatibleResourceAspectState {
+        pass: String,
+        resource: String,
+        aspect: vk::ImageAspectFlags,
+        state: ResourceState,
+    },
+    InvalidAccessMode {
+        pass: String,
+        resource: String,
+        state: ResourceState,
+        declared_write: bool,
+    },
+    InvalidExternalInitialState {
+        canvas: CanvasId,
+        resource: Option<String>,
+        state: ResourceState,
+        reason: String,
     },
 }
 
@@ -316,6 +411,44 @@ impl fmt::Display for RenderGraphError {
                     "render graph pass '{pass}' ({kind:?}) cannot use access {access:?} on '{resource}'"
                 )
             }
+            Self::IncompatibleResourceAspectState {
+                pass,
+                resource,
+                aspect,
+                state,
+            } => {
+                write!(
+                    f,
+                    "render graph pass '{pass}' uses incompatible state {state:?} on '{resource}' with aspect {aspect:?}"
+                )
+            }
+            Self::InvalidAccessMode {
+                pass,
+                resource,
+                state,
+                declared_write,
+            } => {
+                let mode = if *declared_write { "write" } else { "read" };
+                write!(
+                    f,
+                    "render graph pass '{pass}' declared {mode} access on '{resource}' with mismatched state {state:?}"
+                )
+            }
+            Self::InvalidExternalInitialState {
+                canvas,
+                resource,
+                state,
+                reason,
+            } => match resource {
+                Some(name) => write!(
+                    f,
+                    "invalid external initial state {state:?} for canvas {canvas} ('{name}'): {reason}"
+                ),
+                None => write!(
+                    f,
+                    "invalid external initial state {state:?} for canvas {canvas}: {reason}"
+                ),
+            },
         }
     }
 }
@@ -381,14 +514,20 @@ impl PlannedBarrier {
         mip_levels: u32,
         array_layers: u32,
     ) -> ImageBarrierDesc {
-        let (old_layout, base_src_stage, src_access) = self.old_state.to_vk_sync();
+        let (old_layout, base_src_stage, base_src_access) = self.old_state.to_vk_sync();
         let (new_layout, dst_stage, dst_access) = self.new_state.to_vk_sync();
+        let src_access = if self.old_state.is_write() {
+            base_src_access
+        } else {
+            vk::AccessFlags2::NONE
+        };
         let src_stage = match (self.old_state, self.new_state) {
             (
                 ResourceState::Undefined,
                 ResourceState::DepthAttachmentWrite | ResourceState::DepthStencilAttachmentWrite,
             ) => vk::PipelineStageFlags2::from_raw(
-                vk::PipelineStageFlags2::FRAGMENT_SHADER.as_raw()
+                vk::PipelineStageFlags2::VERTEX_SHADER.as_raw()
+                    | vk::PipelineStageFlags2::FRAGMENT_SHADER.as_raw()
                     | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS.as_raw()
                     | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS.as_raw()
                     | vk::PipelineStageFlags2::COMPUTE_SHADER.as_raw()
@@ -396,7 +535,8 @@ impl PlannedBarrier {
             ),
             (ResourceState::Undefined, ResourceState::ColorAttachmentWrite) => {
                 vk::PipelineStageFlags2::from_raw(
-                    vk::PipelineStageFlags2::FRAGMENT_SHADER.as_raw()
+                    vk::PipelineStageFlags2::VERTEX_SHADER.as_raw()
+                        | vk::PipelineStageFlags2::FRAGMENT_SHADER.as_raw()
                         | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT.as_raw()
                         | vk::PipelineStageFlags2::COMPUTE_SHADER.as_raw()
                         | vk::PipelineStageFlags2::ALL_TRANSFER.as_raw(),
@@ -500,8 +640,25 @@ impl RenderGraphBuilder {
         spec: CanvasResourceSpec,
         initial_state: ResourceState,
     ) -> ResourceId {
+        self.declare_canvas_inner(spec, initial_state, false)
+    }
+
+    pub fn declare_external_canvas(
+        &mut self,
+        spec: CanvasResourceSpec,
+        initial_state: ResourceState,
+    ) -> ResourceId {
+        self.declare_canvas_inner(spec, initial_state, true)
+    }
+
+    fn declare_canvas_inner(
+        &mut self,
+        spec: CanvasResourceSpec,
+        initial_state: ResourceState,
+        is_external: bool,
+    ) -> ResourceId {
         let id = ResourceId(self.resources.len() as u32);
-        let imported = spec.is_history || spec.is_history_prev;
+        let imported = is_external || spec.is_history || spec.is_history_prev;
         let name = if spec.is_history_prev {
             format!("{}@prev", spec.desc.name)
         } else {
@@ -567,6 +724,23 @@ impl RenderGraphBuilder {
             if !seen_resource_names.insert(res.name.as_str()) {
                 return Err(RenderGraphError::DuplicateResourceName(res.name.clone()));
             }
+            if !res.initial_state.is_compatible_with_aspect(res.aspect) {
+                return Err(RenderGraphError::IncompatibleResourceAspectState {
+                    pass: "<initial_state>".to_owned(),
+                    resource: res.name.clone(),
+                    aspect: res.aspect,
+                    state: res.initial_state,
+                });
+            }
+        }
+
+        for &pinned_res in &self.pinned_to_end_resources {
+            if (pinned_res.0 as usize) >= res_count {
+                return Err(RenderGraphError::InvalidResourceId {
+                    pass: "<pin_resource_to_end>".to_owned(),
+                    resource: pinned_res,
+                });
+            }
         }
 
         let mut seen_names = BTreeSet::new();
@@ -593,8 +767,26 @@ impl RenderGraphBuilder {
                         to: acc.state,
                     });
                 }
+                if !acc.state.is_compatible_with_aspect(res_decl.aspect) {
+                    return Err(RenderGraphError::IncompatibleResourceAspectState {
+                        pass: pass.name.clone(),
+                        resource: res_decl.name.clone(),
+                        aspect: res_decl.aspect,
+                        state: acc.state,
+                    });
+                }
+                if acc.state != ResourceState::Present && acc.is_write != acc.state.is_write() {
+                    return Err(RenderGraphError::InvalidAccessMode {
+                        pass: pass.name.clone(),
+                        resource: res_decl.name.clone(),
+                        state: acc.state,
+                        declared_write: acc.is_write,
+                    });
+                }
                 for prev in &pass.accesses[..idx] {
-                    if prev.resource == acc.resource && prev.state != acc.state {
+                    if prev.resource == acc.resource
+                        && (prev.state != acc.state || prev.is_write != acc.is_write)
+                    {
                         return Err(RenderGraphError::ConflictingResourceAccess {
                             pass: pass.name.clone(),
                             resource: res_decl.name.clone(),
@@ -635,10 +827,17 @@ impl RenderGraphBuilder {
 
             if writers.len() == 1 {
                 let w = writers[0];
+                let has_initial_data =
+                    self.resources[res_idx].initial_state != ResourceState::Undefined;
                 for &r in &readers {
                     if r != w {
-                        adj[w].insert(r);
-                        rev_adj[r].insert(w);
+                        if has_initial_data && r < w {
+                            adj[r].insert(w);
+                            rev_adj[w].insert(r);
+                        } else {
+                            adj[w].insert(r);
+                            rev_adj[r].insert(w);
+                        }
                     }
                 }
             } else if writers.len() > 1 {
@@ -731,17 +930,23 @@ impl RenderGraphBuilder {
         let mut res_last_pass: Vec<Option<u32>> = vec![None; res_count];
         let mut res_written: Vec<bool> = vec![false; res_count];
 
-        for pass_idx in topo_order {
-            if !active[pass_idx] {
-                continue;
-            }
+        let active_order: Vec<usize> = topo_order
+            .into_iter()
+            .filter(|&pass_idx| active[pass_idx])
+            .collect();
+
+        for (order_pos, &pass_idx) in active_order.iter().enumerate() {
             let exec_idx = execution_order.len() as u32;
             execution_order.push(PassId(pass_idx as u32));
             exec_pos_of_pass[pass_idx] = Some(exec_idx);
 
             let pass = &self.passes[pass_idx];
+            let mut processed_in_pass = BTreeSet::new();
             for acc in &pass.accesses {
                 let res_idx = acc.resource.0 as usize;
+                if !processed_in_pass.insert(res_idx) {
+                    continue;
+                }
                 let res_decl = &self.resources[res_idx];
                 let prev_state = current_states[res_idx];
 
@@ -761,19 +966,52 @@ impl RenderGraphBuilder {
                     });
                 }
 
-                if !res_decl.external_barriers
-                    && (prev_state != acc.state || (prev_state.is_write() && acc.is_write))
-                {
-                    pass_barriers[pass_idx].push(PlannedBarrier {
-                        resource: acc.resource,
-                        aspect: res_decl.aspect,
-                        old_state: prev_state,
-                        new_state: acc.state,
-                    });
-                }
-                current_states[res_idx] = acc.state;
-                if acc.is_write {
-                    res_written[res_idx] = true;
+                if !acc.is_write && acc.state.is_read_only() {
+                    let mut merged_state = acc.state;
+                    for &future_pass_idx in &active_order[order_pos + 1..] {
+                        let future_pass = &self.passes[future_pass_idx];
+                        let Some(future_acc) = future_pass
+                            .accesses
+                            .iter()
+                            .find(|candidate| candidate.resource == acc.resource)
+                        else {
+                            continue;
+                        };
+                        if future_acc.is_write || !future_acc.state.is_read_only() {
+                            break;
+                        }
+                        match merged_state.merge_readonly(future_acc.state) {
+                            Some(combined) => merged_state = combined,
+                            None => break,
+                        }
+                    }
+
+                    if !prev_state.covers_readonly(merged_state) {
+                        if !res_decl.external_barriers {
+                            pass_barriers[pass_idx].push(PlannedBarrier {
+                                resource: acc.resource,
+                                aspect: res_decl.aspect,
+                                old_state: prev_state,
+                                new_state: merged_state,
+                            });
+                        }
+                        current_states[res_idx] = merged_state;
+                    }
+                } else {
+                    if !res_decl.external_barriers
+                        && (prev_state != acc.state || (prev_state.is_write() && acc.is_write))
+                    {
+                        pass_barriers[pass_idx].push(PlannedBarrier {
+                            resource: acc.resource,
+                            aspect: res_decl.aspect,
+                            old_state: prev_state,
+                            new_state: acc.state,
+                        });
+                    }
+                    current_states[res_idx] = acc.state;
+                    if acc.is_write {
+                        res_written[res_idx] = true;
+                    }
                 }
 
                 if res_first_pass[res_idx].is_none() {
@@ -955,8 +1193,62 @@ impl CompiledRenderGraph {
         external_initial_states: &BTreeMap<CanvasId, ResourceState>,
         inspected_canvas: Option<CanvasId>,
     ) -> Result<Self, RenderGraphError> {
+        Self::from_strategy_plan_with_external_canvases(
+            plan,
+            viewport_width,
+            viewport_height,
+            history_prev_states,
+            external_initial_states,
+            &BTreeSet::new(),
+            inspected_canvas,
+        )
+    }
+
+    pub(crate) fn from_strategy_plan_with_external_canvases(
+        plan: &StrategyFramePlan,
+        viewport_width: u32,
+        viewport_height: u32,
+        history_prev_states: &BTreeMap<String, ResourceState>,
+        external_initial_states: &BTreeMap<CanvasId, ResourceState>,
+        external_canvases: &BTreeSet<CanvasId>,
+        inspected_canvas: Option<CanvasId>,
+    ) -> Result<Self, RenderGraphError> {
         plan.validate()
             .map_err(|err| RenderGraphError::InvalidStrategyPlan(err.to_string()))?;
+
+        for (&canvas_id, &state) in external_initial_states {
+            let Some(desc) = plan.canvases.get(canvas_id.raw() as usize) else {
+                return Err(RenderGraphError::InvalidExternalInitialState {
+                    canvas: canvas_id,
+                    resource: None,
+                    state,
+                    reason: format!(
+                        "canvas id {} is out of bounds (plan has {} canvases)",
+                        canvas_id.raw(),
+                        plan.canvases.len()
+                    ),
+                });
+            };
+            let aspect = canvas_format_aspect(desc.format);
+            if !state.is_compatible_with_aspect(aspect) {
+                return Err(RenderGraphError::InvalidExternalInitialState {
+                    canvas: canvas_id,
+                    resource: Some(desc.name.clone()),
+                    state,
+                    reason: format!("state {state:?} is incompatible with aspect {aspect:?}"),
+                });
+            }
+        }
+
+        if let Some(canvas_id) = inspected_canvas
+            && (canvas_id.raw() as usize) >= plan.canvases.len()
+        {
+            return Err(RenderGraphError::InvalidStrategyPlan(format!(
+                "inspected canvas {} is out of bounds (plan has {} canvases)",
+                canvas_id.raw(),
+                plan.canvases.len()
+            )));
+        }
 
         let mut builder = RenderGraphBuilder::new();
         let mut canvas_res_ids = Vec::with_capacity(plan.canvases.len());
@@ -974,7 +1266,13 @@ impl CompiledRenderGraph {
                 .get(&canvas_id)
                 .copied()
                 .unwrap_or(ResourceState::Undefined);
-            let res_id = builder.declare_canvas(spec, initial_state);
+            let is_external = external_initial_states.contains_key(&canvas_id)
+                || external_canvases.contains(&canvas_id);
+            let res_id = if is_external {
+                builder.declare_external_canvas(spec, initial_state)
+            } else {
+                builder.declare_canvas(spec, initial_state)
+            };
             canvas_res_ids.push(res_id);
         }
 
@@ -1270,11 +1568,42 @@ impl CompiledRenderGraph {
     }
 
     #[must_use]
+    pub fn initial_state_of(&self, resource: ResourceId) -> ResourceState {
+        self.resources
+            .get(resource.0 as usize)
+            .map_or(ResourceState::Undefined, |r| r.initial_state)
+    }
+
+    #[must_use]
     pub fn final_state_of(&self, resource: ResourceId) -> ResourceState {
         self.res_final_state
             .get(resource.0 as usize)
             .copied()
             .unwrap_or(ResourceState::Undefined)
+    }
+
+    #[must_use]
+    pub fn final_state_of_canvas(&self, canvas: CanvasId) -> Option<ResourceState> {
+        let res_id = self.canvas_resource_id(canvas)?;
+        Some(self.final_state_of(res_id))
+    }
+
+    #[must_use]
+    pub fn external_final_states(&self) -> BTreeMap<CanvasId, ResourceState> {
+        let mut states = BTreeMap::new();
+        for (&canvas_id, &res_id) in &self.canvas_to_resource {
+            if self.is_resource_imported(res_id) {
+                states.insert(canvas_id, self.final_state_of(res_id));
+            }
+        }
+        states
+    }
+
+    #[must_use]
+    pub fn is_resource_imported(&self, resource: ResourceId) -> bool {
+        self.resources
+            .get(resource.0 as usize)
+            .is_some_and(|r| r.imported)
     }
 
     #[must_use]
