@@ -2783,7 +2783,7 @@ impl PbrRenderer {
             .limits
             .min_uniform_buffer_offset_alignment
             .max(16) as usize;
-        let mat_size = core::mem::size_of::<MaterialUniform>();
+        let mat_size = core::mem::size_of::<unbound_3d_render::PbrMaterialSlot>();
         let stride = mat_size
             .div_ceil(min_align)
             .checked_mul(min_align)
@@ -2842,9 +2842,11 @@ impl PbrRenderer {
             let (em_view, em_sampler, has_em) =
                 self.textures.resolve_slot(mat.emissive_texture, false);
 
-            let ubo = MaterialUniform::from_pbr_material(mat, has_bc, has_nm, has_orm, has_em);
+            let slot = unbound_3d_render::PbrMaterialSlot::from_pbr_material(
+                mat, has_bc, has_nm, has_orm, has_em,
+            );
             let dst_offset = idx * stride;
-            cpu_ubo[dst_offset..dst_offset + mat_size].copy_from_slice(bytemuck::bytes_of(&ubo));
+            cpu_ubo[dst_offset..dst_offset + mat_size].copy_from_slice(bytemuck::bytes_of(&slot));
 
             let buf_info = vk::DescriptorBufferInfo::default()
                 .buffer(ubo_buffer.buffer)

@@ -1,5 +1,7 @@
 // PBR 主通道片元着色器（Slang）：支持完整 PBR + IBL + 主光 PCF 阴影、每实例颜色/材质调制及多种诊断着色模式。
 
+import unbound.pbr_extensions;
+
 struct FrameUniform {
     float4x4 view_proj;
     float4x4 view;
@@ -12,14 +14,6 @@ struct FrameUniform {
     float4 debug_params;
     float4 wireframe_color_opacity;
     float4 material_override_params;
-};
-
-struct MaterialUniform {
-    float4 base_color;
-    float4 emissive_strength;
-    float4 pbr_params;
-    float4 alpha_flags;
-    float4 extra_flags;
 };
 
 struct PbrPushConstants {
@@ -42,7 +36,7 @@ Sampler2D u_shadow_map;
 Sampler2D u_matcap_tex;
 
 [[vk::binding(0, 1)]]
-ConstantBuffer<MaterialUniform> mat_ubo;
+ConstantBuffer<PbrMaterialSlot> mat_ubo;
 
 [[vk::binding(1, 1)]]
 Sampler2D u_base_color_tex;
@@ -302,11 +296,31 @@ float4 main(
 
     float3 f0 = lerp(float3(0.04), albedo, metallic);
 
-    float d = distribution_ggx(ndoth, roughness);
-    float g = geometry_smith(ndotv, ndotl, roughness);
-    float3 f = fresnel_schlick(hdotv, f0);
+    uint mat_flags = pbr_material_flags(mat_ubo.extra_flags);
+    bool has_pbr_ext = pbr_has_any_extension(mat_flags);
 
-    float3 specular = (d * g * f) / max(4.0 * ndotv * ndotl, 1e-4);
+    float3 f = fresnel_schlick(hdotv, f0);
+    float3 specular;
+    if (has_pbr_ext && ((mat_flags & MAT_FLAG_ANISOTROPY) != 0u)) {
+        specular = evaluate_anisotropic_ggx_specular(
+            mat_ubo.anisotropy_params,
+            t_vec,
+            b_vec,
+            n,
+            v,
+            l,
+            h,
+            roughness,
+            f,
+            ndotv,
+            ndotl
+        );
+    } else {
+        float d = distribution_ggx(ndoth, roughness);
+        float g = geometry_smith(ndotv, ndotl, roughness);
+        specular = (d * g * f) / max(4.0 * ndotv * ndotl, 1e-4);
+    }
+
     float3 kd = (float3(1.0) - f) * (1.0 - metallic);
     float3 diffuse = kd * albedo / PI;
     float3 radiance = max(frame_ubo.light_color_env_intensity.rgb, float3(0.0))
@@ -328,6 +342,48 @@ float4 main(
     float2 env_brdf = u_brdf_lut.Sample(float2(ndotv, roughness)).rg;
     float3 ibl_specular = prefiltered * (f_ibl * env_brdf.x + env_brdf.y);
     float3 ambient = (ibl_diffuse + ibl_specular) * env_intensity * ao;
+
+    // 高级 PBR 材质扩展独立钩子（普通材质 has_pbr_ext == false 时零读取、零 ALU 早退）。
+    if (has_pbr_ext) {
+        if ((mat_flags & MAT_FLAG_SUBSURFACE) != 0u) {
+            direct += evaluate_subsurface_scattering(
+                mat_ubo.sss_color_strength,
+                mat_ubo.sss_params,
+                albedo,
+                radiance,
+                n,
+                v,
+                l,
+                metallic
+            );
+        }
+        if ((mat_flags & MAT_FLAG_CLEARCOAT) != 0u) {
+            ClearcoatDirectResult cc = evaluate_clearcoat_direct(
+                mat_ubo.clearcoat_params,
+                mat_ubo.clearcoat_tint_pad,
+                n_geom,
+                v,
+                l,
+                h
+            );
+            float ndotl_cc = max(dot(n_geom, l), 0.0);
+            direct = direct * cc.base_attenuation
+                + cc.clearcoat_specular * radiance * ndotl_cc * shadow;
+
+            float cc_roughness = clamp(mat_ubo.clearcoat_params.y, 0.045, 1.0);
+            float cc_ndotv = max(dot(n_geom, v), 1e-4);
+            float3 r_cc_env = rotate_y(reflect(-v, n_geom), env_rot);
+            float3 cc_prefiltered = u_prefilter_env.SampleLevel(r_cc_env, cc_roughness * MAX_PREFILTER_LOD).rgb;
+            float2 cc_env_brdf = u_brdf_lut.Sample(float2(cc_ndotv, cc_roughness)).rg;
+            float3 cc_tint = max(mat_ubo.clearcoat_tint_pad.rgb, float3(0.0));
+            float3 cc_ibl = cc_prefiltered
+                * (cc.view_fresnel * cc_env_brdf.x + saturate(mat_ubo.clearcoat_params.x) * cc_env_brdf.y)
+                * cc_tint
+                * env_intensity
+                * ao;
+            ambient = ambient * (1.0 - cc.view_fresnel) + cc_ibl;
+        }
+    }
 
     float3 emissive = srgb_to_linear(mat_ubo.emissive_strength.rgb)
         * max(mat_ubo.emissive_strength.w, 0.0)

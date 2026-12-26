@@ -10,7 +10,7 @@ use core::fmt;
 use bytemuck::{Pod, Zeroable};
 use serde::{Deserialize, Serialize};
 use unbound_3d_core::{MaterialHandle, PbrMaterial};
-use unbound_3d_render::{BindlessResourcePool, RenderResult, VulkanBindlessPool};
+use unbound_3d_render::{BindlessResourcePool, PbrMaterialSlot, RenderResult, VulkanBindlessPool};
 
 use crate::renderer::MaterialUniform;
 
@@ -103,26 +103,38 @@ impl PbrMaterialHandle {
         )
     }
 
-    /// 通过底座公开 Bindless 资源池上传 [`PbrMaterial`] 并返回强类型 [`PbrMaterialHandle`]。
+    /// 将 [`PbrMaterial`] 编码为 256 字节静态内联 [`PbrMaterialSlot`] 载荷。
+    #[must_use]
+    pub fn encode_slot(material: &PbrMaterial, flags: PbrMaterialTextureFlags) -> PbrMaterialSlot {
+        PbrMaterialSlot::from_pbr_material(
+            material,
+            flags.has_base_color,
+            flags.has_normal,
+            flags.has_orm,
+            flags.has_emissive,
+        )
+    }
+
+    /// 通过底座公开 Bindless 资源池上传 256B [`PbrMaterialSlot`] 并返回强类型 [`PbrMaterialHandle`]。
     pub fn upload(
         pool: &mut VulkanBindlessPool,
         material: &PbrMaterial,
         flags: PbrMaterialTextureFlags,
     ) -> RenderResult<Self> {
-        let uniform = Self::encode_uniform(material, flags);
-        let handle = pool.upload_material(&uniform)?;
+        let slot = Self::encode_slot(material, flags);
+        let handle = pool.upload_material(&slot)?;
         Ok(Self(handle))
     }
 
-    /// 原地更新通用 Bindless 材质 SSBO 中该 PBR 材质的载荷。
+    /// 原地更新通用 Bindless 材质 SSBO 中该 PBR 材质的 256B 载荷。
     pub fn update(
         self,
         pool: &mut VulkanBindlessPool,
         material: &PbrMaterial,
         flags: PbrMaterialTextureFlags,
     ) -> RenderResult<()> {
-        let uniform = Self::encode_uniform(material, flags);
-        pool.update_material(self.0, &uniform)
+        let slot = Self::encode_slot(material, flags);
+        pool.update_material(self.0, &slot)
     }
 
     /// 将该 PBR 材质槽位交由底座 Bindless 资源池按帧代数延迟销毁。
