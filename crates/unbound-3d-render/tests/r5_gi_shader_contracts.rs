@@ -232,9 +232,10 @@ fn r5_gi_slang_modules_are_binding_agnostic_and_export_frozen_symbols() {
                 "public float3 eval_sh9_ambient_l0(",
                 "public float3 eval_sh9_dominant_direction(",
                 "public float3 eval_ibl_multiscatter_brdf(",
-                "public struct GiSh9VolumeDesc",
+                "public struct GpuSh9VolumeDesc",
                 "public struct IndirectDiffuseSample",
-                "public IndirectDiffuseSample eval_sh9_volume_indirect_diffuse(",
+                "public float sh9_volume_edge_weight(",
+                "public DdgiIndirectDiffuseDetail eval_ddgi_indirect_diffuse_detailed(",
                 "public IndirectDiffuseSample eval_ddgi_indirect_diffuse(",
                 "public float3 blend_ssgi_energy_conserving(",
             ],
@@ -268,6 +269,16 @@ fn r5_gi_slang_modules_are_binding_agnostic_and_export_frozen_symbols() {
                 "{file_name} must export `{symbol}`"
             );
         }
+        if file_name == "gi.slang" {
+            assert!(
+                !code_only.contains("GiSh9VolumeDesc"),
+                "gi.slang must not export deprecated `GiSh9VolumeDesc`"
+            );
+            assert!(
+                !code_only.contains("eval_sh9_volume_indirect_diffuse"),
+                "gi.slang must not export deprecated `eval_sh9_volume_indirect_diffuse`"
+            );
+        }
     }
 }
 
@@ -293,11 +304,13 @@ import unbound.gi_sh9_volume;
 [[vk::binding(0, 0)]] StructuredBuffer<GpuBvhNode> g_nodes;
 [[vk::binding(1, 0)]] StructuredBuffer<GpuBvhTri> g_tris;
 [[vk::binding(2, 0)]] ConstantBuffer<DdgiShadeParams> g_ddgi_params;
-[[vk::binding(3, 0)]] ConstantBuffer<GiSh9VolumeDesc> g_gi_sh9_vol;
+[[vk::binding(3, 0)]] ConstantBuffer<GpuSh9VolumeDesc> g_gi_sh9_vol;
 [[vk::binding(4, 0)]] StructuredBuffer<GpuSh9Probe> g_sh9_probes;
 [[vk::binding(5, 0)]] ConstantBuffer<EnvironmentConstants> g_env;
-[[vk::binding(6, 0)]] ConstantBuffer<GpuSh9VolumeDesc> g_legacy_sh9_vol;
-[[vk::binding(7, 0)]] RWStructuredBuffer<float4> g_out;
+[[vk::binding(6, 0)]] RWStructuredBuffer<float4> g_out;
+[[vk::binding(0, 1)]] Texture2D g_textures[];
+[[vk::binding(1, 1)]] SamplerState g_samplers[];
+[[vk::binding(2, 1)]] RWByteAddressBuffer g_storage_buffers[];
 
 [shader("compute")]
 [numthreads(1, 1, 1)]
@@ -326,12 +339,13 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     float4 shaded = ddgi_shade_hit(hit_info, float3(0.0, 1.0, 0.0), g_ddgi_params);
 
     GpuSh9Probe probe = sample_sh9_volume(
-        g_legacy_sh9_vol,
+        g_gi_sh9_vol,
         g_sh9_probes,
         t0.v0,
         hit.world_normal,
         g_sh9_probes[0]
     );
+    float edge_w = sh9_volume_edge_weight(g_gi_sh9_vol, t0.v0);
     float3 sh9_irr = eval_sh9_irradiance(probe, hit.world_normal);
     float3 sh9_l0 = eval_sh9_ambient_l0(probe);
     float3 sh9_dom = eval_sh9_dominant_direction(probe);
@@ -344,35 +358,33 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         sh9_l0
     );
 
-    IndirectDiffuseSample vol_sample = eval_sh9_volume_indirect_diffuse(
-        g_gi_sh9_vol,
-        g_env.sh9_id_a,
-        t0.v0,
-        sh9_dom,
-        GI_SURFACE_FLAG_RECEIVE_IBL
-    );
     IndirectDiffuseSample ddgi_sample = eval_ddgi_indirect_diffuse(
+        g_textures,
+        g_samplers,
+        g_storage_buffers,
         g_env.env_id_a,
         g_env.env_id_b,
         g_env.env_sampler_id,
+        g_env.probe_buffer_handle,
         t0.v0,
-        hit.world_normal,
+        sh9_dom,
         float3(0.0, 0.0, 1.0),
         float3(0.0, 0.0, 0.0),
         float3(2.0, 2.0, 2.0),
         uint3(4u, 4u, 4u),
+        uint3(0u, 0u, 0u),
         0.05,
         0.15
     );
     float3 blended = blend_ssgi_energy_conserving(
-        ibl + vol_sample.irradiance + ddgi_sample.irradiance,
+        ibl + ddgi_sample.irradiance * edge_w,
         shaded.rgb,
         0.5
     );
 
     g_out[tid.x] = float4(
         blended,
-        shaded.w + float(vol_sample.source_kind + ddgi_sample.source_kind)
+        shaded.w + float(ddgi_sample.source_kind)
     );
 }
 "#,
@@ -495,9 +507,14 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         r#"
 import unbound.ddgi_shade;
 import unbound.gi;
+import unbound.gi_sh9_volume;
 
 [[vk::binding(0, 0)]] ConstantBuffer<DdgiShadeParams> g_ddgi_params;
-[[vk::binding(1, 0)]] ConstantBuffer<GiSh9VolumeDesc> g_gi_sh9_vol;
+[[vk::binding(1, 0)]] ConstantBuffer<GpuSh9VolumeDesc> g_gi_sh9_vol;
+[[vk::binding(2, 0)]] StructuredBuffer<GpuSh9Probe> g_sh9_probes;
+[[vk::binding(0, 1)]] Texture2D g_textures[];
+[[vk::binding(1, 1)]] SamplerState g_samplers[];
+[[vk::binding(2, 1)]] ByteAddressBuffer g_storage_buffers[];
 
 struct FsIn {
     [[vk::location(0)]] float3 world_pos : TEXCOORD0;
@@ -506,23 +523,29 @@ struct FsIn {
 
 [shader("fragment")]
 float4 fs_main(FsIn input) : SV_Target0 {
-    IndirectDiffuseSample vol_s = eval_sh9_volume_indirect_diffuse(
+    GpuSh9Probe vol_probe = sample_sh9_volume(
         g_gi_sh9_vol,
-        0u,
+        g_sh9_probes,
         input.world_pos,
         input.world_normal,
-        GI_SURFACE_FLAG_RECEIVE_IBL
+        g_sh9_probes[0]
     );
+    float3 vol_irr = eval_sh9_irradiance(vol_probe, input.world_normal);
     IndirectDiffuseSample ddgi_s = eval_ddgi_indirect_diffuse(
+        g_textures,
+        g_samplers,
+        g_storage_buffers,
         1u,
         2u,
         3u,
+        4u,
         input.world_pos,
         input.world_normal,
         float3(0.0, 0.0, 1.0),
         float3(0.0, 0.0, 0.0),
         float3(1.0, 1.0, 1.0),
         uint3(2u, 2u, 2u),
+        uint3(0u, 0u, 0u),
         0.02,
         0.1
     );
@@ -537,7 +560,7 @@ float4 fs_main(FsIn input) : SV_Target0 {
     hit.back_face = true;
     float4 back_shaded = ddgi_shade_hit(hit, float3(0.0, -1.0, 0.0), g_ddgi_params);
     float3 blended = blend_ssgi_energy_conserving(
-        vol_s.irradiance + ddgi_s.irradiance,
+        vol_irr + ddgi_s.irradiance,
         back_shaded.rgb,
         0.25
     );

@@ -161,7 +161,7 @@ static const uint GI_INVALID_HANDLE = 0xFFFFFFFFu;
 public static const uint GI_SH9_VOLUME_FLAG_ENABLED = 1u << 0u;
 
 /// 64-byte SH9 3D Uniform Grid probe volume descriptor (100% byte-aligned with Rust `GpuSh9VolumeDesc`).
-public struct GiSh9VolumeDesc {
+public struct GpuSh9VolumeDesc {
     public float3 aabb_min;
     public float blend_distance;
     public float3 inv_cell_size;
@@ -173,8 +173,6 @@ public struct GiSh9VolumeDesc {
     public uint2 reserved;
 };
 
-public typealias GpuSh9VolumeDesc = GiSh9VolumeDesc;
-
 public struct IndirectDiffuseSample {
     public float3 irradiance;
     public float confidence;
@@ -182,7 +180,7 @@ public struct IndirectDiffuseSample {
 };
 
 /// Computes the smooth `[0.0, 1.0]` inclusion and edge-fade weight of `world_pos` inside a volume AABB.
-public float sh9_volume_edge_weight(GiSh9VolumeDesc desc, float3 world_pos) {
+public float sh9_volume_edge_weight(GpuSh9VolumeDesc desc, float3 world_pos) {
     if ((desc.flags & GI_SH9_VOLUME_FLAG_ENABLED) == 0u) {
         return 0.0;
     }
@@ -222,91 +220,6 @@ public float sh9_volume_edge_weight(GiSh9VolumeDesc desc, float3 world_pos) {
         return 1.0;
     }
     return saturate(min_dist / desc.blend_distance);
-}
-
-/// [DEPRECATED / METADATA-ONLY STUB] Bindless-free SH9 volume probe contract stub.
-/// Always returns `irradiance = float3(0.0)` and only populates `confidence` / `source_kind`.
-/// Retained for `r5_gi_shader_contracts` ABI compatibility; real shaders must call
-/// `unbound.gi_sh9_volume::sample_sh9_volume` with a bound `StructuredBuffer<GpuSh9Probe>`.
-public IndirectDiffuseSample eval_sh9_volume_indirect_diffuse(
-    GiSh9VolumeDesc vol,
-    uint probe_buf_handle,
-    float3 world_pos,
-    float3 world_normal,
-    uint surface_flags
-) {
-    IndirectDiffuseSample out_sample;
-    out_sample.irradiance = float3(0.0);
-    out_sample.confidence = 0.0;
-    out_sample.source_kind = INDIRECT_DIFFUSE_SOURCE_CONSTANT;
-
-    if ((surface_flags & GI_SURFACE_FLAG_RECEIVE_IBL) == 0u) {
-        return out_sample;
-    }
-    if (probe_buf_handle == GI_INVALID_HANDLE) {
-        return out_sample;
-    }
-    if (dot(world_normal, world_normal) <= 1e-12) {
-        return out_sample;
-    }
-
-    float edge_w = sh9_volume_edge_weight(vol, world_pos);
-    if (edge_w <= 1e-6) {
-        return out_sample;
-    }
-
-    out_sample.confidence = edge_w;
-    out_sample.source_kind = INDIRECT_DIFFUSE_SOURCE_SH9_VOLUME;
-    return out_sample;
-}
-
-/// [DEPRECATED / METADATA-ONLY STUB] Bindless-free DDGI contract stub.
-/// Always returns `irradiance = float3(0.0)` and only validates handle/grid bounds to tag `source_kind`.
-/// Retained for `r5_gi_shader_contracts` ABI compatibility; real shaders must call the Bindless
-/// `eval_ddgi_indirect_diffuse` or `eval_ddgi_indirect_diffuse_detailed` overloads below.
-public IndirectDiffuseSample eval_ddgi_indirect_diffuse(
-    uint irradiance_tex_handle,
-    uint distance_tex_handle,
-    uint sampler_handle,
-    float3 world_pos,
-    float3 world_normal,
-    float3 view_dir,
-    float3 grid_origin,
-    float3 probe_spacing,
-    uint3 probe_counts,
-    float normal_bias,
-    float view_bias
-) {
-    IndirectDiffuseSample out_sample;
-    out_sample.irradiance = float3(0.0);
-    out_sample.confidence = 0.0;
-    out_sample.source_kind = INDIRECT_DIFFUSE_SOURCE_CONSTANT;
-
-    bool handles_valid = (irradiance_tex_handle != GI_INVALID_HANDLE)
-        && (distance_tex_handle != GI_INVALID_HANDLE)
-        && (sampler_handle != GI_INVALID_HANDLE);
-    bool grid_valid = (probe_counts.x > 0u)
-        && (probe_counts.y > 0u)
-        && (probe_counts.z > 0u)
-        && (probe_spacing.x > 1e-6)
-        && (probe_spacing.y > 1e-6)
-        && (probe_spacing.z > 1e-6);
-    if (!handles_valid || !grid_valid) {
-        return out_sample;
-    }
-
-    float n_len_sq = dot(world_normal, world_normal);
-    float3 n = (n_len_sq > 1e-12) ? (world_normal * rsqrt(n_len_sq)) : float3(0.0, 1.0, 0.0);
-    float v_len_sq = dot(view_dir, view_dir);
-    float3 v = (v_len_sq > 1e-12) ? (view_dir * rsqrt(v_len_sq)) : float3(0.0, 0.0, 1.0);
-    float3 biased_pos = world_pos + n * max(normal_bias, 0.0) + v * max(view_bias, 0.0);
-    float3 grid_extent = float3(probe_counts - uint3(1u, 1u, 1u)) * probe_spacing;
-    float3 rel = biased_pos - grid_origin;
-    bool inside = all(rel >= float3(0.0)) && all(rel <= grid_extent);
-    if (inside) {
-        out_sample.source_kind = INDIRECT_DIFFUSE_SOURCE_DDGI_ATLAS;
-    }
-    return out_sample;
 }
 
 public float3 blend_ssgi_energy_conserving(
