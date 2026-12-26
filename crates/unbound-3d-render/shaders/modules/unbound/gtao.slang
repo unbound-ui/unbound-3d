@@ -108,3 +108,84 @@ public float3 gtao_apply_stylized_ao(
     float occlusion = (1.0 - safe_ao) * w;
     return lerp(indirect_color, indirect_color * saturate(shadow_tint), occlusion);
 }
+
+// ============================================================================
+// Frozen R4/R5 DepthNormalPrepass G-Buffer contract (shared by GTAO/SSR/SSGI):
+//   RG = octahedral world-space unit normal mapped to [0, 1]
+//   B  = perceptual roughness in [0, 1]
+//   A  = packed SurfaceShadingFlags bitmask (exact integer in FP16, up to 10 bits)
+// ============================================================================
+
+/// SurfaceShadingFlags bit: surface receives IBL / environment reflections (exempts DEFAULT_TOON).
+public static const uint PREPASS_SURFACE_FLAG_RECEIVE_IBL = 1u << 3u;
+
+/// SurfaceShadingFlags bit: surface casts inverted-hull outline (typically Toon).
+public static const uint PREPASS_SURFACE_FLAG_CAST_OUTLINE = 1u << 5u;
+
+/// Octahedral fold helper for the negative Z hemisphere.
+public float2 prepass_oct_wrap(float2 v) {
+    return (1.0 - abs(v.yx)) * float2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+}
+
+/// Encode a world-space normal into a [0, 1] octahedral 2-channel pair.
+public float2 prepass_encode_oct_normal(float3 world_normal) {
+    float len_sq = dot(world_normal, world_normal);
+    float3 unit_n = (isfinite(len_sq) && len_sq > 1e-8)
+        ? (world_normal * rsqrt(len_sq))
+        : float3(0.0, 1.0, 0.0);
+    float l1 = abs(unit_n.x) + abs(unit_n.y) + abs(unit_n.z);
+    float3 p = (l1 > 1e-8) ? (unit_n / l1) : float3(0.0, 1.0, 0.0);
+    float2 oct = (p.z >= 0.0) ? p.xy : prepass_oct_wrap(p.xy);
+    return saturate(oct * 0.5 + 0.5);
+}
+
+/// Decode a [0, 1] octahedral 2-channel normal back to a unit world-space normal.
+public float3 prepass_decode_oct_normal(float2 encoded_oct) {
+    float2 f = encoded_oct * 2.0 - 1.0;
+    float3 n = float3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
+    float t = max(-n.z, 0.0);
+    n.x += (n.x >= 0.0) ? -t : t;
+    n.y += (n.y >= 0.0) ? -t : t;
+    float len_sq = dot(n, n);
+    if (!isfinite(len_sq) || len_sq <= 1e-8) {
+        return float3(0.0, 1.0, 0.0);
+    }
+    return n * rsqrt(len_sq);
+}
+
+/// Pack lower 10 bits of SurfaceShadingFlags into an exact FP16-representable float.
+public float prepass_pack_surface_flags(uint surface_flags) {
+    return float(surface_flags & 0x3FFu);
+}
+
+/// Unpack SurfaceShadingFlags bitmask from the G-Buffer alpha channel.
+public uint prepass_unpack_surface_flags(float packed_flags) {
+    if (!isfinite(packed_flags) || packed_flags <= 0.0) {
+        return 0u;
+    }
+    return uint(packed_flags + 0.5) & 0x3FFu;
+}
+
+/// Encode world normal, roughness, and SurfaceShadingFlags into the Rgba16Float prepass target.
+public float4 prepass_encode_gbuffer(
+    float3 world_normal,
+    float roughness,
+    uint surface_flags
+) {
+    float2 oct_01 = prepass_encode_oct_normal(world_normal);
+    float safe_rough = isfinite(roughness) ? saturate(roughness) : 1.0;
+    return float4(oct_01.x, oct_01.y, safe_rough, prepass_pack_surface_flags(surface_flags));
+}
+
+/// Decode the Rgba16Float prepass target into world normal, roughness, and SurfaceShadingFlags.
+public void prepass_decode_gbuffer(
+    float4 encoded,
+    out float3 world_normal,
+    out float roughness,
+    out uint surface_flags
+) {
+    world_normal = prepass_decode_oct_normal(encoded.rg);
+    roughness = isfinite(encoded.b) ? saturate(encoded.b) : 1.0;
+    surface_flags = prepass_unpack_surface_flags(encoded.a);
+}
+

@@ -31,7 +31,7 @@ use crate::render_graph::executor::{PassExecutionContext, RenderGraphExecutor};
 use crate::shader_pipeline::{
     ShaderPipelineCache, build_pipeline_layout, shader_binding_kind_to_vk,
 };
-use crate::vk_helpers::GpuBuffer;
+use crate::vk_helpers::{GpuBuffer, ImageSubresourceBarrierDesc, cmd_transition_image_subresource};
 
 /// 用于持久化缓存 `(DescriptorSetLayout, PipelineLayout)` 的确定性键。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -275,7 +275,9 @@ impl OffscreenGraphSession {
 
         let push_constant_size = desc.push_constant_size();
         let push_constant_stages = match desc {
-            ShaderPipelineDesc::Graphics(_) => vk::ShaderStageFlags::ALL_GRAPHICS,
+            ShaderPipelineDesc::Graphics(_) => {
+                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT
+            }
             ShaderPipelineDesc::Compute(_) => vk::ShaderStageFlags::COMPUTE,
         };
 
@@ -387,7 +389,7 @@ fn record_pass_commands(
 ) -> RenderResult<PassExecutionStats> {
     let mut total_draw_calls = 0_u32;
 
-    for cmd in &pass_desc.commands {
+    for (cmd_index, cmd) in pass_desc.commands.iter().enumerate() {
         let pipeline_handle: ShaderPipelineHandle = match cmd {
             PassCommand::Draw(draw) => draw.pipeline,
             PassCommand::DispatchCompute(dispatch) => dispatch.pipeline,
@@ -403,11 +405,13 @@ fn record_pass_commands(
         let layout_key = &pipeline_layout_keys[p_idx];
         let cached_layout = &layouts[layout_key];
 
-        // 若该管线声明了 Set 0 资源绑定，则按 pass_desc.accesses 顺序自动分配并更新 DescriptorSet。
+        // Allocate and bind Set 0 descriptors in declared access order; multi-mip StorageImage
+        // dispatches automatically bind single-mip views and emit intra-pass subresource barriers.
         if let Some(set0_layout) = cached_layout.set0_layout {
             let (pool, set) = allocate_and_bind_pass_set0(
                 pass_ctx,
                 pass_desc,
+                cmd_index,
                 set0_layout,
                 &cached_layout.sorted_bindings,
                 linear_sampler,
@@ -454,17 +458,22 @@ fn record_pass_commands(
     })
 }
 
-/// 根据 Pass 的 `accesses` 与着色器 Set 0 反射绑定，创建临时 DescriptorPool 与 DescriptorSet 并写入图像/采样器。
+/// Allocate and populate Set 0 descriptors for a pass command, binding single-mip views
+/// whenever a multi-mip canvas is accessed as a `StorageImage`.
 fn allocate_and_bind_pass_set0(
     pass_ctx: &PassExecutionContext<'_>,
     pass_desc: &PassDesc,
+    cmd_index: usize,
     set0_layout: vk::DescriptorSetLayout,
     bindings: &[ShaderBindingDesc],
     linear_sampler: vk::Sampler,
 ) -> RenderResult<(vk::DescriptorPool, vk::DescriptorSet)> {
-    // 收集该 Pass 的只读采样画布视图与 Storage 图像视图（严格保持声明顺序）。
+    // Collect sampled views and storage canvas entries in declared access order.
     let mut sampled_views: Vec<vk::ImageView> = Vec::new();
-    let mut storage_views: Vec<vk::ImageView> = Vec::new();
+    let mut storage_entries: Vec<(
+        crate::contract::pass_desc::CanvasId,
+        crate::render_graph::canvas_pool::ResolvedCanvas,
+    )> = Vec::new();
     for access in &pass_desc.accesses {
         match access.access {
             PassResourceAccess::SampledRead => {
@@ -494,9 +503,76 @@ fn allocate_and_bind_pass_set0(
                         pass_desc.name, access.canvas
                     ))
                 })?;
-                storage_views.push(resolved.view);
+                storage_entries.push((access.canvas, resolved));
             }
             _ => {}
+        }
+    }
+
+    let expected_storage_bindings = bindings
+        .iter()
+        .filter(|b| b.kind == ShaderBindingKind::StorageImage)
+        .count();
+
+    let mut storage_views: Vec<vk::ImageView> =
+        Vec::with_capacity(expected_storage_bindings.max(1));
+    if expected_storage_bindings == 2
+        && storage_entries.len() == 1
+        && storage_entries[0].1.mip_levels > 1
+        && ((cmd_index as u32) + 1) < storage_entries[0].1.mip_levels
+    {
+        // In-place mip pyramid downsample step (`src_mip -> src_mip + 1`): emit an intra-pass
+        // subresource barrier for `src_mip` after the previous dispatch wrote it.
+        let (canvas_id, resolved) = storage_entries[0];
+        let src_mip = cmd_index as u32;
+        let dst_mip = src_mip + 1;
+        if cmd_index >= 1 {
+            let subresource_barrier = ImageSubresourceBarrierDesc::single_mip(
+                resolved.image,
+                resolved.aspect,
+                src_mip,
+                resolved.array_layers,
+                vk::ImageLayout::GENERAL,
+                vk::ImageLayout::GENERAL,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_STORAGE_READ,
+            );
+            cmd_transition_image_subresource(pass_ctx.device, pass_ctx.cmd, subresource_barrier);
+        }
+
+        let src_view = pass_ctx
+            .canvas_mip_view(canvas_id, src_mip)
+            .ok_or_else(|| {
+                RenderError::InvalidInput(format!(
+                    "pass '{}' missing mip {src_mip} storage view for canvas {}",
+                    pass_desc.name, canvas_id
+                ))
+            })?;
+        let dst_view = pass_ctx
+            .canvas_mip_view(canvas_id, dst_mip)
+            .ok_or_else(|| {
+                RenderError::InvalidInput(format!(
+                    "pass '{}' missing mip {dst_mip} storage view for canvas {}",
+                    pass_desc.name, canvas_id
+                ))
+            })?;
+        storage_views.push(src_view);
+        storage_views.push(dst_view);
+    } else {
+        for (canvas_id, resolved) in storage_entries {
+            let view = if resolved.mip_levels > 1 {
+                pass_ctx.canvas_mip_view(canvas_id, 0).ok_or_else(|| {
+                    RenderError::InvalidInput(format!(
+                        "pass '{}' missing mip 0 storage view for multi-mip canvas {}",
+                        pass_desc.name, canvas_id
+                    ))
+                })?
+            } else {
+                resolved.view
+            };
+            storage_views.push(view);
         }
     }
 

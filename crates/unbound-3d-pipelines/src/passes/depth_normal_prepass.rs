@@ -5,8 +5,9 @@
 //! 法线附件以 `n * 0.5 + 0.5` 编码输出，既便于下游着色器直接采样解码，也支持离屏抓图直观观测。
 
 use bytemuck::{Pod, Zeroable};
+use glam::{Mat3, Mat4};
 use serde::{Deserialize, Serialize};
-use unbound_3d_core::{CullMode, FrontFace, RenderLayerMask};
+use unbound_3d_core::{CullMode, FrontFace, RenderLayerMask, SurfaceShadingFlags};
 use unbound_3d_render::{
     BlendState, CanvasDesc, CanvasDimension, CanvasExtent, CanvasFormat, CanvasId, CanvasLifetime,
     CanvasUsage, ColorAttachmentDesc, CompareOp, DepthState, DepthStencilAttachmentDesc,
@@ -27,8 +28,114 @@ struct PrepassPushConstants {
     model: [[f32; 4]; 4],
 }
 
+/// 112-byte push constants for the frozen R4/R5 octahedral normal + roughness + flags prepass.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+struct OctPrepassPushConstants {
+    mvp: [[f32; 4]; 4],
+    normal_col0_roughness: [f32; 4],
+    normal_col1_flags: [f32; 4],
+    normal_col2_pad: [f32; 4],
+}
+
+/// Encoding layout written into `prepass_normal` (`Rgba16Float`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum DepthNormalEncoding {
+    /// Legacy RGB world normal `n * 0.5 + 0.5` with `A = 1.0`.
+    #[default]
+    LegacyRgb,
+    /// Frozen R4/R5 contract: `RG` octahedral world normal in `[0, 1]`, `B` roughness,
+    /// and `A` packed `SurfaceShadingFlags` bitmask (exact integer in FP16).
+    OctahedralRoughnessFlags,
+}
+
+/// Octahedral fold helper for the negative Z hemisphere.
+#[inline]
+fn oct_wrap(v: [f32; 2]) -> [f32; 2] {
+    let sx = if v[0] >= 0.0 { 1.0 } else { -1.0 };
+    let sy = if v[1] >= 0.0 { 1.0 } else { -1.0 };
+    [(1.0 - v[1].abs()) * sx, (1.0 - v[0].abs()) * sy]
+}
+
+/// Encode a world-space normal into a `[0, 1]` octahedral 2-channel pair.
+#[must_use]
+pub fn encode_octahedral_normal(world_normal: [f32; 3]) -> [f32; 2] {
+    let len_sq = world_normal[0] * world_normal[0]
+        + world_normal[1] * world_normal[1]
+        + world_normal[2] * world_normal[2];
+    let unit = if len_sq.is_finite() && len_sq > 1e-8 {
+        let inv = len_sq.sqrt().recip();
+        [
+            world_normal[0] * inv,
+            world_normal[1] * inv,
+            world_normal[2] * inv,
+        ]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let l1 = unit[0].abs() + unit[1].abs() + unit[2].abs();
+    let p = if l1 > 1e-8 {
+        [unit[0] / l1, unit[1] / l1, unit[2] / l1]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let oct = if p[2] >= 0.0 {
+        [p[0], p[1]]
+    } else {
+        oct_wrap([p[0], p[1]])
+    };
+    [
+        (oct[0] * 0.5 + 0.5).clamp(0.0, 1.0),
+        (oct[1] * 0.5 + 0.5).clamp(0.0, 1.0),
+    ]
+}
+
+/// Decode a `[0, 1]` octahedral 2-channel normal back to a unit world-space normal.
+#[must_use]
+pub fn decode_octahedral_normal(encoded_oct: [f32; 2]) -> [f32; 3] {
+    let fx = encoded_oct[0] * 2.0 - 1.0;
+    let fy = encoded_oct[1] * 2.0 - 1.0;
+    let mut nx = fx;
+    let mut ny = fy;
+    let nz = 1.0 - fx.abs() - fy.abs();
+    let t = (-nz).max(0.0);
+    nx += if nx >= 0.0 { -t } else { t };
+    ny += if ny >= 0.0 { -t } else { t };
+    let len_sq = nx * nx + ny * ny + nz * nz;
+    if !len_sq.is_finite() || len_sq <= 1e-8 {
+        return [0.0, 1.0, 0.0];
+    }
+    let inv = len_sq.sqrt().recip();
+    [nx * inv, ny * inv, nz * inv]
+}
+
+/// Pack lower 10 bits of [`SurfaceShadingFlags`] into an exact FP16-representable float.
+#[inline]
+#[must_use]
+pub const fn pack_surface_shading_flags(flags: SurfaceShadingFlags) -> f32 {
+    (flags.bits() & 0x3FF) as f32
+}
+
+/// Unpack [`SurfaceShadingFlags`] from the G-Buffer alpha channel.
+#[inline]
+#[must_use]
+pub fn unpack_surface_shading_flags(packed: f32) -> SurfaceShadingFlags {
+    if !packed.is_finite() || packed <= 0.0 {
+        return SurfaceShadingFlags::EMPTY;
+    }
+    SurfaceShadingFlags::from_bits_truncate(((packed + 0.5) as u32) & 0x3FF)
+}
+
+const fn default_prepass_roughness() -> f32 {
+    0.5
+}
+
+const fn default_prepass_surface_flags() -> SurfaceShadingFlags {
+    SurfaceShadingFlags::DEFAULT_PBR
+}
+
 /// [`DepthNormalPrepassPart`] 的显式配置参数。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DepthNormalPrepassConfig {
     /// Pass 唯一名称（如 `"depth_normal_prepass"`）。
     pub pass_name: String,
@@ -52,6 +159,15 @@ pub struct DepthNormalPrepassConfig {
     pub side_effect: bool,
     /// 是否标记允许离屏抓帧导出。
     pub capture_output: bool,
+    /// Normal target encoding layout (`LegacyRgb` default for compatibility; `OctahedralRoughnessFlags` for R4 SSR).
+    #[serde(default)]
+    pub encoding: DepthNormalEncoding,
+    /// Default perceptual roughness written into channel B when `OctahedralRoughnessFlags` is active.
+    #[serde(default = "default_prepass_roughness")]
+    pub default_roughness: f32,
+    /// Default `SurfaceShadingFlags` packed into channel A when `OctahedralRoughnessFlags` is active.
+    #[serde(default = "default_prepass_surface_flags")]
+    pub default_surface_flags: SurfaceShadingFlags,
 }
 
 impl DepthNormalPrepassConfig {
@@ -70,7 +186,24 @@ impl DepthNormalPrepassConfig {
             reverse_z: true,
             side_effect: false,
             capture_output: true,
+            encoding: DepthNormalEncoding::LegacyRgb,
+            default_roughness: default_prepass_roughness(),
+            default_surface_flags: default_prepass_surface_flags(),
         }
+    }
+
+    /// Construct the frozen R4/R5 octahedral G-Buffer configuration (`RG` octahedral normal + `B` roughness + `A` flags).
+    #[must_use]
+    pub fn octahedral(
+        layer_mask: RenderLayerMask,
+        default_roughness: f32,
+        default_surface_flags: SurfaceShadingFlags,
+    ) -> Self {
+        let mut cfg = Self::standard(layer_mask);
+        cfg.encoding = DepthNormalEncoding::OctahedralRoughnessFlags;
+        cfg.default_roughness = default_roughness.clamp(0.0, 1.0);
+        cfg.default_surface_flags = default_surface_flags;
+        cfg
     }
 
     /// 校验配置合法性（Fail-Fast 拦截空名称或错误画布格式类别）。
@@ -148,6 +281,25 @@ impl DepthNormalPrepassPart {
         view_proj: [[f32; 4]; 4],
         model: [[f32; 4]; 4],
     ) -> RenderResult<DepthNormalPrepassOutputs> {
+        self.attach_with_surface(
+            plan,
+            view_proj,
+            model,
+            self.config.default_roughness,
+            self.config.default_surface_flags,
+        )
+    }
+
+    /// Attach the Depth + Normal prepass with explicit surface roughness and [`SurfaceShadingFlags`]
+    /// (consumed when [`DepthNormalEncoding::OctahedralRoughnessFlags`] is enabled).
+    pub fn attach_with_surface(
+        &self,
+        plan: &mut StrategyFramePlan,
+        view_proj: [[f32; 4]; 4],
+        model: [[f32; 4]; 4],
+        roughness: f32,
+        surface_flags: SurfaceShadingFlags,
+    ) -> RenderResult<DepthNormalPrepassOutputs> {
         let depth_canvas = plan.add_canvas(CanvasDesc {
             name: self.config.depth_canvas_name.clone(),
             format: self.config.depth_format,
@@ -182,13 +334,65 @@ impl DepthNormalPrepassPart {
             }
         };
 
-        let push_size = core::mem::size_of::<PrepassPushConstants>() as u32;
+        let (vert_spv, frag_spv, vert_label, frag_label, push_size, push_bytes) =
+            match self.config.encoding {
+                DepthNormalEncoding::LegacyRgb => {
+                    let payload = PrepassPushConstants { view_proj, model };
+                    (
+                        PREPASS_DEPTH_NORMAL_VERT_SPV,
+                        PREPASS_DEPTH_NORMAL_FRAG_SPV,
+                        "pluggable_prepass_depth_normal.vert",
+                        "pluggable_prepass_depth_normal.frag",
+                        core::mem::size_of::<PrepassPushConstants>() as u32,
+                        bytemuck::bytes_of(&payload).to_vec(),
+                    )
+                }
+                DepthNormalEncoding::OctahedralRoughnessFlags => {
+                    let vp = Mat4::from_cols_array_2d(&view_proj);
+                    let m = Mat4::from_cols_array_2d(&model);
+                    let mvp = (vp * m).to_cols_array_2d();
+                    let upper3 = Mat3::from_mat4(m);
+                    let normal_mat = if upper3.determinant().abs() > 1e-8 {
+                        upper3.inverse().transpose()
+                    } else {
+                        Mat3::IDENTITY
+                    };
+                    let c0 = normal_mat.x_axis;
+                    let c1 = normal_mat.y_axis;
+                    let c2 = normal_mat.z_axis;
+                    let safe_rough = if roughness.is_finite() {
+                        roughness.clamp(0.0, 1.0)
+                    } else {
+                        0.5
+                    };
+                    let payload = OctPrepassPushConstants {
+                        mvp,
+                        normal_col0_roughness: [c0.x, c0.y, c0.z, safe_rough],
+                        normal_col1_flags: [
+                            c1.x,
+                            c1.y,
+                            c1.z,
+                            pack_surface_shading_flags(surface_flags),
+                        ],
+                        normal_col2_pad: [c2.x, c2.y, c2.z, 0.0],
+                    };
+                    (
+                        PREPASS_OCT_VERT_SPV,
+                        PREPASS_OCT_FRAG_SPV,
+                        "pluggable_prepass_oct.vert",
+                        "pluggable_prepass_oct.frag",
+                        core::mem::size_of::<OctPrepassPushConstants>() as u32,
+                        bytemuck::bytes_of(&payload).to_vec(),
+                    )
+                }
+            };
+
         let pipeline = plan.add_pipeline(ShaderPipelineDesc::graphics(GraphicsPipelineDesc {
             vertex_shader: ShaderModuleDesc {
                 stage: ShaderStage::Vertex,
                 entry_point: "main".to_owned(),
-                spirv_words: PREPASS_DEPTH_NORMAL_VERT_SPV.to_vec(),
-                source_label: "pluggable_prepass_depth_normal.vert".to_owned(),
+                spirv_words: vert_spv.to_vec(),
+                source_label: vert_label.to_owned(),
                 reflection: ShaderReflectionDesc {
                     push_constant_size: push_size,
                     workgroup_size: [0, 0, 0],
@@ -198,9 +402,16 @@ impl DepthNormalPrepassPart {
             fragment_shader: Some(ShaderModuleDesc {
                 stage: ShaderStage::Fragment,
                 entry_point: "main".to_owned(),
-                spirv_words: PREPASS_DEPTH_NORMAL_FRAG_SPV.to_vec(),
-                source_label: "pluggable_prepass_depth_normal.frag".to_owned(),
-                reflection: ShaderReflectionDesc::default(),
+                spirv_words: frag_spv.to_vec(),
+                source_label: frag_label.to_owned(),
+                reflection: ShaderReflectionDesc {
+                    push_constant_size: match self.config.encoding {
+                        DepthNormalEncoding::LegacyRgb => 0,
+                        DepthNormalEncoding::OctahedralRoughnessFlags => push_size,
+                    },
+                    workgroup_size: [0, 0, 0],
+                    bindings: Vec::new(),
+                },
             }),
             vertex_layout: standard_pbr_vertex_layout(),
             topology: PrimitiveTopology::TriangleList,
@@ -216,7 +427,6 @@ impl DepthNormalPrepassPart {
             push_constant_size: push_size,
         }));
 
-        let push_payload = PrepassPushConstants { view_proj, model };
         let clear_depth = if self.config.reverse_z { 0.0 } else { 1.0 };
 
         plan.add_pass(PassDesc {
@@ -250,7 +460,7 @@ impl DepthNormalPrepassPart {
             capture_output: self.config.capture_output,
             commands: vec![PassCommand::Draw(DrawCommand {
                 pipeline,
-                push_constants: bytemuck::bytes_of(&push_payload).to_vec(),
+                push_constants: push_bytes,
                 primitive: DrawPrimitive::FilteredInstances {
                     layer_mask: self.config.layer_mask,
                     material_override: None,
@@ -266,6 +476,200 @@ impl DepthNormalPrepassPart {
         })
     }
 }
+
+/// Precompiled Vulkan 1.3 vertex SPIR-V for the octahedral prepass encoding.
+#[rustfmt::skip]
+const PREPASS_OCT_VERT_SPV: &[u32] = &[
+    0x07230203, 0x00010600, 0x0008000b, 0x00000047, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
+    0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
+    0x000a000f, 0x00000000, 0x00000004, 0x6e69616d, 0x00000000, 0x0000000d, 0x00000013, 0x00000019,
+    0x00000042, 0x00000044, 0x00030003, 0x00000002, 0x000001cc, 0x00040005, 0x00000004, 0x6e69616d,
+    0x00000000, 0x00060005, 0x0000000b, 0x505f6c67, 0x65567265, 0x78657472, 0x00000000, 0x00060006,
+    0x0000000b, 0x00000000, 0x505f6c67, 0x7469736f, 0x006e6f69, 0x00070006, 0x0000000b, 0x00000001,
+    0x505f6c67, 0x746e696f, 0x657a6953, 0x00000000, 0x00070006, 0x0000000b, 0x00000002, 0x435f6c67,
+    0x4470696c, 0x61747369, 0x0065636e, 0x00070006, 0x0000000b, 0x00000003, 0x435f6c67, 0x446c6c75,
+    0x61747369, 0x0065636e, 0x00030005, 0x0000000d, 0x00000000, 0x00080005, 0x00000011, 0x5074634f,
+    0x61706572, 0x75507373, 0x6f436873, 0x6174736e, 0x0073746e, 0x00040006, 0x00000011, 0x00000000,
+    0x0070766d, 0x00090006, 0x00000011, 0x00000001, 0x6d726f6e, 0x635f6c61, 0x5f306c6f, 0x67756f72,
+    0x73656e68, 0x00000073, 0x00080006, 0x00000011, 0x00000002, 0x6d726f6e, 0x635f6c61, 0x5f316c6f,
+    0x67616c66, 0x00000073, 0x00070006, 0x00000011, 0x00000003, 0x6d726f6e, 0x635f6c61, 0x5f326c6f,
+    0x00646170, 0x00030005, 0x00000013, 0x00006370, 0x00050005, 0x00000019, 0x705f6e69, 0x7469736f,
+    0x006e6f69, 0x00050005, 0x00000025, 0x6d726f6e, 0x6d5f6c61, 0x00007461, 0x00070005, 0x00000042,
+    0x5f74756f, 0x6c726f77, 0x6f6e5f64, 0x6c616d72, 0x00000000, 0x00050005, 0x00000044, 0x6e5f6e69,
+    0x616d726f, 0x0000006c, 0x00030047, 0x0000000b, 0x00000002, 0x00050048, 0x0000000b, 0x00000000,
+    0x0000000b, 0x00000000, 0x00050048, 0x0000000b, 0x00000001, 0x0000000b, 0x00000001, 0x00050048,
+    0x0000000b, 0x00000002, 0x0000000b, 0x00000003, 0x00050048, 0x0000000b, 0x00000003, 0x0000000b,
+    0x00000004, 0x00030047, 0x00000011, 0x00000002, 0x00040048, 0x00000011, 0x00000000, 0x00000005,
+    0x00050048, 0x00000011, 0x00000000, 0x00000007, 0x00000010, 0x00050048, 0x00000011, 0x00000000,
+    0x00000023, 0x00000000, 0x00050048, 0x00000011, 0x00000001, 0x00000023, 0x00000040, 0x00050048,
+    0x00000011, 0x00000002, 0x00000023, 0x00000050, 0x00050048, 0x00000011, 0x00000003, 0x00000023,
+    0x00000060, 0x00040047, 0x00000019, 0x0000001e, 0x00000000, 0x00040047, 0x00000042, 0x0000001e,
+    0x00000000, 0x00040047, 0x00000044, 0x0000001e, 0x00000001, 0x00020013, 0x00000002, 0x00030021,
+    0x00000003, 0x00000002, 0x00030016, 0x00000006, 0x00000020, 0x00040017, 0x00000007, 0x00000006,
+    0x00000004, 0x00040015, 0x00000008, 0x00000020, 0x00000000, 0x0004002b, 0x00000008, 0x00000009,
+    0x00000001, 0x0004001c, 0x0000000a, 0x00000006, 0x00000009, 0x0006001e, 0x0000000b, 0x00000007,
+    0x00000006, 0x0000000a, 0x0000000a, 0x00040020, 0x0000000c, 0x00000003, 0x0000000b, 0x0004003b,
+    0x0000000c, 0x0000000d, 0x00000003, 0x00040015, 0x0000000e, 0x00000020, 0x00000001, 0x0004002b,
+    0x0000000e, 0x0000000f, 0x00000000, 0x00040018, 0x00000010, 0x00000007, 0x00000004, 0x0006001e,
+    0x00000011, 0x00000010, 0x00000007, 0x00000007, 0x00000007, 0x00040020, 0x00000012, 0x00000009,
+    0x00000011, 0x0004003b, 0x00000012, 0x00000013, 0x00000009, 0x00040020, 0x00000014, 0x00000009,
+    0x00000010, 0x00040017, 0x00000017, 0x00000006, 0x00000003, 0x00040020, 0x00000018, 0x00000001,
+    0x00000017, 0x0004003b, 0x00000018, 0x00000019, 0x00000001, 0x0004002b, 0x00000006, 0x0000001b,
+    0x3f800000, 0x00040020, 0x00000021, 0x00000003, 0x00000007, 0x00040018, 0x00000023, 0x00000017,
+    0x00000003, 0x00040020, 0x00000024, 0x00000007, 0x00000023, 0x0004002b, 0x0000000e, 0x00000026,
+    0x00000001, 0x00040020, 0x00000027, 0x00000009, 0x00000007, 0x0004002b, 0x0000000e, 0x0000002b,
+    0x00000002, 0x0004002b, 0x0000000e, 0x0000002f, 0x00000003, 0x0004002b, 0x00000006, 0x00000033,
+    0x00000000, 0x00040020, 0x00000041, 0x00000003, 0x00000017, 0x0004003b, 0x00000041, 0x00000042,
+    0x00000003, 0x0004003b, 0x00000018, 0x00000044, 0x00000001, 0x00050036, 0x00000002, 0x00000004,
+    0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x0004003b, 0x00000024, 0x00000025, 0x00000007,
+    0x00050041, 0x00000014, 0x00000015, 0x00000013, 0x0000000f, 0x0004003d, 0x00000010, 0x00000016,
+    0x00000015, 0x0004003d, 0x00000017, 0x0000001a, 0x00000019, 0x00050051, 0x00000006, 0x0000001c,
+    0x0000001a, 0x00000000, 0x00050051, 0x00000006, 0x0000001d, 0x0000001a, 0x00000001, 0x00050051,
+    0x00000006, 0x0000001e, 0x0000001a, 0x00000002, 0x00070050, 0x00000007, 0x0000001f, 0x0000001c,
+    0x0000001d, 0x0000001e, 0x0000001b, 0x00050091, 0x00000007, 0x00000020, 0x00000016, 0x0000001f,
+    0x00050041, 0x00000021, 0x00000022, 0x0000000d, 0x0000000f, 0x0003003e, 0x00000022, 0x00000020,
+    0x00050041, 0x00000027, 0x00000028, 0x00000013, 0x00000026, 0x0004003d, 0x00000007, 0x00000029,
+    0x00000028, 0x0008004f, 0x00000017, 0x0000002a, 0x00000029, 0x00000029, 0x00000000, 0x00000001,
+    0x00000002, 0x00050041, 0x00000027, 0x0000002c, 0x00000013, 0x0000002b, 0x0004003d, 0x00000007,
+    0x0000002d, 0x0000002c, 0x0008004f, 0x00000017, 0x0000002e, 0x0000002d, 0x0000002d, 0x00000000,
+    0x00000001, 0x00000002, 0x00050041, 0x00000027, 0x00000030, 0x00000013, 0x0000002f, 0x0004003d,
+    0x00000007, 0x00000031, 0x00000030, 0x0008004f, 0x00000017, 0x00000032, 0x00000031, 0x00000031,
+    0x00000000, 0x00000001, 0x00000002, 0x00050051, 0x00000006, 0x00000034, 0x0000002a, 0x00000000,
+    0x00050051, 0x00000006, 0x00000035, 0x0000002a, 0x00000001, 0x00050051, 0x00000006, 0x00000036,
+    0x0000002a, 0x00000002, 0x00050051, 0x00000006, 0x00000037, 0x0000002e, 0x00000000, 0x00050051,
+    0x00000006, 0x00000038, 0x0000002e, 0x00000001, 0x00050051, 0x00000006, 0x00000039, 0x0000002e,
+    0x00000002, 0x00050051, 0x00000006, 0x0000003a, 0x00000032, 0x00000000, 0x00050051, 0x00000006,
+    0x0000003b, 0x00000032, 0x00000001, 0x00050051, 0x00000006, 0x0000003c, 0x00000032, 0x00000002,
+    0x00060050, 0x00000017, 0x0000003d, 0x00000034, 0x00000035, 0x00000036, 0x00060050, 0x00000017,
+    0x0000003e, 0x00000037, 0x00000038, 0x00000039, 0x00060050, 0x00000017, 0x0000003f, 0x0000003a,
+    0x0000003b, 0x0000003c, 0x00060050, 0x00000023, 0x00000040, 0x0000003d, 0x0000003e, 0x0000003f,
+    0x0003003e, 0x00000025, 0x00000040, 0x0004003d, 0x00000023, 0x00000043, 0x00000025, 0x0004003d,
+    0x00000017, 0x00000045, 0x00000044, 0x00050091, 0x00000017, 0x00000046, 0x00000043, 0x00000045,
+    0x0003003e, 0x00000042, 0x00000046, 0x000100fd, 0x00010038,
+];
+
+/// Precompiled Vulkan 1.3 fragment SPIR-V for the octahedral normal + roughness + flags encoding.
+#[rustfmt::skip]
+const PREPASS_OCT_FRAG_SPV: &[u32] = &[
+    0x07230203, 0x00010600, 0x0008000b, 0x0000009d, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
+    0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
+    0x0008000f, 0x00000004, 0x00000004, 0x6e69616d, 0x00000000, 0x0000007e, 0x00000087, 0x00000095,
+    0x00030010, 0x00000004, 0x00000007, 0x00030003, 0x00000002, 0x000001cc, 0x00040005, 0x00000004,
+    0x6e69616d, 0x00000000, 0x00060005, 0x0000000b, 0x5f74636f, 0x70617277, 0x32667628, 0x0000003b,
+    0x00030005, 0x0000000a, 0x00000076, 0x00080005, 0x00000011, 0x6f636e65, 0x6f5f6564, 0x6e5f7463,
+    0x616d726f, 0x6676286c, 0x00003b33, 0x00030005, 0x00000010, 0x0000006e, 0x00040005, 0x0000002c,
+    0x5f6e656c, 0x00007173, 0x00040005, 0x00000030, 0x74696e75, 0x00006e5f, 0x00030005, 0x0000004a,
+    0x0000316c, 0x00030005, 0x00000057, 0x00000070, 0x00030005, 0x00000063, 0x0074636f, 0x00040005,
+    0x0000006d, 0x61726170, 0x0000006d, 0x00040005, 0x0000007c, 0x5f74636f, 0x00003130, 0x00060005,
+    0x0000007e, 0x775f6e69, 0x646c726f, 0x726f6e5f, 0x006c616d, 0x00040005, 0x0000007f, 0x61726170,
+    0x0000006d, 0x00050005, 0x00000082, 0x67756f72, 0x73656e68, 0x00000073, 0x00080005, 0x00000085,
+    0x5074634f, 0x61706572, 0x75507373, 0x6f436873, 0x6174736e, 0x0073746e, 0x00040006, 0x00000085,
+    0x00000000, 0x0070766d, 0x00090006, 0x00000085, 0x00000001, 0x6d726f6e, 0x635f6c61, 0x5f306c6f,
+    0x67756f72, 0x73656e68, 0x00000073, 0x00080006, 0x00000085, 0x00000002, 0x6d726f6e, 0x635f6c61,
+    0x5f316c6f, 0x67616c66, 0x00000073, 0x00070006, 0x00000085, 0x00000003, 0x6d726f6e, 0x635f6c61,
+    0x5f326c6f, 0x00646170, 0x00030005, 0x00000087, 0x00006370, 0x00060005, 0x0000008f, 0x6b636170,
+    0x665f6465, 0x7367616c, 0x00000000, 0x00050005, 0x00000095, 0x5f74756f, 0x66756267, 0x00726566,
+    0x00040047, 0x0000007e, 0x0000001e, 0x00000000, 0x00030047, 0x00000085, 0x00000002, 0x00040048,
+    0x00000085, 0x00000000, 0x00000005, 0x00050048, 0x00000085, 0x00000000, 0x00000007, 0x00000010,
+    0x00050048, 0x00000085, 0x00000000, 0x00000023, 0x00000000, 0x00050048, 0x00000085, 0x00000001,
+    0x00000023, 0x00000040, 0x00050048, 0x00000085, 0x00000002, 0x00000023, 0x00000050, 0x00050048,
+    0x00000085, 0x00000003, 0x00000023, 0x00000060, 0x00040047, 0x00000095, 0x0000001e, 0x00000000,
+    0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00030016, 0x00000006, 0x00000020,
+    0x00040017, 0x00000007, 0x00000006, 0x00000002, 0x00040020, 0x00000008, 0x00000007, 0x00000007,
+    0x00040021, 0x00000009, 0x00000007, 0x00000008, 0x00040017, 0x0000000d, 0x00000006, 0x00000003,
+    0x00040020, 0x0000000e, 0x00000007, 0x0000000d, 0x00040021, 0x0000000f, 0x00000007, 0x0000000e,
+    0x0004002b, 0x00000006, 0x00000013, 0x3f800000, 0x00040015, 0x00000019, 0x00000020, 0x00000000,
+    0x0004002b, 0x00000019, 0x0000001a, 0x00000000, 0x00040020, 0x0000001b, 0x00000007, 0x00000006,
+    0x0004002b, 0x00000006, 0x0000001e, 0x00000000, 0x00020014, 0x0000001f, 0x0004002b, 0x00000006,
+    0x00000021, 0xbf800000, 0x0004002b, 0x00000019, 0x00000023, 0x00000001, 0x0004002b, 0x00000006,
+    0x00000032, 0x322bcc77, 0x0006002c, 0x0000000d, 0x00000048, 0x0000001e, 0x00000013, 0x0000001e,
+    0x0004002b, 0x00000019, 0x00000052, 0x00000002, 0x0004002b, 0x00000006, 0x00000073, 0x3f000000,
+    0x00040020, 0x0000007d, 0x00000001, 0x0000000d, 0x0004003b, 0x0000007d, 0x0000007e, 0x00000001,
+    0x00040017, 0x00000083, 0x00000006, 0x00000004, 0x00040018, 0x00000084, 0x00000083, 0x00000004,
+    0x0006001e, 0x00000085, 0x00000084, 0x00000083, 0x00000083, 0x00000083, 0x00040020, 0x00000086,
+    0x00000009, 0x00000085, 0x0004003b, 0x00000086, 0x00000087, 0x00000009, 0x00040015, 0x00000088,
+    0x00000020, 0x00000001, 0x0004002b, 0x00000088, 0x00000089, 0x00000001, 0x0004002b, 0x00000019,
+    0x0000008a, 0x00000003, 0x00040020, 0x0000008b, 0x00000009, 0x00000006, 0x0004002b, 0x00000088,
+    0x00000090, 0x00000002, 0x00040020, 0x00000094, 0x00000003, 0x00000083, 0x0004003b, 0x00000094,
+    0x00000095, 0x00000003, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8,
+    0x00000005, 0x0004003b, 0x00000008, 0x0000007c, 0x00000007, 0x0004003b, 0x0000000e, 0x0000007f,
+    0x00000007, 0x0004003b, 0x0000001b, 0x00000082, 0x00000007, 0x0004003b, 0x0000001b, 0x0000008f,
+    0x00000007, 0x0004003d, 0x0000000d, 0x00000080, 0x0000007e, 0x0003003e, 0x0000007f, 0x00000080,
+    0x00050039, 0x00000007, 0x00000081, 0x00000011, 0x0000007f, 0x0003003e, 0x0000007c, 0x00000081,
+    0x00060041, 0x0000008b, 0x0000008c, 0x00000087, 0x00000089, 0x0000008a, 0x0004003d, 0x00000006,
+    0x0000008d, 0x0000008c, 0x0008000c, 0x00000006, 0x0000008e, 0x00000001, 0x0000002b, 0x0000008d,
+    0x0000001e, 0x00000013, 0x0003003e, 0x00000082, 0x0000008e, 0x00060041, 0x0000008b, 0x00000091,
+    0x00000087, 0x00000090, 0x0000008a, 0x0004003d, 0x00000006, 0x00000092, 0x00000091, 0x0007000c,
+    0x00000006, 0x00000093, 0x00000001, 0x00000028, 0x00000092, 0x0000001e, 0x0003003e, 0x0000008f,
+    0x00000093, 0x00050041, 0x0000001b, 0x00000096, 0x0000007c, 0x0000001a, 0x0004003d, 0x00000006,
+    0x00000097, 0x00000096, 0x00050041, 0x0000001b, 0x00000098, 0x0000007c, 0x00000023, 0x0004003d,
+    0x00000006, 0x00000099, 0x00000098, 0x0004003d, 0x00000006, 0x0000009a, 0x00000082, 0x0004003d,
+    0x00000006, 0x0000009b, 0x0000008f, 0x00070050, 0x00000083, 0x0000009c, 0x00000097, 0x00000099,
+    0x0000009a, 0x0000009b, 0x0003003e, 0x00000095, 0x0000009c, 0x000100fd, 0x00010038, 0x00050036,
+    0x00000007, 0x0000000b, 0x00000000, 0x00000009, 0x00030037, 0x00000008, 0x0000000a, 0x000200f8,
+    0x0000000c, 0x0004003d, 0x00000007, 0x00000014, 0x0000000a, 0x0007004f, 0x00000007, 0x00000015,
+    0x00000014, 0x00000014, 0x00000001, 0x00000000, 0x0006000c, 0x00000007, 0x00000016, 0x00000001,
+    0x00000004, 0x00000015, 0x00050050, 0x00000007, 0x00000017, 0x00000013, 0x00000013, 0x00050083,
+    0x00000007, 0x00000018, 0x00000017, 0x00000016, 0x00050041, 0x0000001b, 0x0000001c, 0x0000000a,
+    0x0000001a, 0x0004003d, 0x00000006, 0x0000001d, 0x0000001c, 0x000500be, 0x0000001f, 0x00000020,
+    0x0000001d, 0x0000001e, 0x000600a9, 0x00000006, 0x00000022, 0x00000020, 0x00000013, 0x00000021,
+    0x00050041, 0x0000001b, 0x00000024, 0x0000000a, 0x00000023, 0x0004003d, 0x00000006, 0x00000025,
+    0x00000024, 0x000500be, 0x0000001f, 0x00000026, 0x00000025, 0x0000001e, 0x000600a9, 0x00000006,
+    0x00000027, 0x00000026, 0x00000013, 0x00000021, 0x00050050, 0x00000007, 0x00000028, 0x00000022,
+    0x00000027, 0x00050085, 0x00000007, 0x00000029, 0x00000018, 0x00000028, 0x000200fe, 0x00000029,
+    0x00010038, 0x00050036, 0x00000007, 0x00000011, 0x00000000, 0x0000000f, 0x00030037, 0x0000000e,
+    0x00000010, 0x000200f8, 0x00000012, 0x0004003b, 0x0000001b, 0x0000002c, 0x00000007, 0x0004003b,
+    0x0000000e, 0x00000030, 0x00000007, 0x0004003b, 0x0000000e, 0x00000040, 0x00000007, 0x0004003b,
+    0x0000001b, 0x0000004a, 0x00000007, 0x0004003b, 0x0000000e, 0x00000057, 0x00000007, 0x0004003b,
+    0x0000000e, 0x0000005a, 0x00000007, 0x0004003b, 0x00000008, 0x00000063, 0x00000007, 0x0004003b,
+    0x00000008, 0x00000067, 0x00000007, 0x0004003b, 0x00000008, 0x0000006d, 0x00000007, 0x0004003d,
+    0x0000000d, 0x0000002d, 0x00000010, 0x0004003d, 0x0000000d, 0x0000002e, 0x00000010, 0x00050094,
+    0x00000006, 0x0000002f, 0x0000002d, 0x0000002e, 0x0003003e, 0x0000002c, 0x0000002f, 0x0004003d,
+    0x00000006, 0x00000031, 0x0000002c, 0x000500ba, 0x0000001f, 0x00000033, 0x00000031, 0x00000032,
+    0x000300f7, 0x00000035, 0x00000000, 0x000400fa, 0x00000033, 0x00000034, 0x00000035, 0x000200f8,
+    0x00000034, 0x0004003d, 0x00000006, 0x00000036, 0x0000002c, 0x0004009c, 0x0000001f, 0x00000037,
+    0x00000036, 0x000400a8, 0x0000001f, 0x00000038, 0x00000037, 0x000200f9, 0x00000035, 0x000200f8,
+    0x00000035, 0x000700f5, 0x0000001f, 0x00000039, 0x00000033, 0x00000012, 0x00000038, 0x00000034,
+    0x000300f7, 0x0000003b, 0x00000000, 0x000400fa, 0x00000039, 0x0000003a, 0x0000003b, 0x000200f8,
+    0x0000003a, 0x0004003d, 0x00000006, 0x0000003c, 0x0000002c, 0x0004009d, 0x0000001f, 0x0000003d,
+    0x0000003c, 0x000400a8, 0x0000001f, 0x0000003e, 0x0000003d, 0x000200f9, 0x0000003b, 0x000200f8,
+    0x0000003b, 0x000700f5, 0x0000001f, 0x0000003f, 0x00000039, 0x00000035, 0x0000003e, 0x0000003a,
+    0x000300f7, 0x00000042, 0x00000000, 0x000400fa, 0x0000003f, 0x00000041, 0x00000047, 0x000200f8,
+    0x00000041, 0x0004003d, 0x0000000d, 0x00000043, 0x00000010, 0x0004003d, 0x00000006, 0x00000044,
+    0x0000002c, 0x0006000c, 0x00000006, 0x00000045, 0x00000001, 0x00000020, 0x00000044, 0x0005008e,
+    0x0000000d, 0x00000046, 0x00000043, 0x00000045, 0x0003003e, 0x00000040, 0x00000046, 0x000200f9,
+    0x00000042, 0x000200f8, 0x00000047, 0x0003003e, 0x00000040, 0x00000048, 0x000200f9, 0x00000042,
+    0x000200f8, 0x00000042, 0x0004003d, 0x0000000d, 0x00000049, 0x00000040, 0x0003003e, 0x00000030,
+    0x00000049, 0x00050041, 0x0000001b, 0x0000004b, 0x00000030, 0x0000001a, 0x0004003d, 0x00000006,
+    0x0000004c, 0x0000004b, 0x0006000c, 0x00000006, 0x0000004d, 0x00000001, 0x00000004, 0x0000004c,
+    0x00050041, 0x0000001b, 0x0000004e, 0x00000030, 0x00000023, 0x0004003d, 0x00000006, 0x0000004f,
+    0x0000004e, 0x0006000c, 0x00000006, 0x00000050, 0x00000001, 0x00000004, 0x0000004f, 0x00050081,
+    0x00000006, 0x00000051, 0x0000004d, 0x00000050, 0x00050041, 0x0000001b, 0x00000053, 0x00000030,
+    0x00000052, 0x0004003d, 0x00000006, 0x00000054, 0x00000053, 0x0006000c, 0x00000006, 0x00000055,
+    0x00000001, 0x00000004, 0x00000054, 0x00050081, 0x00000006, 0x00000056, 0x00000051, 0x00000055,
+    0x0003003e, 0x0000004a, 0x00000056, 0x0004003d, 0x00000006, 0x00000058, 0x0000004a, 0x000500ba,
+    0x0000001f, 0x00000059, 0x00000058, 0x00000032, 0x000300f7, 0x0000005c, 0x00000000, 0x000400fa,
+    0x00000059, 0x0000005b, 0x00000061, 0x000200f8, 0x0000005b, 0x0004003d, 0x0000000d, 0x0000005d,
+    0x00000030, 0x0004003d, 0x00000006, 0x0000005e, 0x0000004a, 0x00060050, 0x0000000d, 0x0000005f,
+    0x0000005e, 0x0000005e, 0x0000005e, 0x00050088, 0x0000000d, 0x00000060, 0x0000005d, 0x0000005f,
+    0x0003003e, 0x0000005a, 0x00000060, 0x000200f9, 0x0000005c, 0x000200f8, 0x00000061, 0x0003003e,
+    0x0000005a, 0x00000048, 0x000200f9, 0x0000005c, 0x000200f8, 0x0000005c, 0x0004003d, 0x0000000d,
+    0x00000062, 0x0000005a, 0x0003003e, 0x00000057, 0x00000062, 0x00050041, 0x0000001b, 0x00000064,
+    0x00000057, 0x00000052, 0x0004003d, 0x00000006, 0x00000065, 0x00000064, 0x000500be, 0x0000001f,
+    0x00000066, 0x00000065, 0x0000001e, 0x000300f7, 0x00000069, 0x00000000, 0x000400fa, 0x00000066,
+    0x00000068, 0x0000006c, 0x000200f8, 0x00000068, 0x0004003d, 0x0000000d, 0x0000006a, 0x00000057,
+    0x0007004f, 0x00000007, 0x0000006b, 0x0000006a, 0x0000006a, 0x00000000, 0x00000001, 0x0003003e,
+    0x00000067, 0x0000006b, 0x000200f9, 0x00000069, 0x000200f8, 0x0000006c, 0x0004003d, 0x0000000d,
+    0x0000006e, 0x00000057, 0x0007004f, 0x00000007, 0x0000006f, 0x0000006e, 0x0000006e, 0x00000000,
+    0x00000001, 0x0003003e, 0x0000006d, 0x0000006f, 0x00050039, 0x00000007, 0x00000070, 0x0000000b,
+    0x0000006d, 0x0003003e, 0x00000067, 0x00000070, 0x000200f9, 0x00000069, 0x000200f8, 0x00000069,
+    0x0004003d, 0x00000007, 0x00000071, 0x00000067, 0x0003003e, 0x00000063, 0x00000071, 0x0004003d,
+    0x00000007, 0x00000072, 0x00000063, 0x0005008e, 0x00000007, 0x00000074, 0x00000072, 0x00000073,
+    0x00050050, 0x00000007, 0x00000075, 0x00000073, 0x00000073, 0x00050081, 0x00000007, 0x00000076,
+    0x00000074, 0x00000075, 0x00050050, 0x00000007, 0x00000077, 0x0000001e, 0x0000001e, 0x00050050,
+    0x00000007, 0x00000078, 0x00000013, 0x00000013, 0x0008000c, 0x00000007, 0x00000079, 0x00000001,
+    0x0000002b, 0x00000076, 0x00000077, 0x00000078, 0x000200fe, 0x00000079, 0x00010038,
+];
 
 #[cfg(test)]
 mod tests {
@@ -315,5 +719,43 @@ mod tests {
         assert!(out.depth_canvas.is_valid());
         assert!(out.normal_canvas.is_valid());
         assert!(plan.validate().is_ok());
+    }
+
+    #[test]
+    fn octahedral_normal_and_flags_roundtrip_matches_contract() {
+        use super::{
+            decode_octahedral_normal, encode_octahedral_normal, pack_surface_shading_flags,
+            unpack_surface_shading_flags,
+        };
+        use unbound_3d_core::SurfaceShadingFlags;
+
+        let samples = [
+            [0.0_f32, 1.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+            [0.577_350_26, 0.577_350_26, 0.577_350_26],
+            [-0.4, 0.7, -0.591_608],
+        ];
+        for n in samples {
+            let enc = encode_octahedral_normal(n);
+            assert!(enc[0] >= 0.0 && enc[0] <= 1.0 && enc[1] >= 0.0 && enc[1] <= 1.0);
+            let dec = decode_octahedral_normal(enc);
+            let dot = n[0] * dec[0] + n[1] * dec[1] + n[2] * dec[2];
+            assert!(
+                dot > 0.999,
+                "octahedral roundtrip error for {n:?}: got {dec:?}"
+            );
+        }
+
+        for flags in [
+            SurfaceShadingFlags::EMPTY,
+            SurfaceShadingFlags::DEFAULT_PBR,
+            SurfaceShadingFlags::DEFAULT_TOON,
+            SurfaceShadingFlags::ALL,
+        ] {
+            let packed = pack_surface_shading_flags(flags);
+            assert_eq!(unpack_surface_shading_flags(packed), flags);
+        }
     }
 }

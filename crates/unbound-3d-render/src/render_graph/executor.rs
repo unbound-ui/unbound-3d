@@ -50,6 +50,8 @@ pub struct PassExecutionContext<'a> {
     canvas_map: &'a BTreeMap<CanvasId, ResolvedCanvas>,
     history_prev_map: &'a BTreeMap<CanvasId, ResolvedCanvas>,
     resource_map: &'a BTreeMap<ResourceId, ResolvedCanvas>,
+    /// Single-mip image views keyed by `(CanvasId, mip_level)` for multi-mip StorageImage bindings.
+    canvas_mip_views: &'a BTreeMap<(CanvasId, u32), vk::ImageView>,
 }
 
 impl PassExecutionContext<'_> {
@@ -57,6 +59,22 @@ impl PassExecutionContext<'_> {
     #[must_use]
     pub fn canvas(&self, id: CanvasId) -> Option<ResolvedCanvas> {
         self.canvas_map.get(&id).copied()
+    }
+
+    /// Look up a single-mip `vk::ImageView` (`level_count == 1`) for the given canvas and mip level.
+    #[must_use]
+    pub fn canvas_mip_view(&self, id: CanvasId, mip_level: u32) -> Option<vk::ImageView> {
+        if let Some(&view) = self.canvas_mip_views.get(&(id, mip_level)) {
+            return Some(view);
+        }
+        if mip_level == 0 {
+            return self
+                .canvas_map
+                .get(&id)
+                .filter(|resolved| resolved.mip_levels <= 1)
+                .map(|resolved| resolved.view);
+        }
+        None
     }
 
     /// 按 [`CanvasId`] 查询跨帧 `History` 画布上一帧的物理只读槽位句柄。
@@ -488,6 +506,7 @@ impl RenderGraphExecutor {
         let mut resource_map: BTreeMap<ResourceId, ResolvedCanvas> = BTreeMap::new();
         let mut canvas_map: BTreeMap<CanvasId, ResolvedCanvas> = BTreeMap::new();
         let mut history_prev_map: BTreeMap<CanvasId, ResolvedCanvas> = BTreeMap::new();
+        let mut canvas_mip_views: BTreeMap<(CanvasId, u32), vk::ImageView> = BTreeMap::new();
 
         for res_idx in 0..compiled.resource_count() {
             let res_id = ResourceId(res_idx as u32);
@@ -518,6 +537,16 @@ impl RenderGraphExecutor {
                     } else {
                         resource_map.insert(res_id, curr);
                         canvas_map.insert(spec.canvas_id, curr);
+                        if curr.mip_levels > 1 {
+                            for mip in 0..curr.mip_levels {
+                                if let Some(view) = self
+                                    .canvas_pool
+                                    .history_current_mip_view(&spec.desc.name, mip)
+                                {
+                                    canvas_mip_views.insert((spec.canvas_id, mip), view);
+                                }
+                            }
+                        }
                     }
                 }
             } else if let Some(slot_id) = compiled.alias_slot_of(res_id)
@@ -525,6 +554,13 @@ impl RenderGraphExecutor {
             {
                 resource_map.insert(res_id, resolved);
                 canvas_map.insert(spec.canvas_id, resolved);
+                if resolved.mip_levels > 1 {
+                    for mip in 0..resolved.mip_levels {
+                        if let Some(view) = self.canvas_pool.transient_mip_view(slot_id, mip) {
+                            canvas_mip_views.insert((spec.canvas_id, mip), view);
+                        }
+                    }
+                }
             }
         }
 
@@ -564,7 +600,7 @@ impl RenderGraphExecutor {
                     }
                     barrier_descs.push(barrier.to_image_barrier_desc_with_subresource(
                         resolved.image,
-                        1,
+                        resolved.mip_levels.max(1),
                         resolved.array_layers,
                     ));
                 }
@@ -600,6 +636,7 @@ impl RenderGraphExecutor {
                             canvas_map: &canvas_map,
                             history_prev_map: &history_prev_map,
                             resource_map: &resource_map,
+                            canvas_mip_views: &canvas_mip_views,
                         };
                         let res = record_pass(&mut ctx);
                         unsafe {
@@ -621,6 +658,7 @@ impl RenderGraphExecutor {
                     canvas_map: &canvas_map,
                     history_prev_map: &history_prev_map,
                     resource_map: &resource_map,
+                    canvas_mip_views: &canvas_mip_views,
                 };
                 record_pass(&mut ctx)
             };

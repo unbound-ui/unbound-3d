@@ -20,11 +20,15 @@ pub mod csm_shadow;
 pub mod depth_normal_prepass;
 pub mod gtao;
 pub mod height_fog;
+pub mod hiz_pyramid;
+mod hiz_pyramid_spv;
 pub mod motion_vectors;
 pub mod reflection_probe;
 pub mod scene_snapshot;
 mod shaders_spv;
 pub mod sky_atmosphere;
+pub mod ssr;
+mod ssr_spv;
 pub mod taa;
 mod taa_shaders_spv;
 pub mod transparent_refraction;
@@ -47,7 +51,9 @@ pub use csm_shadow::{
     compute_csm_cascades,
 };
 pub use depth_normal_prepass::{
-    DepthNormalPrepassConfig, DepthNormalPrepassOutputs, DepthNormalPrepassPart,
+    DepthNormalEncoding, DepthNormalPrepassConfig, DepthNormalPrepassOutputs,
+    DepthNormalPrepassPart, decode_octahedral_normal, encode_octahedral_normal,
+    pack_surface_shading_flags, unpack_surface_shading_flags,
 };
 pub use gtao::{
     DEFAULT_GTAO_BILATERAL_DEPTH_SIGMA, DEFAULT_GTAO_BILATERAL_NORMAL_POWER,
@@ -59,6 +65,10 @@ pub use height_fog::{
     HeightFogPassConfig, HeightFogUniform, apply_height_fog_cpu, eval_fog_inscattering_color_cpu,
     eval_height_fog_cpu, eval_sky_horizon_fog_cpu,
 };
+pub use hiz_pyramid::{
+    HIZ_WORKGROUP_SIZE, HiZPyramidConfig, HiZPyramidOutputs, HiZPyramidPart,
+    compute_hiz_full_mip_levels, compute_hiz_mip_extents, downsample_hiz_min_cpu,
+};
 pub use motion_vectors::{
     DynamicMotionDraw, MotionVectorDynamicInstanceGpu, MotionVectorsConfig,
     MotionVectorsFrameParams, MotionVectorsOutputs, MotionVectorsPart, compute_motion_vector_cpu,
@@ -67,6 +77,12 @@ pub use motion_vectors::{
 pub use scene_snapshot::{SceneSnapshotConfig, SceneSnapshotOutputs, SceneSnapshotPart};
 pub use sky_atmosphere::{
     SkyAtmosphereConfig, SkyAtmosphereOutputs, SkyAtmospherePart, evaluate_sky_radiance,
+};
+pub use ssr::{
+    DEFAULT_SSR_EDGE_FADE, DEFAULT_SSR_MAX_DISTANCE, DEFAULT_SSR_ROUGHNESS_FADE_END,
+    DEFAULT_SSR_ROUGHNESS_FADE_START, DEFAULT_SSR_THICKNESS, SSR_WORKGROUP_SIZE, SsrConfig,
+    SsrFrameParams, SsrInputs, SsrOutputs, SsrPart, SsrTraceMode,
+    composite_ssr_energy_conserving_cpu,
 };
 pub use taa::{
     DEFAULT_TAA_CLAMP_MAX_LUMA, DEFAULT_TAA_HISTORY_BLEND_MAX, DEFAULT_TAA_HISTORY_MIP_LEVELS,
