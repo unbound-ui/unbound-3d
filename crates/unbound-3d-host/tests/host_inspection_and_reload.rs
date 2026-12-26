@@ -444,10 +444,20 @@ fn shader_hot_reload_without_attached_reloader_is_host_neutral_and_non_panicking
     assert!(host.trigger_shader_reload("missing").is_err());
 }
 
+fn slangc_is_strictly_required() -> bool {
+    std::env::var("UNBOUND_REQUIRE_SLANGC")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+        .unwrap_or(false)
+}
+
 #[test]
 fn shader_hot_reload_async_dependency_graph_and_error_retention_via_host_controller() {
-    let Ok(toolchain) = SlangcToolchain::discover() else {
-        return;
+    let toolchain = match SlangcToolchain::discover() {
+        Ok(toolchain) => toolchain,
+        Err(err) if slangc_is_strictly_required() => {
+            panic!("UNBOUND_REQUIRE_SLANGC is set but SlangcToolchain::discover() failed: {err}");
+        }
+        Err(_) => return,
     };
 
     let tmp_dir = std::env::temp_dir().join(format!(
