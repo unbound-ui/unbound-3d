@@ -72,8 +72,29 @@ StructuredBuffer<GpuSh9Probe> bindless_sh9_probes[];
 [[vk::binding(2, 2)]]
 StructuredBuffer<GpuReflectionProbe> bindless_reflection_probes[];
 
+struct GpuCloudShadowBinding {
+    float4 world_to_uv_c0;
+    float4 world_to_uv_c1;
+    float4 world_to_uv_c2;
+    float4 world_to_uv_c3;
+    float4 anchor_and_extent;
+    float4 basis_right_and_edge_fade;
+    float4 basis_up_and_strength;
+    float4 sun_dir_and_min_transmittance;
+    uint shadow_tex_handle;
+    uint linear_sampler_handle;
+    uint flags;
+    float intensity;
+};
+
+static const uint ENV_FLAG_CLOUD_SHADOW = 1u << 16u;
+static const uint CLOUD_SHADOW_FLAG_ENABLED = 1u << 0u;
+
 [[vk::binding(2, 2)]]
 StructuredBuffer<GpuSh9VolumeDesc> bindless_sh9_volumes[];
+
+[[vk::binding(2, 2)]]
+StructuredBuffer<GpuCloudShadowBinding> bindless_cloud_shadows[];
 
 [[vk::binding(4, 2)]]
 TextureCube bindless_cubemaps[];
@@ -302,6 +323,56 @@ float sample_csm_cascade_combined(
         }
     }
     return lit / max(total_taps, 1.0);
+}
+
+// 通过全局 Bindless Set 2 采样 2D 体积云投影阴影图，未绑定或关闭时零开销早退返回 1.0。
+float sample_cloud_shadow(float3 world_pos) {
+    if ((env_ubo.flags & ENV_FLAG_CLOUD_SHADOW) == 0u || !is_valid_handle(env_ubo._pad0)) {
+        return 1.0;
+    }
+    GpuCloudShadowBinding cs = bindless_cloud_shadows[NonUniformResourceIndex(env_ubo._pad0)][0];
+    float intensity = saturate(cs.intensity);
+    if ((cs.flags & CLOUD_SHADOW_FLAG_ENABLED) == 0u
+        || !is_valid_handle(cs.shadow_tex_handle)
+        || !is_valid_handle(cs.linear_sampler_handle)
+        || !isfinite(intensity)
+        || intensity <= 0.0) {
+        return 1.0;
+    }
+
+    float2 uv = float2(
+        cs.world_to_uv_c0.x * world_pos.x
+            + cs.world_to_uv_c1.x * world_pos.y
+            + cs.world_to_uv_c2.x * world_pos.z
+            + cs.world_to_uv_c3.x,
+        cs.world_to_uv_c0.y * world_pos.x
+            + cs.world_to_uv_c1.y * world_pos.y
+            + cs.world_to_uv_c2.y * world_pos.z
+            + cs.world_to_uv_c3.y
+    );
+    if (uv.x <= 0.0 || uv.x >= 1.0 || uv.y <= 0.0 || uv.y >= 1.0) {
+        return 1.0;
+    }
+
+    float raw_t = sample_bindless_2d_lod(
+        bindless_textures,
+        bindless_samplers,
+        cs.shadow_tex_handle,
+        cs.linear_sampler_handle,
+        uv,
+        0.0,
+        float4(1.0, 0.0, 1.0, 1.0)
+    ).r;
+    if (!isfinite(raw_t)) {
+        return 1.0;
+    }
+
+    float min_t = saturate(cs.sun_dir_and_min_transmittance.w);
+    float edge_fade = clamp(cs.basis_right_and_edge_fade.w, 1e-4, 0.5);
+    float edge_dist = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    float edge_weight = smoothstep(0.0, edge_fade, edge_dist);
+    float clamped_t = clamp(raw_t, min_t, 1.0);
+    return lerp(1.0, clamped_t, edge_weight * intensity);
 }
 
 // 主光 CSM 级联阴影采样（自动级联选择、级联过渡带平滑混合，并保留单级联向后兼容回退）。
@@ -546,7 +617,8 @@ FsOutput main(
 
     float3 radiance = max(frame_ubo.light_color_env_intensity.rgb, float3(0.0))
         * max(frame_ubo.light_dir_intensity.w, 0.0);
-    float shadow = sample_shadow_pcf(input.v_world_pos, n_geom, ndotl, linear_view_depth);
+    float shadow = sample_shadow_pcf(input.v_world_pos, n_geom, ndotl, linear_view_depth)
+        * sample_cloud_shadow(input.v_world_pos);
     float3 direct = (diffuse + specular) * radiance * ndotl * shadow;
 
     // 累加多点光源与聚光灯直接 PBR 光照（复用 `unbound.lighting` 公共模块）。

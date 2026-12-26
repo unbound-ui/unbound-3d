@@ -314,7 +314,10 @@ impl CloudVulkanHarness {
         let mut req_v12 = required_bindless_vulkan12_features();
         let mut req_v13 = vk::PhysicalDeviceVulkan13Features::default()
             .synchronization2(true)
-            .dynamic_rendering(true);
+            .dynamic_rendering(true)
+            .shader_demote_to_helper_invocation(
+                avail_v13.shader_demote_to_helper_invocation == vk::TRUE,
+            );
         let mut req_feats2 = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut req_v12)
             .push_next(&mut req_v13);
@@ -1723,6 +1726,1247 @@ fn reverse_z_foreground_occlusion() {
     cloud_img.destroy(&harness.ctx.device);
     depth_img.destroy(&harness.ctx.device);
     noise.destroy(&harness.ctx, &mut pool);
+    harness.assert_zero_vvl_errors();
+    harness.destroy(pool);
+}
+
+fn build_nonuniform_cloud_shadow_rgba16f_bytes(
+    width: u32,
+    height: u32,
+    left_t: f32,
+    right_t: f32,
+) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity((width * height * 8) as usize);
+    let half = width / 2;
+    for _y in 0..height {
+        for x in 0..width {
+            let t = if x < half { left_t } else { right_t };
+            let px = [t, if x < half { 1.6 } else { 0.0 }, 1.0, 1.0];
+            for v in px {
+                bytes.extend_from_slice(&f32_to_f16(v).to_le_bytes());
+            }
+        }
+    }
+    bytes
+}
+
+fn make_2d_image_desc(
+    width: u32,
+    height: u32,
+    format: vk::Format,
+    usage: vk::ImageUsageFlags,
+) -> ImageDesc {
+    ImageDesc {
+        width,
+        height,
+        format,
+        usage,
+        aspect: vk::ImageAspectFlags::COLOR,
+        mip_levels: 1,
+        array_layers: 1,
+        samples: vk::SampleCountFlags::TYPE_1,
+        view_type: vk::ImageViewType::TYPE_2D,
+        flags: vk::ImageCreateFlags::empty(),
+    }
+}
+
+fn build_fog_camera_uniform(
+    camera: &CameraState,
+    width: u32,
+    height: u32,
+) -> unbound_3d_render::CameraUniform {
+    use glam::Mat4;
+    use unbound_3d_render::math::{camera_view_and_proj, viewport_aspect};
+
+    let aspect = viewport_aspect(width as f32, height as f32);
+    let (view_arr, view_proj_arr) = camera_view_and_proj(camera, aspect);
+    let view_proj = Mat4::from_cols_array_2d(&view_proj_arr);
+    let inv_view_proj = view_proj.inverse();
+    unbound_3d_render::CameraUniform {
+        view_proj: view_proj_arr,
+        view: view_arr,
+        inv_view_proj: inv_view_proj.to_cols_array_2d(),
+        camera_pos_exposure: [
+            camera.position[0],
+            camera.position[1],
+            camera.position[2],
+            1.0,
+        ],
+        clip_and_viewport: [
+            camera.near.max(1e-4),
+            camera.far.max(camera.near + 1e-3),
+            width as f32,
+            height as f32,
+        ],
+        unjittered_view_proj: view_proj_arr,
+        prev_view_proj: view_proj_arr,
+        jitter_offset: [0.0, 0.0],
+        prev_jitter_offset: [0.0, 0.0],
+        frame_index: 0,
+        history_flags: 0,
+        _pad_history: [0, 0],
+    }
+}
+
+#[test]
+fn volumetric_fog_inject_cloud_shadow_consumption_modulates_direct_sun_and_zero_vvl() {
+    use unbound_3d_core::HeightFogConfig;
+    use unbound_3d_pipelines::passes::HeightFogUniform;
+    use unbound_3d_pipelines::passes::volumetric_cloud::{
+        VolumetricCloudShadowConfig, VolumetricCloudShadowConsumerUniform,
+        VolumetricCloudShadowProjection,
+    };
+    use unbound_3d_pipelines::passes::volumetric_fog::{
+        FogMode, VOLUMETRIC_FOG_INVALID_HANDLE, VolumetricFogConfig, VolumetricFogDispatchPC,
+        VolumetricFogInjectPushConstants, VolumetricFogPart, VolumetricFogTier,
+    };
+    use unbound_3d_pipelines::{GpuDirectionalLight, GpuLightBuffer};
+    use unbound_3d_render::BindlessSamplerDesc;
+
+    let Some((harness, mut pool)) = CloudVulkanHarness::try_new() else {
+        return;
+    };
+
+    let shadow_w = 32u32;
+    let shadow_h = 32u32;
+    let mut shadow_img = GpuImage::new(
+        &harness.ctx,
+        make_2d_image_desc(
+            shadow_w,
+            shadow_h,
+            vk::Format::R16G16B16A16_SFLOAT,
+            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+        ),
+    )
+    .expect("create cloud shadow 2D image");
+    let shadow_bytes = build_nonuniform_cloud_shadow_rgba16f_bytes(shadow_w, shadow_h, 0.2, 1.0);
+    harness.upload_image_2d(
+        shadow_img.image,
+        shadow_w,
+        shadow_h,
+        &shadow_bytes,
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+    );
+    let shadow_tex = pool
+        .register_external_texture_2d(shadow_img.view)
+        .expect("register cloud shadow texture");
+    let linear_sampler = pool
+        .create_sampler(BindlessSamplerDesc::linear_clamp())
+        .expect("create linear clamp sampler");
+
+    let mut shadow_cfg = VolumetricCloudShadowConfig::lavapipe_ci();
+    shadow_cfg.coverage_extent_m = 40.0;
+    shadow_cfg.edge_fade_fraction = 0.05;
+    shadow_cfg.min_transmittance = 0.05;
+    let projection = VolumetricCloudShadowProjection::from_anchor_and_sun(
+        [0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        &shadow_cfg,
+    )
+    .expect("build cloud shadow projection");
+    let consumer_ubo = VolumetricCloudShadowConsumerUniform::new(
+        projection,
+        shadow_tex.raw(),
+        linear_sampler.raw(),
+        1.0,
+    )
+    .expect("build cloud shadow consumer uniform");
+    let cloud_shadow_buf = pool
+        .create_storage_buffer_from_slice(&[consumer_ubo])
+        .expect("create cloud shadow consumer buffer");
+
+    let tier = VolumetricFogTier::LavapipeCi;
+    let dims = tier.grid_dims();
+    let mut froxel_img = GpuImage::new_3d(
+        &harness.ctx,
+        dims[0],
+        dims[1],
+        dims[2],
+        1,
+        vk::Format::R16G16B16A16_SFLOAT,
+        vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC,
+    )
+    .expect("create froxel 3D image");
+    submit_one_time(&harness.ctx, harness.command_pool, |cmd| {
+        cmd_transition_image(
+            &harness.ctx.device,
+            cmd,
+            ImageBarrierDesc {
+                image: froxel_img.image,
+                aspect: vk::ImageAspectFlags::COLOR,
+                mip_levels: 1,
+                array_layers: 1,
+                old_layout: vk::ImageLayout::UNDEFINED,
+                new_layout: vk::ImageLayout::GENERAL,
+                src_stage: vk::PipelineStageFlags2::TOP_OF_PIPE,
+                src_access: vk::AccessFlags2::NONE,
+                dst_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+                dst_access: vk::AccessFlags2::SHADER_STORAGE_WRITE,
+            },
+        );
+        Ok(())
+    })
+    .expect("transition froxel 3D image");
+    let froxel_rw = pool
+        .register_external_storage_image_3d(froxel_img.view)
+        .expect("register froxel 3D storage image");
+
+    let camera = CameraState {
+        position: [0.0, 2.0, 12.0],
+        target: [0.0, 2.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        near: 0.5,
+        far: 64.0,
+        projection: CameraProjection::Perspective {
+            fov_y_rad: 60.0_f32.to_radians(),
+        },
+    };
+    let cam_ubo = build_fog_camera_uniform(&camera, 320, 180);
+    let cam_buf = pool
+        .create_storage_buffer_from_slice(&[cam_ubo])
+        .expect("create camera uniform buffer");
+
+    let hf_cfg = HeightFogConfig {
+        enabled: true,
+        fog_color: [1.0, 1.0, 1.0],
+        density: 0.08,
+        height_falloff: 0.0,
+        base_height: 0.0,
+        start_distance: 0.0,
+        max_opacity: 1.0,
+        inscattering_color: [1.0, 1.0, 1.0],
+        inscattering_exponent: 4.0,
+        sky_horizon_blend: 0.0,
+        ..HeightFogConfig::default()
+    };
+    let hf_ubo = HeightFogUniform::from_config(&hf_cfg, [0.0, 1.0, 0.0]);
+    let hf_buf = pool
+        .create_storage_buffer_from_slice(&[hf_ubo])
+        .expect("create height fog buffer");
+
+    let mut lights = GpuLightBuffer::empty();
+    lights.header.directional_count = 1;
+    lights.directional_lights[0] = GpuDirectionalLight {
+        dir_intensity: [0.0, 1.0, 0.0, 6.0],
+        color_ambient: [1.0, 1.0, 1.0, 0.0],
+    };
+    let light_buf = pool
+        .create_storage_buffer_from_slice(&[lights])
+        .expect("create light buffer");
+
+    let mut fog_cfg = VolumetricFogConfig::for_tier(tier);
+    fog_cfg.use_csm = false;
+    fog_cfg.use_noise = false;
+    fog_cfg.fog_far = 24.0;
+    fog_cfg.fog_mode = FogMode::VolumetricOnly;
+    fog_cfg.history_weight = 0.0;
+
+    let fog_ubo_disabled = fog_cfg.build_uniform(
+        camera.near,
+        VOLUMETRIC_FOG_INVALID_HANDLE,
+        VOLUMETRIC_FOG_INVALID_HANDLE,
+        VOLUMETRIC_FOG_INVALID_HANDLE,
+    );
+    let fog_ubo_enabled = fog_cfg.build_uniform_with_cloud_shadow(
+        camera.near,
+        VOLUMETRIC_FOG_INVALID_HANDLE,
+        VOLUMETRIC_FOG_INVALID_HANDLE,
+        VOLUMETRIC_FOG_INVALID_HANDLE,
+        cloud_shadow_buf.raw(),
+    );
+    let fog_buf_disabled = pool
+        .create_storage_buffer_from_slice(&[fog_ubo_disabled])
+        .expect("create disabled fog ubo");
+    let fog_buf_enabled = pool
+        .create_storage_buffer_from_slice(&[fog_ubo_enabled])
+        .expect("create enabled fog ubo");
+
+    let inject_spv = VolumetricFogPart::inject_shader_spirv();
+    let inject_mod = create_shader_module(&harness.ctx.device, bytemuck::cast_slice(inject_spv))
+        .expect("create fog inject shader module");
+    let pc_range = vk::PushConstantRange {
+        stage_flags: vk::ShaderStageFlags::COMPUTE,
+        offset: 0,
+        size: size_of::<VolumetricFogInjectPushConstants>() as u32,
+    };
+    let set_layout = pool.descriptor_set_layout();
+    let layout_info = vk::PipelineLayoutCreateInfo::default()
+        .set_layouts(core::slice::from_ref(&set_layout))
+        .push_constant_ranges(core::slice::from_ref(&pc_range));
+    // SAFETY: Pipeline layout create info references valid descriptor set layout and push range.
+    let inject_layout = unsafe {
+        harness
+            .ctx
+            .device
+            .create_pipeline_layout(&layout_info, None)
+    }
+    .expect("create fog inject pipeline layout");
+    let stage = vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::COMPUTE)
+        .module(inject_mod)
+        .name(c"main");
+    let cp_info = vk::ComputePipelineCreateInfo::default()
+        .stage(stage)
+        .layout(inject_layout);
+    // SAFETY: Compute pipeline create info is valid.
+    let inject_pipeline = unsafe {
+        harness
+            .ctx
+            .device
+            .create_compute_pipelines(vk::PipelineCache::null(), &[cp_info], None)
+    }
+    .expect("create fog inject pipeline")[0];
+
+    let dispatch_inject = |fog_buf_handle: u32| -> Vec<[f32; 4]> {
+        let inject_pc = VolumetricFogInjectPushConstants {
+            dispatch: VolumetricFogDispatchPC::build(
+                tier,
+                0,
+                HistoryResetReason::FIRST_FRAME,
+                1.0 / 60.0,
+            ),
+            buf_handles: [cam_buf.raw(), fog_buf_handle, hf_buf.raw(), light_buf.raw()],
+            aux_handles: [
+                VOLUMETRIC_FOG_INVALID_HANDLE,
+                VOLUMETRIC_FOG_INVALID_HANDLE,
+                linear_sampler.raw(),
+                froxel_rw.raw(),
+            ],
+            extra_handles: [
+                VOLUMETRIC_FOG_INVALID_HANDLE,
+                VOLUMETRIC_FOG_INVALID_HANDLE,
+                VOLUMETRIC_FOG_INVALID_HANDLE,
+                VOLUMETRIC_FOG_INVALID_HANDLE,
+            ],
+        };
+        let groups = tier.inject_dispatch_groups();
+        let set0 = pool.descriptor_set();
+        submit_one_time(&harness.ctx, harness.command_pool, |cmd| {
+            // SAFETY: Valid compute pipeline, bindless descriptor set, and push constants.
+            unsafe {
+                harness.ctx.device.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    inject_pipeline,
+                );
+                harness.ctx.device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    inject_layout,
+                    0,
+                    core::slice::from_ref(&set0),
+                    &[],
+                );
+                harness.ctx.device.cmd_push_constants(
+                    cmd,
+                    inject_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    bytemuck::bytes_of(&inject_pc),
+                );
+                harness
+                    .ctx
+                    .device
+                    .cmd_dispatch(cmd, groups[0], groups[1], groups[2]);
+            }
+            Ok(())
+        })
+        .expect("submit fog inject");
+
+        decode_rgba16f(&harness.readback_image_bytes(
+            froxel_img.image,
+            vk::ImageLayout::GENERAL,
+            vk::Extent3D {
+                width: dims[0],
+                height: dims[1],
+                depth: dims[2],
+            },
+            8,
+        ))
+    };
+
+    let base_voxels = dispatch_inject(fog_buf_disabled.raw());
+    let shadowed_voxels = dispatch_inject(fog_buf_enabled.raw());
+
+    let sample_avg_luma = |voxels: &[[f32; 4]], x_range: std::ops::Range<u32>| -> f32 {
+        let z_slice = dims[2] / 2;
+        let y_mid = dims[1] / 2;
+        let mut sum = 0.0_f32;
+        let mut count = 0u32;
+        for x in x_range {
+            let idx = ((z_slice * dims[1] + y_mid) * dims[0] + x) as usize;
+            let v = voxels[idx];
+            assert!(
+                v.iter().all(|c| c.is_finite()),
+                "non-finite fog voxel {v:?}"
+            );
+            sum += (v[0] + v[1] + v[2]) / 3.0;
+            count += 1;
+        }
+        sum / (count as f32)
+    };
+
+    let left_range = (dims[0] / 8)..(dims[0] * 3 / 8);
+    let right_range = (dims[0] * 5 / 8)..(dims[0] * 7 / 8);
+
+    let base_left = sample_avg_luma(&base_voxels, left_range.clone());
+    let base_right = sample_avg_luma(&base_voxels, right_range.clone());
+    assert!(
+        base_left > 0.01 && base_right > 0.01,
+        "baseline fog inscatter must be positive: left={base_left}, right={base_right}"
+    );
+    assert!(
+        (base_left - base_right).abs() < 1e-3,
+        "disabled cloud shadow must preserve symmetric fog baseline: left={base_left}, right={base_right}"
+    );
+
+    let cs_left = sample_avg_luma(&shadowed_voxels, left_range);
+    let cs_right = sample_avg_luma(&shadowed_voxels, right_range);
+    assert!(
+        (cs_right - base_right).abs() < 2e-3,
+        "clear-sky fog region should match baseline: cs_right={cs_right}, base_right={base_right}"
+    );
+    assert!(
+        cs_left < cs_right * 0.35,
+        "cloud-shadowed fog region must be strictly darker than clear-sky region: cs_left={cs_left}, cs_right={cs_right}"
+    );
+
+    // SAFETY: Waiting idle before destroying fog inject Vulkan resources.
+    unsafe {
+        let _ = harness.ctx.device.device_wait_idle();
+        harness.ctx.device.destroy_pipeline(inject_pipeline, None);
+        harness
+            .ctx
+            .device
+            .destroy_pipeline_layout(inject_layout, None);
+        harness.ctx.device.destroy_shader_module(inject_mod, None);
+    }
+    let _ = pool.destroy_storage_buffer(fog_buf_enabled);
+    let _ = pool.destroy_storage_buffer(fog_buf_disabled);
+    let _ = pool.destroy_storage_buffer(light_buf);
+    let _ = pool.destroy_storage_buffer(hf_buf);
+    let _ = pool.destroy_storage_buffer(cam_buf);
+    let _ = pool.destroy_storage_buffer(cloud_shadow_buf);
+    let _ = pool.unregister_storage_image_3d(froxel_rw);
+    let _ = pool.unregister_texture_2d(shadow_tex);
+    froxel_img.destroy(&harness.ctx.device);
+    shadow_img.destroy(&harness.ctx.device);
+    harness.assert_zero_vvl_errors();
+    harness.destroy(pool);
+}
+
+#[test]
+fn pbr_fragment_cloud_shadow_consumption_modulates_direct_sun_and_zero_vvl() {
+    use bytemuck::{Pod, Zeroable};
+    use glam::Mat4;
+    use unbound_3d_pipelines::passes::volumetric_cloud::{
+        VolumetricCloudShadowConfig, VolumetricCloudShadowConsumerUniform,
+        VolumetricCloudShadowProjection,
+    };
+    use unbound_3d_pipelines::{
+        CsmShadowUniform, EnvironmentConstants, FrameUniform, GpuLightBuffer, MaterialUniform,
+        PbrPushConstants,
+    };
+    use unbound_3d_render::BindlessSamplerDesc;
+    use unbound_3d_render::math::camera_view_and_proj;
+
+    const PBR_VERT_SPV: &[u8] = include_bytes!("../shaders/spv/pbr.vert.spv");
+    const PBR_FRAG_SPV: &[u8] = include_bytes!("../shaders/spv/pbr.frag.spv");
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
+    struct TestVertex {
+        pos: [f32; 3],
+        normal: [f32; 3],
+        tangent: [f32; 4],
+        uv0: [f32; 2],
+        color: [f32; 3],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
+    struct TestInstance {
+        model: [[f32; 4]; 4],
+        color_tint: [f32; 4],
+        mat_params: [f32; 4],
+    }
+
+    let Some((harness, mut pool)) = CloudVulkanHarness::try_new() else {
+        return;
+    };
+
+    let shadow_w = 32u32;
+    let shadow_h = 32u32;
+    let mut shadow_img = GpuImage::new(
+        &harness.ctx,
+        make_2d_image_desc(
+            shadow_w,
+            shadow_h,
+            vk::Format::R16G16B16A16_SFLOAT,
+            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+        ),
+    )
+    .expect("create PBR cloud shadow image");
+    let shadow_bytes = build_nonuniform_cloud_shadow_rgba16f_bytes(shadow_w, shadow_h, 0.2, 1.0);
+    harness.upload_image_2d(
+        shadow_img.image,
+        shadow_w,
+        shadow_h,
+        &shadow_bytes,
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+    );
+    let shadow_tex = pool
+        .register_external_texture_2d(shadow_img.view)
+        .expect("register PBR cloud shadow texture");
+    let linear_sampler = pool
+        .create_sampler(BindlessSamplerDesc::linear_clamp())
+        .expect("create PBR linear clamp sampler");
+
+    let mut shadow_cfg = VolumetricCloudShadowConfig::lavapipe_ci();
+    shadow_cfg.coverage_extent_m = 40.0;
+    shadow_cfg.edge_fade_fraction = 0.05;
+    shadow_cfg.min_transmittance = 0.05;
+    let projection = VolumetricCloudShadowProjection::from_anchor_and_sun(
+        [0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        &shadow_cfg,
+    )
+    .expect("build PBR cloud shadow projection");
+    let consumer_ubo = VolumetricCloudShadowConsumerUniform::new(
+        projection,
+        shadow_tex.raw(),
+        linear_sampler.raw(),
+        1.0,
+    )
+    .expect("build PBR cloud shadow consumer uniform");
+    let cloud_shadow_buf = pool
+        .create_storage_buffer_from_slice(&[consumer_ubo])
+        .expect("create PBR cloud shadow consumer buffer");
+
+    let mut dummy_img = GpuImage::new(
+        &harness.ctx,
+        make_2d_image_desc(
+            1,
+            1,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+        ),
+    )
+    .expect("create dummy 1x1 white image");
+    harness.upload_image_2d(
+        dummy_img.image,
+        1,
+        1,
+        &[255, 255, 255, 255],
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+    );
+
+    let sampler_info = vk::SamplerCreateInfo::default()
+        .mag_filter(vk::Filter::LINEAR)
+        .min_filter(vk::Filter::LINEAR)
+        .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+        .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+        .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
+    // SAFETY: Valid sampler create info.
+    let combined_sampler = unsafe { harness.ctx.device.create_sampler(&sampler_info, None) }
+        .expect("create combined sampler");
+
+    let target_w = 64u32;
+    let target_h = 64u32;
+    let mut color_img = GpuImage::new(
+        &harness.ctx,
+        make_2d_image_desc(
+            target_w,
+            target_h,
+            vk::Format::R16G16B16A16_SFLOAT,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+        ),
+    )
+    .expect("create PBR color target");
+    let mut spec_img = GpuImage::new(
+        &harness.ctx,
+        make_2d_image_desc(
+            target_w,
+            target_h,
+            vk::Format::R16G16B16A16_SFLOAT,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT,
+        ),
+    )
+    .expect("create PBR spec_ibl target");
+
+    submit_one_time(&harness.ctx, harness.command_pool, |cmd| {
+        for img in [color_img.image, spec_img.image] {
+            cmd_transition_image(
+                &harness.ctx.device,
+                cmd,
+                ImageBarrierDesc {
+                    image: img,
+                    aspect: vk::ImageAspectFlags::COLOR,
+                    mip_levels: 1,
+                    array_layers: 1,
+                    old_layout: vk::ImageLayout::UNDEFINED,
+                    new_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    src_stage: vk::PipelineStageFlags2::TOP_OF_PIPE,
+                    src_access: vk::AccessFlags2::NONE,
+                    dst_stage: vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    dst_access: vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                },
+            );
+        }
+        Ok(())
+    })
+    .expect("transition PBR color targets");
+
+    let ortho_cam = CameraState {
+        position: [0.0, 15.0, 0.01],
+        target: [0.0, 0.0, 0.0],
+        up: [0.0, 0.0, -1.0],
+        near: 0.1,
+        far: 40.0,
+        projection: CameraProjection::Orthographic { half_height: 12.0 },
+    };
+    let (view_arr, view_proj_arr) = camera_view_and_proj(&ortho_cam, 1.0);
+
+    let frame_ubo = FrameUniform {
+        view_proj: view_proj_arr,
+        view: view_arr,
+        light_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+        camera_pos_exposure: [0.0, 15.0, 0.01, 1.0],
+        light_dir_intensity: [0.0, 1.0, 0.0, 5.0],
+        light_color_env_intensity: [1.0, 1.0, 1.0, 0.0],
+        env_params: [0.0, 0.0, 0.0, 0.0],
+        shadow_params: [0.0, 0.0, 0.0, 0.0],
+        debug_params: [1.0, 0.0, 0.0, 0.0],
+        wireframe_color_opacity: [0.0, 0.0, 0.0, 0.0],
+        material_override_params: [-1.0, -1.0, 0.0, 0.0],
+    };
+    let csm_ubo = CsmShadowUniform::zeroed();
+    let light_ubo = GpuLightBuffer::empty();
+    let mat_ubo = MaterialUniform {
+        base_color: [0.8, 0.8, 0.8, 1.0],
+        emissive_strength: [0.0, 0.0, 0.0, 0.0],
+        pbr_params: [0.0, 0.8, 1.0, 1.0],
+        alpha_flags: [-1.0, 0.0, 0.0, 0.0],
+        extra_flags: [0.0, 0.0, 0.0, 0.0],
+    };
+    let base_env = EnvironmentConstants {
+        env_id_a: u32::MAX,
+        env_id_b: u32::MAX,
+        sh9_id_a: u32::MAX,
+        sh9_id_b: u32::MAX,
+        brdf_lut_id: u32::MAX,
+        brdf_sampler_id: u32::MAX,
+        env_sampler_id: u32::MAX,
+        flags: 0,
+        env_blend: 0.0,
+        max_prefilter_lod: 0.0,
+        probe_buffer_handle: u32::MAX,
+        probe_count: 0,
+        sh9_volume_buffer_handle: u32::MAX,
+        sh9_volume_count: 0,
+        _pad0: 0,
+        _pad1: 0,
+    };
+    let bound_env = VolumetricCloudShadowConsumerUniform::apply_to_environment(
+        base_env,
+        cloud_shadow_buf.raw(),
+    );
+
+    let make_ubo = |bytes: &[u8]| {
+        let buf = GpuBuffer::new(
+            &harness.ctx,
+            bytes.len() as u64,
+            vk::BufferUsageFlags::UNIFORM_BUFFER,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )
+        .expect("create UBO");
+        buf.write_bytes(&harness.ctx.device, bytes)
+            .expect("write UBO");
+        buf
+    };
+    let mut frame_buf = make_ubo(bytemuck::bytes_of(&frame_ubo));
+    let mut csm_buf = make_ubo(bytemuck::bytes_of(&csm_ubo));
+    let mut light_buf = make_ubo(bytemuck::bytes_of(&light_ubo));
+    let mut mat_buf = make_ubo(bytemuck::bytes_of(&mat_ubo));
+    let mut env_buf = make_ubo(bytemuck::bytes_of(&base_env));
+
+    let vertices = [
+        TestVertex {
+            pos: [-12.0, 0.0, -12.0],
+            normal: [0.0, 1.0, 0.0],
+            tangent: [1.0, 0.0, 0.0, 1.0],
+            uv0: [0.0, 0.0],
+            color: [1.0, 1.0, 1.0],
+        },
+        TestVertex {
+            pos: [12.0, 0.0, -12.0],
+            normal: [0.0, 1.0, 0.0],
+            tangent: [1.0, 0.0, 0.0, 1.0],
+            uv0: [1.0, 0.0],
+            color: [1.0, 1.0, 1.0],
+        },
+        TestVertex {
+            pos: [12.0, 0.0, 12.0],
+            normal: [0.0, 1.0, 0.0],
+            tangent: [1.0, 0.0, 0.0, 1.0],
+            uv0: [1.0, 1.0],
+            color: [1.0, 1.0, 1.0],
+        },
+        TestVertex {
+            pos: [-12.0, 0.0, -12.0],
+            normal: [0.0, 1.0, 0.0],
+            tangent: [1.0, 0.0, 0.0, 1.0],
+            uv0: [0.0, 0.0],
+            color: [1.0, 1.0, 1.0],
+        },
+        TestVertex {
+            pos: [12.0, 0.0, 12.0],
+            normal: [0.0, 1.0, 0.0],
+            tangent: [1.0, 0.0, 0.0, 1.0],
+            uv0: [1.0, 1.0],
+            color: [1.0, 1.0, 1.0],
+        },
+        TestVertex {
+            pos: [-12.0, 0.0, 12.0],
+            normal: [0.0, 1.0, 0.0],
+            tangent: [1.0, 0.0, 0.0, 1.0],
+            uv0: [0.0, 1.0],
+            color: [1.0, 1.0, 1.0],
+        },
+    ];
+    let instance = TestInstance {
+        model: Mat4::IDENTITY.to_cols_array_2d(),
+        color_tint: [1.0, 1.0, 1.0, 1.0],
+        mat_params: [1.0, 1.0, 1.0, 1.0],
+    };
+    let mut vb = GpuBuffer::new(
+        &harness.ctx,
+        core::mem::size_of_val(&vertices) as u64,
+        vk::BufferUsageFlags::VERTEX_BUFFER,
+        vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+    )
+    .expect("create vertex buffer");
+    vb.write_bytes(&harness.ctx.device, bytemuck::cast_slice(&vertices))
+        .expect("write vertex buffer");
+    let mut ib = GpuBuffer::new(
+        &harness.ctx,
+        size_of::<TestInstance>() as u64,
+        vk::BufferUsageFlags::VERTEX_BUFFER,
+        vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+    )
+    .expect("create instance buffer");
+    ib.write_bytes(&harness.ctx.device, bytemuck::bytes_of(&instance))
+        .expect("write instance buffer");
+
+    let set0_bindings = [
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(3)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(4)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(6)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(7)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(8)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+    ];
+    let set1_bindings = [
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(1)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(2)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(3)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(4)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+    ];
+    // SAFETY: Descriptor set layout create infos are valid.
+    let set0_layout = unsafe {
+        harness.ctx.device.create_descriptor_set_layout(
+            &vk::DescriptorSetLayoutCreateInfo::default().bindings(&set0_bindings),
+            None,
+        )
+    }
+    .expect("create PBR set 0 layout");
+    // SAFETY: Descriptor set layout create infos are valid.
+    let set1_layout = unsafe {
+        harness.ctx.device.create_descriptor_set_layout(
+            &vk::DescriptorSetLayoutCreateInfo::default().bindings(&set1_bindings),
+            None,
+        )
+    }
+    .expect("create PBR set 1 layout");
+
+    let pool_sizes = [
+        vk::DescriptorPoolSize {
+            ty: vk::DescriptorType::UNIFORM_BUFFER,
+            descriptor_count: 8,
+        },
+        vk::DescriptorPoolSize {
+            ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+            descriptor_count: 8,
+        },
+    ];
+    // SAFETY: Descriptor pool create info is valid.
+    let desc_pool = unsafe {
+        harness.ctx.device.create_descriptor_pool(
+            &vk::DescriptorPoolCreateInfo::default()
+                .max_sets(2)
+                .pool_sizes(&pool_sizes),
+            None,
+        )
+    }
+    .expect("create PBR descriptor pool");
+    let alloc_layouts = [set0_layout, set1_layout];
+    // SAFETY: Allocating descriptor sets from valid pool and layouts.
+    let desc_sets = unsafe {
+        harness.ctx.device.allocate_descriptor_sets(
+            &vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(desc_pool)
+                .set_layouts(&alloc_layouts),
+        )
+    }
+    .expect("allocate PBR descriptor sets");
+    let set0 = desc_sets[0];
+    let set1 = desc_sets[1];
+
+    let frame_info = vk::DescriptorBufferInfo::default()
+        .buffer(frame_buf.buffer)
+        .offset(0)
+        .range(size_of::<FrameUniform>() as u64);
+    let csm_info = vk::DescriptorBufferInfo::default()
+        .buffer(csm_buf.buffer)
+        .offset(0)
+        .range(size_of::<CsmShadowUniform>() as u64);
+    let light_info = vk::DescriptorBufferInfo::default()
+        .buffer(light_buf.buffer)
+        .offset(0)
+        .range(size_of::<GpuLightBuffer>() as u64);
+    let env_info = vk::DescriptorBufferInfo::default()
+        .buffer(env_buf.buffer)
+        .offset(0)
+        .range(size_of::<EnvironmentConstants>() as u64);
+    let mat_info = vk::DescriptorBufferInfo::default()
+        .buffer(mat_buf.buffer)
+        .offset(0)
+        .range(size_of::<MaterialUniform>() as u64);
+    let dummy_img_info = vk::DescriptorImageInfo::default()
+        .sampler(combined_sampler)
+        .image_view(dummy_img.view)
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+
+    let writes = [
+        vk::WriteDescriptorSet::default()
+            .dst_set(set0)
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+            .buffer_info(core::slice::from_ref(&frame_info)),
+        vk::WriteDescriptorSet::default()
+            .dst_set(set0)
+            .dst_binding(3)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(core::slice::from_ref(&dummy_img_info)),
+        vk::WriteDescriptorSet::default()
+            .dst_set(set0)
+            .dst_binding(4)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(core::slice::from_ref(&dummy_img_info)),
+        vk::WriteDescriptorSet::default()
+            .dst_set(set0)
+            .dst_binding(6)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+            .buffer_info(core::slice::from_ref(&csm_info)),
+        vk::WriteDescriptorSet::default()
+            .dst_set(set0)
+            .dst_binding(7)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+            .buffer_info(core::slice::from_ref(&light_info)),
+        vk::WriteDescriptorSet::default()
+            .dst_set(set0)
+            .dst_binding(8)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+            .buffer_info(core::slice::from_ref(&env_info)),
+        vk::WriteDescriptorSet::default()
+            .dst_set(set1)
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+            .buffer_info(core::slice::from_ref(&mat_info)),
+        vk::WriteDescriptorSet::default()
+            .dst_set(set1)
+            .dst_binding(1)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(core::slice::from_ref(&dummy_img_info)),
+        vk::WriteDescriptorSet::default()
+            .dst_set(set1)
+            .dst_binding(2)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(core::slice::from_ref(&dummy_img_info)),
+        vk::WriteDescriptorSet::default()
+            .dst_set(set1)
+            .dst_binding(3)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(core::slice::from_ref(&dummy_img_info)),
+        vk::WriteDescriptorSet::default()
+            .dst_set(set1)
+            .dst_binding(4)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(core::slice::from_ref(&dummy_img_info)),
+    ];
+    // SAFETY: All descriptor write targets and infos are valid.
+    unsafe { harness.ctx.device.update_descriptor_sets(&writes, &[]) };
+
+    let vs_mod = create_shader_module(&harness.ctx.device, PBR_VERT_SPV)
+        .expect("create PBR vertex shader module");
+    let fs_mod = create_shader_module(&harness.ctx.device, PBR_FRAG_SPV)
+        .expect("create PBR fragment shader module");
+
+    let all_set_layouts = [set0_layout, set1_layout, pool.descriptor_set_layout()];
+    let pc_range = vk::PushConstantRange {
+        stage_flags: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+        offset: 0,
+        size: size_of::<PbrPushConstants>() as u32,
+    };
+    // SAFETY: Pipeline layout create info is valid.
+    let pipe_layout = unsafe {
+        harness.ctx.device.create_pipeline_layout(
+            &vk::PipelineLayoutCreateInfo::default()
+                .set_layouts(&all_set_layouts)
+                .push_constant_ranges(core::slice::from_ref(&pc_range)),
+            None,
+        )
+    }
+    .expect("create PBR pipeline layout");
+
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(vs_mod)
+            .name(c"main"),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(fs_mod)
+            .name(c"main"),
+    ];
+    let bindings = [
+        vk::VertexInputBindingDescription::default()
+            .binding(0)
+            .stride(size_of::<TestVertex>() as u32)
+            .input_rate(vk::VertexInputRate::VERTEX),
+        vk::VertexInputBindingDescription::default()
+            .binding(1)
+            .stride(size_of::<TestInstance>() as u32)
+            .input_rate(vk::VertexInputRate::INSTANCE),
+    ];
+    let attrs = [
+        vk::VertexInputAttributeDescription::default()
+            .location(0)
+            .binding(0)
+            .format(vk::Format::R32G32B32_SFLOAT)
+            .offset(0),
+        vk::VertexInputAttributeDescription::default()
+            .location(1)
+            .binding(0)
+            .format(vk::Format::R32G32B32_SFLOAT)
+            .offset(12),
+        vk::VertexInputAttributeDescription::default()
+            .location(2)
+            .binding(0)
+            .format(vk::Format::R32G32B32A32_SFLOAT)
+            .offset(24),
+        vk::VertexInputAttributeDescription::default()
+            .location(3)
+            .binding(0)
+            .format(vk::Format::R32G32_SFLOAT)
+            .offset(40),
+        vk::VertexInputAttributeDescription::default()
+            .location(4)
+            .binding(0)
+            .format(vk::Format::R32G32B32_SFLOAT)
+            .offset(48),
+        vk::VertexInputAttributeDescription::default()
+            .location(5)
+            .binding(1)
+            .format(vk::Format::R32G32B32A32_SFLOAT)
+            .offset(0),
+        vk::VertexInputAttributeDescription::default()
+            .location(6)
+            .binding(1)
+            .format(vk::Format::R32G32B32A32_SFLOAT)
+            .offset(16),
+        vk::VertexInputAttributeDescription::default()
+            .location(7)
+            .binding(1)
+            .format(vk::Format::R32G32B32A32_SFLOAT)
+            .offset(32),
+        vk::VertexInputAttributeDescription::default()
+            .location(8)
+            .binding(1)
+            .format(vk::Format::R32G32B32A32_SFLOAT)
+            .offset(48),
+        vk::VertexInputAttributeDescription::default()
+            .location(9)
+            .binding(1)
+            .format(vk::Format::R32G32B32A32_SFLOAT)
+            .offset(64),
+        vk::VertexInputAttributeDescription::default()
+            .location(10)
+            .binding(1)
+            .format(vk::Format::R32G32B32A32_SFLOAT)
+            .offset(80),
+    ];
+    let vi = vk::PipelineVertexInputStateCreateInfo::default()
+        .vertex_binding_descriptions(&bindings)
+        .vertex_attribute_descriptions(&attrs);
+    let ia = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let viewport = vk::Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: target_w as f32,
+        height: target_h as f32,
+        min_depth: 0.0,
+        max_depth: 1.0,
+    };
+    let scissor = vk::Rect2D {
+        offset: vk::Offset2D { x: 0, y: 0 },
+        extent: vk::Extent2D {
+            width: target_w,
+            height: target_h,
+        },
+    };
+    let vp_state = vk::PipelineViewportStateCreateInfo::default()
+        .viewports(core::slice::from_ref(&viewport))
+        .scissors(core::slice::from_ref(&scissor));
+    let rast = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::NONE)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+        .line_width(1.0);
+    let ms = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let blend_att = vk::PipelineColorBlendAttachmentState::default()
+        .color_write_mask(vk::ColorComponentFlags::RGBA);
+    let blend_atts = [blend_att, blend_att];
+    let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_atts);
+    let color_formats = [
+        vk::Format::R16G16B16A16_SFLOAT,
+        vk::Format::R16G16B16A16_SFLOAT,
+    ];
+    let mut rendering_info =
+        vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&color_formats);
+    let gp_info = vk::GraphicsPipelineCreateInfo::default()
+        .stages(&stages)
+        .vertex_input_state(&vi)
+        .input_assembly_state(&ia)
+        .viewport_state(&vp_state)
+        .rasterization_state(&rast)
+        .multisample_state(&ms)
+        .color_blend_state(&cb)
+        .layout(pipe_layout)
+        .push_next(&mut rendering_info);
+    // SAFETY: Graphics pipeline create info is valid for dynamic rendering.
+    let pbr_pipeline = unsafe {
+        harness
+            .ctx
+            .device
+            .create_graphics_pipelines(vk::PipelineCache::null(), &[gp_info], None)
+    }
+    .expect("create PBR graphics pipeline")[0];
+
+    let render_with_env = |env_val: &EnvironmentConstants| -> Vec<[f32; 4]> {
+        env_buf
+            .write_bytes(&harness.ctx.device, bytemuck::bytes_of(env_val))
+            .expect("update env UBO");
+        let bindless_set = pool.descriptor_set();
+        let all_sets = [set0, set1, bindless_set];
+        let pbr_pc = PbrPushConstants::new(0);
+        submit_one_time(&harness.ctx, harness.command_pool, |cmd| {
+            let color_att0 = vk::RenderingAttachmentInfo::default()
+                .image_view(color_img.view)
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(vk::ClearValue {
+                    color: vk::ClearColorValue {
+                        float32: [0.0, 0.0, 0.0, 1.0],
+                    },
+                });
+            let color_att1 = vk::RenderingAttachmentInfo::default()
+                .image_view(spec_img.view)
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(vk::ClearValue {
+                    color: vk::ClearColorValue {
+                        float32: [0.0, 0.0, 0.0, 1.0],
+                    },
+                });
+            let atts = [color_att0, color_att1];
+            let begin = vk::RenderingInfo::default()
+                .render_area(scissor)
+                .layer_count(1)
+                .color_attachments(&atts);
+            // SAFETY: Valid dynamic rendering pass, pipeline, descriptor sets, and vertex buffers.
+            unsafe {
+                harness.ctx.device.cmd_begin_rendering(cmd, &begin);
+                harness.ctx.device.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    pbr_pipeline,
+                );
+                harness.ctx.device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    pipe_layout,
+                    0,
+                    &all_sets,
+                    &[],
+                );
+                harness.ctx.device.cmd_push_constants(
+                    cmd,
+                    pipe_layout,
+                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    bytemuck::bytes_of(&pbr_pc),
+                );
+                harness.ctx.device.cmd_bind_vertex_buffers(
+                    cmd,
+                    0,
+                    &[vb.buffer, ib.buffer],
+                    &[0, 0],
+                );
+                harness.ctx.device.cmd_draw(cmd, 6, 1, 0, 0);
+                harness.ctx.device.cmd_end_rendering(cmd);
+            }
+            Ok(())
+        })
+        .expect("submit PBR draw");
+
+        decode_rgba16f(&harness.readback_image_bytes(
+            color_img.image,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::Extent3D {
+                width: target_w,
+                height: target_h,
+                depth: 1,
+            },
+            8,
+        ))
+    };
+
+    let base_pixels = render_with_env(&base_env);
+    let shadowed_pixels = render_with_env(&bound_env);
+
+    let avg_luma = |pixels: &[[f32; 4]], x_range: std::ops::Range<u32>| -> f32 {
+        let mut sum = 0.0_f32;
+        let mut count = 0u32;
+        for y in 20..44 {
+            for x in x_range.clone() {
+                let p = pixels[(y * target_w + x) as usize];
+                assert!(
+                    p.iter().all(|v| v.is_finite()),
+                    "non-finite PBR pixel {p:?}"
+                );
+                sum += (p[0] + p[1] + p[2]) / 3.0;
+                count += 1;
+            }
+        }
+        sum / (count as f32)
+    };
+
+    let base_left = avg_luma(&base_pixels, 10..24);
+    let base_right = avg_luma(&base_pixels, 40..54);
+    assert!(
+        base_left > 0.5 && base_right > 0.5,
+        "PBR direct sun baseline must be brightly lit: left={base_left}, right={base_right}"
+    );
+    assert!(
+        (base_left - base_right).abs() < 2e-3,
+        "PBR disabled cloud shadow must preserve uniform direct lighting: left={base_left}, right={base_right}"
+    );
+
+    let cs_left = avg_luma(&shadowed_pixels, 10..24);
+    let cs_right = avg_luma(&shadowed_pixels, 40..54);
+    assert!(
+        (cs_right - base_right).abs() < 2e-3,
+        "PBR clear-sky region should match baseline: cs_right={cs_right}, base_right={base_right}"
+    );
+    assert!(
+        cs_left < cs_right * 0.35,
+        "PBR cloud-shadowed region must be strictly darker than clear-sky region: cs_left={cs_left}, cs_right={cs_right}"
+    );
+
+    // SAFETY: Waiting idle before cleaning up PBR Vulkan objects.
+    unsafe {
+        let _ = harness.ctx.device.device_wait_idle();
+        harness.ctx.device.destroy_pipeline(pbr_pipeline, None);
+        harness
+            .ctx
+            .device
+            .destroy_pipeline_layout(pipe_layout, None);
+        harness.ctx.device.destroy_descriptor_pool(desc_pool, None);
+        harness
+            .ctx
+            .device
+            .destroy_descriptor_set_layout(set1_layout, None);
+        harness
+            .ctx
+            .device
+            .destroy_descriptor_set_layout(set0_layout, None);
+        harness.ctx.device.destroy_sampler(combined_sampler, None);
+        harness.ctx.device.destroy_shader_module(vs_mod, None);
+        harness.ctx.device.destroy_shader_module(fs_mod, None);
+    }
+    vb.destroy(&harness.ctx.device);
+    ib.destroy(&harness.ctx.device);
+    env_buf.destroy(&harness.ctx.device);
+    mat_buf.destroy(&harness.ctx.device);
+    light_buf.destroy(&harness.ctx.device);
+    csm_buf.destroy(&harness.ctx.device);
+    frame_buf.destroy(&harness.ctx.device);
+    color_img.destroy(&harness.ctx.device);
+    spec_img.destroy(&harness.ctx.device);
+    dummy_img.destroy(&harness.ctx.device);
+    let _ = pool.destroy_storage_buffer(cloud_shadow_buf);
+    let _ = pool.unregister_texture_2d(shadow_tex);
+    shadow_img.destroy(&harness.ctx.device);
     harness.assert_zero_vvl_errors();
     harness.destroy(pool);
 }
