@@ -3,32 +3,59 @@ use std::sync::{Arc, Mutex};
 
 use ash::vk;
 use unbound_3d_render::contract::strategy::ViewportRole;
-use unbound_3d_render::{CanvasId, StrategyFramePlan};
+use unbound_3d_render::{CanvasId, ResolvedCanvas, StrategyFramePlan};
 use unbound_gpu::ViewportId;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalCanvasBinding {
     pub canvas_name: String,
     pub image: vk::Image,
+    pub view: vk::ImageView,
     pub sampled_view: vk::ImageView,
-    pub storage_view: vk::ImageView,
     pub format: vk::Format,
-    pub width: u32,
-    pub height: u32,
-    pub layers: u32,
+    pub extent: (u32, u32, u32),
+    pub mip_levels: u32,
+    pub array_layers: u32,
+    pub aspect: vk::ImageAspectFlags,
     pub published_frame_index: u64,
     pub publisher_viewport_id: Option<ViewportId>,
 }
 
 impl ExternalCanvasBinding {
     #[must_use]
-    pub fn into_executor_tuple(&self) -> (String, vk::Image, vk::ImageView, vk::ImageView) {
-        (
-            self.canvas_name.clone(),
-            self.image,
-            self.sampled_view,
-            self.storage_view,
-        )
+    pub fn from_resolved_canvas(
+        canvas_name: String,
+        resolved: ResolvedCanvas,
+        published_frame_index: u64,
+        publisher_viewport_id: Option<ViewportId>,
+    ) -> Self {
+        Self {
+            canvas_name,
+            image: resolved.image,
+            view: resolved.view,
+            sampled_view: resolved.sampled_view,
+            format: resolved.format,
+            extent: resolved.extent,
+            mip_levels: resolved.mip_levels,
+            array_layers: resolved.array_layers,
+            aspect: resolved.aspect,
+            published_frame_index,
+            publisher_viewport_id,
+        }
+    }
+
+    #[must_use]
+    pub const fn to_resolved_canvas(&self) -> ResolvedCanvas {
+        ResolvedCanvas {
+            image: self.image,
+            view: self.view,
+            sampled_view: self.sampled_view,
+            format: self.format,
+            extent: self.extent,
+            mip_levels: self.mip_levels,
+            array_layers: self.array_layers,
+            aspect: self.aspect,
+        }
     }
 }
 
@@ -195,7 +222,7 @@ impl SharedWorldStatePool {
             }
             entry.recompute_primary();
             if was_primary {
-                promoted_primary = entry.primary_viewport.map(ViewportId::from_raw);
+                promoted_primary = entry.primary_viewport.map(ViewportId::new);
             }
             if entry.viewports.is_empty() && entry.canvases.is_empty() {
                 inner.domains.remove(&key);
@@ -289,7 +316,7 @@ impl SharedWorldStatePool {
         scene_domain_id: u64,
         viewport_role: ViewportRole,
         plan: &StrategyFramePlan,
-    ) -> Vec<ExternalCanvasBinding> {
+    ) -> Vec<(CanvasId, ExternalCanvasBinding)> {
         if viewport_role.is_preview() {
             return Vec::new();
         }
@@ -330,7 +357,7 @@ impl SharedWorldStatePool {
                 continue;
             }
             if let Some(binding) = entry.canvases.get(&desc.name) {
-                resolved.push(binding.clone());
+                resolved.push((canvas_id, binding.clone()));
             }
         }
         resolved
@@ -391,31 +418,45 @@ mod tests {
     use super::*;
     use ash::vk::Handle;
     use unbound_3d_render::{
-        CanvasDesc, CanvasFormat, CanvasLifetime, CanvasUsage, PassDesc, PassKind,
-        PassResourceAccess, PassResourceBinding,
+        CanvasDesc, CanvasDimension, CanvasExtent, CanvasFormat, CanvasLifetime, CanvasUsage,
+        PassDesc, PassKind, PassResourceAccess, PassResourceBinding,
     };
+
+    fn test_canvas_2d(name: &str, format: CanvasFormat, usage: CanvasUsage) -> CanvasDesc {
+        CanvasDesc {
+            name: name.to_owned(),
+            format,
+            dimension: CanvasDimension::D2,
+            extent: CanvasExtent::FULL_VIEWPORT,
+            mip_levels: 1,
+            msaa_samples: 1,
+            lifetime: CanvasLifetime::Transient,
+            usage,
+        }
+    }
 
     fn fake_binding(name: &str, frame: u64) -> ExternalCanvasBinding {
         ExternalCanvasBinding {
             canvas_name: name.to_owned(),
             image: vk::Image::from_raw(0x100 + frame),
-            sampled_view: vk::ImageView::from_raw(0x200 + frame),
-            storage_view: vk::ImageView::from_raw(0x300 + frame),
+            view: vk::ImageView::from_raw(0x200 + frame),
+            sampled_view: vk::ImageView::from_raw(0x300 + frame),
             format: vk::Format::R16G16B16A16_SFLOAT,
-            width: 64,
-            height: 64,
-            layers: 1,
+            extent: (64, 64, 1),
+            mip_levels: 1,
+            array_layers: 1,
+            aspect: vk::ImageAspectFlags::COLOR,
             published_frame_index: frame,
-            publisher_viewport_id: Some(ViewportId::from_raw(1)),
+            publisher_viewport_id: Some(ViewportId::new(1)),
         }
     }
 
     #[test]
     fn unregister_primary_promotes_secondary_and_clears_stale_bindings() {
         let pool = SharedWorldStatePool::new();
-        let vp1 = ViewportId::from_raw(10);
-        let vp2 = ViewportId::from_raw(20);
-        let vp3 = ViewportId::from_raw(30);
+        let vp1 = ViewportId::new(10);
+        let vp2 = ViewportId::new(20);
+        let vp3 = ViewportId::new(30);
 
         assert_eq!(
             pool.register_viewport(1, 7, vp1, ViewportRole::Primary),
@@ -459,27 +500,21 @@ mod tests {
             ],
         );
 
-        let mut plan = StrategyFramePlan::new(CanvasDesc::new_2d(
+        let mut plan = StrategyFramePlan::new(test_canvas_2d(
             "output_color",
             CanvasFormat::Rgba8Unorm,
             CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::SAMPLED,
         ));
-        let ddgi_id = plan.add_canvas(CanvasDesc {
-            lifetime: CanvasLifetime::External,
-            ..CanvasDesc::new_2d(
-                "ddgi_irradiance",
-                CanvasFormat::Rgba16Float,
-                CanvasUsage::SAMPLED | CanvasUsage::STORAGE,
-            )
-        });
-        let hiz_id = plan.add_canvas(CanvasDesc {
-            lifetime: CanvasLifetime::External,
-            ..CanvasDesc::new_2d(
-                "prev_hiz",
-                CanvasFormat::R32Float,
-                CanvasUsage::SAMPLED | CanvasUsage::STORAGE,
-            )
-        });
+        let ddgi_id = plan.add_canvas(test_canvas_2d(
+            "ddgi_irradiance",
+            CanvasFormat::Rgba16Float,
+            CanvasUsage::SAMPLED | CanvasUsage::STORAGE,
+        ));
+        let hiz_id = plan.add_canvas(test_canvas_2d(
+            "prev_hiz",
+            CanvasFormat::R32Float,
+            CanvasUsage::SAMPLED | CanvasUsage::STORAGE,
+        ));
         plan.add_pass(PassDesc {
             name: "consume_and_rewrite_hiz".to_owned(),
             kind: PassKind::Compute,
@@ -504,7 +539,8 @@ mod tests {
         let secondary_bindings =
             pool.resolve_plan_external_bindings(1, 9, ViewportRole::Secondary, &plan);
         assert_eq!(secondary_bindings.len(), 1);
-        assert_eq!(secondary_bindings[0].canvas_name, "ddgi_irradiance");
+        assert_eq!(secondary_bindings[0].0, ddgi_id);
+        assert_eq!(secondary_bindings[0].1.canvas_name, "ddgi_irradiance");
 
         let preview_bindings =
             pool.resolve_plan_external_bindings(1, 9, ViewportRole::Preview, &plan);

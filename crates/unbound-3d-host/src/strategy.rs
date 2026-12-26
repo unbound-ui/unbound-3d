@@ -827,22 +827,24 @@ impl CustomStrategyRunner {
         let layouts_ref = &self.layouts;
         let output_id = plan.output_canvas;
         let device_raw = self.ctx.device.handle().as_raw();
-        let external_binding_tuples: Vec<(String, vk::Image, vk::ImageView, vk::ImageView)> =
-            routing
-                .and_then(|r| {
-                    r.world_state_pool.map(|pool| {
-                        pool.resolve_plan_external_bindings(
-                            device_raw,
-                            r.scene_domain_id,
-                            r.viewport_role,
-                            plan,
-                        )
-                        .into_iter()
-                        .map(|b| b.into_executor_tuple())
-                        .collect()
-                    })
+        let external_bindings: Vec<(
+            unbound_3d_render::CanvasId,
+            unbound_3d_render::ResolvedCanvas,
+        )> = routing
+            .and_then(|r| {
+                r.world_state_pool.map(|pool| {
+                    pool.resolve_plan_external_bindings(
+                        device_raw,
+                        r.scene_domain_id,
+                        r.viewport_role,
+                        plan,
+                    )
+                    .into_iter()
+                    .map(|(canvas_id, b)| (canvas_id, b.to_resolved_canvas()))
+                    .collect()
                 })
-                .unwrap_or_default();
+            })
+            .unwrap_or_default();
         let should_publish_world_state =
             routing.is_some_and(|r| r.viewport_role.is_primary() && r.world_state_pool.is_some());
         let publisher_viewport_id = routing.map(|r| r.viewport_id);
@@ -858,7 +860,7 @@ impl CustomStrategyRunner {
             plan,
             extent.0,
             extent.1,
-            &external_binding_tuples,
+            &external_bindings,
             &capture_targets,
             |pass_ctx| {
                 let Some(pass_desc) = pass_ctx.pass_desc else {
@@ -889,18 +891,12 @@ impl CustomStrategyRunner {
                     {
                         published_bindings.insert(
                             desc.name.clone(),
-                            ExternalCanvasBinding {
-                                canvas_name: desc.name.clone(),
-                                image: resolved.image,
-                                sampled_view: resolved.sampled_view,
-                                storage_view: resolved.storage_view,
-                                format: resolved.format,
-                                width: resolved.width,
-                                height: resolved.height,
-                                layers: resolved.layers,
-                                published_frame_index: frame_index,
+                            ExternalCanvasBinding::from_resolved_canvas(
+                                desc.name.clone(),
+                                resolved,
+                                frame_index,
                                 publisher_viewport_id,
-                            },
+                            ),
                         );
                     }
                 }
@@ -1257,7 +1253,7 @@ impl CustomStrategyRunner {
         Ok(key)
     }
 
-    pub(crate) fn destroy(&mut self) {
+    pub fn destroy(&mut self) {
         let device = &self.ctx.device;
         self.last_output_view = None;
         for pending in core::mem::take(&mut self.pending_captures) {

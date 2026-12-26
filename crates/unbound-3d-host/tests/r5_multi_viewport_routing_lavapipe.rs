@@ -13,7 +13,7 @@ use unbound_3d_host::{
     StrategyExecutionRouting, StrategyFrameInput, StrategyFramePlan, Viewport3DHostController,
     ViewportRole,
 };
-use unbound_3d_render::vk_helpers::submit_one_time;
+use unbound_3d_render::vk_helpers::{ImageBarrierDesc, cmd_transition_image, submit_one_time};
 use unbound_3d_render::{
     BlendState, CanvasDesc, CanvasDimension, CanvasExtent, CanvasFormat, CanvasLifetime,
     CanvasUsage, ColorAttachmentDesc, ComputePipelineDesc, DepthState, DeviceContext,
@@ -186,23 +186,28 @@ impl VvlHarness {
         let mut features12 = vk::PhysicalDeviceVulkan12Features::default()
             .descriptor_indexing(true)
             .runtime_descriptor_array(true);
+        let mut features11 =
+            vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(true);
         let features = vk::PhysicalDeviceFeatures::default().image_cube_array(true);
         let device_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(std::slice::from_ref(&queue_info))
             .enabled_features(&features)
+            .push_next(&mut features11)
             .push_next(&mut features12)
             .push_next(&mut features13);
 
         // SAFETY: Creating logical device with Vulkan 1.3 dynamic rendering + sync2 features.
         let device = unsafe { instance.create_device(physical, &device_info, None).ok()? };
+        // SAFETY: Querying queue 0 from valid logical device and queue family.
+        let queue = unsafe { device.get_device_queue(queue_family_index, 0) };
         let pool_info = vk::CommandPoolCreateInfo::default()
             .queue_family_index(queue_family_index)
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
         // SAFETY: Creating command pool on valid logical device.
         let command_pool = unsafe { device.create_command_pool(&pool_info, None).ok()? };
-        // SAFETY: Wrapping valid external Vulkan handles into DeviceContext.
+        // SAFETY: Wrapping valid Vulkan handles into DeviceContext.
         let ctx = unsafe {
-            DeviceContext::from_external(&instance, physical, device, queue_family_index)
+            DeviceContext::from_vulkan(&instance, physical, device, queue, queue_family_index)
         };
 
         Some(Self {
@@ -293,60 +298,94 @@ impl RenderStrategy for MultiViewportProbeStrategy {
         let mut plan = StrategyFramePlan::new(CanvasDesc {
             name: input.output_canvas_name.clone(),
             format: CanvasFormat::Rgba8Unorm,
-            extent: CanvasExtent::FullViewport,
+            extent: CanvasExtent::FULL_VIEWPORT,
             dimension: CanvasDimension::D2,
+            mip_levels: 1,
             msaa_samples: 1,
-            usage: CanvasUsage::STORAGE | CanvasUsage::SAMPLED | CanvasUsage::TRANSFER_SRC,
+            usage: CanvasUsage::COLOR_ATTACHMENT
+                | CanvasUsage::STORAGE
+                | CanvasUsage::SAMPLED
+                | CanvasUsage::TRANSFER_SRC,
             lifetime: CanvasLifetime::Transient,
         });
 
-        let ddgi_lifetime = if input.viewport_role.is_secondary() {
-            CanvasLifetime::External
-        } else {
-            CanvasLifetime::Persistent
-        };
         let ddgi_atlas = plan.add_canvas(CanvasDesc {
             name: "ddgi_atlas".to_owned(),
             format: CanvasFormat::Rgba8Unorm,
-            extent: CanvasExtent::Fixed {
+            extent: CanvasExtent::Absolute {
                 width: input.viewport_width.max(1),
                 height: input.viewport_height.max(1),
             },
             dimension: CanvasDimension::D2,
+            mip_levels: 1,
             msaa_samples: 1,
-            usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::STORAGE | CanvasUsage::SAMPLED,
-            lifetime: ddgi_lifetime,
+            usage: CanvasUsage::COLOR_ATTACHMENT
+                | CanvasUsage::STORAGE
+                | CanvasUsage::SAMPLED
+                | CanvasUsage::TRANSFER_DST,
+            lifetime: CanvasLifetime::History,
         });
 
-        let p_compute = plan.add_pipeline(ShaderPipelineDesc::Compute(ComputePipelineDesc {
-            compute_shader: self.post_comp.clone(),
-            workgroup_size: [8, 8, 1],
-            push_constant_size: 16,
-        }));
+        let p_fill = plan.add_pipeline(ShaderPipelineDesc::Graphics(Box::new(
+            GraphicsPipelineDesc {
+                vertex_shader: self.fullscreen_vert.clone(),
+                fragment_shader: Some(self.tint_frag.clone()),
+                vertex_layout: VertexInputLayout::default(),
+                topology: PrimitiveTopology::TriangleList,
+                polygon_mode: PolygonMode::Fill,
+                cull_mode: CullMode::None,
+                front_face: FrontFace::CounterClockwise,
+                depth_state: DepthState::DISABLED,
+                stencil_state: StencilState::default(),
+                blend_states: vec![BlendState::OPAQUE],
+                color_formats: vec![CanvasFormat::Rgba8Unorm],
+                depth_stencil_format: None,
+                msaa_samples: 1,
+                push_constant_size: 16,
+            },
+        )));
+        let mut tint_bytes = Vec::with_capacity(16);
+        for c in self.fill_rgba {
+            tint_bytes.extend_from_slice(&c.to_le_bytes());
+        }
 
-        if !input.viewport_role.is_secondary() {
-            let p_fill = plan.add_pipeline(ShaderPipelineDesc::Graphics(Box::new(
-                GraphicsPipelineDesc {
-                    vertex_shader: self.fullscreen_vert.clone(),
-                    fragment_shader: Some(self.tint_frag.clone()),
-                    vertex_layout: VertexInputLayout::default(),
-                    topology: PrimitiveTopology::TriangleList,
-                    polygon_mode: PolygonMode::Fill,
-                    cull_mode: CullMode::None,
-                    front_face: FrontFace::CounterClockwise,
-                    depth_state: DepthState::DISABLED,
-                    stencil_state: StencilState::DISABLED,
-                    blend_states: vec![BlendState::OPAQUE],
-                    color_formats: vec![CanvasFormat::Rgba8Unorm],
-                    depth_stencil_format: None,
-                    msaa_samples: 1,
-                    push_constant_size: 16,
-                },
-            )));
-            let mut tint_bytes = Vec::with_capacity(16);
-            for c in self.fill_rgba {
-                tint_bytes.extend_from_slice(&c.to_le_bytes());
-            }
+        if input.viewport_role.is_secondary() {
+            plan.add_pass(PassDesc {
+                name: "compose_secondary".to_owned(),
+                kind: PassKind::Graphics,
+                accesses: vec![
+                    PassResourceBinding {
+                        canvas: ddgi_atlas,
+                        access: PassResourceAccess::HistoryPreviousRead,
+                    },
+                    PassResourceBinding {
+                        canvas: plan.output_canvas,
+                        access: PassResourceAccess::ColorAttachmentWrite,
+                    },
+                ],
+                buffer_accesses: Vec::new(),
+                color_attachments: vec![ColorAttachmentDesc {
+                    canvas: plan.output_canvas,
+                    load_op: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                    store_op: StoreOp::Store,
+                    resolve_target: None,
+                }],
+                depth_stencil_attachment: None,
+                side_effect: true,
+                capture_output: true,
+                commands: vec![PassCommand::Draw(DrawCommand {
+                    pipeline: p_fill,
+                    primitive: DrawPrimitive::FullscreenTriangle,
+                    push_constants: tint_bytes,
+                })],
+            });
+        } else {
+            let p_compute = plan.add_pipeline(ShaderPipelineDesc::Compute(ComputePipelineDesc {
+                compute_shader: self.post_comp.clone(),
+                workgroup_size: [8, 8, 1],
+                push_constant_size: 16,
+            }));
+
             plan.add_pass(PassDesc {
                 name: "ddgi_recompute".to_owned(),
                 kind: PassKind::Graphics,
@@ -359,6 +398,7 @@ impl RenderStrategy for MultiViewportProbeStrategy {
                     canvas: ddgi_atlas,
                     load_op: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
                     store_op: StoreOp::Store,
+                    resolve_target: None,
                 }],
                 depth_stencil_attachment: None,
                 side_effect: true,
@@ -369,42 +409,42 @@ impl RenderStrategy for MultiViewportProbeStrategy {
                     push_constants: tint_bytes,
                 })],
             });
-        }
 
-        let mut post_bytes = Vec::with_capacity(16);
-        post_bytes.extend_from_slice(&input.viewport_width.max(1).to_le_bytes());
-        post_bytes.extend_from_slice(&input.viewport_height.max(1).to_le_bytes());
-        post_bytes.extend_from_slice(&10.0f32.to_le_bytes());
-        post_bytes.extend_from_slice(&0.0f32.to_le_bytes());
+            let mut post_bytes = Vec::with_capacity(16);
+            post_bytes.extend_from_slice(&input.viewport_width.max(1).to_le_bytes());
+            post_bytes.extend_from_slice(&input.viewport_height.max(1).to_le_bytes());
+            post_bytes.extend_from_slice(&10.0f32.to_le_bytes());
+            post_bytes.extend_from_slice(&0.0f32.to_le_bytes());
 
-        plan.add_pass(PassDesc {
-            name: "compose_output".to_owned(),
-            kind: PassKind::Compute,
-            accesses: vec![
-                PassResourceBinding {
-                    canvas: ddgi_atlas,
-                    access: PassResourceAccess::StorageRead,
-                },
-                PassResourceBinding {
-                    canvas: plan.output_canvas,
-                    access: PassResourceAccess::StorageWrite,
-                },
-            ],
-            buffer_accesses: Vec::new(),
-            color_attachments: Vec::new(),
-            depth_stencil_attachment: None,
-            side_effect: true,
-            capture_output: true,
-            commands: vec![PassCommand::DispatchCompute(DispatchComputeCommand {
-                pipeline: p_compute,
-                group_count: [
-                    input.viewport_width.max(1).div_ceil(8),
-                    input.viewport_height.max(1).div_ceil(8),
-                    1,
+            plan.add_pass(PassDesc {
+                name: "compose_output".to_owned(),
+                kind: PassKind::Compute,
+                accesses: vec![
+                    PassResourceBinding {
+                        canvas: ddgi_atlas,
+                        access: PassResourceAccess::StorageRead,
+                    },
+                    PassResourceBinding {
+                        canvas: plan.output_canvas,
+                        access: PassResourceAccess::StorageWrite,
+                    },
                 ],
-                push_constants: post_bytes,
-            })],
-        });
+                buffer_accesses: Vec::new(),
+                color_attachments: Vec::new(),
+                depth_stencil_attachment: None,
+                side_effect: true,
+                capture_output: true,
+                commands: vec![PassCommand::DispatchCompute(DispatchComputeCommand {
+                    pipeline: p_compute,
+                    group_count: [
+                        input.viewport_width.max(1).div_ceil(8),
+                        input.viewport_height.max(1).div_ceil(8),
+                        1,
+                    ],
+                    push_constants: post_bytes,
+                })],
+            });
+        }
 
         plan.validate()?;
         Ok(plan)
@@ -420,19 +460,25 @@ fn d3_and_cube_array_transient_canvas_allocation_zero_vvl() {
         return;
     };
 
-    let mut plan = StrategyFramePlan::new(CanvasDesc::new_2d(
-        "output_color",
-        CanvasFormat::Rgba8Unorm,
-        CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::SAMPLED,
-    ));
+    let mut plan = StrategyFramePlan::new(CanvasDesc {
+        name: "output_color".to_owned(),
+        format: CanvasFormat::Rgba8Unorm,
+        extent: CanvasExtent::FULL_VIEWPORT,
+        dimension: CanvasDimension::D2,
+        mip_levels: 1,
+        msaa_samples: 1,
+        usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::SAMPLED,
+        lifetime: CanvasLifetime::Transient,
+    });
     let _froxel = plan.add_canvas(CanvasDesc {
         name: "froxel_volume".to_owned(),
         format: CanvasFormat::Rgba16Float,
-        extent: CanvasExtent::Fixed {
+        extent: CanvasExtent::Absolute {
             width: 32,
             height: 18,
         },
         dimension: CanvasDimension::D3 { depth: 8 },
+        mip_levels: 1,
         msaa_samples: 1,
         usage: CanvasUsage::STORAGE | CanvasUsage::SAMPLED,
         lifetime: CanvasLifetime::Transient,
@@ -440,11 +486,12 @@ fn d3_and_cube_array_transient_canvas_allocation_zero_vvl() {
     let _probes = plan.add_canvas(CanvasDesc {
         name: "probe_cube_array".to_owned(),
         format: CanvasFormat::Rgba16Float,
-        extent: CanvasExtent::Fixed {
+        extent: CanvasExtent::Absolute {
             width: 16,
             height: 16,
         },
         dimension: CanvasDimension::CubeArray { layers: 2 },
+        mip_levels: 1,
         msaa_samples: 1,
         usage: CanvasUsage::SAMPLED | CanvasUsage::TRANSFER_DST,
         lifetime: CanvasLifetime::Transient,
@@ -476,8 +523,8 @@ fn primary_and_secondary_share_external_bindings_and_skip_recompute_pass_zero_vv
 
     let extent = (32u32, 32u32);
     let scene_domain_id = 77u64;
-    let vp_primary = ViewportId::from_raw(101);
-    let vp_secondary = ViewportId::from_raw(202);
+    let vp_primary = ViewportId::new(101);
+    let vp_secondary = ViewportId::new(202);
     let device_raw = harness.ctx.device.handle().as_raw();
 
     let world_state = SharedWorldStatePool::new();
@@ -517,7 +564,7 @@ fn primary_and_secondary_share_external_bindings_and_skip_recompute_pass_zero_vv
 
     assert_eq!(primary_plan.passes.len(), 2);
     assert_eq!(secondary_plan.passes.len(), 1);
-    assert_eq!(secondary_plan.passes[0].name, "compose_output");
+    assert_eq!(secondary_plan.passes[0].name, "compose_secondary");
 
     let mut runner_primary =
         CustomStrategyRunner::new(harness.ctx.clone()).expect("primary runner");
@@ -526,7 +573,8 @@ fn primary_and_secondary_share_external_bindings_and_skip_recompute_pass_zero_vv
     let resource_table = SimpleDrawResourceTable::default();
     let empty_overrides = BTreeMap::new();
 
-    let primary_diag = submit_one_time(&harness.ctx, harness.command_pool, |cmd| {
+    let mut primary_diag = None;
+    submit_one_time(&harness.ctx, harness.command_pool, |cmd| {
         let (diag, _) = runner_primary.execute_plan(
             cmd,
             &primary_plan,
@@ -542,22 +590,43 @@ fn primary_and_secondary_share_external_bindings_and_skip_recompute_pass_zero_vv
                 Some(&world_state),
             )),
         )?;
-        Ok(diag)
+        primary_diag = Some(diag);
+        Ok(())
     })
     .expect("primary submit");
+    let primary_diag = primary_diag.expect("primary diagnostics");
 
     assert_eq!(primary_diag.passes.len(), 2);
     let published = world_state.lookup_bindings(device_raw, scene_domain_id);
-    assert!(
-        published.iter().any(|b| b.canvas_name == "ddgi_atlas"),
-        "primary must publish ddgi_atlas to SharedWorldStatePool"
-    );
+    let published_ddgi = published
+        .iter()
+        .find(|b| b.canvas_name == "ddgi_atlas")
+        .expect("primary must publish ddgi_atlas to SharedWorldStatePool");
+    assert_eq!(published_ddgi.publisher_viewport_id, Some(vp_primary));
+    let published_ddgi_image = published_ddgi.image;
 
     let secondary_captures = vec![(
         1u64,
-        PassCaptureTarget::pass_canvas("compose_output", "output_color"),
+        PassCaptureTarget::pass_canvas("compose_secondary", "output_color"),
     )];
-    let secondary_diag = submit_one_time(&harness.ctx, harness.command_pool, |cmd| {
+    let mut secondary_diag = None;
+    submit_one_time(&harness.ctx, harness.command_pool, |cmd| {
+        cmd_transition_image(
+            &harness.ctx.device,
+            cmd,
+            ImageBarrierDesc {
+                image: published_ddgi_image,
+                aspect: vk::ImageAspectFlags::COLOR,
+                old_layout: vk::ImageLayout::GENERAL,
+                new_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+                src_access: vk::AccessFlags2::SHADER_STORAGE_READ,
+                dst_stage: vk::PipelineStageFlags2::ALL_COMMANDS,
+                dst_access: vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                mip_levels: 1,
+                array_layers: 1,
+            },
+        );
         let (diag, _) = runner_secondary.execute_plan(
             cmd,
             &secondary_plan,
@@ -573,12 +642,14 @@ fn primary_and_secondary_share_external_bindings_and_skip_recompute_pass_zero_vv
                 Some(&world_state),
             )),
         )?;
-        Ok(diag)
+        secondary_diag = Some(diag);
+        Ok(())
     })
     .expect("secondary submit");
+    let secondary_diag = secondary_diag.expect("secondary diagnostics");
 
     assert_eq!(secondary_diag.passes.len(), 1);
-    assert_eq!(secondary_diag.passes[0].name, "compose_output");
+    assert_eq!(secondary_diag.passes[0].name, "compose_secondary");
     assert!(
         runner_secondary.vram_bytes() < runner_primary.vram_bytes(),
         "secondary must skip local ddgi_atlas allocation (secondary={} vs primary={})",
@@ -617,9 +688,9 @@ fn primary_and_secondary_share_external_bindings_and_skip_recompute_pass_zero_vv
 fn controller_and_pool_route_roles_domains_and_promotion() {
     let assets = SharedHostAssetPool::new();
     let world_state = SharedWorldStatePool::new();
-    let vp1 = ViewportId::from_raw(1);
-    let vp2 = ViewportId::from_raw(2);
-    let vp3 = ViewportId::from_raw(3);
+    let vp1 = ViewportId::new(1);
+    let vp2 = ViewportId::new(2);
+    let vp3 = ViewportId::new(3);
 
     let c1 = Viewport3DHostController::with_shared_pools(vp1, assets.clone(), world_state.clone());
     let c2 = Viewport3DHostController::with_shared_pools(vp2, assets.clone(), world_state.clone());
