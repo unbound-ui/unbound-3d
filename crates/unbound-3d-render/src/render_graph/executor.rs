@@ -3,9 +3,10 @@ use std::time::Instant;
 
 use ash::vk;
 
+use crate::contract::bindless::BindlessBufferHandle;
 use crate::contract::pass_desc::{
-    CanvasDimension, CanvasFormat, CanvasId, CanvasLifetime, HistoryResetReason, LoadOp, PassDesc,
-    PassKind, PassResourceAccess, StoreOp,
+    CanvasDimension, CanvasFormat, CanvasId, CanvasLifetime, HistoryResetReason, LoadOp,
+    PassBufferAccess, PassDesc, PassKind, PassResourceAccess, StoreOp,
 };
 use crate::contract::strategy::StrategyFramePlan;
 use crate::diagnostics::{CullingDiagnostics, RenderDiagnosticsSnapshot};
@@ -24,8 +25,8 @@ use crate::render_graph::{
     CompiledRenderGraph, PassExecutionStats, PassId, RenderGraphError, ResourceId, ResourceState,
 };
 use crate::vk_helpers::{
-    DeviceContext, GpuBuffer, ImageBarrierDesc, cmd_transition_image, cmd_transition_images,
-    submit_one_time,
+    BufferBarrierDesc, DeviceContext, GpuBuffer, ImageBarrierDesc, cmd_pipeline_buffer_barriers,
+    cmd_transition_image, cmd_transition_images, submit_one_time,
 };
 
 pub struct PassExecutionContext<'a> {
@@ -213,12 +214,43 @@ impl RenderGraphExecutor {
     where
         F: FnMut(&mut PassExecutionContext<'_>) -> RenderResult<PassExecutionStats>,
     {
-        let (snapshot, _pending) = self.execute_plan_with_captures(
+        let (snapshot, _pending) = self.execute_plan_with_captures_and_buffers(
             cmd,
             plan,
             viewport_width,
             viewport_height,
             external_bindings,
+            &[],
+            &[],
+            record_pass,
+        )?;
+        Ok(snapshot)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors execute_plan with explicit Bindless buffer bindings for automatic Synchronization2 buffer barriers"
+    )]
+    pub fn execute_plan_with_buffers<F>(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        plan: &StrategyFramePlan,
+        viewport_width: u32,
+        viewport_height: u32,
+        external_bindings: &[(CanvasId, ResolvedCanvas)],
+        buffer_bindings: &[(BindlessBufferHandle, vk::Buffer)],
+        record_pass: F,
+    ) -> RenderResult<RenderDiagnosticsSnapshot>
+    where
+        F: FnMut(&mut PassExecutionContext<'_>) -> RenderResult<PassExecutionStats>,
+    {
+        let (snapshot, _pending) = self.execute_plan_with_captures_and_buffers(
+            cmd,
+            plan,
+            viewport_width,
+            viewport_height,
+            external_bindings,
+            buffer_bindings,
             &[],
             record_pass,
         )?;
@@ -302,6 +334,33 @@ impl RenderGraphExecutor {
         viewport_width: u32,
         viewport_height: u32,
         external_bindings: &[(CanvasId, ResolvedCanvas)],
+        captures: &[PassCaptureTarget],
+        record_pass: F,
+    ) -> RenderResult<(RenderDiagnosticsSnapshot, Vec<PendingCaptureReadback>)>
+    where
+        F: FnMut(&mut PassExecutionContext<'_>) -> RenderResult<PassExecutionStats>,
+    {
+        self.execute_plan_with_captures_and_buffers(
+            cmd,
+            plan,
+            viewport_width,
+            viewport_height,
+            external_bindings,
+            &[],
+            captures,
+            record_pass,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub fn execute_plan_with_captures_and_buffers<F>(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        plan: &StrategyFramePlan,
+        viewport_width: u32,
+        viewport_height: u32,
+        external_bindings: &[(CanvasId, ResolvedCanvas)],
+        buffer_bindings: &[(BindlessBufferHandle, vk::Buffer)],
         captures: &[PassCaptureTarget],
         mut record_pass: F,
     ) -> RenderResult<(RenderDiagnosticsSnapshot, Vec<PendingCaptureReadback>)>
@@ -503,6 +562,12 @@ impl RenderGraphExecutor {
             }
         }
 
+        let buffer_map: BTreeMap<BindlessBufferHandle, vk::Buffer> =
+            buffer_bindings.iter().copied().collect();
+        let mut buffer_last_state: BTreeMap<
+            BindlessBufferHandle,
+            (vk::PipelineStageFlags2, vk::AccessFlags2, bool),
+        > = BTreeMap::new();
         let mut pass_stats = Vec::with_capacity(compiled.execution_order().len());
         let mut indexed_pending: Vec<(usize, PendingCaptureReadback)> =
             Vec::with_capacity(captures.len());
@@ -548,6 +613,67 @@ impl RenderGraphExecutor {
             let pass_desc = plan.passes.get(pass_id.0 as usize);
             let pass_kind = compiled.pass_kind(pass_id);
             let pass_name = compiled.pass_name(pass_id).unwrap_or("<unknown>");
+
+            if let Some(desc) = pass_desc
+                && !desc.buffer_accesses.is_empty()
+            {
+                let mut buf_barriers: Vec<BufferBarrierDesc> =
+                    Vec::with_capacity(desc.buffer_accesses.len());
+                for binding in &desc.buffer_accesses {
+                    let Some(&vk_buf) = buffer_map.get(&binding.buffer) else {
+                        destroy_indexed_pending(&self.ctx.device, indexed_pending);
+                        return Err(RenderError::InvalidInput(format!(
+                            "pass '{pass_name}' buffer_accesses references unbound buffer {}",
+                            binding.buffer
+                        )));
+                    };
+                    if vk_buf == vk::Buffer::null() {
+                        destroy_indexed_pending(&self.ctx.device, indexed_pending);
+                        return Err(RenderError::InvalidInput(format!(
+                            "pass '{pass_name}' buffer_accesses buffer {} resolved to null vk::Buffer",
+                            binding.buffer
+                        )));
+                    }
+                    let (dst_stage, dst_access) =
+                        map_buffer_access_to_vk(pass_kind, binding.access);
+                    let is_write = binding.access.is_write();
+                    if let Some(&(src_stage, src_access, prev_was_write)) =
+                        buffer_last_state.get(&binding.buffer)
+                        && (prev_was_write || is_write)
+                    {
+                        buf_barriers.push(BufferBarrierDesc {
+                            buffer: vk_buf,
+                            src_stage,
+                            src_access: if prev_was_write {
+                                src_access
+                            } else {
+                                vk::AccessFlags2::NONE
+                            },
+                            dst_stage,
+                            dst_access,
+                            offset: binding.offset_bytes,
+                            size: if binding.size_bytes == 0 {
+                                vk::WHOLE_SIZE
+                            } else {
+                                binding.size_bytes
+                            },
+                        });
+                    }
+                    buffer_last_state
+                        .entry(binding.buffer)
+                        .and_modify(|entry| {
+                            if is_write || entry.2 {
+                                *entry = (dst_stage, dst_access, is_write);
+                            } else {
+                                entry.0 |= dst_stage;
+                                entry.1 |= dst_access;
+                            }
+                        })
+                        .or_insert((dst_stage, dst_access, is_write));
+                }
+                cmd_pipeline_buffer_barriers(&self.ctx.device, cmd, &buf_barriers);
+            }
+
             let pass_start = Instant::now();
 
             let pass_result = if pass_kind == PassKind::Graphics
@@ -763,6 +889,42 @@ impl RenderGraphExecutor {
 impl Drop for RenderGraphExecutor {
     fn drop(&mut self) {
         self.destroy();
+    }
+}
+
+fn map_buffer_access_to_vk(
+    pass_kind: PassKind,
+    access: PassBufferAccess,
+) -> (vk::PipelineStageFlags2, vk::AccessFlags2) {
+    let shader_stage = match pass_kind {
+        PassKind::Compute => vk::PipelineStageFlags2::COMPUTE_SHADER,
+        PassKind::Graphics => {
+            vk::PipelineStageFlags2::VERTEX_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER
+        }
+    };
+    match access {
+        PassBufferAccess::ShaderRead => (shader_stage, vk::AccessFlags2::SHADER_STORAGE_READ),
+        PassBufferAccess::ShaderWrite => (shader_stage, vk::AccessFlags2::SHADER_STORAGE_WRITE),
+        PassBufferAccess::ShaderReadWrite => (
+            shader_stage,
+            vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+        ),
+        PassBufferAccess::IndirectCommandRead => (
+            vk::PipelineStageFlags2::DRAW_INDIRECT,
+            vk::AccessFlags2::INDIRECT_COMMAND_READ,
+        ),
+        PassBufferAccess::VertexOrIndexRead => (
+            vk::PipelineStageFlags2::VERTEX_ATTRIBUTE_INPUT | vk::PipelineStageFlags2::INDEX_INPUT,
+            vk::AccessFlags2::VERTEX_ATTRIBUTE_READ | vk::AccessFlags2::INDEX_READ,
+        ),
+        PassBufferAccess::TransferSrc => (
+            vk::PipelineStageFlags2::TRANSFER,
+            vk::AccessFlags2::TRANSFER_READ,
+        ),
+        PassBufferAccess::TransferDst => (
+            vk::PipelineStageFlags2::TRANSFER,
+            vk::AccessFlags2::TRANSFER_WRITE,
+        ),
     }
 }
 

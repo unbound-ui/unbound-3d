@@ -34,17 +34,13 @@ pub struct StrategyFrameInput {
     pub prev_view_proj: Option<[[f32; 4]; 4]>,
     #[serde(default)]
     pub jitter_ndc: [f32; 2],
-    /// Previous frame subpixel NDC jitter offset (defaults to `[0.0, 0.0]`).
     #[serde(default)]
     pub prev_jitter_ndc: [f32; 2],
-    /// Whether cross-frame history canvases are valid for this frame
-    /// (synchronized with `RenderGraphExecutor::is_history_valid()` and mapped to `CAMERA_HISTORY_VALID`).
     #[serde(default)]
     pub history_valid: bool,
 }
 
 impl StrategyFrameInput {
-    /// Constructs a style-neutral frame input for the given viewport dimensions.
     #[must_use]
     pub fn new(viewport_width: u32, viewport_height: u32) -> Self {
         Self {
@@ -64,14 +60,12 @@ impl StrategyFrameInput {
         }
     }
 
-    /// Sets the previous-frame unjittered view-projection matrix (`None` indicates first frame or cut).
     #[must_use]
     pub const fn with_prev_view_proj(mut self, prev_view_proj: Option<[[f32; 4]; 4]>) -> Self {
         self.prev_view_proj = prev_view_proj;
         self
     }
 
-    /// Sets current and previous NDC subpixel jitter offsets.
     #[must_use]
     pub const fn with_jitter_ndc(
         mut self,
@@ -83,14 +77,12 @@ impl StrategyFrameInput {
         self
     }
 
-    /// Sets whether temporal history canvases are valid for this frame.
     #[must_use]
     pub const fn with_history_valid(mut self, history_valid: bool) -> Self {
         self.history_valid = history_valid;
         self
     }
 
-    /// Returns whether this frame carries a valid finite previous-frame view-projection matrix.
     #[inline]
     #[must_use]
     pub fn has_valid_camera_history(&self) -> bool {
@@ -98,7 +90,6 @@ impl StrategyFrameInput {
             .is_some_and(|m| m.iter().flatten().all(|v| v.is_finite()))
     }
 
-    /// Returns the `CameraUniform.history_flags` bitmask (`CAMERA_HISTORY_VALID` when valid).
     #[inline]
     #[must_use]
     pub const fn effective_history_flags(&self) -> u32 {
@@ -109,7 +100,6 @@ impl StrategyFrameInput {
         }
     }
 
-    /// Builds a [`CameraUniform`] synchronized with this frame input and `history_valid` state.
     #[must_use]
     pub fn build_camera_uniform(&self) -> CameraUniform {
         let w = self.viewport_width.max(1) as f32;
@@ -310,6 +300,15 @@ impl StrategyFramePlan {
                 }
             }
 
+            for buf_binding in &pass.buffer_accesses {
+                if !buf_binding.buffer.is_valid() {
+                    return Err(RenderError::InvalidInput(format!(
+                        "pass '{}' declares invalid BindlessBufferHandle in buffer_accesses",
+                        pass.name
+                    )));
+                }
+            }
+
             for cmd in &pass.commands {
                 match (pass.kind, cmd) {
                     (PassKind::Graphics, PassCommand::Draw(draw)) => {
@@ -356,7 +355,44 @@ impl StrategyFramePlan {
                             pipeline.push_constant_size(),
                         )?;
                     }
-                    (PassKind::Graphics, PassCommand::DispatchCompute(_)) => {
+                    (PassKind::Compute, PassCommand::DispatchComputeIndirect(dispatch)) => {
+                        let Some(pipeline) = self.pipelines.get(dispatch.pipeline.raw() as usize)
+                        else {
+                            return Err(RenderError::InvalidInput(format!(
+                                "compute pass '{}' references out-of-bounds pipeline {}",
+                                pass.name,
+                                dispatch.pipeline.raw()
+                            )));
+                        };
+                        if !matches!(pipeline, ShaderPipelineDesc::Compute(_)) {
+                            return Err(RenderError::InvalidInput(format!(
+                                "compute pass '{}' cannot bind graphics pipeline {}",
+                                pass.name,
+                                dispatch.pipeline.raw()
+                            )));
+                        }
+                        if !dispatch.indirect_buffer.is_valid() {
+                            return Err(RenderError::InvalidInput(format!(
+                                "compute pass '{}' DispatchComputeIndirect requires a valid indirect_buffer",
+                                pass.name
+                            )));
+                        }
+                        if !dispatch.offset_bytes.is_multiple_of(4) {
+                            return Err(RenderError::InvalidInput(format!(
+                                "compute pass '{}' DispatchComputeIndirect offset_bytes ({}) must be 4-byte aligned",
+                                pass.name, dispatch.offset_bytes
+                            )));
+                        }
+                        validate_push_constants(
+                            &pass.name,
+                            &dispatch.push_constants,
+                            pipeline.push_constant_size(),
+                        )?;
+                    }
+                    (
+                        PassKind::Graphics,
+                        PassCommand::DispatchCompute(_) | PassCommand::DispatchComputeIndirect(_),
+                    ) => {
                         return Err(RenderError::InvalidInput(format!(
                             "graphics pass '{}' cannot execute DispatchCompute command",
                             pass.name
@@ -524,6 +560,7 @@ mod tests {
                     canvas: history_id,
                     access: PassResourceAccess::StorageWrite,
                 }],
+                buffer_accesses: Vec::new(),
                 color_attachments: Vec::new(),
                 depth_stencil_attachment: None,
                 side_effect: false,
@@ -552,6 +589,7 @@ mod tests {
                         access: PassResourceAccess::ColorAttachmentWrite,
                     },
                 ],
+                buffer_accesses: Vec::new(),
                 color_attachments: vec![ColorAttachmentDesc {
                     canvas: output_id,
                     load_op: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),

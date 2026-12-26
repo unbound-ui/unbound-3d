@@ -179,17 +179,12 @@ pub struct MixedStyleConfig {
     pub sky_config: SkyAtmosphereConfig,
     pub height_fog_config: HeightFogPassConfig,
     pub bloom_tonemap_config: BloomTonemapConfig,
-    /// Whether `SkyAtmospherePart` is enabled (default `true`).
     pub sky_enabled: bool,
-    /// Whether core passes allow offscreen intermediate capture.
     pub capture_output: bool,
-    /// Optional Reflection Probe and SH9 Volume bindless handles forwarded into `EnvironmentConstants`.
     #[serde(default)]
     pub gi_probe_bindings: GiProbeBindings,
-    /// Optional Hi-Z depth pyramid configuration (`None` or `enabled == false` skips canvas and pass).
     #[serde(default)]
     pub hiz_config: Option<HiZPyramidConfig>,
-    /// Optional SSR configuration (`None` or `enabled == false` skips canvas and pass).
     #[serde(default)]
     pub ssr_config: Option<SsrConfig>,
 }
@@ -330,15 +325,10 @@ pub struct MixedStyleFrameTopology {
     pub gtao_compute_pass_name: Option<String>,
     pub gtao_blur_pass_name: Option<String>,
     pub hdr_color_canvas: CanvasId,
-    /// Post-fog linear HDR canvas handle.
     pub post_fog_hdr_canvas: CanvasId,
-    /// Optional Hi-Z pyramid compute pass name when enabled.
     pub hiz_pass_name: Option<String>,
-    /// Optional SSR trace compute pass name when enabled.
     pub ssr_trace_pass_name: Option<String>,
-    /// Optional SSR composite fragment pass name when enabled.
     pub ssr_composite_pass_name: Option<String>,
-    /// Final bloom and tonemap pass names.
     pub bloom_tonemap_pass_names: Vec<String>,
 }
 
@@ -641,6 +631,7 @@ impl RenderStrategy for MixedStyleStrategy {
                         access: PassResourceAccess::DepthStencilRead,
                     },
                 ],
+                buffer_accesses: Vec::new(),
                 color_attachments: vec![ColorAttachmentDesc {
                     canvas: hdr_color_canvas,
                     load_op: LoadOp::Clear(self.config.clear_color),
@@ -732,6 +723,7 @@ impl RenderStrategy for MixedStyleStrategy {
                         access: PassResourceAccess::DepthStencilRead,
                     },
                 ],
+                buffer_accesses: Vec::new(),
                 color_attachments: vec![ColorAttachmentDesc {
                     canvas: hdr_color_canvas,
                     load_op: toon_load_op,
@@ -802,6 +794,7 @@ impl RenderStrategy for MixedStyleStrategy {
                         access: PassResourceAccess::DepthStencilRead,
                     },
                 ],
+                buffer_accesses: Vec::new(),
                 color_attachments: vec![ColorAttachmentDesc {
                     canvas: hdr_color_canvas,
                     load_op: outline_load_op,
@@ -828,8 +821,6 @@ impl RenderStrategy for MixedStyleStrategy {
             });
         }
 
-        // Optional Stage 4d: Hi-Z depth pyramid and SSR energy-conserving composite.
-        // Skips all canvas allocations (including History canvases) when disabled.
         let ssr_enabled = self.config.ssr_config.as_ref().is_some_and(|c| c.enabled);
         let hiz_enabled = ssr_enabled || self.config.hiz_config.as_ref().is_some_and(|c| c.enabled);
         let hiz_out = if hiz_enabled {
@@ -855,7 +846,6 @@ impl RenderStrategy for MixedStyleStrategy {
             let mv_params = MotionVectorsFrameParams::from_frame_input(view_proj, input);
             let mv_out = mv_part.attach(&mut plan, prepass_out.depth_canvas, &mv_params, &[])?;
 
-            // Clear a transient Split-Specular-IBL canvas without expanding the 128B Push Constants.
             let spec_ibl_canvas = plan.add_canvas(CanvasDesc {
                 name: "mixed_spec_ibl_after_probe".to_owned(),
                 format: CanvasFormat::Rgba16Float,
@@ -873,6 +863,7 @@ impl RenderStrategy for MixedStyleStrategy {
                     canvas: spec_ibl_canvas,
                     access: PassResourceAccess::ColorAttachmentWrite,
                 }],
+                buffer_accesses: Vec::new(),
                 color_attachments: vec![ColorAttachmentDesc {
                     canvas: spec_ibl_canvas,
                     load_op: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
@@ -917,7 +908,6 @@ impl RenderStrategy for MixedStyleStrategy {
             (hdr_color_canvas, None, None)
         };
 
-        // 5a. Shared procedural sky atmosphere (far-plane depth test, never occludes foreground).
         if self.config.sky_enabled {
             let _sky_out = self.sky.attach(
                 &mut plan,
@@ -929,7 +919,6 @@ impl RenderStrategy for MixedStyleStrategy {
             )?;
         }
 
-        // 5b. Shared height fog post-process (consumes HDR color + prepass depth -> hdr_fog_color).
         let fog_out = self.height_fog.attach_transient(
             &mut plan,
             post_ssr_hdr_canvas,
@@ -940,7 +929,6 @@ impl RenderStrategy for MixedStyleStrategy {
             height,
         )?;
 
-        // 5c. Shared Bloom + ACES Filmic Tonemap (strictly outputs SrgbEncodedUnorm8).
         let bloom_out = self.bloom_tonemap.attach(
             &mut plan,
             fog_out.output_canvas,
@@ -1249,7 +1237,9 @@ mod tests {
                         } => assert!(cast_shadow_only),
                         _ => panic!("csm pass must use FilteredSortedInstances"),
                     },
-                    PassCommand::DispatchCompute(_) => panic!("csm pass must be graphics"),
+                    PassCommand::DispatchCompute(_) | PassCommand::DispatchComputeIndirect(_) => {
+                        panic!("csm pass must be graphics")
+                    }
                 }
             }
         }

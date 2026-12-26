@@ -342,6 +342,7 @@ impl MotionVectorsPart {
                     access: PassResourceAccess::ColorAttachmentWrite,
                 },
             ],
+            buffer_accesses: Vec::new(),
             color_attachments: vec![ColorAttachmentDesc {
                 canvas: motion_canvas,
                 load_op: LoadOp::Clear([0.0, 0.0, 0.0, 0.0]),
@@ -444,6 +445,7 @@ impl MotionVectorsPart {
                         access: PassResourceAccess::DepthStencilRead,
                     },
                 ],
+                buffer_accesses: Vec::new(),
                 color_attachments: vec![ColorAttachmentDesc {
                     canvas: motion_canvas,
                     load_op: LoadOp::Load,

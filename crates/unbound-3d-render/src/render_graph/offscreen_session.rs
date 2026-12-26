@@ -11,7 +11,7 @@ use crate::contract::strategy::{RenderStrategy, StrategyFrameInput, StrategyFram
 use crate::diagnostics::RenderDiagnosticsSnapshot;
 use crate::draw_primitives::{
     MeshDrawBinding, RenderableInstanceEntry, SimpleDrawResourceTable, record_dispatch_compute,
-    record_draw_command,
+    record_dispatch_compute_indirect, record_draw_command,
 };
 use crate::error::{RenderError, RenderResult};
 use crate::headless::HeadlessDevice;
@@ -165,20 +165,15 @@ impl OffscreenGraphSession {
             .set_filtered_instances(instances, None, 1);
     }
 
-    /// Returns whether cross-frame history canvases are currently valid in the underlying executor.
     #[must_use]
     pub const fn is_history_valid(&self) -> bool {
         self.executor.is_history_valid()
     }
 
-    /// Explicitly invalidates cross-frame history canvases with the given reset reason.
     pub fn invalidate_history(&mut self, reason: crate::contract::pass_desc::HistoryResetReason) {
         self.executor.invalidate_history(reason);
     }
 
-    /// Executes a single [`RenderStrategy`] frame plan and reads back requested pass captures.
-    ///
-    /// Synchronizes `input.history_valid` with `executor.is_history_valid()` before building the plan.
     pub fn execute_strategy_with_captures<S: RenderStrategy>(
         &mut self,
         strategy: &mut S,
@@ -387,6 +382,7 @@ fn record_pass_commands(
         let pipeline_handle: ShaderPipelineHandle = match cmd {
             PassCommand::Draw(draw) => draw.pipeline,
             PassCommand::DispatchCompute(dispatch) => dispatch.pipeline,
+            PassCommand::DispatchComputeIndirect(dispatch) => dispatch.pipeline,
         };
         let p_idx = pipeline_handle.raw() as usize;
         let p_info = compiled_pipelines.get(p_idx).ok_or_else(|| {
@@ -438,6 +434,16 @@ fn record_pass_commands(
             }
             PassCommand::DispatchCompute(dispatch) => {
                 record_dispatch_compute(pass_ctx.device, pass_ctx.cmd, p_info, dispatch)?;
+                total_draw_calls = total_draw_calls.saturating_add(1);
+            }
+            PassCommand::DispatchComputeIndirect(dispatch) => {
+                record_dispatch_compute_indirect(
+                    pass_ctx.device,
+                    pass_ctx.cmd,
+                    p_info,
+                    dispatch,
+                    resource_table,
+                )?;
                 total_draw_calls = total_draw_calls.saturating_add(1);
             }
         }

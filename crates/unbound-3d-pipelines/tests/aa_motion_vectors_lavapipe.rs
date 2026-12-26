@@ -123,6 +123,7 @@ impl RenderStrategy for DiagonalAntiAliasingStrategy {
                 canvas: ldr_canvas,
                 access: PassResourceAccess::ColorAttachmentWrite,
             }],
+            buffer_accesses: Vec::new(),
             color_attachments: vec![ColorAttachmentDesc {
                 canvas: ldr_canvas,
                 load_op: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
@@ -411,6 +412,7 @@ impl RenderStrategy for MotionVectorsTestStrategy {
                         access: PassResourceAccess::DepthStencilWrite,
                     },
                 ],
+                buffer_accesses: Vec::new(),
                 color_attachments: vec![ColorAttachmentDesc {
                     canvas: prepass_out.normal_canvas,
                     load_op: LoadOp::Load,
@@ -448,6 +450,7 @@ impl RenderStrategy for MotionVectorsTestStrategy {
                 canvas: output_canvas,
                 access: PassResourceAccess::ColorAttachmentWrite,
             }],
+            buffer_accesses: Vec::new(),
             color_attachments: vec![ColorAttachmentDesc {
                 canvas: output_canvas,
                 load_op: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),

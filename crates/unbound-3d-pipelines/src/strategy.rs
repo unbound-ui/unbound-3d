@@ -144,29 +144,24 @@ impl DefaultPbrStrategy {
         &self.light_buffer
     }
 
-    /// Updates the multi-light GPU light buffer snapshot.
     pub fn set_light_buffer(&mut self, light_buffer: GpuLightBuffer) {
         self.light_buffer = light_buffer;
     }
 
-    /// Returns the currently bound Reflection Probe and SH9 Volume bindless handles.
     #[must_use]
     pub const fn gi_probe_bindings(&self) -> GiProbeBindings {
         self.gi_probe_bindings
     }
 
-    /// Updates Reflection Probe and SH9 Volume bindless handles forwarded into `EnvironmentConstants`.
     pub fn set_gi_probe_bindings(&mut self, bindings: GiProbeBindings) {
         self.gi_probe_bindings = bindings;
     }
 
-    /// Returns the optional Hi-Z depth pyramid configuration (`None` disables Hi-Z).
     #[must_use]
     pub const fn hiz_config(&self) -> Option<&HiZPyramidConfig> {
         self.hiz_config.as_ref()
     }
 
-    /// Updates the optional Hi-Z depth pyramid configuration (Fail-Fast validated).
     pub fn set_hiz_config(&mut self, config: Option<HiZPyramidConfig>) -> RenderResult<()> {
         if let Some(cfg) = &config {
             cfg.validate()?;
@@ -175,13 +170,11 @@ impl DefaultPbrStrategy {
         Ok(())
     }
 
-    /// Returns the optional SSR configuration (`None` disables SSR).
     #[must_use]
     pub const fn ssr_config(&self) -> Option<&SsrConfig> {
         self.ssr_config.as_ref()
     }
 
-    /// Updates the optional SSR configuration (Fail-Fast validated).
     pub fn set_ssr_config(&mut self, config: Option<SsrConfig>) -> RenderResult<()> {
         if let Some(cfg) = &config {
             cfg.validate()?;
@@ -190,14 +183,12 @@ impl DefaultPbrStrategy {
         Ok(())
     }
 
-    /// Returns whether SSR passes will be attached for the current configuration and debug mode.
     #[must_use]
     pub fn effective_ssr_enabled(&self) -> bool {
         self.ssr_config.as_ref().is_some_and(|cfg| cfg.enabled)
             && self.config.debug_mode == DebugShadingMode::SolidLit
     }
 
-    /// Returns whether Hi-Z pyramid passes will be attached for the current configuration.
     #[must_use]
     pub fn effective_hiz_enabled(&self) -> bool {
         self.effective_ssr_enabled() || self.hiz_config.as_ref().is_some_and(|cfg| cfg.enabled)
@@ -323,9 +314,6 @@ impl RenderStrategy for DefaultPbrStrategy {
             Vec::new()
         };
 
-        // Stage 2: Forward PBR main pass (linear HDR color, optional Split-Specular-IBL MRT,
-        // and Reverse-Z depth). When SSR is enabled, attach DepthNormalPrepass + MotionVectors +
-        // Hi-Z Pyramid and route `spec_ibl_after_probe` into `SsrPart`.
         let sky_enabled = self.effective_sky_enabled();
         let ssr_enabled = self.effective_ssr_enabled();
         let hiz_enabled = self.effective_hiz_enabled();
@@ -429,6 +417,7 @@ impl RenderStrategy for DefaultPbrStrategy {
             name: "main_hdr_pbr".to_owned(),
             kind: PassKind::Graphics,
             accesses: main_accesses,
+            buffer_accesses: Vec::new(),
             color_attachments: main_color_attachments,
             depth_stencil_attachment: Some(DepthStencilAttachmentDesc {
                 canvas: hdr_depth_id,
@@ -451,7 +440,6 @@ impl RenderStrategy for DefaultPbrStrategy {
             commands: Vec::new(),
         });
 
-        // Optional Stage 2b: Hi-Z depth pyramid and SSR energy-conserving composite.
         let hiz_out = if hiz_enabled {
             let mut hiz_cfg = self
                 .hiz_config
@@ -503,7 +491,6 @@ impl RenderStrategy for DefaultPbrStrategy {
             hdr_color_id
         };
 
-        // Stage 3: Procedural sky atmosphere (SolidLit only, Reverse-Z read-only depth test).
         if sky_enabled && let Some(sky_cfg) = &self.sky_atmosphere {
             let mut effective_sky = sky_cfg.clone();
             effective_sky.reverse_z = true;
@@ -519,7 +506,6 @@ impl RenderStrategy for DefaultPbrStrategy {
             )?;
         }
 
-        // Stage 4: HDR Bloom downsample/upsample chain + ACES Filmic Tonemap (SrgbEncodedUnorm8).
         let mut effective_bloom = self.bloom_config.clone();
         effective_bloom.bloom_enabled = self.effective_bloom_enabled();
         effective_bloom.apply_srgb_encoding = true;

@@ -2186,6 +2186,7 @@ mod tests {
                         canvas: out_id,
                         access: PassResourceAccess::ColorAttachmentWrite,
                     }],
+                    buffer_accesses: Vec::new(),
                     color_attachments: vec![ColorAttachmentDesc {
                         canvas: out_id,
                         load_op: LoadOp::Clear([0.1, 0.7, 0.3, 1.0]),

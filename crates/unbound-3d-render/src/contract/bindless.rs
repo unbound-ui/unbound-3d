@@ -119,6 +119,12 @@ define_bindless_handle!(BindlessSamplerHandle, "BindlessSamplerHandle");
 
 define_bindless_handle!(BindlessCubemapHandle, "BindlessCubemapHandle");
 
+define_bindless_handle!(BindlessTexture3dHandle, "BindlessTexture3dHandle");
+
+define_bindless_handle!(BindlessStorageImage2dHandle, "BindlessStorageImage2dHandle");
+
+define_bindless_handle!(BindlessStorageImage3dHandle, "BindlessStorageImage3dHandle");
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BindlessHandleKind {
     Texture,
@@ -126,6 +132,9 @@ pub enum BindlessHandleKind {
     Sampler,
     Material,
     Cubemap,
+    Texture3d,
+    StorageImage2d,
+    StorageImage3d,
 }
 
 pub trait BindlessResourcePool: Send + Sync {
@@ -140,6 +149,18 @@ pub trait BindlessResourcePool: Send + Sync {
     fn is_material_valid(&self, handle: MaterialHandle) -> bool;
 
     fn is_cubemap_valid(&self, _handle: BindlessCubemapHandle) -> bool {
+        false
+    }
+
+    fn is_texture_3d_valid(&self, _handle: BindlessTexture3dHandle) -> bool {
+        false
+    }
+
+    fn is_storage_image_2d_valid(&self, _handle: BindlessStorageImage2dHandle) -> bool {
+        false
+    }
+
+    fn is_storage_image_3d_valid(&self, _handle: BindlessStorageImage3dHandle) -> bool {
         false
     }
 }

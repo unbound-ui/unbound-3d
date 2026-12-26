@@ -469,6 +469,9 @@ fn headless_renderer_enables_vulkan13_bindless_on_lavapipe() {
 fn bindless_e2e_multi_texture_material_and_custom_ssbo_with_validation_layer() {
     let config = BindlessPoolConfig {
         max_textures: 64,
+        max_textures_3d: 16,
+        max_storage_images_2d: 16,
+        max_storage_images_3d: 8,
         max_cubemaps: 16,
         max_samplers: 16,
         max_storage_buffers: 32,
@@ -842,6 +845,9 @@ fn create_test_cubemap_rgba16f(
 fn bindless_e2e_cubemap_sampling_replace_and_two_phase_reclaim_with_validation_layer() {
     let config = BindlessPoolConfig {
         max_textures: 64,
+        max_textures_3d: 16,
+        max_storage_images_2d: 16,
+        max_storage_images_3d: 8,
         max_cubemaps: 16,
         max_samplers: 16,
         max_storage_buffers: 32,

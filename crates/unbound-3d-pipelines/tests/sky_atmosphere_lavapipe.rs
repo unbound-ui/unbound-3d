@@ -165,6 +165,7 @@ impl RenderStrategy for ForegroundWithSkyStrategy {
                 canvas: hdr_canvas,
                 access: PassResourceAccess::ColorAttachmentWrite,
             }],
+            buffer_accesses: Vec::new(),
             color_attachments: vec![ColorAttachmentDesc {
                 canvas: hdr_canvas,
                 load_op: LoadOp::Clear(self.foreground_hdr_color),

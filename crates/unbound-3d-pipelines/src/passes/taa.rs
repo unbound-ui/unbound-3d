@@ -640,6 +640,7 @@ impl TaaPart {
             name: self.config.resolve_pass_name.clone(),
             kind: PassKind::Graphics,
             accesses: resolve_accesses,
+            buffer_accesses: Vec::new(),
             color_attachments: vec![ColorAttachmentDesc {
                 canvas: history_hdr_canvas,
                 load_op: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
@@ -712,6 +713,7 @@ impl TaaPart {
                             access: PassResourceAccess::ColorAttachmentWrite,
                         },
                     ],
+                    buffer_accesses: Vec::new(),
                     color_attachments: vec![ColorAttachmentDesc {
                         canvas: dst_canvas,
                         load_op: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),

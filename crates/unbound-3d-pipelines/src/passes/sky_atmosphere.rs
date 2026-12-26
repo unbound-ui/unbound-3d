@@ -366,6 +366,7 @@ impl SkyAtmospherePart {
             name: self.config.pass_name.clone(),
             kind: PassKind::Graphics,
             accesses,
+            buffer_accesses: Vec::new(),
             color_attachments: vec![ColorAttachmentDesc {
                 canvas: hdr_canvas,
                 load_op: color_load_op,

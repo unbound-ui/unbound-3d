@@ -666,12 +666,10 @@ impl CustomStrategyRunner {
         self.executor.vram_bytes()
     }
 
-    /// Clears the last presented output view cache.
     pub(crate) fn clear_last_output(&mut self) {
         self.last_output_view = None;
     }
 
-    /// Returns whether cross-frame history canvases are currently valid in the render graph executor.
     #[must_use]
     pub(crate) const fn is_history_valid(&self) -> bool {
         self.executor.is_history_valid()
@@ -1203,6 +1201,7 @@ fn record_custom_pass_commands(
         let pipeline_handle: ShaderPipelineHandle = match cmd {
             PassCommand::Draw(draw) => draw.pipeline,
             PassCommand::DispatchCompute(dispatch) => dispatch.pipeline,
+            PassCommand::DispatchComputeIndirect(dispatch) => dispatch.pipeline,
         };
         let p_idx = pipeline_handle.raw() as usize;
         let p_info = compiled_pipelines.get(p_idx).ok_or_else(|| {
@@ -1250,6 +1249,16 @@ fn record_custom_pass_commands(
             }
             PassCommand::DispatchCompute(dispatch) => {
                 record_dispatch_compute(pass_ctx.device, pass_ctx.cmd, p_info, dispatch)?;
+                total_draw_calls = total_draw_calls.saturating_add(1);
+            }
+            PassCommand::DispatchComputeIndirect(dispatch) => {
+                unbound_3d_render::record_dispatch_compute_indirect(
+                    pass_ctx.device,
+                    pass_ctx.cmd,
+                    p_info,
+                    dispatch,
+                    resource_table,
+                )?;
                 total_draw_calls = total_draw_calls.saturating_add(1);
             }
         }

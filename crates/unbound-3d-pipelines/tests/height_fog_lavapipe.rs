@@ -131,6 +131,7 @@ impl RenderStrategy for SyntheticHeightFogStrategy {
                     access: PassResourceAccess::DepthStencilWrite,
                 },
             ],
+            buffer_accesses: Vec::new(),
             color_attachments: vec![ColorAttachmentDesc {
                 canvas: scene_hdr,
                 load_op: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),

@@ -85,6 +85,7 @@ fn append_clear_output_pass(plan: &mut StrategyFramePlan, clear_rgba: [f32; 4]) 
             canvas: output_canvas,
             access: PassResourceAccess::ColorAttachmentWrite,
         }],
+        buffer_accesses: Vec::new(),
         color_attachments: vec![ColorAttachmentDesc {
             canvas: output_canvas,
             load_op: LoadOp::Clear(clear_rgba),
@@ -207,6 +208,7 @@ impl RenderStrategy for HdrBloomOnlyStrategy {
                 canvas: hdr_canvas,
                 access: PassResourceAccess::ColorAttachmentWrite,
             }],
+            buffer_accesses: Vec::new(),
             color_attachments: vec![ColorAttachmentDesc {
                 canvas: hdr_canvas,
                 load_op: LoadOp::Clear(self.hdr_clear),
@@ -283,6 +285,7 @@ impl RenderStrategy for CombinedNonPbrStrategy {
                 canvas: hdr_canvas,
                 access: PassResourceAccess::ColorAttachmentWrite,
             }],
+            buffer_accesses: Vec::new(),
             color_attachments: vec![ColorAttachmentDesc {
                 canvas: hdr_canvas,
                 load_op: LoadOp::Clear([3.5, 0.4, 0.2, 1.0]),
@@ -313,6 +316,7 @@ impl RenderStrategy for CombinedNonPbrStrategy {
                     canvas: unused_mask,
                     access: PassResourceAccess::ColorAttachmentWrite,
                 }],
+                buffer_accesses: Vec::new(),
                 color_attachments: vec![ColorAttachmentDesc {
                     canvas: unused_mask,
                     load_op: LoadOp::Clear([1.0, 0.0, 1.0, 1.0]),

@@ -464,6 +464,7 @@ impl TransparentRefractionPart {
                     access: PassResourceAccess::DepthStencilRead,
                 },
             ],
+            buffer_accesses: Vec::new(),
             color_attachments: vec![ColorAttachmentDesc {
                 canvas: color_target,
                 load_op: LoadOp::Load,
@@ -660,6 +661,7 @@ impl TransparentRefractionPart {
                     access: PassResourceAccess::DepthStencilRead,
                 },
             ],
+            buffer_accesses: Vec::new(),
             color_attachments: vec![ColorAttachmentDesc {
                 canvas: color_target,
                 load_op: LoadOp::Load,

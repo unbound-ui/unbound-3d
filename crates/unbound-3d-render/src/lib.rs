@@ -26,7 +26,8 @@ pub use batching::{
 };
 pub use bindless::{
     BINDLESS_CUBEMAPS_BINDING, BINDLESS_MATERIALS_BINDING, BINDLESS_SAMPLERS_BINDING,
-    BINDLESS_SET_INDEX, BINDLESS_STORAGE_BUFFERS_BINDING, BINDLESS_TEXTURES_BINDING,
+    BINDLESS_SET_INDEX, BINDLESS_STORAGE_BUFFERS_BINDING, BINDLESS_STORAGE_IMAGES_2D_BINDING,
+    BINDLESS_STORAGE_IMAGES_3D_BINDING, BINDLESS_TEXTURES_3D_BINDING, BINDLESS_TEXTURES_BINDING,
     BindlessDeviceCapabilities, BindlessPoolConfig, BindlessPoolStats, BindlessReclaimStats,
     BindlessSamplerDesc, BindlessTextureUploadDesc, MATERIAL_SLOT_ALIGNMENT,
     RECOMMENDED_MIN_SAMPLED_IMAGES, VulkanBindlessPool, probe_bindless_capabilities,
@@ -35,12 +36,14 @@ pub use bindless::{
 };
 pub use contract::{
     BindlessBufferHandle, BindlessCubemapHandle, BindlessHandleKind, BindlessResourcePool,
-    BindlessSamplerHandle, BindlessTextureHandle, BlendFactor, BlendOp, BlendState, CanvasDesc,
+    BindlessSamplerHandle, BindlessStorageImage2dHandle, BindlessStorageImage3dHandle,
+    BindlessTexture3dHandle, BindlessTextureHandle, BlendFactor, BlendOp, BlendState, CanvasDesc,
     CanvasDimension, CanvasExtent, CanvasFormat, CanvasId, CanvasLifetime, CanvasUsage,
     ColorAttachmentDesc, ColorWriteMask, CompareOp, ComputePipelineDesc, DepthState,
-    DepthStencilAttachmentDesc, DispatchComputeCommand, DrawCommand, DrawPrimitive, DrawSortMode,
-    FrameGeneration, GraphicsPipelineDesc, HistoryResetReason, LoadOp, MaterialHandle,
-    OutputColorContract, PassCommand, PassDesc, PassKind, PassResourceAccess, PassResourceBinding,
+    DepthStencilAttachmentDesc, DispatchComputeCommand, DispatchComputeIndirectCommand,
+    DrawCommand, DrawPrimitive, DrawSortMode, FrameGeneration, GraphicsPipelineDesc,
+    HistoryResetReason, LoadOp, MaterialHandle, OutputColorContract, PassBufferAccess,
+    PassBufferBinding, PassCommand, PassDesc, PassKind, PassResourceAccess, PassResourceBinding,
     PolygonMode, PrimitiveTopology, RenderLayerMask, RenderStrategy, ShaderBindingDesc,
     ShaderBindingKind, ShaderModuleDesc, ShaderPipelineCacheKey, ShaderPipelineDesc,
     ShaderPipelineHandle, ShaderReflectionDesc, ShaderStage, StencilFaceState, StencilOp,
@@ -56,8 +59,9 @@ pub use draw_primitives::{
     DrawExecutionStats, DrawResourceResolver, FilteredDrawBatch, FilteredInstancePlan,
     FilteredInstanceSource, MeshDrawBinding, RenderableInstanceEntry, SimpleDrawResourceTable,
     SortedInstanceMetadata, filter_and_batch_by_layer, filter_and_sort_instances,
-    filter_scene_instances_by_layer, record_dispatch_compute, record_draw_command,
-    record_draw_primitive, validate_indirect_draw_params, validate_push_constant_slice,
+    filter_scene_instances_by_layer, record_dispatch_compute, record_dispatch_compute_indirect,
+    record_draw_command, record_draw_primitive, validate_indirect_draw_params,
+    validate_push_constant_slice,
 };
 pub use error::{RenderError, RenderResult};
 pub use headless::HeadlessDevice;
@@ -114,6 +118,6 @@ pub use shader_toolchain::{
 pub use skinning::{DEFAULT_SKIN_RING_LEN, SkinningPalettePool, skin_vertex_input_descriptions};
 pub use texture::{TextureRgba8, TextureStore};
 pub use vk_helpers::{
-    DeviceContext, ImageBarrierDesc, ImageSubresourceBarrierDesc, cmd_transition_image_subresource,
-    resolve_msaa_sample_count,
+    BufferBarrierDesc, DeviceContext, ImageBarrierDesc, ImageSubresourceBarrierDesc,
+    cmd_pipeline_buffer_barriers, cmd_transition_image_subresource, resolve_msaa_sample_count,
 };

@@ -6,6 +6,7 @@ use bytemuck::Pod;
 
 use crate::contract::{
     BindlessBufferHandle, BindlessCubemapHandle, BindlessResourcePool, BindlessSamplerHandle,
+    BindlessStorageImage2dHandle, BindlessStorageImage3dHandle, BindlessTexture3dHandle,
     BindlessTextureHandle, FrameGeneration, MaterialHandle,
 };
 use crate::error::{RenderError, RenderResult};
@@ -27,7 +28,13 @@ pub const BINDLESS_MATERIALS_BINDING: u32 = 3;
 
 pub const BINDLESS_CUBEMAPS_BINDING: u32 = 4;
 
-pub const RECOMMENDED_MIN_SAMPLED_IMAGES: u32 = 4352;
+pub const BINDLESS_TEXTURES_3D_BINDING: u32 = 5;
+
+pub const BINDLESS_STORAGE_IMAGES_2D_BINDING: u32 = 6;
+
+pub const BINDLESS_STORAGE_IMAGES_3D_BINDING: u32 = 7;
+
+pub const RECOMMENDED_MIN_SAMPLED_IMAGES: u32 = 4480;
 
 pub const MATERIAL_SLOT_ALIGNMENT: u32 = 16;
 
@@ -37,9 +44,11 @@ pub struct BindlessDeviceCapabilities {
     pub max_update_after_bind_sampled_images: u32,
     pub max_update_after_bind_storage_buffers: u32,
     pub max_update_after_bind_samplers: u32,
+    pub max_update_after_bind_storage_images: u32,
     pub max_per_stage_update_after_bind_sampled_images: u32,
     pub max_per_stage_update_after_bind_storage_buffers: u32,
     pub max_per_stage_update_after_bind_samplers: u32,
+    pub max_per_stage_update_after_bind_storage_images: u32,
 }
 
 impl BindlessDeviceCapabilities {
@@ -55,12 +64,16 @@ impl BindlessDeviceCapabilities {
             max_update_after_bind_storage_buffers: props
                 .max_descriptor_set_update_after_bind_storage_buffers,
             max_update_after_bind_samplers: props.max_descriptor_set_update_after_bind_samplers,
+            max_update_after_bind_storage_images: props
+                .max_descriptor_set_update_after_bind_storage_images,
             max_per_stage_update_after_bind_sampled_images: props
                 .max_per_stage_descriptor_update_after_bind_sampled_images,
             max_per_stage_update_after_bind_storage_buffers: props
                 .max_per_stage_descriptor_update_after_bind_storage_buffers,
             max_per_stage_update_after_bind_samplers: props
                 .max_per_stage_descriptor_update_after_bind_samplers,
+            max_per_stage_update_after_bind_storage_images: props
+                .max_per_stage_descriptor_update_after_bind_storage_images,
         }
     }
 
@@ -98,6 +111,14 @@ impl BindlessDeviceCapabilities {
             self.max_per_stage_update_after_bind_samplers,
         )
     }
+
+    #[must_use]
+    pub const fn effective_max_storage_images(&self) -> u32 {
+        min_u32(
+            self.max_update_after_bind_storage_images,
+            self.max_per_stage_update_after_bind_storage_images,
+        )
+    }
 }
 
 const fn min_u32(a: u32, b: u32) -> u32 {
@@ -109,18 +130,21 @@ pub fn required_bindless_vulkan12_features() -> vk::PhysicalDeviceVulkan12Featur
         .descriptor_indexing(true)
         .shader_sampled_image_array_non_uniform_indexing(true)
         .shader_storage_buffer_array_non_uniform_indexing(true)
+        .shader_storage_image_array_non_uniform_indexing(true)
         .descriptor_binding_sampled_image_update_after_bind(true)
         .descriptor_binding_storage_buffer_update_after_bind(true)
+        .descriptor_binding_storage_image_update_after_bind(true)
         .descriptor_binding_update_unused_while_pending(true)
         .descriptor_binding_partially_bound(true)
         .runtime_descriptor_array(true)
         .scalar_block_layout(true)
+        .draw_indirect_count(true)
 }
 
 pub fn validate_bindless_vulkan12_features(
     supported: &vk::PhysicalDeviceVulkan12Features<'_>,
 ) -> Result<(), Vec<&'static str>> {
-    let checks: [(&'static str, vk::Bool32); 9] = [
+    let checks: [(&'static str, vk::Bool32); 12] = [
         ("descriptorIndexing", supported.descriptor_indexing),
         (
             "shaderSampledImageArrayNonUniformIndexing",
@@ -131,12 +155,20 @@ pub fn validate_bindless_vulkan12_features(
             supported.shader_storage_buffer_array_non_uniform_indexing,
         ),
         (
+            "shaderStorageImageArrayNonUniformIndexing",
+            supported.shader_storage_image_array_non_uniform_indexing,
+        ),
+        (
             "descriptorBindingSampledImageUpdateAfterBind",
             supported.descriptor_binding_sampled_image_update_after_bind,
         ),
         (
             "descriptorBindingStorageBufferUpdateAfterBind",
             supported.descriptor_binding_storage_buffer_update_after_bind,
+        ),
+        (
+            "descriptorBindingStorageImageUpdateAfterBind",
+            supported.descriptor_binding_storage_image_update_after_bind,
         ),
         (
             "descriptorBindingUpdateUnusedWhilePending",
@@ -148,6 +180,7 @@ pub fn validate_bindless_vulkan12_features(
         ),
         ("runtimeDescriptorArray", supported.runtime_descriptor_array),
         ("scalarBlockLayout", supported.scalar_block_layout),
+        ("drawIndirectCount", supported.draw_indirect_count),
     ];
 
     let missing: Vec<&'static str> = checks
@@ -206,6 +239,9 @@ pub unsafe fn probe_bindless_capabilities(
 pub struct BindlessPoolConfig {
     pub max_textures: u32,
     pub max_cubemaps: u32,
+    pub max_textures_3d: u32,
+    pub max_storage_images_2d: u32,
+    pub max_storage_images_3d: u32,
     pub max_samplers: u32,
     pub max_storage_buffers: u32,
     pub max_materials: u32,
@@ -218,6 +254,9 @@ impl BindlessPoolConfig {
         Self {
             max_textures: 4096,
             max_cubemaps: 256,
+            max_textures_3d: 128,
+            max_storage_images_2d: 256,
+            max_storage_images_3d: 64,
             max_samplers: 256,
             max_storage_buffers: 1024,
             max_materials: 4096,
@@ -233,6 +272,9 @@ impl BindlessPoolConfig {
         }
         if self.max_textures == 0
             || self.max_cubemaps == 0
+            || self.max_textures_3d == 0
+            || self.max_storage_images_2d == 0
+            || self.max_storage_images_3d == 0
             || self.max_samplers == 0
             || self.max_storage_buffers == 0
             || self.max_materials == 0
@@ -243,6 +285,9 @@ impl BindlessPoolConfig {
         }
         if self.max_textures == u32::MAX
             || self.max_cubemaps == u32::MAX
+            || self.max_textures_3d == u32::MAX
+            || self.max_storage_images_2d == u32::MAX
+            || self.max_storage_images_3d == u32::MAX
             || self.max_samplers == u32::MAX
             || self.max_storage_buffers == u32::MAX
             || self.max_materials == u32::MAX
@@ -270,11 +315,24 @@ impl BindlessPoolConfig {
         self.validate_invariants(caps)?;
 
         let max_sampled = caps.effective_max_sampled_images();
-        let total_sampled = self.max_textures.saturating_add(self.max_cubemaps);
+        let total_sampled = self
+            .max_textures
+            .saturating_add(self.max_cubemaps)
+            .saturating_add(self.max_textures_3d);
         if total_sampled > max_sampled {
             return Err(RenderError::InvalidInput(format!(
-                "max_textures ({}) + max_cubemaps ({}) = {total_sampled} exceeds device sampled image limit ({max_sampled})",
-                self.max_textures, self.max_cubemaps
+                "max_textures ({}) + max_cubemaps ({}) + max_textures_3d ({}) = {total_sampled} exceeds device sampled image limit ({max_sampled})",
+                self.max_textures, self.max_cubemaps, self.max_textures_3d
+            )));
+        }
+        let max_storage_img = caps.effective_max_storage_images();
+        let total_storage_img = self
+            .max_storage_images_2d
+            .saturating_add(self.max_storage_images_3d);
+        if total_storage_img > max_storage_img {
+            return Err(RenderError::InvalidInput(format!(
+                "max_storage_images_2d ({}) + max_storage_images_3d ({}) = {total_storage_img} exceeds device storage image limit ({max_storage_img})",
+                self.max_storage_images_2d, self.max_storage_images_3d
             )));
         }
         let max_samp = caps.effective_max_samplers();
@@ -305,9 +363,9 @@ impl BindlessPoolConfig {
         let mut diagnostics = Vec::new();
 
         let max_sampled = caps.effective_max_sampled_images();
-        if max_sampled < 2 {
+        if max_sampled < 3 {
             return Err(RenderError::NoSuitableDevice(format!(
-                "device sampled image limit ({max_sampled}) is too small for 2D + Cubemap bindless pools"
+                "device sampled image limit ({max_sampled}) is too small for 2D + Cubemap + 3D bindless pools"
             )));
         }
         if !caps.meets_recommended_sampled_image_budget() {
@@ -315,16 +373,46 @@ impl BindlessPoolConfig {
                 "device max_update_after_bind_sampled_images ({max_sampled}) is below recommended budget ({RECOMMENDED_MIN_SAMPLED_IMAGES}); clamping capacities safely"
             ));
         }
-        let requested_sampled = clamped.max_textures.saturating_add(clamped.max_cubemaps);
+        let requested_sampled = clamped
+            .max_textures
+            .saturating_add(clamped.max_cubemaps)
+            .saturating_add(clamped.max_textures_3d);
         if requested_sampled > max_sampled {
+            let clamped_3d = clamped.max_textures_3d.min((max_sampled / 32).max(1));
             let clamped_cubemaps = clamped.max_cubemaps.min((max_sampled / 16).max(1));
-            let clamped_textures = max_sampled.saturating_sub(clamped_cubemaps).max(1);
+            let clamped_textures = max_sampled
+                .saturating_sub(clamped_cubemaps)
+                .saturating_sub(clamped_3d)
+                .max(1);
             diagnostics.push(format!(
-                "clamped bindless sampled images from ({} 2D + {} Cube) to ({clamped_textures} 2D + {clamped_cubemaps} Cube) for device limit {max_sampled}",
-                clamped.max_textures, clamped.max_cubemaps
+                "clamped bindless sampled images from ({} 2D + {} Cube + {} 3D) to ({clamped_textures} 2D + {clamped_cubemaps} Cube + {clamped_3d} 3D) for device limit {max_sampled}",
+                clamped.max_textures, clamped.max_cubemaps, clamped.max_textures_3d
             ));
             clamped.max_textures = clamped_textures;
             clamped.max_cubemaps = clamped_cubemaps;
+            clamped.max_textures_3d = clamped_3d;
+        }
+
+        let max_storage_img = caps.effective_max_storage_images();
+        if max_storage_img < 2 {
+            return Err(RenderError::NoSuitableDevice(format!(
+                "device storage image limit ({max_storage_img}) is too small for RW2D + RW3D bindless pools"
+            )));
+        }
+        let requested_storage_img = clamped
+            .max_storage_images_2d
+            .saturating_add(clamped.max_storage_images_3d);
+        if requested_storage_img > max_storage_img {
+            let clamped_rw3d = clamped
+                .max_storage_images_3d
+                .min((max_storage_img / 4).max(1));
+            let clamped_rw2d = max_storage_img.saturating_sub(clamped_rw3d).max(1);
+            diagnostics.push(format!(
+                "clamped bindless storage images from ({} RW2D + {} RW3D) to ({clamped_rw2d} RW2D + {clamped_rw3d} RW3D) for device limit {max_storage_img}",
+                clamped.max_storage_images_2d, clamped.max_storage_images_3d
+            ));
+            clamped.max_storage_images_2d = clamped_rw2d;
+            clamped.max_storage_images_3d = clamped_rw3d;
         }
 
         let max_samp = caps.effective_max_samplers();
@@ -467,6 +555,9 @@ pub struct BindlessTextureUploadDesc<'a> {
 pub struct BindlessReclaimStats {
     pub textures_reclaimed: usize,
     pub cubemaps_reclaimed: usize,
+    pub textures_3d_reclaimed: usize,
+    pub storage_images_2d_reclaimed: usize,
+    pub storage_images_3d_reclaimed: usize,
     pub samplers_reclaimed: usize,
     pub storage_buffers_reclaimed: usize,
     pub materials_reclaimed: usize,
@@ -478,6 +569,9 @@ impl BindlessReclaimStats {
     pub const fn total(&self) -> usize {
         self.textures_reclaimed
             + self.cubemaps_reclaimed
+            + self.textures_3d_reclaimed
+            + self.storage_images_2d_reclaimed
+            + self.storage_images_3d_reclaimed
             + self.samplers_reclaimed
             + self.storage_buffers_reclaimed
             + self.materials_reclaimed
@@ -491,11 +585,17 @@ pub struct BindlessPoolStats {
     pub completed_generation: FrameGeneration,
     pub live_textures: usize,
     pub live_cubemaps: usize,
+    pub live_textures_3d: usize,
+    pub live_storage_images_2d: usize,
+    pub live_storage_images_3d: usize,
     pub live_samplers: usize,
     pub live_storage_buffers: usize,
     pub live_materials: usize,
     pub pending_retire_textures: usize,
     pub pending_retire_cubemaps: usize,
+    pub pending_retire_textures_3d: usize,
+    pub pending_retire_storage_images_2d: usize,
+    pub pending_retire_storage_images_3d: usize,
     pub pending_retire_samplers: usize,
     pub pending_retire_storage_buffers: usize,
     pub pending_retire_materials: usize,
@@ -508,6 +608,9 @@ impl BindlessPoolStats {
     pub const fn total_pending_retire(&self) -> usize {
         self.pending_retire_textures
             + self.pending_retire_cubemaps
+            + self.pending_retire_textures_3d
+            + self.pending_retire_storage_images_2d
+            + self.pending_retire_storage_images_3d
             + self.pending_retire_samplers
             + self.pending_retire_storage_buffers
             + self.pending_retire_materials
@@ -518,6 +621,9 @@ impl BindlessPoolStats {
     pub const fn total_live(&self) -> usize {
         self.live_textures
             + self.live_cubemaps
+            + self.live_textures_3d
+            + self.live_storage_images_2d
+            + self.live_storage_images_3d
             + self.live_samplers
             + self.live_storage_buffers
             + self.live_materials
@@ -620,6 +726,20 @@ enum CubemapSlotEntry {
     External,
 }
 
+enum BufferSlotEntry {
+    Owned(GpuBuffer),
+    External { buffer: vk::Buffer },
+}
+
+impl BufferSlotEntry {
+    const fn vk_buffer(&self) -> vk::Buffer {
+        match self {
+            Self::Owned(buf) => buf.buffer,
+            Self::External { buffer } => *buffer,
+        }
+    }
+}
+
 enum DeferredResource {
     ImageView(vk::ImageView),
     GpuImage(GpuImage),
@@ -662,12 +782,16 @@ pub struct VulkanBindlessPool {
     cubemap_slots: GenerationalSlotAllocator,
     cubemaps: Vec<Option<CubemapSlotEntry>>,
 
+    texture_3d_slots: GenerationalSlotAllocator,
+    storage_image_2d_slots: GenerationalSlotAllocator,
+    storage_image_3d_slots: GenerationalSlotAllocator,
+
     sampler_slots: GenerationalSlotAllocator,
     samplers: Vec<Option<vk::Sampler>>,
     retired_samplers: VecDeque<RetiredSampler>,
 
     buffer_slots: GenerationalSlotAllocator,
-    buffers: Vec<Option<GpuBuffer>>,
+    buffers: Vec<Option<BufferSlotEntry>>,
     retired_buffers: VecDeque<RetiredBuffer>,
 
     material_slots: GenerationalSlotAllocator,
@@ -716,6 +840,21 @@ impl VulkanBindlessPool {
                 .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                 .descriptor_count(config.max_cubemaps)
                 .stage_flags(all_stages),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(BINDLESS_TEXTURES_3D_BINDING)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(config.max_textures_3d)
+                .stage_flags(all_stages),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(BINDLESS_STORAGE_IMAGES_2D_BINDING)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .descriptor_count(config.max_storage_images_2d)
+                .stage_flags(all_stages),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(BINDLESS_STORAGE_IMAGES_3D_BINDING)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .descriptor_count(config.max_storage_images_3d)
+                .stage_flags(all_stages),
         ];
 
         let bindless_array_flags = vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
@@ -727,6 +866,9 @@ impl VulkanBindlessPool {
             bindless_array_flags,
             vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
                 | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING,
+            bindless_array_flags,
+            bindless_array_flags,
+            bindless_array_flags,
             bindless_array_flags,
         ];
         let mut binding_flags_info =
@@ -750,7 +892,10 @@ impl VulkanBindlessPool {
         let pool_sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
-                descriptor_count: config.max_textures.saturating_add(config.max_cubemaps),
+                descriptor_count: config
+                    .max_textures
+                    .saturating_add(config.max_cubemaps)
+                    .saturating_add(config.max_textures_3d),
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLER,
@@ -759,6 +904,12 @@ impl VulkanBindlessPool {
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_BUFFER,
                 descriptor_count: config.max_storage_buffers.saturating_add(1),
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_IMAGE,
+                descriptor_count: config
+                    .max_storage_images_2d
+                    .saturating_add(config.max_storage_images_3d),
             },
         ];
         let pool_info = vk::DescriptorPoolCreateInfo::default()
@@ -826,6 +977,9 @@ impl VulkanBindlessPool {
             retired_textures: VecDeque::new(),
             cubemap_slots: GenerationalSlotAllocator::new(config.max_cubemaps),
             cubemaps: Vec::new(),
+            texture_3d_slots: GenerationalSlotAllocator::new(config.max_textures_3d),
+            storage_image_2d_slots: GenerationalSlotAllocator::new(config.max_storage_images_2d),
+            storage_image_3d_slots: GenerationalSlotAllocator::new(config.max_storage_images_3d),
             sampler_slots: GenerationalSlotAllocator::new(config.max_samplers),
             samplers: Vec::new(),
             retired_samplers: VecDeque::new(),
@@ -906,6 +1060,15 @@ impl VulkanBindlessPool {
         let reclaimed_cube_slots = self.cubemap_slots.reclaim(completed_generation);
         stats.cubemaps_reclaimed = reclaimed_cube_slots.len();
 
+        let reclaimed_tex3d_slots = self.texture_3d_slots.reclaim(completed_generation);
+        stats.textures_3d_reclaimed = reclaimed_tex3d_slots.len();
+
+        let reclaimed_rw2d_slots = self.storage_image_2d_slots.reclaim(completed_generation);
+        stats.storage_images_2d_reclaimed = reclaimed_rw2d_slots.len();
+
+        let reclaimed_rw3d_slots = self.storage_image_3d_slots.reclaim(completed_generation);
+        stats.storage_images_3d_reclaimed = reclaimed_rw3d_slots.len();
+
         let reclaimed_sampler_slots = self.sampler_slots.reclaim(completed_generation);
         let mut remaining_samplers = VecDeque::with_capacity(self.retired_samplers.len());
         while let Some(entry) = self.retired_samplers.pop_front() {
@@ -928,13 +1091,12 @@ impl VulkanBindlessPool {
         while let Some(mut entry) = self.retired_buffers.pop_front() {
             if entry.retire_gen <= completed_generation {
                 entry.buffer.destroy(&self.ctx.device);
-                stats.storage_buffers_reclaimed += 1;
             } else {
                 remaining_bufs.push_back(entry);
             }
         }
         self.retired_buffers = remaining_bufs;
-        debug_assert_eq!(reclaimed_buf_slots.len(), stats.storage_buffers_reclaimed);
+        stats.storage_buffers_reclaimed = reclaimed_buf_slots.len();
 
         let reclaimed_mat_slots = self.material_slots.reclaim(completed_generation);
         stats.materials_reclaimed = reclaimed_mat_slots.len();
@@ -1158,6 +1320,162 @@ impl VulkanBindlessPool {
         Ok(())
     }
 
+    pub fn register_external_texture_3d(
+        &mut self,
+        view: vk::ImageView,
+    ) -> RenderResult<BindlessTexture3dHandle> {
+        self.ensure_not_destroyed()?;
+        if view == vk::ImageView::null() {
+            return Err(RenderError::InvalidInput(
+                "cannot register null vk::ImageView as external 3D texture".to_owned(),
+            ));
+        }
+        let Some(slot) = self.texture_3d_slots.allocate() else {
+            return Err(RenderError::InvalidInput(format!(
+                "bindless 3D texture pool exhausted (capacity={})",
+                self.config.max_textures_3d
+            )));
+        };
+        self.write_sampled_image_descriptor(BINDLESS_TEXTURES_3D_BINDING, slot, view);
+        Ok(BindlessTexture3dHandle::new(slot))
+    }
+
+    pub fn replace_texture_3d(
+        &mut self,
+        old_handle: BindlessTexture3dHandle,
+        new_view: vk::ImageView,
+    ) -> RenderResult<BindlessTexture3dHandle> {
+        self.ensure_not_destroyed()?;
+        if !self.is_texture_3d_valid(old_handle) {
+            return Err(RenderError::InvalidInput(format!(
+                "cannot replace invalid or already retired 3D texture handle: {old_handle}"
+            )));
+        }
+        let new_handle = self.register_external_texture_3d(new_view)?;
+        self.unregister_texture_3d(old_handle)?;
+        Ok(new_handle)
+    }
+
+    pub fn unregister_texture_3d(&mut self, handle: BindlessTexture3dHandle) -> RenderResult<()> {
+        self.ensure_not_destroyed()?;
+        if !handle.is_valid()
+            || !self
+                .texture_3d_slots
+                .retire(handle.raw(), self.current_generation)
+        {
+            return Err(RenderError::InvalidInput(format!(
+                "cannot unregister invalid or already retired 3D texture handle: {handle}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn register_external_storage_image_2d(
+        &mut self,
+        view: vk::ImageView,
+    ) -> RenderResult<BindlessStorageImage2dHandle> {
+        self.ensure_not_destroyed()?;
+        if view == vk::ImageView::null() {
+            return Err(RenderError::InvalidInput(
+                "cannot register null vk::ImageView as external 2D storage image".to_owned(),
+            ));
+        }
+        let Some(slot) = self.storage_image_2d_slots.allocate() else {
+            return Err(RenderError::InvalidInput(format!(
+                "bindless 2D storage image pool exhausted (capacity={})",
+                self.config.max_storage_images_2d
+            )));
+        };
+        self.write_storage_image_descriptor(BINDLESS_STORAGE_IMAGES_2D_BINDING, slot, view);
+        Ok(BindlessStorageImage2dHandle::new(slot))
+    }
+
+    pub fn replace_storage_image_2d(
+        &mut self,
+        old_handle: BindlessStorageImage2dHandle,
+        new_view: vk::ImageView,
+    ) -> RenderResult<BindlessStorageImage2dHandle> {
+        self.ensure_not_destroyed()?;
+        if !self.is_storage_image_2d_valid(old_handle) {
+            return Err(RenderError::InvalidInput(format!(
+                "cannot replace invalid or already retired 2D storage image handle: {old_handle}"
+            )));
+        }
+        let new_handle = self.register_external_storage_image_2d(new_view)?;
+        self.unregister_storage_image_2d(old_handle)?;
+        Ok(new_handle)
+    }
+
+    pub fn unregister_storage_image_2d(
+        &mut self,
+        handle: BindlessStorageImage2dHandle,
+    ) -> RenderResult<()> {
+        self.ensure_not_destroyed()?;
+        if !handle.is_valid()
+            || !self
+                .storage_image_2d_slots
+                .retire(handle.raw(), self.current_generation)
+        {
+            return Err(RenderError::InvalidInput(format!(
+                "cannot unregister invalid or already retired 2D storage image handle: {handle}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn register_external_storage_image_3d(
+        &mut self,
+        view: vk::ImageView,
+    ) -> RenderResult<BindlessStorageImage3dHandle> {
+        self.ensure_not_destroyed()?;
+        if view == vk::ImageView::null() {
+            return Err(RenderError::InvalidInput(
+                "cannot register null vk::ImageView as external 3D storage image".to_owned(),
+            ));
+        }
+        let Some(slot) = self.storage_image_3d_slots.allocate() else {
+            return Err(RenderError::InvalidInput(format!(
+                "bindless 3D storage image pool exhausted (capacity={})",
+                self.config.max_storage_images_3d
+            )));
+        };
+        self.write_storage_image_descriptor(BINDLESS_STORAGE_IMAGES_3D_BINDING, slot, view);
+        Ok(BindlessStorageImage3dHandle::new(slot))
+    }
+
+    pub fn replace_storage_image_3d(
+        &mut self,
+        old_handle: BindlessStorageImage3dHandle,
+        new_view: vk::ImageView,
+    ) -> RenderResult<BindlessStorageImage3dHandle> {
+        self.ensure_not_destroyed()?;
+        if !self.is_storage_image_3d_valid(old_handle) {
+            return Err(RenderError::InvalidInput(format!(
+                "cannot replace invalid or already retired 3D storage image handle: {old_handle}"
+            )));
+        }
+        let new_handle = self.register_external_storage_image_3d(new_view)?;
+        self.unregister_storage_image_3d(old_handle)?;
+        Ok(new_handle)
+    }
+
+    pub fn unregister_storage_image_3d(
+        &mut self,
+        handle: BindlessStorageImage3dHandle,
+    ) -> RenderResult<()> {
+        self.ensure_not_destroyed()?;
+        if !handle.is_valid()
+            || !self
+                .storage_image_3d_slots
+                .retire(handle.raw(), self.current_generation)
+        {
+            return Err(RenderError::InvalidInput(format!(
+                "cannot unregister invalid or already retired 3D storage image handle: {handle}"
+            )));
+        }
+        Ok(())
+    }
+
     pub fn defer_destroy_image_view(&mut self, view: vk::ImageView) -> RenderResult<()> {
         self.ensure_not_destroyed()?;
         if view == vk::ImageView::null() {
@@ -1302,6 +1620,7 @@ impl VulkanBindlessPool {
             &self.ctx,
             byte_size,
             vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::INDIRECT_BUFFER
                 | vk::BufferUsageFlags::TRANSFER_SRC
                 | vk::BufferUsageFlags::TRANSFER_DST,
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
@@ -1322,8 +1641,50 @@ impl VulkanBindlessPool {
         }
 
         self.write_storage_buffer_descriptor(slot, buffer.buffer, byte_size);
-        self.store_buffer_slot(slot, buffer);
+        self.store_buffer_slot(slot, BufferSlotEntry::Owned(buffer));
         Ok(BindlessBufferHandle::new(slot))
+    }
+
+    pub fn register_external_storage_buffer(
+        &mut self,
+        buffer: vk::Buffer,
+        byte_size: u64,
+    ) -> RenderResult<BindlessBufferHandle> {
+        self.ensure_not_destroyed()?;
+        if buffer == vk::Buffer::null() {
+            return Err(RenderError::InvalidInput(
+                "cannot register null vk::Buffer as external storage buffer".to_owned(),
+            ));
+        }
+        if byte_size == 0 {
+            return Err(RenderError::InvalidInput(
+                "external storage buffer byte_size must be non-zero".to_owned(),
+            ));
+        }
+        let Some(slot) = self.buffer_slots.allocate() else {
+            return Err(RenderError::InvalidInput(format!(
+                "bindless storage buffer pool exhausted (capacity={})",
+                self.config.max_storage_buffers
+            )));
+        };
+        self.write_storage_buffer_descriptor(slot, buffer, byte_size);
+        self.store_buffer_slot(slot, BufferSlotEntry::External { buffer });
+        Ok(BindlessBufferHandle::new(slot))
+    }
+
+    pub fn unregister_storage_buffer(&mut self, handle: BindlessBufferHandle) -> RenderResult<()> {
+        self.destroy_storage_buffer(handle)
+    }
+
+    #[must_use]
+    pub fn storage_buffer_vk(&self, handle: BindlessBufferHandle) -> Option<vk::Buffer> {
+        if !self.is_buffer_valid(handle) {
+            return None;
+        }
+        self.buffers
+            .get(handle.raw() as usize)
+            .and_then(Option::as_ref)
+            .map(BufferSlotEntry::vk_buffer)
     }
 
     pub fn create_storage_buffer_from_slice<T: Pod>(
@@ -1371,7 +1732,9 @@ impl VulkanBindlessPool {
             )));
         }
         let slot = handle.raw();
-        if let Some(buffer) = self.buffers.get_mut(slot as usize).and_then(Option::take) {
+        if let Some(entry) = self.buffers.get_mut(slot as usize).and_then(Option::take)
+            && let BufferSlotEntry::Owned(buffer) = entry
+        {
             self.retired_buffers.push_back(RetiredBuffer {
                 retire_gen: self.current_generation,
                 buffer,
@@ -1482,7 +1845,15 @@ impl VulkanBindlessPool {
                 DeferredResource::GpuImage(img) => img.size,
             })
             .sum();
-        let live_buf_bytes: u64 = self.buffers.iter().flatten().map(|buf| buf.size).sum();
+        let live_buf_bytes: u64 = self
+            .buffers
+            .iter()
+            .flatten()
+            .map(|entry| match entry {
+                BufferSlotEntry::Owned(buf) => buf.size,
+                BufferSlotEntry::External { .. } => 0,
+            })
+            .sum();
         let retired_buf_bytes: u64 = self
             .retired_buffers
             .iter()
@@ -1494,11 +1865,17 @@ impl VulkanBindlessPool {
             completed_generation: self.completed_generation,
             live_textures: self.texture_slots.live_count(),
             live_cubemaps: self.cubemap_slots.live_count(),
+            live_textures_3d: self.texture_3d_slots.live_count(),
+            live_storage_images_2d: self.storage_image_2d_slots.live_count(),
+            live_storage_images_3d: self.storage_image_3d_slots.live_count(),
             live_samplers: self.sampler_slots.live_count(),
             live_storage_buffers: self.buffer_slots.live_count(),
             live_materials: self.material_slots.live_count(),
             pending_retire_textures: self.texture_slots.pending_retire_count(),
             pending_retire_cubemaps: self.cubemap_slots.pending_retire_count(),
+            pending_retire_textures_3d: self.texture_3d_slots.pending_retire_count(),
+            pending_retire_storage_images_2d: self.storage_image_2d_slots.pending_retire_count(),
+            pending_retire_storage_images_3d: self.storage_image_3d_slots.pending_retire_count(),
             pending_retire_samplers: self.sampler_slots.pending_retire_count(),
             pending_retire_storage_buffers: self.buffer_slots.pending_retire_count(),
             pending_retire_materials: self.material_slots.pending_retire_count(),
@@ -1531,6 +1908,9 @@ impl VulkanBindlessPool {
 
         self.cubemaps.clear();
         self.cubemap_slots.clear();
+        self.texture_3d_slots.clear();
+        self.storage_image_2d_slots.clear();
+        self.storage_image_3d_slots.clear();
 
         while let Some(entry) = self.retired_deferred.pop_front() {
             match entry.resource {
@@ -1565,8 +1945,10 @@ impl VulkanBindlessPool {
         }
         self.sampler_slots.clear();
 
-        for buf in self.buffers.iter_mut().flatten() {
-            buf.destroy(&self.ctx.device);
+        for entry in self.buffers.iter_mut().flatten() {
+            if let BufferSlotEntry::Owned(buf) = entry {
+                buf.destroy(&self.ctx.device);
+            }
         }
         self.buffers.clear();
         while let Some(mut entry) = self.retired_buffers.pop_front() {
@@ -1633,12 +2015,19 @@ impl VulkanBindlessPool {
                 "invalid or retired storage buffer handle: {handle}"
             )));
         }
-        self.buffers
+        match self
+            .buffers
             .get(handle.raw() as usize)
             .and_then(Option::as_ref)
-            .ok_or_else(|| {
-                RenderError::InvalidInput(format!("storage buffer slot missing for {handle}"))
-            })
+        {
+            Some(BufferSlotEntry::Owned(buf)) => Ok(buf),
+            Some(BufferSlotEntry::External { .. }) => Err(RenderError::InvalidInput(format!(
+                "cannot host-map external storage buffer handle: {handle}"
+            ))),
+            None => Err(RenderError::InvalidInput(format!(
+                "storage buffer slot missing for {handle}"
+            ))),
+        }
     }
 
     fn write_texture_descriptor(&self, slot: u32, view: vk::ImageView) {
@@ -1692,14 +2081,35 @@ impl VulkanBindlessPool {
     }
 
     fn write_cubemap_descriptor(&self, slot: u32, view: vk::ImageView) {
+        self.write_sampled_image_descriptor(BINDLESS_CUBEMAPS_BINDING, slot, view);
+    }
+
+    fn write_sampled_image_descriptor(&self, binding: u32, slot: u32, view: vk::ImageView) {
         let image_info = vk::DescriptorImageInfo::default()
             .image_view(view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         let write = vk::WriteDescriptorSet::default()
             .dst_set(self.descriptor_set)
-            .dst_binding(BINDLESS_CUBEMAPS_BINDING)
+            .dst_binding(binding)
             .dst_array_element(slot)
             .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+            .image_info(std::slice::from_ref(&image_info));
+        unsafe {
+            self.ctx
+                .device
+                .update_descriptor_sets(std::slice::from_ref(&write), &[]);
+        }
+    }
+
+    fn write_storage_image_descriptor(&self, binding: u32, slot: u32, view: vk::ImageView) {
+        let image_info = vk::DescriptorImageInfo::default()
+            .image_view(view)
+            .image_layout(vk::ImageLayout::GENERAL);
+        let write = vk::WriteDescriptorSet::default()
+            .dst_set(self.descriptor_set)
+            .dst_binding(binding)
+            .dst_array_element(slot)
+            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
             .image_info(std::slice::from_ref(&image_info));
         unsafe {
             self.ctx
@@ -1732,7 +2142,7 @@ impl VulkanBindlessPool {
         self.samplers[idx] = Some(sampler);
     }
 
-    fn store_buffer_slot(&mut self, slot: u32, buffer: GpuBuffer) {
+    fn store_buffer_slot(&mut self, slot: u32, buffer: BufferSlotEntry) {
         let idx = slot as usize;
         if idx >= self.buffers.len() {
             self.buffers.resize_with(idx + 1, || None);
@@ -1794,6 +2204,18 @@ impl BindlessResourcePool for VulkanBindlessPool {
 
     fn is_cubemap_valid(&self, handle: BindlessCubemapHandle) -> bool {
         !self.destroyed && handle.is_valid() && self.cubemap_slots.is_live(handle.raw())
+    }
+
+    fn is_texture_3d_valid(&self, handle: BindlessTexture3dHandle) -> bool {
+        !self.destroyed && handle.is_valid() && self.texture_3d_slots.is_live(handle.raw())
+    }
+
+    fn is_storage_image_2d_valid(&self, handle: BindlessStorageImage2dHandle) -> bool {
+        !self.destroyed && handle.is_valid() && self.storage_image_2d_slots.is_live(handle.raw())
+    }
+
+    fn is_storage_image_3d_valid(&self, handle: BindlessStorageImage3dHandle) -> bool {
+        !self.destroyed && handle.is_valid() && self.storage_image_3d_slots.is_live(handle.raw())
     }
 }
 
@@ -1984,9 +2406,11 @@ mod tests {
             max_update_after_bind_sampled_images: max_tex,
             max_update_after_bind_storage_buffers: max_ssbo,
             max_update_after_bind_samplers: max_samp,
+            max_update_after_bind_storage_images: 512,
             max_per_stage_update_after_bind_sampled_images: max_tex,
             max_per_stage_update_after_bind_storage_buffers: max_ssbo,
             max_per_stage_update_after_bind_samplers: max_samp,
+            max_per_stage_update_after_bind_storage_images: 512,
         }
     }
 
@@ -2006,7 +2430,7 @@ mod tests {
 
     #[test]
     fn config_validation_rejects_zero_misaligned_or_over_limit_values() {
-        let caps = mock_caps(4352, 1025, 256);
+        let caps = mock_caps(4480, 1025, 256);
         assert!(caps.meets_recommended_sampled_image_budget());
         assert!(BindlessPoolConfig::standard().validate(&caps).is_ok());
 

@@ -74,6 +74,7 @@ fn append_clear_output_pass(plan: &mut StrategyFramePlan, clear_rgba: [f32; 4]) 
             canvas: output_canvas,
             access: PassResourceAccess::ColorAttachmentWrite,
         }],
+        buffer_accesses: Vec::new(),
         color_attachments: vec![ColorAttachmentDesc {
             canvas: output_canvas,
             load_op: LoadOp::Clear(clear_rgba),
@@ -209,6 +210,7 @@ impl RenderStrategy for HiZReadbackStrategy {
                         access: PassResourceAccess::StorageWrite,
                     },
                 ],
+                buffer_accesses: Vec::new(),
                 color_attachments: Vec::new(),
                 depth_stencil_attachment: None,
                 side_effect: true,
@@ -519,6 +521,7 @@ impl RenderStrategy for SsrMirrorSceneStrategy {
                     access: PassResourceAccess::DepthStencilRead,
                 },
             ],
+            buffer_accesses: Vec::new(),
             color_attachments: vec![ColorAttachmentDesc {
                 canvas: scene_hdr,
                 load_op: LoadOp::Clear([0.05, 0.08, 0.14, 1.0]),
@@ -576,6 +579,7 @@ impl RenderStrategy for SsrMirrorSceneStrategy {
                     access: PassResourceAccess::DepthStencilRead,
                 },
             ],
+            buffer_accesses: Vec::new(),
             color_attachments: vec![ColorAttachmentDesc {
                 canvas: spec_ibl,
                 load_op: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
@@ -647,6 +651,7 @@ impl RenderStrategy for SsrMirrorSceneStrategy {
                     access: PassResourceAccess::DepthStencilRead,
                 },
             ],
+            buffer_accesses: Vec::new(),
             color_attachments: vec![ColorAttachmentDesc {
                 canvas: prev_hdr,
                 load_op: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
@@ -673,6 +678,7 @@ impl RenderStrategy for SsrMirrorSceneStrategy {
                 canvas: motion_vectors,
                 access: PassResourceAccess::ColorAttachmentWrite,
             }],
+            buffer_accesses: Vec::new(),
             color_attachments: vec![ColorAttachmentDesc {
                 canvas: motion_vectors,
                 load_op: LoadOp::Clear([0.0, 0.0, 0.0, 0.0]),

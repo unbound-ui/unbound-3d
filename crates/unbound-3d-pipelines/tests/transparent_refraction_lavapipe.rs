@@ -255,6 +255,7 @@ impl RenderStrategy for TransparentTestStrategy {
                     access: PassResourceAccess::DepthStencilWrite,
                 },
             ],
+            buffer_accesses: Vec::new(),
             color_attachments: vec![ColorAttachmentDesc {
                 canvas: scene_hdr,
                 load_op: LoadOp::Clear(self.opaque_clear),

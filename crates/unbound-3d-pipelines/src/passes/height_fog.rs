@@ -450,6 +450,7 @@ impl HeightFogPart {
                         access: PassResourceAccess::ColorAttachmentWrite,
                     },
                 ],
+                buffer_accesses: Vec::new(),
                 color_attachments: vec![ColorAttachmentDesc {
                     canvas: output_canvas,
                     load_op: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
@@ -492,6 +493,7 @@ impl HeightFogPart {
                         access: PassResourceAccess::ColorAttachmentWrite,
                     },
                 ],
+                buffer_accesses: Vec::new(),
                 color_attachments: vec![ColorAttachmentDesc {
                     canvas: output_canvas,
                     load_op: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),

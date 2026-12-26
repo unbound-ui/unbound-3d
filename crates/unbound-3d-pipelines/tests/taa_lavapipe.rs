@@ -294,6 +294,7 @@ impl RenderStrategy for TaaConvergenceStrategy {
                 canvas: curr_hdr_canvas,
                 access: PassResourceAccess::ColorAttachmentWrite,
             }],
+            buffer_accesses: Vec::new(),
             color_attachments: vec![ColorAttachmentDesc {
                 canvas: curr_hdr_canvas,
                 load_op: LoadOp::Clear([0.05, 0.05, 0.08, 1.0]),
@@ -586,6 +587,7 @@ impl RenderStrategy for SyntheticTaaStrategy {
                 canvas: curr_hdr,
                 access: PassResourceAccess::ColorAttachmentWrite,
             }],
+            buffer_accesses: Vec::new(),
             color_attachments: vec![ColorAttachmentDesc {
                 canvas: curr_hdr,
                 load_op: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
@@ -619,6 +621,7 @@ impl RenderStrategy for SyntheticTaaStrategy {
                 canvas: mv_canvas,
                 access: PassResourceAccess::ColorAttachmentWrite,
             }],
+            buffer_accesses: Vec::new(),
             color_attachments: vec![ColorAttachmentDesc {
                 canvas: mv_canvas,
                 load_op: LoadOp::Clear([0.0, 0.0, 0.0, 0.0]),
@@ -650,6 +653,7 @@ impl RenderStrategy for SyntheticTaaStrategy {
                     canvas,
                     access: PassResourceAccess::ColorAttachmentWrite,
                 }],
+                buffer_accesses: Vec::new(),
                 color_attachments: vec![ColorAttachmentDesc {
                     canvas,
                     load_op: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
@@ -692,6 +696,7 @@ impl RenderStrategy for SyntheticTaaStrategy {
                 canvas: output_canvas,
                 access: PassResourceAccess::ColorAttachmentWrite,
             }],
+            buffer_accesses: Vec::new(),
             color_attachments: vec![ColorAttachmentDesc {
                 canvas: output_canvas,
                 load_op: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),

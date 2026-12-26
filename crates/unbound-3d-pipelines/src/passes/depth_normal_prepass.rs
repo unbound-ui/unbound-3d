@@ -393,6 +393,7 @@ impl DepthNormalPrepassPart {
                     access: PassResourceAccess::DepthStencilWrite,
                 },
             ],
+            buffer_accesses: Vec::new(),
             color_attachments: vec![ColorAttachmentDesc {
                 canvas: normal_canvas,
                 load_op: LoadOp::Clear([0.0, 0.0, 0.0, 0.0]),
