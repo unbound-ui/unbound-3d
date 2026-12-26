@@ -7,7 +7,7 @@ use core::fmt;
 use core::ops::{BitAnd, BitOr};
 
 use serde::{Deserialize, Serialize};
-use unbound_3d_core::{MaterialHandle, RenderLayerMask};
+use unbound_3d_core::{AlphaMode, MaterialHandle, RenderLayerMask};
 
 use crate::batching::RenderPassBucket;
 use crate::contract::bindless::BindlessBufferHandle;
@@ -540,6 +540,74 @@ pub enum DrawSortMode {
     BackToFront,
 }
 
+/// 声明式实例绘制原语的透明模式过滤条件（与 [`AlphaMode`] 及 [`RenderPassBucket`] 一一对应）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AlphaModeFilter {
+    /// 仅保留不透明实例（[`AlphaMode::Opaque`] / [`RenderPassBucket::Opaque`]）。
+    Opaque,
+    /// 仅保留 Alpha 裁剪实例（[`AlphaMode::Mask`] / [`RenderPassBucket::AlphaTest`]）。
+    Mask,
+    /// 仅保留半透明混合实例（[`AlphaMode::Blend`] / [`RenderPassBucket::Transparent`]）。
+    Blend,
+    /// 保留不透明与 Alpha 裁剪实例（常用于 Depth-Normal Prepass 与 CSM 阴影投射 Pass）。
+    OpaqueOrMask,
+}
+
+impl AlphaModeFilter {
+    /// 由核心材质 [`AlphaMode`] 映射至对应的单类别过滤枚举。
+    #[inline]
+    #[must_use]
+    pub const fn from_alpha_mode(mode: AlphaMode) -> Self {
+        match mode {
+            AlphaMode::Opaque => Self::Opaque,
+            AlphaMode::Mask { .. } => Self::Mask,
+            AlphaMode::Blend => Self::Blend,
+        }
+    }
+
+    /// 由三队列渲染排序桶 [`RenderPassBucket`] 映射至对应的单类别过滤枚举。
+    #[inline]
+    #[must_use]
+    pub const fn from_pass_bucket(bucket: RenderPassBucket) -> Self {
+        match bucket {
+            RenderPassBucket::Opaque => Self::Opaque,
+            RenderPassBucket::AlphaTest => Self::Mask,
+            RenderPassBucket::Transparent => Self::Blend,
+        }
+    }
+
+    /// 判断给定 [`AlphaMode`] 是否满足当前过滤条件。
+    #[inline]
+    #[must_use]
+    pub const fn matches_alpha_mode(self, mode: AlphaMode) -> bool {
+        self.matches_category(Self::from_alpha_mode(mode))
+    }
+
+    /// 判断给定 [`RenderPassBucket`] 是否满足当前过滤条件。
+    #[inline]
+    #[must_use]
+    pub const fn matches_pass_bucket(self, bucket: RenderPassBucket) -> bool {
+        self.matches_category(Self::from_pass_bucket(bucket))
+    }
+
+    /// 判断实例的透明模式类别是否满足当前过滤条件。
+    #[inline]
+    #[must_use]
+    pub const fn matches_category(self, instance_category: Self) -> bool {
+        match self {
+            Self::Opaque => matches!(instance_category, Self::Opaque),
+            Self::Mask => matches!(instance_category, Self::Mask),
+            Self::Blend => matches!(instance_category, Self::Blend),
+            Self::OpaqueOrMask => {
+                matches!(
+                    instance_category,
+                    Self::Opaque | Self::Mask | Self::OpaqueOrMask
+                )
+            }
+        }
+    }
+}
+
 /// 画风中立的灵活绘制原语枚举。
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DrawPrimitive {
@@ -550,7 +618,8 @@ pub enum DrawPrimitive {
         /// 可选通用材质覆盖句柄（`None` 表示沿用实例自身材质句柄）。
         material_override: Option<MaterialHandle>,
     },
-    /// 按 64 位 [`RenderLayerMask`]、可选三队列 [`RenderPassBucket`] 与 [`DrawSortMode`] 确定性排序后批量绘制。
+    /// 按 64 位 [`RenderLayerMask`]、阴影投射开关、[`AlphaModeFilter`]、可选三队列 [`RenderPassBucket`]
+    /// 与 [`DrawSortMode`] 确定性筛选、排序并批量绘制。
     FilteredSortedInstances {
         /// Pass 过滤掩码（仅保留 `instance.mask & layer_mask != 0` 的实例）。
         layer_mask: RenderLayerMask,
@@ -562,6 +631,12 @@ pub enum DrawPrimitive {
         /// 确定性绘制排序模式（默认 [`DrawSortMode::BatchCoherent`]）。
         #[serde(default)]
         sort_mode: DrawSortMode,
+        /// 是否仅保留投射阴影（`cast_shadow == true`）的实例（默认 `false`）。
+        #[serde(default)]
+        cast_shadow_only: bool,
+        /// 可选透明模式过滤条件（`None` 表示保留全部透明模式）。
+        #[serde(default)]
+        alpha_filter: Option<AlphaModeFilter>,
     },
     /// 无顶点缓冲全屏三角形（由顶点着色器按 `VertexIndex` 生成，常用于后处理与合成）。
     FullscreenTriangle,
@@ -615,7 +690,60 @@ impl DrawPrimitive {
             material_override,
             pass_bucket,
             sort_mode,
+            cast_shadow_only: false,
+            alpha_filter: None,
         }
+    }
+
+    /// 构造带 `cast_shadow_only` 与 `alpha_filter` 联合过滤条件的声明式实例绘制原语（状态合批优先）。
+    #[inline]
+    #[must_use]
+    pub const fn filtered_instances_with_filters(
+        layer_mask: RenderLayerMask,
+        material_override: Option<MaterialHandle>,
+        cast_shadow_only: bool,
+        alpha_filter: Option<AlphaModeFilter>,
+    ) -> Self {
+        Self::FilteredSortedInstances {
+            layer_mask,
+            material_override,
+            pass_bucket: None,
+            sort_mode: DrawSortMode::BatchCoherent,
+            cast_shadow_only,
+            alpha_filter,
+        }
+    }
+
+    /// 构造完整可控的声明式过滤与排序绘制原语（联合 `RenderLayerMask` + `cast_shadow_only` + `alpha_filter` + `pass_bucket` + `sort_mode`）。
+    #[inline]
+    #[must_use]
+    pub const fn filtered_sorted_instances_with_filters(
+        layer_mask: RenderLayerMask,
+        material_override: Option<MaterialHandle>,
+        pass_bucket: Option<RenderPassBucket>,
+        sort_mode: DrawSortMode,
+        cast_shadow_only: bool,
+        alpha_filter: Option<AlphaModeFilter>,
+    ) -> Self {
+        Self::FilteredSortedInstances {
+            layer_mask,
+            material_override,
+            pass_bucket,
+            sort_mode,
+            cast_shadow_only,
+            alpha_filter,
+        }
+    }
+
+    /// 构造阴影投射专用过滤绘制原语（`cast_shadow_only = true`）。
+    #[inline]
+    #[must_use]
+    pub const fn shadow_caster_instances(
+        layer_mask: RenderLayerMask,
+        material_override: Option<MaterialHandle>,
+        alpha_filter: Option<AlphaModeFilter>,
+    ) -> Self {
+        Self::filtered_instances_with_filters(layer_mask, material_override, true, alpha_filter)
     }
 }
 
