@@ -69,6 +69,22 @@ const SHADERS: &[ShaderSpec] = &[
         name: "toon_outline.frag",
         stage: "fragment",
     },
+    ShaderSpec {
+        name: "ibl_brdf_lut.comp",
+        stage: "compute",
+    },
+    ShaderSpec {
+        name: "ibl_equirect_to_cube.comp",
+        stage: "compute",
+    },
+    ShaderSpec {
+        name: "ibl_sh9_reduce.comp",
+        stage: "compute",
+    },
+    ShaderSpec {
+        name: "ibl_prefilter_specular.comp",
+        stage: "compute",
+    },
 ];
 
 fn main() {

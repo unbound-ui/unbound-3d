@@ -41,11 +41,13 @@ use unbound_3d_render::vk_helpers::{
     DeviceContext, GpuBuffer, GpuImage, ImageDesc, create_shader_module, submit_one_time,
 };
 use unbound_3d_render::{
-    CanvasDesc, CanvasDimension, CanvasExtent, CanvasFormat, CanvasLifetime, CanvasUsage,
-    PassCommand, ShaderPipelineDesc, StrategyFramePlan,
+    BindlessPoolConfig, BindlessPoolStats, BindlessReclaimStats, CanvasDesc, CanvasDimension,
+    CanvasExtent, CanvasFormat, CanvasLifetime, CanvasUsage, FrameGeneration, PassCommand,
+    ShaderPipelineDesc, StrategyFramePlan, VulkanBindlessPool,
 };
 
-use crate::ibl::ProceduralIblResources;
+use crate::hdri::HdriImage;
+use crate::ibl_bake::{EnvironmentConstants, IblBakeConfig, IblRuntime};
 use crate::passes::bloom_tonemap::{BloomTonemapConfig, BloomTonemapPart, MAX_BLOOM_MIP_LEVELS};
 use crate::passes::csm_shadow::{
     CsmAtlasTile, CsmPcfKernel, CsmShadowConfig, CsmShadowUniform, compute_csm_atlas_tiles,
@@ -461,7 +463,9 @@ impl HdrTargets {
                 array_layers: 1,
                 samples: vk::SampleCountFlags::TYPE_1,
                 format: vk::Format::R16G16B16A16_SFLOAT,
-                usage: vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+                usage: vk::ImageUsageFlags::COLOR_ATTACHMENT
+                    | vk::ImageUsageFlags::SAMPLED
+                    | vk::ImageUsageFlags::TRANSFER_SRC,
                 view_type: vk::ImageViewType::TYPE_2D,
                 flags: vk::ImageCreateFlags::empty(),
                 aspect: vk::ImageAspectFlags::COLOR,
@@ -895,7 +899,9 @@ pub struct PbrRenderer {
     ctx: DeviceContext,
     upload_pool: vk::CommandPool,
     pipeline_cache: vk::PipelineCache,
-    ibl: ProceduralIblResources,
+    bindless_pool: VulkanBindlessPool,
+    ibl: IblRuntime,
+    env_ubo: GpuBuffer,
     textures: TextureStore,
     mesh: Option<GpuMesh>,
     hdr_targets: Option<HdrTargets>,
@@ -1047,8 +1053,25 @@ impl PbrRenderer {
     where
         F: FnMut(&DeviceContext, &mut dyn FnMut(vk::CommandBuffer)) -> RenderResult<()>,
     {
-        let ibl =
-            ProceduralIblResources::create_with_submit(&ctx, &mut |record| submit(&ctx, record))?;
+        let mut bindless_pool =
+            VulkanBindlessPool::new(ctx.clone(), BindlessPoolConfig::standard())?;
+        let ibl = IblRuntime::new_with_submit(
+            ctx.clone(),
+            upload_pool,
+            &mut bindless_pool,
+            IblBakeConfig::default(),
+            &mut |record| submit(&ctx, record),
+        )?;
+        let env_ubo = GpuBuffer::new(
+            &ctx,
+            core::mem::size_of::<EnvironmentConstants>() as vk::DeviceSize,
+            vk::BufferUsageFlags::UNIFORM_BUFFER,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )?;
+        env_ubo.write_bytes(
+            &ctx.device,
+            bytemuck::bytes_of(&ibl.environment_constants()),
+        )?;
         let textures = TextureStore::create_with_submit(&ctx, &mut |record| submit(&ctx, record))?;
 
         let frame_ubo = GpuBuffer::new(
@@ -1124,16 +1147,6 @@ impl PbrRenderer {
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
             vk::DescriptorSetLayoutBinding::default()
-                .binding(1)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(2)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
-            vk::DescriptorSetLayoutBinding::default()
                 .binding(3)
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .descriptor_count(1)
@@ -1155,6 +1168,11 @@ impl PbrRenderer {
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
             vk::DescriptorSetLayoutBinding::default()
                 .binding(7)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(8)
                 .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
@@ -1215,7 +1233,7 @@ impl PbrRenderer {
         let pool_sizes = [
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::UNIFORM_BUFFER)
-                .descriptor_count(16),
+                .descriptor_count(32),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .descriptor_count(24),
@@ -1262,7 +1280,6 @@ impl PbrRenderer {
             frame_set,
             frame_ubo.buffer,
             0,
-            &ibl,
             shadow_target.depth.view,
             shadow_sampler,
             matcap_view,
@@ -1270,6 +1287,7 @@ impl PbrRenderer {
             bound_skin_buffer,
             csm_ubo.buffer,
             light_ubo.buffer,
+            env_ubo.buffer,
         );
         for (i, &csm_set) in csm_shadow_sets.iter().enumerate() {
             write_frame_descriptor_set(
@@ -1277,7 +1295,6 @@ impl PbrRenderer {
                 csm_set,
                 csm_shadow_frame_ubo.buffer,
                 (i * csm_shadow_frame_stride) as vk::DeviceSize,
-                &ibl,
                 shadow_target.depth.view,
                 shadow_sampler,
                 matcap_view,
@@ -1285,6 +1302,7 @@ impl PbrRenderer {
                 bound_skin_buffer,
                 csm_ubo.buffer,
                 light_ubo.buffer,
+                env_ubo.buffer,
             );
         }
 
@@ -1292,7 +1310,11 @@ impl PbrRenderer {
             .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
             .offset(0)
             .size(core::mem::size_of::<u32>() as u32);
-        let pbr_layouts = [frame_set_layout, material_set_layout];
+        let pbr_layouts = [
+            frame_set_layout,
+            material_set_layout,
+            bindless_pool.descriptor_set_layout(),
+        ];
         let pbr_pipeline_layout = unsafe {
             ctx.device.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
@@ -1504,7 +1526,9 @@ impl PbrRenderer {
             ctx,
             upload_pool,
             pipeline_cache,
+            bindless_pool,
             ibl,
+            env_ubo,
             textures,
             mesh: None,
             hdr_targets: None,
@@ -1611,6 +1635,86 @@ impl PbrRenderer {
                 idx += 1;
             }
         }
+        while self.bindless_pool.completed_generation().raw() < completed_generation {
+            let next_gen = self.bindless_pool.advance_generation();
+            let target = FrameGeneration::new(completed_generation.min(next_gen.raw()));
+            let _ = self.bindless_pool.reclaim(target);
+            if next_gen.raw() >= completed_generation {
+                break;
+            }
+        }
+    }
+
+    /// 解码 `.hdr` / `.exr` 字节流、执行 GPU Compute IBL 预过滤烘焙并立即切换运行时环境光。
+    pub fn load_hdri_bytes(&mut self, bytes: &[u8]) -> RenderResult<HdriImage> {
+        let hdri = self
+            .ibl
+            .bake_and_switch_hdri_bytes(&mut self.bindless_pool, bytes)?;
+        self.sync_env_ubo()?;
+        Ok(hdri)
+    }
+
+    /// 从线性 [`HdriImage`] 执行 GPU Compute IBL 预过滤烘焙并立即切换运行时环境光。
+    pub fn load_hdri_image(&mut self, hdri: &HdriImage) -> RenderResult<()> {
+        self.ibl
+            .bake_and_switch_hdri(&mut self.bindless_pool, hdri)?;
+        self.sync_env_ubo()
+    }
+
+    /// 从线性 [`HdriImage`] 烘焙新环境光并装入双槽位过渡槽 B（`pending`），支持平滑淡入切换。
+    pub fn stage_pending_hdri_image(
+        &mut self,
+        hdri: &HdriImage,
+        initial_blend: f32,
+    ) -> RenderResult<()> {
+        let baked = self.ibl.bake_from_hdri(&mut self.bindless_pool, hdri)?;
+        self.ibl
+            .stage_pending_environment(&mut self.bindless_pool, baked, initial_blend)?;
+        self.sync_env_ubo()
+    }
+
+    /// 更新双槽位环境光平滑过渡权重（`0.0..=1.0`）。
+    pub fn set_ibl_blend(&mut self, blend: f32) -> RenderResult<()> {
+        self.ibl.set_blend(blend);
+        self.sync_env_ubo()
+    }
+
+    /// 将双槽位过渡槽 B 正式晋升为主环境槽 A，并将旧环境安全排入 `FrameGeneration` 延迟销毁队列。
+    pub fn commit_pending_ibl(&mut self) -> RenderResult<()> {
+        self.ibl.commit_pending(&mut self.bindless_pool)?;
+        self.sync_env_ubo()
+    }
+
+    /// 推进 Bindless 帧世代并立即回收已完成的延迟销毁资源（适用于无头/同步提交后的显式回收）。
+    pub fn reclaim_bindless(&mut self) -> RenderResult<BindlessReclaimStats> {
+        let next_gen = self.bindless_pool.advance_generation();
+        self.bindless_pool.reclaim(next_gen)
+    }
+
+    /// 返回内部 GPU Compute IBL 运行时只读引用。
+    #[must_use]
+    pub const fn ibl_runtime(&self) -> &IblRuntime {
+        &self.ibl
+    }
+
+    /// 返回全局 Bindless 资源池当前槽位与回收统计快照。
+    #[must_use]
+    pub fn bindless_pool_stats(&self) -> BindlessPoolStats {
+        self.bindless_pool.stats()
+    }
+
+    /// 返回当前线性 HDR 解析色缓冲图像句柄及分辨率（供无头线性 HDR 回读使用）。
+    #[must_use]
+    pub fn hdr_resolved_color_image(&self) -> Option<(vk::Image, u32, u32)> {
+        self.hdr_targets
+            .as_ref()
+            .map(|t| (t.resolved_color.image, t.width, t.height))
+    }
+
+    fn sync_env_ubo(&self) -> RenderResult<()> {
+        let constants = self.ibl.environment_constants();
+        self.env_ubo
+            .write_bytes(&self.ctx.device, bytemuck::bytes_of(&constants))
     }
 
     /// 返回当前 CSM 级联阴影配置。
@@ -1691,7 +1795,8 @@ impl PbrRenderer {
             if self.upload_pool != vk::CommandPool::null() {
                 let ibl_params = cfg.to_ibl_params();
                 self.ibl
-                    .update_prefilter_from_sky(&self.ctx, self.upload_pool, &ibl_params)?;
+                    .bake_and_switch_sky(&mut self.bindless_pool, &ibl_params)?;
+                self.sync_env_ubo()?;
             }
         }
         self.sky_config = config;
@@ -2763,7 +2868,8 @@ impl PbrRenderer {
 
         self.shadow_target.destroy(device);
         self.textures.destroy(device);
-        self.ibl.destroy(device);
+        self.ibl.destroy(&mut self.bindless_pool);
+        self.env_ubo.destroy(device);
         self.frame_ubo.destroy(device);
         self.csm_ubo.destroy(device);
         self.light_ubo.destroy(device);
@@ -2809,6 +2915,7 @@ impl PbrRenderer {
             device.destroy_shader_module(self.pbr_skinned_vert_module, None);
             device.destroy_shader_module(self.pbr_frag_module, None);
             device.destroy_pipeline_layout(self.pbr_pipeline_layout, None);
+            self.bindless_pool.destroy();
             if self.pipeline_cache != vk::PipelineCache::null() {
                 device.destroy_pipeline_cache(self.pipeline_cache, None);
                 self.pipeline_cache = vk::PipelineCache::null();
@@ -3154,6 +3261,14 @@ impl PbrRenderer {
                         &[self.frame_set],
                         &[],
                     );
+                    self.ctx.device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.pbr_pipeline_layout,
+                        2,
+                        &[self.bindless_pool.descriptor_set()],
+                        &[],
+                    );
                     self.ctx.device.cmd_set_front_face(cmd, base_front);
 
                     for batch in main_batches {
@@ -3255,6 +3370,14 @@ impl PbrRenderer {
                     self.pbr_pipeline_layout,
                     0,
                     &[self.frame_set],
+                    &[],
+                );
+                self.ctx.device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.pbr_pipeline_layout,
+                    2,
+                    &[self.bindless_pool.descriptor_set()],
                     &[],
                 );
 
@@ -4054,7 +4177,6 @@ fn write_frame_descriptor_set(
     frame_set: vk::DescriptorSet,
     frame_ubo: vk::Buffer,
     frame_ubo_offset: vk::DeviceSize,
-    ibl: &ProceduralIblResources,
     shadow_view: vk::ImageView,
     shadow_sampler: vk::Sampler,
     matcap_view: vk::ImageView,
@@ -4062,6 +4184,7 @@ fn write_frame_descriptor_set(
     skin_ssbo: vk::Buffer,
     csm_ubo: vk::Buffer,
     light_ubo: vk::Buffer,
+    env_ubo: vk::Buffer,
 ) {
     let frame_buf_info = vk::DescriptorBufferInfo::default()
         .buffer(frame_ubo)
@@ -4079,14 +4202,10 @@ fn write_frame_descriptor_set(
         .buffer(light_ubo)
         .offset(0)
         .range(core::mem::size_of::<GpuLightBuffer>() as vk::DeviceSize);
-    let brdf_img_info = vk::DescriptorImageInfo::default()
-        .sampler(ibl.brdf_sampler)
-        .image_view(ibl.brdf_lut.view)
-        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-    let env_img_info = vk::DescriptorImageInfo::default()
-        .sampler(ibl.env_sampler)
-        .image_view(ibl.prefilter_env.view)
-        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+    let env_buf_info = vk::DescriptorBufferInfo::default()
+        .buffer(env_ubo)
+        .offset(0)
+        .range(core::mem::size_of::<EnvironmentConstants>() as vk::DeviceSize);
     let shadow_img_info = vk::DescriptorImageInfo::default()
         .sampler(shadow_sampler)
         .image_view(shadow_view)
@@ -4101,16 +4220,6 @@ fn write_frame_descriptor_set(
             .dst_binding(0)
             .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
             .buffer_info(std::slice::from_ref(&frame_buf_info)),
-        vk::WriteDescriptorSet::default()
-            .dst_set(frame_set)
-            .dst_binding(1)
-            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .image_info(std::slice::from_ref(&brdf_img_info)),
-        vk::WriteDescriptorSet::default()
-            .dst_set(frame_set)
-            .dst_binding(2)
-            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .image_info(std::slice::from_ref(&env_img_info)),
         vk::WriteDescriptorSet::default()
             .dst_set(frame_set)
             .dst_binding(3)
@@ -4136,6 +4245,11 @@ fn write_frame_descriptor_set(
             .dst_binding(7)
             .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
             .buffer_info(std::slice::from_ref(&light_buf_info)),
+        vk::WriteDescriptorSet::default()
+            .dst_set(frame_set)
+            .dst_binding(8)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+            .buffer_info(std::slice::from_ref(&env_buf_info)),
     ];
     unsafe { device.update_descriptor_sets(&writes, &[]) };
 }

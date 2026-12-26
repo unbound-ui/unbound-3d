@@ -600,7 +600,7 @@ impl TaaPart {
     /// - `viewport_width` / `viewport_height`：当前视口像素尺寸（必须非零）。
     #[expect(
         clippy::too_many_arguments,
-        reason = "显式传入四张输入画布与视口参数避免隐式默认值"
+        reason = "Pass explicit input canvases and viewport dimensions to avoid implicit defaults"
     )]
     pub fn attach(
         &self,

@@ -9,8 +9,10 @@
 //! - [`passes`] 与 [`capture`]：画风中立的可插拔通用 Pass 零件库与中间 Pass 抓图检视封装。
 
 pub mod capture;
+pub mod hdri;
 pub mod headless;
 pub mod ibl;
+pub mod ibl_bake;
 pub mod light_culling;
 pub mod material;
 pub mod mixed_style;
@@ -18,6 +20,7 @@ mod mixed_style_spv;
 pub mod passes;
 mod pipeline;
 pub mod renderer;
+pub mod sh9;
 pub mod shadow_cascades;
 pub mod strategy;
 
@@ -25,8 +28,16 @@ pub use capture::{
     CaptureChannelStats, IntermediateCaptureInspector, PassCaptureRequestSet,
     compute_rgba8_channel_stats,
 };
+pub use hdri::{
+    HdriFormat, HdriImage, MAX_HDRI_HEIGHT, MAX_HDRI_WIDTH, decode_exr_bytes, decode_hdr_bytes,
+    decode_hdri_bytes, detect_hdri_format, encode_exr_f16_bytes, encode_hdr_bytes,
+};
 pub use headless::{HeadlessPbrRenderer, HeadlessRenderer};
 pub use ibl::{ProceduralIblResources, SkyIblParams, f32_to_f16};
+pub use ibl_bake::{
+    BakedIblEnvironment, DEFAULT_MAX_PREFILTER_LOD, EnvironmentConstants, IblBakeConfig,
+    IblRuntime, synthesize_sky_hdri, synthesize_studio_hdri,
+};
 pub use light_culling::{
     CulledLight, DEFAULT_MAX_DIRECTIONAL_LIGHTS, DEFAULT_MAX_LOCAL_LIGHTS,
     DEFAULT_MAX_TOTAL_LIGHTS, GpuLightPackStats, LightCullingConfig, LightCullingPipeline,
@@ -68,6 +79,7 @@ pub use renderer::{
     TonemapPushConstants, build_main_viewport_and_scissor, build_standard_viewport_and_scissor,
     compute_light_view_proj, compute_shadow_normal_bias, resolve_hdr_extent, sanitize_clear_color,
 };
+pub use sh9::GpuSh9Probe;
 pub use shadow_cascades::{
     CsmCameraInput, CsmCascadeSet, CsmConfig, MAX_SHADOW_CASCADES, ShadowCascade,
     compute_practical_splits,
