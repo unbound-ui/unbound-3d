@@ -50,3 +50,20 @@
 
 - 分两步落地：先在 `unbound-3d-render` 补齐 6 项原语与 `RenderGraph` 执行器（确保无头 Lavapipe 回归持续绿灯），再将现有 PBR 迁出至 `unbound-3d-pipelines` 验证零私有后门。
 - 上游 `unbound-3d-core` / `unbound-3d-ui` 的纯 CPU 测试分区不受影响；现有 PBR 默认体验与 `apps/sandbox` 0-FPS 休眠契约保持兼容。
+
+## R3 演进补充（2026-12-26）：同屏风格混搭、Slang 异步热重载与零回读中间 Pass 检视
+
+在 `5+1` 拓扑与上述 6 项原语基础上，R3 进一步固化四项面向独立 3D LookDev 与编辑器共享迭代体验的底座契约（100% 沉淀于 `unbound-3d`，`unbound-engine` 仅做薄透传与 UI 挂载）：
+
+1. **`RenderLayerMask` 与 `SurfaceShadingFlags` / `MaterialReceptionWeights` 正交分工**：
+   - `RenderLayerMask(u64)` 负责 Pass 级实例分桶（经由 `MixedStyleLayerConfig` 配置 `prepass_mask`、`shadow_caster_mask`、`pbr_mask`、`toon_mask`、`outline_mask`）；
+   - `SurfaceShadingFlags(u32)` 与 `MaterialReceptionWeights { shadow, ao, fog }` 负责材质级受光开关与权重调制（如卡通脸部 `TOON_FACE` 与服饰 `TOON_CLOTH`），不膨胀 96B `GpuInstanceData`。
+2. **零 Pass 重复的 `MixedStyleStrategy`**：
+   - 全帧仅执行 1 次 Depth-Normal Prepass、1 次 CSM 阴影、1 次 GTAO、1 次 Sky/Fog 与 1 次 Bloom/Tonemap；PBR 与 Toon 在共享 `hdr_color` 与 Reverse-Z `prepass_depth`（`DepthState::REVERSE_Z_READ_ONLY`）上分层着色并执行 `hdr_toon_outline` 反面外扩描边，实现写实几何与卡通描边精确互遮。
+3. **无 OS Watcher 强绑的 Slang 异步依赖图热重载**：
+   - `unbound-3d-render` 维护 `.slang` 的 `import` / `#include` 依赖图，通过后台线程异步调用 `slangc` 增量编译受影响的入口着色器，并在反射布局兼容时原子切换 `vk::Pipeline`（编译或布局失败自动保留上一版有效 PSO）；
+   - `Viewport3DHostController` 暴露显式 `notify_shader_paths_changed` / `poll_shader_hot_reload` / `shader_reload_status`，由独立应用或 `unbound-engine-assets::ReloadDebounceQueue` 外部喂入变更路径。
+4. **`PassInspectionTarget` 零回读实时检视与底座调试面板复用**：
+   - `RenderGraph` 在存在活跃 `PassInspectionTarget` 时自动延长目标 Transient Canvas 生命周期并注入内部 `debug_inspect_blit` 全屏可视化 Pass（按 `PassChannelRemap` 直出 `SrgbEncodedUnorm8`），避免实时回读 Staging Buffer 拖垮帧率；
+   - `unbound-3d-ui::Viewport3DDebugInspectorPanel` 提供通用的中间缓冲下拉、抓图按钮、分层开关与热重载诊断徽章，`apps/sandbox` 与 `unbound-engine-inspector` 直接复用同一套实现。
+

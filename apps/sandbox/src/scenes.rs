@@ -7,14 +7,18 @@
 
 use std::f32::consts::PI;
 
+use glam::Mat4;
 use unbound_3d_core::{
-    AlphaMode, CameraProjection, CameraState, LightingConfig, MeshData, PbrMaterial, PbrVertex,
-    PointLightDesc, RenderLayerMask, SpotLightDesc, Submesh, TextureSlot, WrapMode,
-    generate_tangents,
+    AlphaMode, CameraProjection, CameraState, LightingConfig, MaterialHandle,
+    MaterialReceptionWeights, MeshData, PbrMaterial, PbrVertex, PointLightDesc, RenderLayerMask,
+    SpotLightDesc, Submesh, TextureSlot, ToonMaterial, WrapMode, generate_tangents,
 };
 use unbound_3d_host::Viewport3DHostController;
+use unbound_3d_pipelines::mixed_style::{
+    MixedStyleConfig, MixedStyleLayerConfig, MixedStyleStrategy, ToonLayerOverride,
+};
 use unbound_3d_pipelines::{BloomTonemapConfig, CsmShadowConfig, PbrRenderer, SkyAtmosphereConfig};
-use unbound_3d_render::{RenderResult, TextureRgba8};
+use unbound_3d_render::{MeshId, RenderResult, SceneInstance, TextureRgba8};
 
 /// 程序化 `BaseColor` 纹理逻辑 ID（sRGB）。
 pub const TEX_BASE_COLOR: u32 = 1;
@@ -29,7 +33,23 @@ pub const TEX_MASK_ALBEDO: u32 = 5;
 /// 程序化单槽 `MatCap` 球面材质贴图逻辑 ID。
 pub const TEX_MATCAP: u32 = 6;
 
-/// 官方 3D Showcase 内置的 4 种程序化几何体与展厅预设。
+/// R3 Mixed-Style LookDev 展厅：写实 PBR 柱廊场景渲染层掩码（第 0 层）。
+pub const MIXED_LOOKDEV_PBR_LAYER: RenderLayerMask = RenderLayerMask::layer(0);
+/// R3 Mixed-Style LookDev 展厅：卡通角色脸部渲染层掩码（第 1 层，`ao = 0.0, shadow = 0.0`）。
+pub const MIXED_LOOKDEV_TOON_FACE_LAYER: RenderLayerMask = RenderLayerMask::layer(1);
+/// R3 Mixed-Style LookDev 展厅：卡通角色服饰与发冠渲染层掩码（第 2 层，`ao = 0.25, shadow = 0.7`）。
+pub const MIXED_LOOKDEV_TOON_CLOTH_LAYER: RenderLayerMask = RenderLayerMask::layer(2);
+
+/// R3 Mixed-Style LookDev 展厅：写实 PBR 柱廊主体网格 ID。
+pub const MIXED_LOOKDEV_MESH_COLONNADE: MeshId = MeshId::new(101);
+/// R3 Mixed-Style LookDev 展厅：写实 PBR 前景遮挡柱网格 ID（验证写实几何与卡通描边互遮）。
+pub const MIXED_LOOKDEV_MESH_FORE_PILLAR: MeshId = MeshId::new(102);
+/// R3 Mixed-Style LookDev 展厅：卡通角色脸部网格 ID。
+pub const MIXED_LOOKDEV_MESH_TOON_FACE: MeshId = MeshId::new(103);
+/// R3 Mixed-Style LookDev 展厅：卡通角色服饰/发冠网格 ID。
+pub const MIXED_LOOKDEV_MESH_TOON_CLOTH: MeshId = MeshId::new(104);
+
+/// 官方 3D Showcase 内置的 5 种程序化几何体与 LookDev 展厅预设。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GeometryPreset {
     /// 缠绕环面结（高曲率法线/切线与高光检验）。
@@ -40,15 +60,18 @@ pub enum GeometryPreset {
     BeveledCube,
     /// 独立 LookDev R1 视觉验收展厅（金属度/粗糙度球阵、柱廊阴影、多光源与高自发光灯带）。
     LookDevR1,
+    /// R3 同屏混搭 LookDev 展厅（写实 PBR 柱廊 + 卡通角色脸部/服饰分离权重 + 反面外扩描边）。
+    MixedStyleLookDev,
 }
 
 impl GeometryPreset {
     /// 全部预设按展示顺序排列。
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::TorusKnot,
         Self::UvSphere,
         Self::BeveledCube,
         Self::LookDevR1,
+        Self::MixedStyleLookDev,
     ];
 
     /// 返回预设英文显示标签。
@@ -59,6 +82,7 @@ impl GeometryPreset {
             Self::UvSphere => "UV Sphere",
             Self::BeveledCube => "BeveledCube",
             Self::LookDevR1 => "LookDev Studio",
+            Self::MixedStyleLookDev => "R3 LookDev",
         }
     }
 
@@ -71,6 +95,7 @@ impl GeometryPreset {
             Self::UvSphere => strings.preset_uv_sphere,
             Self::BeveledCube => strings.preset_beveled_cube,
             Self::LookDevR1 => strings.preset_lookdev_r1,
+            Self::MixedStyleLookDev => strings.preset_mixed_style_lookdev,
         }
     }
 
@@ -81,7 +106,8 @@ impl GeometryPreset {
             Self::TorusKnot => Self::UvSphere,
             Self::UvSphere => Self::BeveledCube,
             Self::BeveledCube => Self::LookDevR1,
-            Self::LookDevR1 => Self::TorusKnot,
+            Self::LookDevR1 => Self::MixedStyleLookDev,
+            Self::MixedStyleLookDev => Self::TorusKnot,
         }
     }
 }
@@ -538,6 +564,9 @@ pub fn build_preset_scene(preset: GeometryPreset) -> MeshData {
     if preset == GeometryPreset::LookDevR1 {
         return build_lookdev_r1_mesh();
     }
+    if preset == GeometryPreset::MixedStyleLookDev {
+        return build_mixed_style_lookdev_scene().combined_mesh;
+    }
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
     let mut submeshes = Vec::with_capacity(3);
@@ -548,7 +577,9 @@ pub fn build_preset_scene(preset: GeometryPreset) -> MeshData {
         GeometryPreset::TorusKnot => append_torus_knot(&mut vertices, &mut indices, 96, 18),
         GeometryPreset::UvSphere => append_uv_sphere(&mut vertices, &mut indices, 0.92, 24, 36),
         GeometryPreset::BeveledCube => append_beveled_cube(&mut vertices, &mut indices, 0.78, 0.14),
-        GeometryPreset::LookDevR1 => unreachable!(),
+        GeometryPreset::LookDevR1 | GeometryPreset::MixedStyleLookDev => {
+            unreachable!("handled above")
+        }
     }
     let hero_count = u32::try_from(indices.len())
         .unwrap_or(u32::MAX)
@@ -1166,6 +1197,412 @@ impl NavPresetConfirmModel {
             crate::i18n::NoticeDescriptor::NavPresetRestoredDefaults { preset },
         ))
     }
+}
+
+/// R3 同屏混搭 LookDev 展厅完整数据（纯 CPU 确定性生成，零 `unbound-engine` 依赖）。
+#[derive(Debug, Clone)]
+pub struct MixedStyleLookDevScene {
+    /// 写实 PBR 柱廊主体（地面 + 背墙 + 双侧立柱 + 顶梁遮阳檐）。
+    pub colonnade_mesh: MeshData,
+    /// 写实 PBR 前景遮挡柱（与卡通角色描边形成共享 Reverse-Z 深度互遮）。
+    pub fore_pillar_mesh: MeshData,
+    /// 卡通角色脸部网格（`TOON_FACE`：`ao = 0.0, shadow = 0.0`）。
+    pub toon_face_mesh: MeshData,
+    /// 卡通角色服饰与发冠网格（`TOON_CLOTH`：`ao = 0.25, shadow = 0.7`）。
+    pub toon_cloth_mesh: MeshData,
+    /// 合并后的代表性网格（用于包围盒、地面高程与顶点数/三角形数统计）。
+    pub combined_mesh: MeshData,
+    /// 展厅多物体实例列表（分别绑定 `PBR` / `TOON_FACE` / `TOON_CLOTH` 渲染层掩码）。
+    pub instances: Vec<SceneInstance>,
+    /// 配套 [`MixedStyleConfig`]（启用单次 Prepass + CSM + GTAO + Sky + Fog + Bloom）。
+    pub config: MixedStyleConfig,
+}
+
+fn append_colored_box(
+    vertices: &mut Vec<PbrVertex>,
+    indices: &mut Vec<u32>,
+    min: [f32; 3],
+    max: [f32; 3],
+    color: [f32; 3],
+) {
+    let [x0, y0, z0] = min;
+    let [x1, y1, z1] = max;
+    let faces = [
+        (
+            [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]],
+            [0.0, 0.0, 1.0],
+        ),
+        (
+            [[x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0]],
+            [0.0, 0.0, -1.0],
+        ),
+        (
+            [[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]],
+            [-1.0, 0.0, 0.0],
+        ),
+        (
+            [[x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1]],
+            [1.0, 0.0, 0.0],
+        ),
+        (
+            [[x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [x0, y1, z0]],
+            [0.0, 1.0, 0.0],
+        ),
+        (
+            [[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]],
+            [0.0, -1.0, 0.0],
+        ),
+    ];
+    let uvs = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+    for (pts, normal) in faces {
+        let base = u32::try_from(vertices.len()).unwrap_or(u32::MAX);
+        for (p, uv) in pts.into_iter().zip(uvs) {
+            vertices.push(PbrVertex {
+                position: p,
+                normal,
+                tangent: [1.0, 0.0, 0.0, 1.0],
+                uv0: uv,
+                color,
+                pad: 0.0,
+            });
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+}
+
+fn append_offset_sphere(
+    vertices: &mut Vec<PbrVertex>,
+    indices: &mut Vec<u32>,
+    center: [f32; 3],
+    radius: f32,
+    stacks: u32,
+    slices: u32,
+    color: [f32; 3],
+) {
+    let start_v = vertices.len();
+    append_uv_sphere(vertices, indices, radius, stacks, slices);
+    for v in &mut vertices[start_v..] {
+        v.position[0] += center[0];
+        v.position[1] += center[1];
+        v.position[2] += center[2];
+        v.color = color;
+    }
+}
+
+fn finalize_single_submesh(
+    mut vertices: Vec<PbrVertex>,
+    indices: Vec<u32>,
+    mat: PbrMaterial,
+) -> MeshData {
+    generate_tangents(&mut vertices, &indices);
+    let idx_count = u32::try_from(indices.len()).unwrap_or(u32::MAX);
+    MeshData::new(
+        vertices,
+        indices,
+        vec![Submesh::new(0, idx_count, 0)],
+        vec![mat],
+    )
+}
+
+/// 构造 R3 同屏混搭 LookDev 展厅的 [`MixedStyleConfig`]（写实 PBR 柱廊 + 卡通角色脸部/服饰分离权重 + 描边）。
+#[must_use]
+pub fn build_mixed_style_lookdev_config() -> MixedStyleConfig {
+    let toon_all = MIXED_LOOKDEV_TOON_FACE_LAYER.union(MIXED_LOOKDEV_TOON_CLOTH_LAYER);
+    let prepass_all = MIXED_LOOKDEV_PBR_LAYER.union(toon_all);
+
+    let mut cfg = MixedStyleConfig {
+        layers: MixedStyleLayerConfig::new(
+            prepass_all,
+            prepass_all,
+            MIXED_LOOKDEV_PBR_LAYER,
+            toon_all,
+            toon_all,
+        ),
+        sun_direction: [0.35, 0.85, 0.42],
+        sun_intensity: 1.15,
+        clear_color: [0.05, 0.07, 0.11, 1.0],
+        ..MixedStyleConfig::default()
+    };
+    cfg.pbr_settings.base_color = [0.80, 0.78, 0.74];
+    cfg.pbr_settings.metallic = 0.08;
+    cfg.pbr_settings.roughness = 0.52;
+    cfg.default_toon_material = ToonMaterial::default()
+        .with_base_color([0.96, 0.86, 0.78, 1.0])
+        .with_outline([0.10, 0.07, 0.14, 1.0], 0.022, 0.5, 25.0);
+
+    // 卡通角色脸部：ao = 0.0, shadow = 0.0（保持通透洁净）
+    let face_mat = ToonMaterial::default()
+        .with_base_color([0.98, 0.87, 0.78, 1.0])
+        .with_outline([0.12, 0.08, 0.14, 1.0], 0.020, 0.5, 25.0)
+        .with_reception_weights(MaterialReceptionWeights::TOON_FACE);
+    // 卡通角色服饰与发冠：ao = 0.25, shadow = 0.7（保留接触层次与投影）
+    let cloth_mat = ToonMaterial::default()
+        .with_base_color([0.30, 0.54, 0.90, 1.0])
+        .with_outline([0.08, 0.08, 0.16, 1.0], 0.024, 0.5, 25.0)
+        .with_reception_weights(MaterialReceptionWeights::TOON_CLOTH);
+    cfg.toon_layer_overrides = vec![
+        ToonLayerOverride::new(MIXED_LOOKDEV_TOON_FACE_LAYER, face_mat),
+        ToonLayerOverride::new(MIXED_LOOKDEV_TOON_CLOTH_LAYER, cloth_mat),
+    ];
+    cfg.gtao_config.gtao.enabled = true;
+    cfg.bloom_tonemap_config.bloom_enabled = true;
+    cfg.bloom_tonemap_config.bloom_threshold = 0.65;
+    cfg.bloom_tonemap_config.bloom_intensity = 0.35;
+    cfg.bloom_tonemap_config.exposure = 1.0;
+    cfg.height_fog_config.fog.density = 0.004;
+    cfg
+}
+
+/// 构造 R3 同屏混搭 LookDev 展厅完整场景数据（写实 PBR 柱廊 + 卡通角色脸部/服饰）。
+#[must_use]
+pub fn build_mixed_style_lookdev_scene() -> MixedStyleLookDevScene {
+    // 1. 写实 PBR 柱廊主体：石材地台、背墙、左右对称柱列与顶部遮阳檐（吃 CSM + GTAO）。
+    let mut col_v = Vec::new();
+    let mut col_i = Vec::new();
+    let stone_floor = [0.64, 0.62, 0.58];
+    let stone_wall = [0.74, 0.72, 0.68];
+    let stone_pillar = [0.82, 0.79, 0.73];
+    // 地台
+    append_colored_box(
+        &mut col_v,
+        &mut col_i,
+        [-3.0, -1.05, -2.4],
+        [3.0, -0.85, 2.0],
+        stone_floor,
+    );
+    // 背墙
+    append_colored_box(
+        &mut col_v,
+        &mut col_i,
+        [-3.0, -0.85, -2.2],
+        [3.0, 2.2, -1.9],
+        stone_wall,
+    );
+    // 左/右对称柱廊（每侧 2 根方柱 + 底座/柱头）
+    for &x in &[-2.1_f32, -1.15, 1.15, 2.1] {
+        for &z in &[-1.35_f32, 0.15] {
+            append_colored_box(
+                &mut col_v,
+                &mut col_i,
+                [x - 0.18, -0.85, z - 0.18],
+                [x + 0.18, 1.65, z + 0.18],
+                stone_pillar,
+            );
+            append_colored_box(
+                &mut col_v,
+                &mut col_i,
+                [x - 0.24, -0.85, z - 0.24],
+                [x + 0.24, -0.68, z + 0.24],
+                stone_floor,
+            );
+            append_colored_box(
+                &mut col_v,
+                &mut col_i,
+                [x - 0.24, 1.52, z - 0.24],
+                [x + 0.24, 1.68, z + 0.24],
+                stone_floor,
+            );
+        }
+    }
+    // 顶部横梁与遮阳檐（投射清晰 CSM 级联阴影覆盖中轴卡通角色与柱廊地面）
+    append_colored_box(
+        &mut col_v,
+        &mut col_i,
+        [-2.6, 1.68, -2.0],
+        [2.6, 1.92, 0.65],
+        stone_wall,
+    );
+    let colonnade_mat = PbrMaterial::default()
+        .with_base_color([0.82, 0.80, 0.76, 1.0])
+        .with_metallic(0.08)
+        .with_roughness(0.55);
+    let colonnade_mesh = finalize_single_submesh(col_v.clone(), col_i.clone(), colonnade_mat);
+
+    // 2. 写实 PBR 前景遮挡柱（位于卡通角色左前方，用于验证写实几何精确遮挡卡通描边）。
+    let mut fore_v = Vec::new();
+    let mut fore_i = Vec::new();
+    append_colored_box(
+        &mut fore_v,
+        &mut fore_i,
+        [-0.92, -0.85, 0.85],
+        [-0.58, 1.15, 1.15],
+        [0.42, 0.50, 0.62],
+    );
+    let fore_mat = PbrMaterial::default()
+        .with_base_color([0.52, 0.58, 0.68, 1.0])
+        .with_metallic(0.18)
+        .with_roughness(0.42);
+    let fore_pillar_mesh = finalize_single_submesh(fore_v.clone(), fore_i.clone(), fore_mat);
+
+    // 3. 卡通角色脸部（Layer 1，TOON_FACE: ao = 0.0, shadow = 0.0）。
+    let mut face_v = Vec::new();
+    let mut face_i = Vec::new();
+    append_offset_sphere(
+        &mut face_v,
+        &mut face_i,
+        [0.0, 0.68, 0.0],
+        0.34,
+        18,
+        24,
+        [0.98, 0.88, 0.80],
+    );
+    let face_mat = PbrMaterial::default()
+        .with_base_color([0.98, 0.88, 0.80, 1.0])
+        .with_metallic(0.0)
+        .with_roughness(0.85);
+    let toon_face_mesh = finalize_single_submesh(face_v.clone(), face_i.clone(), face_mat);
+
+    // 4. 卡通角色服饰与发冠（Layer 2，TOON_CLOTH: ao = 0.25, shadow = 0.7）。
+    let mut cloth_v = Vec::new();
+    let mut cloth_i = Vec::new();
+    // 躯干外套
+    append_colored_box(
+        &mut cloth_v,
+        &mut cloth_i,
+        [-0.34, -0.18, -0.22],
+        [0.34, 0.36, 0.22],
+        [0.32, 0.56, 0.92],
+    );
+    // 下摆披风/裙摆
+    append_colored_box(
+        &mut cloth_v,
+        &mut cloth_i,
+        [-0.44, -0.85, -0.28],
+        [0.44, -0.18, 0.28],
+        [0.24, 0.42, 0.78],
+    );
+    // 领巾/肩饰
+    append_colored_box(
+        &mut cloth_v,
+        &mut cloth_i,
+        [-0.40, 0.28, -0.26],
+        [0.40, 0.40, 0.26],
+        [0.95, 0.68, 0.22],
+    );
+    // 顶部发冠装饰（与脸部衔接）
+    append_colored_box(
+        &mut cloth_v,
+        &mut cloth_i,
+        [-0.30, 0.92, -0.26],
+        [0.30, 1.08, 0.24],
+        [0.26, 0.32, 0.58],
+    );
+    let cloth_mat = PbrMaterial::default()
+        .with_base_color([0.30, 0.54, 0.90, 1.0])
+        .with_metallic(0.05)
+        .with_roughness(0.65);
+    let toon_cloth_mesh = finalize_single_submesh(cloth_v.clone(), cloth_i.clone(), cloth_mat);
+
+    // 合并代表性网格（按 3 个语义子网格组织：PBR 柱廊环境 / 卡通脸部 / 卡通服饰，兼容整体包围盒与统计计数）
+    let mut combined_v =
+        Vec::with_capacity(col_v.len() + fore_v.len() + face_v.len() + cloth_v.len());
+    let mut combined_i =
+        Vec::with_capacity(col_i.len() + fore_i.len() + face_i.len() + cloth_i.len());
+    let mut combined_submeshes = Vec::with_capacity(3);
+
+    // 子网格 0：写实 PBR 柱廊 + 前景遮挡柱
+    let pbr_offset = u32::try_from(combined_i.len()).unwrap_or(u32::MAX);
+    for (part_v, part_i) in [(&col_v, &col_i), (&fore_v, &fore_i)] {
+        let base = u32::try_from(combined_v.len()).unwrap_or(u32::MAX);
+        combined_v.extend_from_slice(part_v);
+        combined_i.extend(part_i.iter().map(|i| i.saturating_add(base)));
+    }
+    let pbr_count = u32::try_from(combined_i.len())
+        .unwrap_or(u32::MAX)
+        .saturating_sub(pbr_offset);
+    combined_submeshes.push(Submesh::new(pbr_offset, pbr_count, 0));
+
+    // 子网格 1：卡通角色脸部
+    let face_offset = u32::try_from(combined_i.len()).unwrap_or(u32::MAX);
+    let face_base = u32::try_from(combined_v.len()).unwrap_or(u32::MAX);
+    combined_v.extend_from_slice(&face_v);
+    combined_i.extend(face_i.iter().map(|i| i.saturating_add(face_base)));
+    let face_count = u32::try_from(combined_i.len())
+        .unwrap_or(u32::MAX)
+        .saturating_sub(face_offset);
+    combined_submeshes.push(Submesh::new(face_offset, face_count, 1));
+
+    // 子网格 2：卡通角色服饰与发冠
+    let cloth_offset = u32::try_from(combined_i.len()).unwrap_or(u32::MAX);
+    let cloth_base = u32::try_from(combined_v.len()).unwrap_or(u32::MAX);
+    combined_v.extend_from_slice(&cloth_v);
+    combined_i.extend(cloth_i.iter().map(|i| i.saturating_add(cloth_base)));
+    let cloth_count = u32::try_from(combined_i.len())
+        .unwrap_or(u32::MAX)
+        .saturating_sub(cloth_offset);
+    combined_submeshes.push(Submesh::new(cloth_offset, cloth_count, 2));
+
+    generate_tangents(&mut combined_v, &combined_i);
+    let combined_mesh = MeshData::new(
+        combined_v,
+        combined_i,
+        combined_submeshes,
+        vec![
+            PbrMaterial::default()
+                .with_base_color([0.82, 0.80, 0.76, 1.0])
+                .with_metallic(0.08)
+                .with_roughness(0.55),
+            PbrMaterial::default()
+                .with_base_color([0.98, 0.88, 0.80, 1.0])
+                .with_metallic(0.0)
+                .with_roughness(0.85),
+            PbrMaterial::default()
+                .with_base_color([0.30, 0.54, 0.90, 1.0])
+                .with_metallic(0.05)
+                .with_roughness(0.65),
+        ],
+    );
+
+    let identity = Mat4::IDENTITY;
+    let instances = vec![
+        SceneInstance::new(1, MIXED_LOOKDEV_MESH_COLONNADE, identity)
+            .with_material_handle(MaterialHandle::new(1))
+            .with_layer_mask(MIXED_LOOKDEV_PBR_LAYER)
+            .with_cast_shadow(true),
+        SceneInstance::new(2, MIXED_LOOKDEV_MESH_FORE_PILLAR, identity)
+            .with_material_handle(MaterialHandle::new(2))
+            .with_layer_mask(MIXED_LOOKDEV_PBR_LAYER)
+            .with_cast_shadow(true),
+        SceneInstance::new(3, MIXED_LOOKDEV_MESH_TOON_FACE, identity)
+            .with_material_handle(MaterialHandle::new(3))
+            .with_layer_mask(MIXED_LOOKDEV_TOON_FACE_LAYER)
+            .with_cast_shadow(true),
+        SceneInstance::new(4, MIXED_LOOKDEV_MESH_TOON_CLOTH, identity)
+            .with_material_handle(MaterialHandle::new(4))
+            .with_layer_mask(MIXED_LOOKDEV_TOON_CLOTH_LAYER)
+            .with_cast_shadow(true),
+    ];
+
+    MixedStyleLookDevScene {
+        colonnade_mesh,
+        fore_pillar_mesh,
+        toon_face_mesh,
+        toon_cloth_mesh,
+        combined_mesh,
+        instances,
+        config: build_mixed_style_lookdev_config(),
+    }
+}
+
+/// 将 R3 同屏混搭 LookDev 展厅上传至 [`Viewport3DHostController`] 并切换为 [`MixedStyleStrategy`]。
+pub fn apply_mixed_style_lookdev_scene(
+    host: &Viewport3DHostController,
+) -> RenderResult<MixedStyleLookDevScene> {
+    let scene = build_mixed_style_lookdev_scene();
+    let strategy = MixedStyleStrategy::with_config(scene.config.clone())?;
+    host.clear_pool_meshes();
+    host.set_pool_mesh(MIXED_LOOKDEV_MESH_COLONNADE, scene.colonnade_mesh.clone());
+    host.set_pool_mesh(
+        MIXED_LOOKDEV_MESH_FORE_PILLAR,
+        scene.fore_pillar_mesh.clone(),
+    );
+    host.set_pool_mesh(MIXED_LOOKDEV_MESH_TOON_FACE, scene.toon_face_mesh.clone());
+    host.set_pool_mesh(MIXED_LOOKDEV_MESH_TOON_CLOTH, scene.toon_cloth_mesh.clone());
+    host.set_instances(scene.instances.clone());
+    host.set_debug_layer_visibility_mask(RenderLayerMask::ALL);
+    let _ = host.set_pass_inspection(None);
+    host.set_render_strategy(strategy);
+    Ok(scene)
 }
 
 #[cfg(test)]
