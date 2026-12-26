@@ -64,6 +64,7 @@ apt_packages = [
     "mesa-vulkan-drivers",
     "libvulkan1",
     "vulkan-tools",
+    "vulkan-validationlayers",
     "glslc",
     "spirv-tools",
 ]
@@ -78,6 +79,7 @@ apt_packages = [
     "mesa-vulkan-drivers",
     "libvulkan1",
     "vulkan-tools",
+    "vulkan-validationlayers",
     "glslc",
     "spirv-tools",
 ]
@@ -92,6 +94,7 @@ apt_packages = [
     "mesa-vulkan-drivers",
     "libvulkan1",
     "vulkan-tools",
+    "vulkan-validationlayers",
     "glslc",
     "spirv-tools",
 ]

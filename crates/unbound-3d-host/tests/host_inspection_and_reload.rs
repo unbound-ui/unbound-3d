@@ -463,7 +463,7 @@ fn shader_hot_reload_async_dependency_graph_and_error_retention_via_host_control
 
     fs::write(
         &shared_path,
-        "module shared_tint;\nexport float4 tintColor() { return float4(0.2, 0.6, 0.9, 1.0); }\n",
+        "module shared_tint;\npublic float4 tintColor() { return float4(0.2, 0.6, 0.9, 1.0); }\n",
     )
     .expect("write shared_tint.slang");
     fs::write(
@@ -501,7 +501,7 @@ fn shader_hot_reload_async_dependency_graph_and_error_retention_via_host_control
 
     fs::write(
         &shared_path,
-        "module shared_tint;\nexport float4 tintColor() { return float4(0.9, 0.3, 0.2, 1.0); }\n",
+        "module shared_tint;\npublic float4 tintColor() { return float4(0.9, 0.3, 0.2, 1.0); }\n",
     )
     .expect("update shared_tint.slang");
     let queued = host.notify_shader_paths_changed(std::slice::from_ref(&shared_path));
@@ -528,7 +528,7 @@ fn shader_hot_reload_async_dependency_graph_and_error_retention_via_host_control
 
     fs::write(
         &shared_path,
-        "module shared_tint;\nexport float4 tintColor() { return INVALID_TOKEN_SYNTAX_ERROR }\n",
+        "module shared_tint;\npublic float4 tintColor() { return INVALID_TOKEN_SYNTAX_ERROR }\n",
     )
     .expect("inject syntax error");
     let queued_err = host.notify_shader_paths_changed(std::slice::from_ref(&shared_path));
