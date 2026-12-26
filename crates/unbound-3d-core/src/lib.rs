@@ -5,6 +5,7 @@ pub mod camera;
 pub mod config;
 pub mod culling;
 pub mod geometry;
+pub mod lighting;
 pub mod lod;
 pub mod material;
 pub mod math;
@@ -32,6 +33,13 @@ pub use geometry::{
     GeometryError, append_aligned_prism, append_cylinder, append_ground_quad, append_octahedron,
     append_oriented_box, append_pyramid, append_ring, compute_tangent, fallback_tangent_for_normal,
     generate_tangents, is_degenerate_triangle, safe_normalize,
+};
+pub use lighting::{
+    GpuDirectionalLight, GpuLightBuffer, GpuLightBufferHeader, GpuPointLight, GpuSpotLight,
+    LightValidationError, MAX_GPU_DIRECTIONAL_LIGHTS, MAX_GPU_POINT_LIGHTS, MAX_GPU_SPOT_LIGHTS,
+    MAX_LIGHT_INTENSITY, MAX_LIGHT_RANGE, MAX_SPOT_CONE_ANGLE_RAD, MIN_LIGHT_DIRECTION_LEN_SQ,
+    MIN_SPOT_CONE_ANGLE_RAD, PointLightDesc, SpotLightDesc, point_light_attenuation,
+    smooth_distance_attenuation, spot_cone_attenuation, spot_light_attenuation,
 };
 pub use lod::LodHysteresisSelector;
 pub use material::{

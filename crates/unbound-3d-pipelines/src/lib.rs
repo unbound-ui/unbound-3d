@@ -27,8 +27,8 @@ pub use headless::{HeadlessPbrRenderer, HeadlessRenderer};
 pub use ibl::{ProceduralIblResources, f32_to_f16};
 pub use light_culling::{
     CulledLight, DEFAULT_MAX_DIRECTIONAL_LIGHTS, DEFAULT_MAX_LOCAL_LIGHTS,
-    DEFAULT_MAX_TOTAL_LIGHTS, LightCullingConfig, LightCullingPipeline, LightCullingStats,
-    LightInput, LightKind,
+    DEFAULT_MAX_TOTAL_LIGHTS, GpuLightPackStats, LightCullingConfig, LightCullingPipeline,
+    LightCullingStats, LightInput, LightKind, pack_gpu_light_buffer_from_culled,
 };
 pub use material::{PbrMaterialHandle, PbrMaterialTextureFlags};
 pub use passes::{
@@ -48,3 +48,8 @@ pub use shadow_cascades::{
     compute_practical_splits,
 };
 pub use strategy::{DEFAULT_PBR_STRATEGY_NAME, DefaultPbrConfig, DefaultPbrStrategy};
+pub use unbound_3d_core::{
+    GpuDirectionalLight, GpuLightBuffer, GpuLightBufferHeader, GpuPointLight, GpuSpotLight,
+    LightValidationError, MAX_GPU_DIRECTIONAL_LIGHTS, MAX_GPU_POINT_LIGHTS, MAX_GPU_SPOT_LIGHTS,
+    PointLightDesc, SpotLightDesc,
+};
