@@ -18,6 +18,38 @@ use crate::shader_toolchain::{
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
+fn parse_require_slangc_env(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .is_some_and(|trimmed| !trimmed.is_empty() && trimmed != "0")
+}
+
+fn slangc_is_required() -> bool {
+    parse_require_slangc_env(std::env::var("UNBOUND_REQUIRE_SLANGC").ok().as_deref())
+}
+
+fn discover_slangc_or_skip() -> Option<SlangcToolchain> {
+    match SlangcToolchain::discover() {
+        Ok(toolchain) => Some(toolchain),
+        Err(err) if slangc_is_required() => {
+            panic!("UNBOUND_REQUIRE_SLANGC is set, but SlangcToolchain::discover() failed: {err}");
+        }
+        Err(_) => None,
+    }
+}
+
+#[test]
+fn parse_require_slangc_env_accepts_non_empty_non_zero_values() {
+    assert!(!parse_require_slangc_env(None));
+    assert!(!parse_require_slangc_env(Some("")));
+    assert!(!parse_require_slangc_env(Some("   ")));
+    assert!(!parse_require_slangc_env(Some("0")));
+    assert!(!parse_require_slangc_env(Some(" 0 ")));
+    assert!(parse_require_slangc_env(Some("1")));
+    assert!(parse_require_slangc_env(Some(" 1 ")));
+    assert!(parse_require_slangc_env(Some("true")));
+}
+
 struct TestTempDir {
     path: PathBuf,
 }
@@ -137,7 +169,7 @@ fn roundtrips_spirv_and_reflection_files_deterministically() {
 
 #[test]
 fn end_to_end_compiles_scratch_and_unbound_module_shaders_when_slangc_available() {
-    let Ok(toolchain) = SlangcToolchain::discover() else {
+    let Some(toolchain) = discover_slangc_or_skip() else {
         return;
     };
 
@@ -445,7 +477,7 @@ float4 fs_main(
 
 #[test]
 fn end_to_end_hot_reloader_retains_last_good_module_and_reports_exact_line_on_error() {
-    let Ok(toolchain) = SlangcToolchain::discover() else {
+    let Some(toolchain) = discover_slangc_or_skip() else {
         return;
     };
 

@@ -18,6 +18,25 @@ use unbound_3d_render::{
     math::{camera_view_and_proj, viewport_aspect},
 };
 
+fn slangc_is_required() -> bool {
+    std::env::var("UNBOUND_REQUIRE_SLANGC")
+        .map(|value| {
+            let trimmed = value.trim();
+            !trimmed.is_empty() && trimmed != "0"
+        })
+        .unwrap_or(false)
+}
+
+fn discover_slangc_or_skip() -> Option<SlangcToolchain> {
+    match SlangcToolchain::discover() {
+        Ok(toolchain) => Some(toolchain),
+        Err(err) if slangc_is_required() => {
+            panic!("UNBOUND_REQUIRE_SLANGC is set, but SlangcToolchain::discover() failed: {err}");
+        }
+        Err(_) => None,
+    }
+}
+
 fn build_quad(
     p0: [f32; 3],
     p1: [f32; 3],
@@ -489,7 +508,7 @@ fn gtao_slang_module_is_style_neutral_binding_free_and_compiles() {
     assert!(comp_src.contains("import unbound.gtao;"));
     assert!(blur_src.contains("import unbound.gtao;"));
 
-    let Ok(compiler) = SlangcToolchain::discover() else {
+    let Some(compiler) = discover_slangc_or_skip() else {
         return;
     };
 

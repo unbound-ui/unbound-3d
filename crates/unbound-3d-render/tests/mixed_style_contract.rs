@@ -20,6 +20,25 @@ use unbound_3d_render::shader_toolchain::{
     SlangOptimizationLevel, SlangcCompileRequest, SlangcToolchain, builtin_slang_module_root,
 };
 
+fn slangc_is_required() -> bool {
+    std::env::var("UNBOUND_REQUIRE_SLANGC")
+        .map(|value| {
+            let trimmed = value.trim();
+            !trimmed.is_empty() && trimmed != "0"
+        })
+        .unwrap_or(false)
+}
+
+fn discover_slangc_or_skip() -> Option<SlangcToolchain> {
+    match SlangcToolchain::discover() {
+        Ok(toolchain) => Some(toolchain),
+        Err(err) if slangc_is_required() => {
+            panic!("UNBOUND_REQUIRE_SLANGC is set, but SlangcToolchain::discover() failed: {err}");
+        }
+        Err(_) => None,
+    }
+}
+
 struct TempTestDir {
     path: PathBuf,
 }
@@ -337,7 +356,7 @@ fn toon_shading_slang_module_is_pure_math_zero_binding_and_compiles_with_lightin
         );
     }
 
-    let Ok(toolchain) = SlangcToolchain::discover() else {
+    let Some(toolchain) = discover_slangc_or_skip() else {
         return;
     };
 

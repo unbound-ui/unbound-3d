@@ -20,6 +20,25 @@ use unbound_3d_render::{
 
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
+fn slangc_is_required() -> bool {
+    std::env::var("UNBOUND_REQUIRE_SLANGC")
+        .map(|value| {
+            let trimmed = value.trim();
+            !trimmed.is_empty() && trimmed != "0"
+        })
+        .unwrap_or(false)
+}
+
+fn discover_slangc_or_skip() -> Option<SlangcToolchain> {
+    match SlangcToolchain::discover() {
+        Ok(toolchain) => Some(toolchain),
+        Err(err) if slangc_is_required() => {
+            panic!("UNBOUND_REQUIRE_SLANGC is set, but SlangcToolchain::discover() failed: {err}");
+        }
+        Err(_) => None,
+    }
+}
+
 fn build_test_frustum(camera_pos: Vec3) -> ViewFrustumPlanes {
     let view = look_at_rh_glam(camera_pos, Vec3::ZERO, Vec3::Y);
     let proj = perspective_rh_zo_glam(FRAC_PI_4, 16.0 / 9.0, 0.1, 200.0);
@@ -404,7 +423,7 @@ fn lighting_slang_module_is_style_neutral_compute_friendly_and_compiles() {
         );
     }
 
-    let Ok(toolchain) = SlangcToolchain::discover() else {
+    let Some(toolchain) = discover_slangc_or_skip() else {
         return;
     };
 
