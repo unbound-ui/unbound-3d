@@ -1677,30 +1677,25 @@ impl PbrRenderer {
         self.bindless_pool.stats()
     }
 
-    /// Returns a read-only reference to the global Bindless resource pool.
     #[must_use]
     pub const fn bindless_pool(&self) -> &VulkanBindlessPool {
         &self.bindless_pool
     }
 
-    /// Returns a mutable reference to the global Bindless resource pool for uploading GI probes.
     pub fn bindless_pool_mut(&mut self) -> &mut VulkanBindlessPool {
         &mut self.bindless_pool
     }
 
-    /// Returns the currently bound reflection probe and SH9 volume handles.
     #[must_use]
     pub const fn gi_probe_bindings(&self) -> GiProbeBindings {
         self.gi_probe_bindings
     }
 
-    /// Updates both reflection probe and SH9 light probe volume bindings in `EnvironmentConstants`.
     pub fn set_gi_probe_bindings(&mut self, bindings: GiProbeBindings) -> RenderResult<()> {
         self.gi_probe_bindings = bindings;
         self.sync_env_ubo()
     }
 
-    /// Binds a reflection probe SSBO handle and active probe count into `EnvironmentConstants`.
     pub fn set_reflection_probe_buffer(
         &mut self,
         handle: unbound_3d_render::BindlessBufferHandle,
@@ -1711,7 +1706,6 @@ impl PbrRenderer {
         self.sync_env_ubo()
     }
 
-    /// Binds an SH9 light probe volume descriptor SSBO handle and count into `EnvironmentConstants`.
     pub fn set_sh9_volume_buffer(
         &mut self,
         handle: unbound_3d_render::BindlessBufferHandle,
@@ -1722,13 +1716,11 @@ impl PbrRenderer {
         self.sync_env_ubo()
     }
 
-    /// Clears all GI probe bindings back to disabled (`INVALID_BINDLESS_HANDLE`, zero count).
     pub fn clear_gi_probe_bindings(&mut self) -> RenderResult<()> {
         self.gi_probe_bindings = GiProbeBindings::disabled();
         self.sync_env_ubo()
     }
 
-    /// Returns the resolved linear HDR color image and extent (for headless linear readback).
     #[must_use]
     pub fn hdr_resolved_color_image(&self) -> Option<(vk::Image, u32, u32)> {
         self.hdr_targets

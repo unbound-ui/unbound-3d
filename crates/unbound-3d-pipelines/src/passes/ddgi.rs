@@ -41,7 +41,6 @@ pub const DDGI_SUDDEN_HYSTERESIS: f32 = 0.75;
 pub const DDGI_DEFAULT_MULTI_BOUNCE_WEIGHT: f32 = 0.85;
 pub const DDGI_DEFAULT_BACKFACE_SLEEP_RATIO: f32 = 0.25;
 
-/// 64-byte GPU uniform/storage block describing a single DDGI probe cascade.
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct GpuDdgiVolumeParams {
@@ -49,13 +48,9 @@ pub struct GpuDdgiVolumeParams {
     pub max_ray_distance: f32,
     pub probe_spacing_ws: [f32; 3],
     pub hysteresis: f32,
-    /// Bits `0..10: cx`, `10..20: cy`, `20..30: cz`, `30..32: cascade_idx`.
     pub probe_counts_packed: u32,
-    /// Bits `0..10: sx`, `10..20: sy`, `20..30: sz`, `30: reset_all`, `31: history_valid`.
     pub scroll_offset_packed: u32,
-    /// Bits `0..16: rays_per_probe`, `16..24: update_stride`, `24..32: update_slot`.
     pub dispatch_config_packed: u32,
-    /// Bits `0..16: frame_index`, `16..32: flags`.
     pub frame_seed_and_flags: u32,
     pub normal_bias: f32,
     pub view_bias: f32,
@@ -79,7 +74,6 @@ const _: () = {
     assert!(offset_of!(GpuDdgiVolumeParams, backface_sleep_ratio) == 60);
 };
 
-/// 64-byte shared shading parameter block matching `unbound/ddgi_shade.slang::DdgiShadeParams`.
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct GpuDdgiShadeParams {
@@ -120,7 +114,6 @@ impl Default for GpuDdgiShadeParams {
     }
 }
 
-/// 16-byte per-probe relocation offset and classification state flags (`binding = 2`).
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct DdgiProbeMetadata {
@@ -134,7 +127,6 @@ const _: () = {
     assert!(offset_of!(DdgiProbeMetadata, state_flags) == 12);
 };
 
-/// 16-byte per-ray shaded radiance and signed hit distance (`< 0.0` encodes backface hit).
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct DdgiRayPayload {
@@ -148,7 +140,6 @@ const _: () = {
     assert!(offset_of!(DdgiRayPayload, hit_distance) == 12);
 };
 
-/// 12-byte Vulkan `VkDispatchIndirectCommand` payload.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
 pub struct DdgiDispatchIndirectArgs {
@@ -267,7 +258,6 @@ const _: () = {
     assert!(size_of::<DdgiEvalResultGpu>() == 32);
 };
 
-/// Configuration for a single DDGI probe cascade.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DdgiCascadeConfig {
     pub probe_counts: [u32; 3],
@@ -282,7 +272,6 @@ pub struct DdgiCascadeConfig {
 }
 
 impl DdgiCascadeConfig {
-    /// Production standard preset: `16x8x16 = 2,048` probes, 64 rays/probe (~12.04 MiB/cascade).
     #[must_use]
     pub fn standard_preset() -> Self {
         Self {
@@ -298,7 +287,6 @@ impl DdgiCascadeConfig {
         }
     }
 
-    /// Headless Mesa Lavapipe CI preset: `8x4x8 = 256` probes, 32 rays/probe (~1.38 MiB/cascade).
     #[must_use]
     pub fn lavapipe_ci_preset() -> Self {
         Self {
@@ -337,7 +325,6 @@ impl DdgiCascadeConfig {
         ]
     }
 
-    /// Estimated GPU memory footprint in bytes (ping-pong Rgba16Float atlases + metadata + rays + active list).
     #[must_use]
     pub fn vram_budget_bytes(&self) -> u64 {
         let irr = self.irradiance_atlas_extent();
@@ -361,7 +348,6 @@ impl DdgiCascadeConfig {
             .max(1e-4)
     }
 
-    /// Packs `GpuDdgiVolumeParams` with toroidal scroll offsets and history flags.
     #[must_use]
     pub fn build_volume_params(
         &self,
@@ -408,7 +394,6 @@ impl DdgiCascadeConfig {
     }
 }
 
-/// Top-level DDGI pass configuration supporting 1..=2 cascades.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DdgiPassConfig {
     pub enabled: bool,
@@ -424,7 +409,6 @@ impl Default for DdgiPassConfig {
     }
 }
 
-/// Computes new toroidal scroll offsets `[sx, sy, sz]` when the cascade integer origin moves.
 #[must_use]
 pub fn compute_toroidal_scroll(
     prev_scroll: [u32; 3],
@@ -441,8 +425,6 @@ pub fn compute_toroidal_scroll(
     ]
 }
 
-/// Marks newly scrolled-in probe slices with `DDGI_PROBE_STATE_NEWLY_SCROLLED` so the GPU
-/// forces `hysteresis = 0.0` for 1-frame cold initialization without stale history bleed.
 pub fn mark_newly_scrolled_probes(
     metadata: &mut [DdgiProbeMetadata],
     new_scroll: [u32; 3],
@@ -479,7 +461,6 @@ pub fn mark_newly_scrolled_probes(
     }
 }
 
-/// CPU reference of Cigolle octahedral projection (mirrors `unbound/gi.slang::ddgi_oct_encode`).
 #[must_use]
 pub fn ddgi_oct_encode_cpu(dir: Vec3) -> [f32; 2] {
     let l1 = dir.x.abs() + dir.y.abs() + dir.z.abs();
@@ -499,7 +480,6 @@ pub fn ddgi_oct_encode_cpu(dir: Vec3) -> [f32; 2] {
     [px.clamp(-1.0, 1.0), py.clamp(-1.0, 1.0)]
 }
 
-/// CPU reference of inverse Cigolle octahedral projection (mirrors `unbound/gi.slang::ddgi_oct_decode`).
 #[must_use]
 pub fn ddgi_oct_decode_cpu(e: [f32; 2]) -> Vec3 {
     let mut v = Vec3::new(e[0], e[1], 1.0 - e[0].abs() - e[1].abs());
@@ -514,7 +494,6 @@ pub fn ddgi_oct_decode_cpu(e: [f32; 2]) -> Vec3 {
     v.normalize_or(Vec3::Y)
 }
 
-/// Returns the precompiled SPIR-V bytes for all 6 DDGI compute shaders.
 #[must_use]
 pub fn ddgi_clear_args_comp_spv() -> &'static [u8] {
     DDGI_CLEAR_ARGS_COMP_SPV
@@ -705,7 +684,6 @@ fn create_atlas_image(
     })
 }
 
-/// GPU resources for a single DDGI cascade (Ping-Pong Rgba16Float atlases + SSBOs).
 pub struct DdgiCascadeResources {
     pub config: DdgiCascadeConfig,
     pub cascade_idx: u32,
@@ -725,7 +703,6 @@ pub struct DdgiCascadeResources {
 }
 
 impl DdgiCascadeResources {
-    /// Allocates Ping-Pong `Rgba16Float` atlases and SSBOs and registers them in `pool`.
     pub fn new(
         ctx: &DeviceContext,
         pool: &mut VulkanBindlessPool,
@@ -791,7 +768,6 @@ impl DdgiCascadeResources {
             false,
         )?;
 
-        // Zero-initialize probe metadata on CPU.
         if let Some(ptr) = probe_meta_buf.mapped {
             // SAFETY: probe_meta_buf is host-visible and mapped for its full size.
             unsafe {
@@ -818,7 +794,6 @@ impl DdgiCascadeResources {
         })
     }
 
-    /// Uploads current frame `GpuDdgiVolumeParams` and `GpuDdgiShadeParams` to host-visible SSBOs.
     pub fn upload_frame_params(
         &self,
         volume_params: &GpuDdgiVolumeParams,
@@ -880,7 +855,6 @@ impl DdgiCascadeResources {
         out
     }
 
-    /// Destroys all Vulkan images, views, buffers, and allocations owned by this cascade.
     pub fn destroy(self, ctx: &DeviceContext) {
         let device = &ctx.device;
         for img in self.irr_atlases.into_iter().chain(self.vis_atlases) {
@@ -912,7 +886,6 @@ impl DdgiCascadeResources {
     }
 }
 
-/// StrategyFramePlan outputs registered by `DdgiPart::attach`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DdgiOutputs {
     pub clear_args_pass: String,
@@ -923,7 +896,6 @@ pub struct DdgiOutputs {
     pub is_primary_viewport: bool,
 }
 
-/// Compiled Vulkan 1.3 compute pipelines for the 4-stage DDGI core loop (+ ClearArgs + Eval harness).
 pub struct DdgiComputePipelines {
     pub pipeline_layout: vk::PipelineLayout,
     pub clear_args: vk::Pipeline,
@@ -956,7 +928,6 @@ fn create_compute_pipeline(
     let stage = vk::PipelineShaderStageCreateInfo::default()
         .stage(vk::ShaderStageFlags::COMPUTE)
         .module(module)
-        // [FOW-16]: slangc -entry cs_main emits SPIR-V OpEntryPoint "main".
         .name(c"main");
     let info = vk::ComputePipelineCreateInfo::default()
         .stage(stage)
@@ -971,7 +942,6 @@ fn create_compute_pipeline(
 }
 
 impl DdgiComputePipelines {
-    /// Builds all DDGI compute pipelines sharing the global Bindless set 0 layout and 64-byte push constants.
     pub fn new(
         ctx: &DeviceContext,
         bindless_set_layout: vk::DescriptorSetLayout,
@@ -1026,7 +996,6 @@ impl DdgiComputePipelines {
     }
 }
 
-/// Pure Vulkan 1.3 Compute Dynamic Diffuse Global Illumination (DDGI) strategy part.
 pub struct DdgiPart {
     pub config: DdgiPassConfig,
 }
@@ -1037,11 +1006,6 @@ impl DdgiPart {
         Self { config }
     }
 
-    /// Registers the 5-stage DDGI compute topology (`ClearArgs -> Classify -> TraceAndShade ->
-    /// AtlasUpdate -> Relocate`) into `StrategyFramePlan`.
-    ///
-    /// Multi-viewport protection: secondary viewports skip all update passes and consume the
-    /// primary viewport's shared irradiance/visibility atlases read-only.
     #[expect(
         clippy::too_many_arguments,
         reason = "DDGI frame-graph attachment takes explicit ping-pong atlas canvases and compute SSBO handles"
@@ -1158,7 +1122,6 @@ impl DdgiPart {
         let total_probes = cascade.total_probes();
         let classify_groups = total_probes.div_ceil(DDGI_CLASSIFY_WORKGROUP_SIZE[0]);
 
-        // Pass 0: Clear indirect dispatch args.
         plan.add_pass(PassDesc {
             name: clear_name.clone(),
             kind: PassKind::Compute,
@@ -1178,7 +1141,6 @@ impl DdgiPart {
             })],
         });
 
-        // Pass 1: Classify probes and compact active_list + indirect dispatch counts.
         plan.add_pass(PassDesc {
             name: classify_name.clone(),
             kind: PassKind::Compute,
@@ -1201,7 +1163,6 @@ impl DdgiPart {
             })],
         });
 
-        // Pass 2: TraceAndShade (Indirect).
         plan.add_pass(PassDesc {
             name: trace_name.clone(),
             kind: PassKind::Compute,
@@ -1235,7 +1196,6 @@ impl DdgiPart {
             )],
         });
 
-        // Pass 3: AtlasUpdate (Indirect).
         plan.add_pass(PassDesc {
             name: update_name.clone(),
             kind: PassKind::Compute,
@@ -1277,7 +1237,6 @@ impl DdgiPart {
             )],
         });
 
-        // Pass 4: Relocate (Indirect).
         plan.add_pass(PassDesc {
             name: relocate_name.clone(),
             kind: PassKind::Compute,
@@ -1312,8 +1271,6 @@ impl DdgiPart {
         })
     }
 
-    /// Records the complete 5-stage DDGI compute update for one cascade into `cmd` with
-    /// Vulkan 1.3 `synchronization2` barriers (0 VVL sync hazards) and advances ping-pong state.
     #[expect(
         clippy::too_many_arguments,
         reason = "Direct Vulkan 1.3 compute recording takes explicit pipeline, bindless, cascade, BVH, and shading parameters"
@@ -1351,7 +1308,6 @@ impl DdgiPart {
             layer_count: 1,
         };
 
-        // Transition prev atlases to SHADER_READ_ONLY_OPTIMAL and curr atlases to GENERAL.
         let mut img_barriers = Vec::with_capacity(4);
         for img in [
             &mut cascade.irr_atlases[prev_idx],
@@ -1398,7 +1354,6 @@ impl DdgiPart {
             unsafe { device.cmd_pipeline_barrier2(cmd, &dep) };
         }
 
-        // Bind global Bindless set 0 once for all compute stages.
         // SAFETY: cmd is recording and bindless_set matches pipeline_layout.
         unsafe {
             device.cmd_bind_descriptor_sets(
@@ -1416,7 +1371,6 @@ impl DdgiPart {
             .rays_per_probe
             .div_ceil(DDGI_TRACE_WORKGROUP_SIZE[0]);
 
-        // Pass 0: ClearArgs.
         let clear_pc = DdgiClearArgsPushConstants {
             trace_args_buf_handle: cascade.trace_args_buf.handle.raw(),
             update_args_buf_handle: cascade.update_args_buf.handle.raw(),
@@ -1436,7 +1390,6 @@ impl DdgiPart {
             device.cmd_dispatch(cmd, 1, 1, 1);
         }
 
-        // Barrier: ClearArgs -> Classify.
         Self::record_compute_barrier(
             device,
             cmd,
@@ -1446,7 +1399,6 @@ impl DdgiPart {
             vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
         );
 
-        // Pass 1: Classify.
         let total_probes = cascade.config.total_probes();
         let classify_pc = DdgiClassifyPushConstants {
             volume_params_buf_handle: cascade.volume_params_buf.handle.raw(),
@@ -1476,7 +1428,6 @@ impl DdgiPart {
             device.cmd_dispatch(cmd, classify_groups, 1, 1);
         }
 
-        // Barrier: Classify -> TraceAndShade (including DRAW_INDIRECT read of trace_args).
         Self::record_compute_barrier(
             device,
             cmd,
@@ -1488,7 +1439,6 @@ impl DdgiPart {
                 | vk::AccessFlags2::SHADER_STORAGE_WRITE,
         );
 
-        // Pass 2: TraceAndShade (Indirect).
         let trace_pc = DdgiTraceShadePushConstants {
             volume_params_buf_handle: cascade.volume_params_buf.handle.raw(),
             shade_params_buf_handle: cascade.shade_params_buf.handle.raw(),
@@ -1520,7 +1470,6 @@ impl DdgiPart {
             device.cmd_dispatch_indirect(cmd, cascade.trace_args_buf.buffer, 0);
         }
 
-        // Barrier: TraceAndShade -> AtlasUpdate.
         Self::record_compute_barrier(
             device,
             cmd,
@@ -1532,7 +1481,6 @@ impl DdgiPart {
                 | vk::AccessFlags2::SHADER_STORAGE_WRITE,
         );
 
-        // Pass 3: AtlasUpdate (Indirect).
         let update_pc = DdgiAtlasUpdatePushConstants {
             volume_params_buf_handle: cascade.volume_params_buf.handle.raw(),
             probe_meta_buf_handle: cascade.probe_meta_buf.handle.raw(),
@@ -1556,7 +1504,6 @@ impl DdgiPart {
             device.cmd_dispatch_indirect(cmd, cascade.update_args_buf.buffer, 0);
         }
 
-        // Barrier: AtlasUpdate -> Relocate.
         Self::record_compute_barrier(
             device,
             cmd,
@@ -1566,7 +1513,6 @@ impl DdgiPart {
             vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
         );
 
-        // Pass 4: Relocate (Indirect).
         let relocate_pc = DdgiRelocatePushConstants {
             volume_params_buf_handle: cascade.volume_params_buf.handle.raw(),
             probe_meta_buf_handle: cascade.probe_meta_buf.handle.raw(),
@@ -1586,7 +1532,6 @@ impl DdgiPart {
             device.cmd_dispatch_indirect(cmd, cascade.update_args_buf.buffer, 0);
         }
 
-        // Transition newly written curr atlases to SHADER_READ_ONLY_OPTIMAL for downstream consumers.
         let post_barriers = [
             vk::ImageMemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
@@ -1697,7 +1642,6 @@ mod tests {
             .iter()
             .filter(|m| (m.state_flags & DDGI_PROBE_STATE_NEWLY_SCROLLED) != 0)
             .count();
-        // Union of 1 slice in X (32 probes) and 1 slice in Z (32 probes) minus intersection (4 probes) = 60.
         assert_eq!(newly_marked, 60);
     }
 
