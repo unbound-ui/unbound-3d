@@ -75,22 +75,35 @@ struct ValidatedLavapipeDevice {
 impl ValidatedLavapipeDevice {
     fn new() -> Self {
         let entry = unsafe { ash::Entry::load() }.expect("load Vulkan entry");
+        let validation_layer = c"VK_LAYER_KHRONOS_validation";
         let layer_props =
             unsafe { entry.enumerate_instance_layer_properties() }.unwrap_or_default();
         let has_vvl = layer_props.iter().any(|l| {
             let name = unsafe { CStr::from_ptr(l.layer_name.as_ptr()) };
-            name == c"VK_LAYER_KHRONOS_validation"
+            name == validation_layer
         });
         let ext_props =
             unsafe { entry.enumerate_instance_extension_properties(None) }.unwrap_or_default();
-        let has_debug_utils = ext_props.iter().any(|e| {
+        let vvl_ext_props = if has_vvl {
+            unsafe { entry.enumerate_instance_extension_properties(Some(validation_layer)) }
+                .expect("enumerate validation layer extensions")
+        } else {
+            Vec::new()
+        };
+        let has_debug_utils = ext_props.iter().chain(vvl_ext_props.iter()).any(|e| {
             let name = unsafe { CStr::from_ptr(e.extension_name.as_ptr()) };
             name == ash::ext::debug_utils::NAME
         });
-        let has_val_features = ext_props.iter().any(|e| {
+        let has_val_features = ext_props.iter().chain(vvl_ext_props.iter()).any(|e| {
             let name = unsafe { CStr::from_ptr(e.extension_name.as_ptr()) };
             name == ash::ext::validation_features::NAME
         });
+        if has_vvl {
+            assert!(
+                has_val_features,
+                "VK_EXT_validation_features must be available when VK_LAYER_KHRONOS_validation is present"
+            );
+        }
 
         let app_info = vk::ApplicationInfo::default()
             .application_name(c"unbound-3d-r5-infra-vvl")

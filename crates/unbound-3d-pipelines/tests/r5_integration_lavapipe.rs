@@ -737,38 +737,34 @@ fn r5_vvl_sync2_layer_extension_probe_and_mixed_style_lavapipe_smoke() {
     }
 
     // SAFETY: Loading the Vulkan entry library to inspect validation layer extensions is read-only.
-    let entry = match unsafe { ash::Entry::load() } {
-        Ok(e) => e,
-        Err(_) => return,
-    };
+    let entry = unsafe { ash::Entry::load() }
+        .expect("UNBOUND_TEST_GPU is set, failed to load Vulkan entry");
     let validation_layer = c"VK_LAYER_KHRONOS_validation";
-    if let Ok(layers) = unsafe { entry.enumerate_instance_layer_properties() } {
-        let has_vvl = layers.iter().any(|l| {
-            // SAFETY: Vulkan layer_name is a NUL-terminated ASCII C string.
-            let name = unsafe { CStr::from_ptr(l.layer_name.as_ptr()) };
-            name == validation_layer
+    // SAFETY: Enumerating instance layer properties on a valid Vulkan entry is read-only.
+    let layers = unsafe { entry.enumerate_instance_layer_properties() }
+        .expect("enumerate instance layer properties");
+    let has_vvl = layers.iter().any(|l| {
+        // SAFETY: Vulkan layer_name is a NUL-terminated ASCII C string.
+        let name = unsafe { CStr::from_ptr(l.layer_name.as_ptr()) };
+        name == validation_layer
+    });
+    if has_vvl {
+        // SAFETY: Enumerating layer-level instance extensions for VK_LAYER_KHRONOS_validation.
+        let exts = unsafe { entry.enumerate_instance_extension_properties(Some(validation_layer)) }
+            .expect("enumerate validation layer extensions");
+        let has_validation_features = exts.iter().any(|e| {
+            // SAFETY: Vulkan extension_name is a NUL-terminated ASCII C string.
+            let name = unsafe { CStr::from_ptr(e.extension_name.as_ptr()) };
+            name == ash::ext::validation_features::NAME
         });
-        if has_vvl {
-            // SAFETY: Enumerating layer-level instance extensions for VK_LAYER_KHRONOS_validation.
-            let exts =
-                unsafe { entry.enumerate_instance_extension_properties(Some(validation_layer)) }
-                    .expect("enumerate validation layer extensions");
-            let has_validation_features = exts.iter().any(|e| {
-                // SAFETY: Vulkan extension_name is a NUL-terminated ASCII C string.
-                let name = unsafe { CStr::from_ptr(e.extension_name.as_ptr()) };
-                name == ash::ext::validation_features::NAME
-            });
-            assert!(
-                has_validation_features,
-                "VK_EXT_validation_features must be enumerated at VK_LAYER_KHRONOS_validation layer level"
-            );
-        }
+        assert!(
+            has_validation_features,
+            "VK_EXT_validation_features must be enumerated at VK_LAYER_KHRONOS_validation layer level"
+        );
     }
 
-    let mut inspector = match IntermediateCaptureInspector::new() {
-        Ok(i) => i,
-        Err(_) => return,
-    };
+    let mut inspector = IntermediateCaptureInspector::new()
+        .expect("UNBOUND_TEST_GPU is set, failed to create IntermediateCaptureInspector");
 
     let pbr_layer = RenderLayerMask::layer(0);
     let toon_layer = RenderLayerMask::layer(1);
