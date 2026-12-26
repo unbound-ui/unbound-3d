@@ -1029,7 +1029,8 @@ impl RenderStrategy for DefaultPbrStrategy {
             } else {
                 self.active_layers
             };
-            let mut prepass_cfg = if stencil_enabled {
+            let depth_post_compute_read = volumetric_cloud_enabled || volumetric_fog_enabled;
+            let mut prepass_cfg = if stencil_enabled || depth_post_compute_read {
                 DepthNormalPrepassConfig::standard_with_stencil(prepass_layers)
             } else {
                 DepthNormalPrepassConfig::standard(prepass_layers)
@@ -1414,9 +1415,11 @@ impl RenderStrategy for DefaultPbrStrategy {
                 access: PassResourceAccess::ColorAttachmentWrite,
             });
         }
+        let main_depth_read_only =
+            reuse_prepass_depth && !(volumetric_cloud_enabled || volumetric_fog_enabled);
         main_accesses.push(PassResourceBinding {
             canvas: hdr_depth_id,
-            access: if reuse_prepass_depth {
+            access: if main_depth_read_only {
                 PassResourceAccess::DepthStencilRead
             } else {
                 PassResourceAccess::DepthStencilWrite
@@ -1474,7 +1477,7 @@ impl RenderStrategy for DefaultPbrStrategy {
                 } else {
                     StoreOp::DontCare
                 },
-                read_only: reuse_prepass_depth,
+                read_only: main_depth_read_only,
             }),
             side_effect: false,
             capture_output: false,
@@ -1579,6 +1582,22 @@ impl RenderStrategy for DefaultPbrStrategy {
                 viewport_width,
                 viewport_height,
             )?;
+            if (volumetric_cloud_enabled || volumetric_fog_enabled)
+                && let Some(sky_pass) = plan.passes.last_mut()
+            {
+                for binding in &mut sky_pass.accesses {
+                    if binding.canvas == hdr_depth_id
+                        && binding.access == PassResourceAccess::DepthStencilRead
+                    {
+                        binding.access = PassResourceAccess::DepthStencilWrite;
+                    }
+                }
+                if let Some(ds) = &mut sky_pass.depth_stencil_attachment
+                    && ds.canvas == hdr_depth_id
+                {
+                    ds.read_only = false;
+                }
+            }
         }
 
         let mut post_hdr_canvas = active_hdr_color_id;
@@ -1610,14 +1629,13 @@ impl RenderStrategy for DefaultPbrStrategy {
             && let Some(rt) = &self.r5_volumetric_fog_runtime
         {
             let vf_part = VolumetricFogPart::new(vf_cfg.clone())?;
-            let ddgi_coupling_buf = if ddgi_irradiance_canvas.is_some()
-                && vf_cfg.gi_indirect_weight > 0.0
-            {
-                self.r6_volumetric_fog_ddgi_coupling_buf
-                    .filter(|h| h.is_valid())
-            } else {
-                None
-            };
+            let ddgi_coupling_buf =
+                if ddgi_irradiance_canvas.is_some() && vf_cfg.gi_indirect_weight > 0.0 {
+                    self.r6_volumetric_fog_ddgi_coupling_buf
+                        .filter(|h| h.is_valid())
+                } else {
+                    None
+                };
             let mut inject_pc = rt.inject_push_constants;
             let mut integrate_pc = rt.integrate_push_constants;
             if let Some(buf) = ddgi_coupling_buf {
@@ -1648,17 +1666,15 @@ impl RenderStrategy for DefaultPbrStrategy {
                             PassResourceAccess::SampledRead,
                         ));
                     }
-                    if let (Some(ddgi_irr), Some(buf)) =
-                        (ddgi_irradiance_canvas, ddgi_coupling_buf)
+                    if let (Some(ddgi_irr), Some(buf)) = (ddgi_irradiance_canvas, ddgi_coupling_buf)
                     {
                         inject_pass.accesses.push(PassResourceBinding::new(
                             ddgi_irr,
                             PassResourceAccess::SampledRead,
                         ));
-                        inject_pass.buffer_accesses.push(PassBufferBinding::whole(
-                            buf,
-                            PassBufferAccess::ShaderRead,
-                        ));
+                        inject_pass
+                            .buffer_accesses
+                            .push(PassBufferBinding::whole(buf, PassBufferAccess::ShaderRead));
                     }
                 }
                 post_hdr_canvas = vf_out.output_hdr_canvas;

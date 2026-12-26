@@ -1,20 +1,24 @@
+use std::collections::BTreeMap;
 use std::ffi::{CStr, c_void};
 use std::mem::size_of;
 use std::sync::{Arc, Mutex};
 
 use ash::vk;
 use unbound_3d_core::{
-    Aabb, CameraState, DebugShadingMode, GpuLightBuffer, RenderLayerMask, RenderQualityTier,
+    CameraState, DebugShadingMode, GpuLightBuffer, HeightFogConfig, RenderQualityTier,
     SurfaceShadingFlags,
 };
 use unbound_3d_pipelines::passes::ddgi::{
+    DDGI_IRRADIANCE_BINDING_FLAG_HAS_PROBE_META,
+    DDGI_IRRADIANCE_BINDING_FLAG_PROBE_RELOCATION_ENABLED, DDGI_PROBE_STATE_ACTIVE,
     DdgiCascadeConfig, DdgiIrradianceVolumeBinding, DdgiPassConfig, DdgiProbeMetadata,
     DdgiProbeRelocationConfig, GpuDdgiVolumeParams,
 };
+use unbound_3d_pipelines::passes::height_fog::HeightFogUniform;
 use unbound_3d_pipelines::passes::hiz_occlusion_cull::{
-    DrawIndexedIndirectCommand, GpuMdiBatchCounters, GpuMeshDrawTemplate, HiZCullBucketMeta,
-    HiZCullBufferSet, HiZCullInstanceInput, HiZOcclusionCullConfig, HiZOcclusionCullPart,
-    INVALID_HIZ_CULL_HANDLE, MdiCompactionBufferSet, MdiCompactionParamsGpu,
+    DrawIndexedIndirectCommand, GpuCullInstance, GpuMdiBatchCounters, GpuMeshDrawTemplate,
+    HiZCullBucketMeta, HiZCullBufferSet, HiZCullInstanceInput, HiZOcclusionCullConfig,
+    HiZOcclusionCullPart, INVALID_HIZ_CULL_HANDLE, MdiCompactionBufferSet, MdiCompactionParamsGpu,
     build_mdi_compaction_plan,
 };
 use unbound_3d_pipelines::passes::sky_atmosphere::SkyAtmosphereConfig;
@@ -35,17 +39,19 @@ use unbound_3d_pipelines::strategy::{
 use unbound_3d_pipelines::{DefaultPbrConfig, DefaultPbrStrategy};
 use unbound_3d_render::contract::strategy::ViewportRole;
 use unbound_3d_render::math::camera_view_and_proj;
-use unbound_3d_render::render_graph::{CompiledRenderGraph, RenderGraphExecutor, ResolvedCanvas};
+use unbound_3d_render::render_graph::{
+    CompiledRenderGraph, RenderGraphExecutor, ResolvedCanvas, ResourceState,
+};
 use unbound_3d_render::vk_helpers::{
     GpuBuffer, GpuImage, ImageDesc, cmd_transition_image, create_shader_module, submit_one_time,
 };
 use unbound_3d_render::{
-    BindlessBufferHandle, BindlessPoolConfig, BindlessSamplerHandle, BindlessStorageImage2dHandle,
-    BindlessStorageImage3dHandle, BindlessTexture2dHandle, BindlessTexture3dHandle, CanvasFormat,
-    DeviceContext, HistoryResetReason, ImageBarrierDesc, MeshId, PassBufferAccess, PassCommand,
-    PassResourceAccess, RenderStrategy, ShaderPipelineDesc, ShaderPipelineHandle,
-    StrategyFrameInput, StrategyFramePlan, VulkanBindlessPool,
-    required_bindless_vulkan12_features, validate_bindless_vulkan12_features,
+    BindlessBufferHandle, BindlessPoolConfig, BindlessSamplerDesc, BindlessSamplerHandle,
+    BindlessStorageImage2dHandle, BindlessTexture3dHandle, BindlessTextureHandle, CanvasFormat,
+    CanvasId, DeviceContext, HistoryResetReason, ImageBarrierDesc, MeshId, PassBufferAccess,
+    PassCommand, PassResourceAccess, RenderStrategy, ShaderPipelineDesc, ShaderPipelineHandle,
+    StrategyFrameInput, StrategyFramePlan, VulkanBindlessPool, required_bindless_vulkan12_features,
+    validate_bindless_vulkan12_features,
 };
 
 const IDENTITY_MAT4: [[f32; 4]; 4] = [
@@ -56,20 +62,19 @@ const IDENTITY_MAT4: [[f32; 4]; 4] = [
 ];
 
 fn sample_frame_input(frame_index: u64, history_valid: bool) -> StrategyFrameInput {
-    let mut camera = CameraState::default();
-    camera.position = [0.0, 1.6, 5.0];
-    camera.target = [0.0, 1.0, 0.0];
-    camera.near = 0.1;
-    camera.far = 120.0;
-    let mut input = StrategyFrameInput::new(320, 180, CanvasFormat::Rgba8Unorm, camera);
+    let camera = CameraState {
+        position: [0.0, 1.6, 5.0],
+        target: [0.0, 1.0, 0.0],
+        near: 0.1,
+        far: 120.0,
+        ..CameraState::default()
+    };
+    let mut input = StrategyFrameInput::new(320, 180);
+    input.output_format = CanvasFormat::Rgba8Unorm;
+    input.camera = camera;
     input.viewport_role = ViewportRole::Primary;
     input.frame_index = frame_index;
     input.history_valid = history_valid;
-    input.history_reset = if history_valid {
-        HistoryResetReason::NONE
-    } else {
-        HistoryResetReason::FIRST_FRAME
-    };
     input
 }
 
@@ -107,22 +112,32 @@ fn build_r6_full_strategy_for_plan() -> (
         HiZCullInstanceInput {
             mesh_id: MeshId::new(1),
             pipeline: ShaderPipelineHandle::new(1),
-            world_aabb: Aabb::new([-0.5, 0.0, -0.5], [0.5, 1.0, 0.5]),
-            instance_data_idx: 0,
-            template_idx: 0,
-            layer_mask: RenderLayerMask::ALL,
-            flags: 0,
-            material_slot: 0,
+            instance: GpuCullInstance {
+                aabb_min: [-0.5, 0.0, -0.5],
+                mesh_template_id: 0,
+                aabb_max: [0.5, 1.0, 0.5],
+                instance_data_idx: 0,
+                lod_distances: [0.0; 4],
+                cull_flags: 0,
+                layer_mask_low32: 0xffff_ffff,
+                material_slot: 0,
+                bucket_idx: 0,
+            },
         },
         HiZCullInstanceInput {
             mesh_id: MeshId::new(1),
             pipeline: ShaderPipelineHandle::new(1),
-            world_aabb: Aabb::new([1.0, 0.0, -0.5], [2.0, 1.0, 0.5]),
-            instance_data_idx: 1,
-            template_idx: 0,
-            layer_mask: RenderLayerMask::ALL,
-            flags: 0,
-            material_slot: 0,
+            instance: GpuCullInstance {
+                aabb_min: [1.0, 0.0, -0.5],
+                mesh_template_id: 0,
+                aabb_max: [2.0, 1.0, 0.5],
+                instance_data_idx: 1,
+                lod_distances: [0.0; 4],
+                cull_flags: 0,
+                layer_mask_low32: 0xffff_ffff,
+                material_slot: 0,
+                bucket_idx: 0,
+            },
         },
     ]);
 
@@ -219,8 +234,9 @@ fn build_r6_full_strategy_for_plan() -> (
     let cloud_noise = VolumetricCloudNoiseHandles {
         shape_noise_3d: BindlessTexture3dHandle::new(51),
         detail_noise_3d: BindlessTexture3dHandle::new(52),
-        weather_map_2d: BindlessTexture2dHandle::new(53),
+        weather_map_2d: BindlessTextureHandle::new(53),
         repeat_sampler: BindlessSamplerHandle::new(54),
+        clamp_sampler: BindlessSamplerHandle::new(57),
     };
     let cloud_rt = R5VolumetricCloudRuntime {
         frame: VolumetricCloudFrameInput {
@@ -238,12 +254,9 @@ fn build_r6_full_strategy_for_plan() -> (
         bindless: VolumetricCloudBindlessHandles {
             uniform_buffer: BindlessBufferHandle::new(50),
             noise: cloud_noise,
-            scene_depth_2d: BindlessTexture2dHandle::new(55),
-            history_prev_2d: BindlessTexture2dHandle::new(56),
-            clamp_sampler: BindlessSamplerHandle::new(57),
-            out_cloud_rw: BindlessStorageImage2dHandle::new(58),
-            out_cloud_sampled_2d: BindlessTexture2dHandle::new(59),
-            target_hdr_sampled_2d: BindlessTexture2dHandle::new(60),
+            prev_history_tex: BindlessTextureHandle::new(56),
+            out_history_rw: BindlessStorageImage2dHandle::new(58),
+            depth_tex: BindlessTextureHandle::new(55),
         },
     };
     strategy
@@ -327,6 +340,16 @@ fn r6_default_config_backward_compat_zero_regression() {
     assert_eq!(coupling, expected);
 }
 
+fn ddgi_prev_initial_states(plan: &StrategyFramePlan) -> BTreeMap<CanvasId, ResourceState> {
+    let mut states = BTreeMap::new();
+    for (idx, canvas) in plan.canvases.iter().enumerate() {
+        if canvas.name == "ddgi_irradiance_prev" || canvas.name == "ddgi_visibility_prev" {
+            states.insert(CanvasId::new(idx as u32), ResourceState::ComputeShaderRead);
+        }
+    }
+    states
+}
+
 #[test]
 fn r6_full_pipeline_plan_topology_aliasing_and_buffer_dag() {
     let (mut strategy, draw_indirect_buf, batch_counters_buf, ddgi_coupling_buf) =
@@ -336,13 +359,21 @@ fn r6_full_pipeline_plan_topology_aliasing_and_buffer_dag() {
         .build_frame_plan(&input)
         .expect("build R6 full plan");
 
-    let compiled =
-        CompiledRenderGraph::from_strategy_plan(&plan, 320, 180).expect("compile R6 full plan");
+    let external_initial_states = ddgi_prev_initial_states(&plan);
+    let compiled = CompiledRenderGraph::from_strategy_plan_with_inspection(
+        &plan,
+        320,
+        180,
+        &BTreeMap::new(),
+        &external_initial_states,
+        None,
+    )
+    .expect("compile R6 full plan");
 
     let pass_order: Vec<&str> = compiled
         .execution_order()
         .iter()
-        .map(|&pid| compiled.pass_name(pid))
+        .map(|&pid| compiled.pass_name(pid).unwrap_or(""))
         .collect();
     let idx_of = |name: &str| -> usize {
         pass_order
@@ -381,7 +412,8 @@ fn r6_full_pipeline_plan_topology_aliasing_and_buffer_dag() {
     let prepass_mdi_pid = compiled.execution_order()[idx_prepass_mdi];
     let prepass_buf_barriers = compiled.buffer_barriers_for_pass(prepass_mdi_pid);
     let has_indirect_barrier = prepass_buf_barriers.iter().any(|b| {
-        b.src_stage.contains(vk::PipelineStageFlags2::COMPUTE_SHADER)
+        b.src_stage
+            .contains(vk::PipelineStageFlags2::COMPUTE_SHADER)
             && b.dst_stage.contains(vk::PipelineStageFlags2::DRAW_INDIRECT)
     });
     assert!(
@@ -397,21 +429,23 @@ fn r6_full_pipeline_plan_topology_aliasing_and_buffer_dag() {
         prepass_desc
             .buffer_accesses
             .iter()
-            .any(|b| b.buffer == draw_indirect_buf && b.access == PassBufferAccess::IndirectArgsRead),
+            .any(|b| b.buffer == draw_indirect_buf
+                && b.access == PassBufferAccess::IndirectCommandRead),
         "prepass_mdi must declare IndirectArgsRead on mdi_draw_indirect_buf"
     );
     assert!(
         prepass_desc
             .buffer_accesses
             .iter()
-            .any(|b| b.buffer == batch_counters_buf && b.access == PassBufferAccess::IndirectArgsRead),
+            .any(|b| b.buffer == batch_counters_buf
+                && b.access == PassBufferAccess::IndirectCommandRead),
         "prepass_mdi must declare IndirectArgsRead on mdi_batch_counters_buf"
     );
 
     let shadow_canvas_idx = plan
         .canvases
         .iter()
-        .position(|c| c.name == "volumetric_cloud_shadow")
+        .position(|c| c.name == "volumetric_cloud_shadow_map")
         .expect("volumetric_cloud_shadow canvas") as u32;
     let main_desc = plan
         .passes
@@ -448,9 +482,10 @@ fn r6_full_pipeline_plan_topology_aliasing_and_buffer_dag() {
         "volumetric_fog_inject must declare SampledRead on ddgi_irradiance canvas"
     );
     assert!(
-        fog_inject_desc.buffer_accesses.iter().any(|b| {
-            b.buffer == ddgi_coupling_buf && b.access == PassBufferAccess::ShaderRead
-        }),
+        fog_inject_desc
+            .buffer_accesses
+            .iter()
+            .any(|b| { b.buffer == ddgi_coupling_buf && b.access == PassBufferAccess::ShaderRead }),
         "volumetric_fog_inject must declare ShaderRead on ddgi_coupling_buf"
     );
     let Some(PassCommand::DispatchCompute(inject_dispatch)) = fog_inject_desc.commands.first()
@@ -459,7 +494,10 @@ fn r6_full_pipeline_plan_topology_aliasing_and_buffer_dag() {
     };
     let inject_pc: VolumetricFogInjectPushConstants =
         *bytemuck::from_bytes(&inject_dispatch.push_constants);
-    assert_eq!(inject_pc.ddgi_coupling_buf_handle(), ddgi_coupling_buf.raw());
+    assert_eq!(
+        inject_pc.ddgi_coupling_buf_handle(),
+        ddgi_coupling_buf.raw()
+    );
 
     let fog_integrate_desc = plan
         .passes
@@ -793,22 +831,15 @@ impl R6VvlHarness {
             .expect("create logical device");
         // SAFETY: Queue family index and queue index 0 are valid.
         let graphics_queue = unsafe { device.get_device_queue(queue_family, 0) };
-        // SAFETY: Physical device handle is valid.
-        let memory_properties =
-            unsafe { instance.get_physical_device_memory_properties(physical_device) };
-        // SAFETY: Physical device handle is valid.
-        let device_properties = unsafe { instance.get_physical_device_properties(physical_device) };
-        // SAFETY: Physical device handle is valid.
-        let device_features = unsafe { instance.get_physical_device_features(physical_device) };
-
-        let ctx = DeviceContext {
-            device,
-            physical_device,
-            graphics_queue,
-            graphics_queue_family: queue_family,
-            memory_properties,
-            device_properties,
-            device_features,
+        // SAFETY: Valid Vulkan instance, physical device, logical device, and queue handles.
+        let ctx = unsafe {
+            DeviceContext::from_vulkan(
+                &instance,
+                physical_device,
+                device,
+                graphics_queue,
+                queue_family,
+            )
         };
 
         let pool_info = vk::CommandPoolCreateInfo::default()
@@ -852,7 +883,9 @@ impl R6VvlHarness {
         // SAFETY: Waiting for device idle and destroying owned Vulkan handles in reverse order.
         unsafe {
             let _ = self.ctx.device.device_wait_idle();
-            self.ctx.device.destroy_command_pool(self.command_pool, None);
+            self.ctx
+                .device
+                .destroy_command_pool(self.command_pool, None);
             self.ctx.device.destroy_device(None);
             if let Some(ref du) = self.debug_utils {
                 du.destroy_debug_utils_messenger(self.debug_messenger, None);
@@ -943,51 +976,65 @@ fn r6_wave2_end_to_end_lavapipe_zero_vvl_sync2() {
     )
     .expect("create output image");
 
-    let mut camera = CameraState::default();
-    camera.position = [0.0, 1.6, 5.0];
-    camera.target = [0.0, 1.0, 0.0];
-    camera.near = 0.1;
-    camera.far = 120.0;
+    let camera = CameraState {
+        position: [0.0, 1.6, 5.0],
+        target: [0.0, 1.0, 0.0],
+        near: 0.1,
+        far: 120.0,
+        ..CameraState::default()
+    };
     let (_, view_proj) = camera_view_and_proj(&camera, 1.0);
 
     let mdi_plan = build_mdi_compaction_plan(&[
         HiZCullInstanceInput {
             mesh_id: MeshId::new(1),
             pipeline: ShaderPipelineHandle::new(1),
-            world_aabb: Aabb::new([-0.6, 0.4, -0.6], [0.6, 1.6, 0.6]),
-            instance_data_idx: 0,
-            template_idx: 0,
-            layer_mask: RenderLayerMask::ALL,
-            flags: 0,
-            material_slot: 0,
+            instance: GpuCullInstance {
+                aabb_min: [-0.6, 0.4, -0.6],
+                mesh_template_id: 0,
+                aabb_max: [0.6, 1.6, 0.6],
+                instance_data_idx: 0,
+                lod_distances: [0.0; 4],
+                cull_flags: 0,
+                layer_mask_low32: 0xffff_ffff,
+                material_slot: 0,
+                bucket_idx: 0,
+            },
         },
         HiZCullInstanceInput {
             mesh_id: MeshId::new(1),
             pipeline: ShaderPipelineHandle::new(1),
-            world_aabb: Aabb::new([0.8, 0.4, -0.6], [1.6, 1.4, 0.6]),
-            instance_data_idx: 1,
-            template_idx: 0,
-            layer_mask: RenderLayerMask::ALL,
-            flags: 0,
-            material_slot: 0,
+            instance: GpuCullInstance {
+                aabb_min: [0.8, 0.4, -0.6],
+                mesh_template_id: 0,
+                aabb_max: [1.6, 1.4, 0.6],
+                instance_data_idx: 1,
+                lod_distances: [0.0; 4],
+                cull_flags: 0,
+                layer_mask_low32: 0xffff_ffff,
+                material_slot: 0,
+                bucket_idx: 0,
+            },
         },
     ]);
     let templates = [GpuMeshDrawTemplate {
         index_count: 36,
+        instance_count: 1,
         first_index: 0,
         vertex_offset: 0,
-        _pad0: 0,
+        first_instance: 0,
     }];
     let storage_flags = vk::BufferUsageFlags::STORAGE_BUFFER
         | vk::BufferUsageFlags::INDIRECT_BUFFER
         | vk::BufferUsageFlags::TRANSFER_DST
         | vk::BufferUsageFlags::TRANSFER_SRC;
-    let host_props =
-        vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+    let host_props = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
 
     let mut mdi_instances_buf = GpuBuffer::new(
         &ctx,
-        (mdi_plan.instances.len() * size_of::<unbound_3d_pipelines::passes::hiz_occlusion_cull::GpuCullInstance>()) as vk::DeviceSize,
+        (mdi_plan.instances.len()
+            * size_of::<unbound_3d_pipelines::passes::hiz_occlusion_cull::GpuCullInstance>())
+            as vk::DeviceSize,
         storage_flags,
         host_props,
     )
@@ -1007,7 +1054,9 @@ fn r6_wave2_end_to_end_lavapipe_zero_vvl_sync2() {
         .expect("write mdi templates");
     let mut mdi_buckets_buf = GpuBuffer::new(
         &ctx,
-        (mdi_plan.gpu_buckets.len() * size_of::<unbound_3d_pipelines::passes::hiz_occlusion_cull::GpuHiZCullBucket>()) as vk::DeviceSize,
+        (mdi_plan.gpu_buckets.len()
+            * size_of::<unbound_3d_pipelines::passes::hiz_occlusion_cull::GpuHiZCullBucket>())
+            as vk::DeviceSize,
         storage_flags,
         host_props,
     )
@@ -1039,22 +1088,22 @@ fn r6_wave2_end_to_end_lavapipe_zero_vvl_sync2() {
     .expect("mdi params buf");
 
     let h_mdi_instances = pool
-        .register_storage_buffer(mdi_instances_buf.buffer, 0, vk::WHOLE_SIZE)
+        .register_external_storage_buffer(mdi_instances_buf.buffer, mdi_instances_buf.size)
         .expect("reg mdi instances");
     let h_mdi_templates = pool
-        .register_storage_buffer(mdi_templates_buf.buffer, 0, vk::WHOLE_SIZE)
+        .register_external_storage_buffer(mdi_templates_buf.buffer, mdi_templates_buf.size)
         .expect("reg mdi templates");
     let h_mdi_buckets = pool
-        .register_storage_buffer(mdi_buckets_buf.buffer, 0, vk::WHOLE_SIZE)
+        .register_external_storage_buffer(mdi_buckets_buf.buffer, mdi_buckets_buf.size)
         .expect("reg mdi buckets");
     let h_mdi_cmds = pool
-        .register_storage_buffer(mdi_cmds_buf.buffer, 0, vk::WHOLE_SIZE)
+        .register_external_storage_buffer(mdi_cmds_buf.buffer, mdi_cmds_buf.size)
         .expect("reg mdi cmds");
     let h_mdi_counters = pool
-        .register_storage_buffer(mdi_counters_buf.buffer, 0, vk::WHOLE_SIZE)
+        .register_external_storage_buffer(mdi_counters_buf.buffer, mdi_counters_buf.size)
         .expect("reg mdi counters");
     let h_mdi_params = pool
-        .register_storage_buffer(mdi_params_buf.buffer, 0, vk::WHOLE_SIZE)
+        .register_external_storage_buffer(mdi_params_buf.buffer, mdi_params_buf.size)
         .expect("reg mdi params");
 
     let mdi_params = MdiCompactionParamsGpu {
@@ -1109,7 +1158,7 @@ fn r6_wave2_end_to_end_lavapipe_zero_vvl_sync2() {
         .write_bytes(&ctx.device, bytemuck::bytes_of(&shadow_ubo))
         .expect("write cloud shadow ubo");
     let h_cloud_shadow_ubo = pool
-        .register_storage_buffer(cloud_shadow_ubo_buf.buffer, 0, vk::WHOLE_SIZE)
+        .register_external_storage_buffer(cloud_shadow_ubo_buf.buffer, cloud_shadow_ubo_buf.size)
         .expect("reg cloud shadow ubo");
 
     let mut cloud_shadow_img = GpuImage::new(
@@ -1131,16 +1180,16 @@ fn r6_wave2_end_to_end_lavapipe_zero_vvl_sync2() {
     )
     .expect("cloud shadow img");
     let h_cloud_shadow_rw = pool
-        .register_storage_image_2d(cloud_shadow_img.view)
+        .register_external_storage_image_2d(cloud_shadow_img.view)
         .expect("reg cloud shadow rw");
 
     let mut ddgi_cascade = DdgiCascadeConfig::standard_preset();
     ddgi_cascade.probe_counts = [4, 4, 4];
-    ddgi_cascade.origin = [-4.0, -2.0, -4.0];
-    ddgi_cascade.probe_spacing = [4.0, 4.0, 4.0];
+    ddgi_cascade.origin_ws = [-4.0, -2.0, -4.0];
+    ddgi_cascade.probe_spacing_ws = [4.0, 4.0, 4.0];
     let ddgi_reloc = DdgiProbeRelocationConfig::default();
     ddgi_reloc.validate().expect("valid ddgi relocation");
-    let ddgi_vol_params = GpuDdgiVolumeParams::from_cascade(&ddgi_cascade, [0, 0, 0], 1);
+    let ddgi_vol_params = ddgi_cascade.build_volume_params(0, [0, 0, 0], 1, true, false);
     let mut ddgi_vol_buf = GpuBuffer::new(
         &ctx,
         size_of::<GpuDdgiVolumeParams>() as vk::DeviceSize,
@@ -1152,11 +1201,17 @@ fn r6_wave2_end_to_end_lavapipe_zero_vvl_sync2() {
         .write_bytes(&ctx.device, bytemuck::bytes_of(&ddgi_vol_params))
         .expect("write ddgi vol");
     let h_ddgi_vol = pool
-        .register_storage_buffer(ddgi_vol_buf.buffer, 0, vk::WHOLE_SIZE)
+        .register_external_storage_buffer(ddgi_vol_buf.buffer, ddgi_vol_buf.size)
         .expect("reg ddgi vol");
 
     let probe_count = 64_usize;
-    let probe_metas = vec![DdgiProbeMetadata::active(); probe_count];
+    let probe_metas = vec![
+        DdgiProbeMetadata {
+            offset_ws: [0.0; 3],
+            state_flags: DDGI_PROBE_STATE_ACTIVE
+        };
+        probe_count
+    ];
     let mut ddgi_meta_buf = GpuBuffer::new(
         &ctx,
         (probe_count * size_of::<DdgiProbeMetadata>()) as vk::DeviceSize,
@@ -1168,7 +1223,7 @@ fn r6_wave2_end_to_end_lavapipe_zero_vvl_sync2() {
         .write_bytes(&ctx.device, bytemuck::cast_slice(&probe_metas))
         .expect("write ddgi meta");
     let h_ddgi_meta = pool
-        .register_storage_buffer(ddgi_meta_buf.buffer, 0, vk::WHOLE_SIZE)
+        .register_external_storage_buffer(ddgi_meta_buf.buffer, ddgi_meta_buf.size)
         .expect("reg ddgi meta");
 
     let irr_dim = 32_u32;
@@ -1294,7 +1349,6 @@ fn r6_wave2_end_to_end_lavapipe_zero_vvl_sync2() {
         cmd_transition_image(
             &ctx.device,
             cmd,
-            cloud_shadow_img.image,
             ImageBarrierDesc {
                 image: cloud_shadow_img.image,
                 aspect: vk::ImageAspectFlags::COLOR,
@@ -1312,38 +1366,33 @@ fn r6_wave2_end_to_end_lavapipe_zero_vvl_sync2() {
     })
     .expect("init ddgi & shadow images");
 
-    // SAFETY: Sampler create info is valid.
-    let linear_sampler = unsafe {
-        ctx.device.create_sampler(
-            &vk::SamplerCreateInfo::default()
-                .mag_filter(vk::Filter::LINEAR)
-                .min_filter(vk::Filter::LINEAR)
-                .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
-            None,
-        )
-    }
-    .expect("create linear sampler");
     let h_linear_sampler = pool
-        .register_sampler(linear_sampler)
-        .expect("reg linear sampler");
+        .create_sampler(BindlessSamplerDesc::linear_clamp())
+        .expect("create linear sampler");
     let h_ddgi_irr = pool
-        .register_texture_2d(ddgi_irr_img.view)
+        .register_external_texture_2d(ddgi_irr_img.view)
         .expect("reg ddgi irr");
     let h_ddgi_vis = pool
-        .register_texture_2d(ddgi_vis_img.view)
+        .register_external_texture_2d(ddgi_vis_img.view)
         .expect("reg ddgi vis");
 
-    let ddgi_binding = DdgiIrradianceVolumeBinding::new(
-        h_ddgi_vol.raw(),
-        h_ddgi_meta.raw(),
-        h_ddgi_irr.raw(),
-        h_ddgi_vis.raw(),
-        h_linear_sampler.raw(),
-        true,
-    )
-    .with_relocation(&ddgi_reloc);
+    let ddgi_binding = DdgiIrradianceVolumeBinding {
+        volume_params_buf_handle: h_ddgi_vol.raw(),
+        probe_meta_buf_handle: h_ddgi_meta.raw(),
+        irradiance_tex_handle: h_ddgi_irr.raw(),
+        visibility_tex_handle: h_ddgi_vis.raw(),
+        linear_sampler_handle: h_linear_sampler.raw(),
+        cascade_idx: 0,
+        probe_counts: ddgi_cascade.probe_counts,
+        probe_spacing_ws: ddgi_cascade.probe_spacing_ws,
+        origin_ws: ddgi_cascade.origin_ws,
+        scroll_offset: [0, 0, 0],
+        normal_bias: ddgi_vol_params.normal_bias,
+        view_bias: ddgi_vol_params.view_bias,
+        relocation: ddgi_reloc,
+        flags: DDGI_IRRADIANCE_BINDING_FLAG_HAS_PROBE_META
+            | DDGI_IRRADIANCE_BINDING_FLAG_PROBE_RELOCATION_ENABLED,
+    };
     let fog_ddgi_uniform_on =
         VolumetricFogDdgiCouplingUniform::from_ddgi_binding(&ddgi_binding, 1.0)
             .expect("fog ddgi uniform on");
@@ -1361,7 +1410,7 @@ fn r6_wave2_end_to_end_lavapipe_zero_vvl_sync2() {
         .write_bytes(&ctx.device, bytemuck::bytes_of(&fog_ddgi_uniform_on))
         .expect("write fog ddgi buf");
     let h_fog_ddgi_buf = pool
-        .register_storage_buffer(fog_ddgi_buf.buffer, 0, vk::WHOLE_SIZE)
+        .register_external_storage_buffer(fog_ddgi_buf.buffer, fog_ddgi_buf.size)
         .expect("reg fog ddgi buf");
 
     let mut fog_cfg = VolumetricFogConfig::for_tier(VolumetricFogTier::LavapipeCi);
@@ -1386,14 +1435,13 @@ fn r6_wave2_end_to_end_lavapipe_zero_vvl_sync2() {
     )
     .expect("fog history 3d img");
     let h_fog_history_rw = pool
-        .register_storage_image_3d(fog_history_img.view)
+        .register_external_storage_image_3d(fog_history_img.view)
         .expect("reg fog history rw");
 
     submit_one_time(&ctx, cmd_pool, |cmd| {
         cmd_transition_image(
             &ctx.device,
             cmd,
-            fog_history_img.image,
             ImageBarrierDesc {
                 image: fog_history_img.image,
                 aspect: vk::ImageAspectFlags::COLOR,
@@ -1430,7 +1478,7 @@ fn r6_wave2_end_to_end_lavapipe_zero_vvl_sync2() {
         .write_bytes(&ctx.device, bytemuck::bytes_of(&fog_ubo_on))
         .expect("write fog ubo");
     let h_fog_ubo = pool
-        .register_storage_buffer(fog_ubo_buf.buffer, 0, vk::WHOLE_SIZE)
+        .register_external_storage_buffer(fog_ubo_buf.buffer, fog_ubo_buf.size)
         .expect("reg fog ubo");
 
     let mut light_buf = GpuBuffer::new(
@@ -1444,7 +1492,7 @@ fn r6_wave2_end_to_end_lavapipe_zero_vvl_sync2() {
         .write_bytes(&ctx.device, bytemuck::bytes_of(&GpuLightBuffer::default()))
         .expect("write light buf");
     let h_light_buf = pool
-        .register_storage_buffer(light_buf.buffer, 0, vk::WHOLE_SIZE)
+        .register_external_storage_buffer(light_buf.buffer, light_buf.size)
         .expect("reg light buf");
 
     let frame_input_0 = sample_frame_input(0, false);
@@ -1460,8 +1508,33 @@ fn r6_wave2_end_to_end_lavapipe_zero_vvl_sync2() {
         .write_bytes(&ctx.device, bytemuck::bytes_of(&cam_ubo))
         .expect("write cam ubo");
     let h_cam_ubo = pool
-        .register_storage_buffer(cam_ubo_buf.buffer, 0, vk::WHOLE_SIZE)
+        .register_external_storage_buffer(cam_ubo_buf.buffer, cam_ubo_buf.size)
         .expect("reg cam ubo");
+
+    let hf_cfg = HeightFogConfig {
+        enabled: true,
+        fog_color: [1.0, 1.0, 1.0],
+        density: 0.30,
+        height_falloff: 0.0,
+        base_height: 0.0,
+        start_distance: 0.0,
+        max_opacity: 1.0,
+        ..HeightFogConfig::default()
+    };
+    let hf_ubo = HeightFogUniform::from_config(&hf_cfg, [0.0, 1.0, 0.0]);
+    let mut hf_buf = GpuBuffer::new(
+        &ctx,
+        size_of::<HeightFogUniform>() as vk::DeviceSize,
+        storage_flags,
+        host_props,
+    )
+    .expect("hf buf");
+    hf_buf
+        .write_bytes(&ctx.device, bytemuck::bytes_of(&hf_ubo))
+        .expect("write hf buf");
+    let h_hf_buf = pool
+        .register_external_storage_buffer(hf_buf.buffer, hf_buf.size)
+        .expect("reg hf buf");
 
     let inject_pc_base = VolumetricFogInjectPushConstants {
         dispatch: VolumetricFogDispatchPC::build(
@@ -1473,8 +1546,8 @@ fn r6_wave2_end_to_end_lavapipe_zero_vvl_sync2() {
         buf_handles: [
             h_cam_ubo.raw(),
             h_fog_ubo.raw(),
+            h_hf_buf.raw(),
             h_light_buf.raw(),
-            VOLUMETRIC_FOG_INVALID_HANDLE,
         ],
         aux_handles: [
             h_fog_history_rw.raw(),
@@ -1491,9 +1564,7 @@ fn r6_wave2_end_to_end_lavapipe_zero_vvl_sync2() {
     };
 
     let mut strategy = DefaultPbrStrategy::with_config(DefaultPbrConfig::default());
-    strategy
-        .set_sky_atmosphere(Some(sky_cfg))
-        .expect("set sky");
+    strategy.set_sky_atmosphere(Some(sky_cfg)).expect("set sky");
     strategy
         .set_r5_hiz_cull(
             Some(HiZOcclusionCullConfig::standard()),
@@ -1612,12 +1683,9 @@ fn r6_wave2_end_to_end_lavapipe_zero_vvl_sync2() {
                 bindless: VolumetricCloudBindlessHandles {
                     uniform_buffer: h_cloud_shadow_ubo,
                     noise: cloud_noise.handles,
-                    scene_depth_2d: h_ddgi_irr,
-                    history_prev_2d: h_ddgi_irr,
-                    clamp_sampler: h_linear_sampler,
-                    out_cloud_rw: h_cloud_shadow_rw,
-                    out_cloud_sampled_2d: h_ddgi_irr,
-                    target_hdr_sampled_2d: h_ddgi_irr,
+                    prev_history_tex: h_ddgi_irr,
+                    out_history_rw: h_cloud_shadow_rw,
+                    depth_tex: h_ddgi_irr,
                 },
             }),
         )
@@ -1652,8 +1720,8 @@ fn r6_wave2_end_to_end_lavapipe_zero_vvl_sync2() {
         &ctx.device,
         pool.descriptor_set_layout(),
         VolumetricCloudPart::shadow_shader_spirv(),
-        size_of::<unbound_3d_pipelines::passes::volumetric_cloud::VolumetricCloudShadowPushConstants>()
-            as u32,
+        size_of::<unbound_3d_pipelines::passes::volumetric_cloud::VolumetricCloudShadowPushConstants>(
+        ) as u32,
     );
     let (fog_shader, fog_layout, fog_pipe) = create_compute_pipeline(
         &ctx.device,
@@ -1689,7 +1757,6 @@ fn r6_wave2_end_to_end_lavapipe_zero_vvl_sync2() {
             cmd_transition_image(
                 &ctx.device,
                 cmd,
-                fog_img,
                 ImageBarrierDesc {
                     image: fog_img,
                     aspect: vk::ImageAspectFlags::COLOR,
@@ -1728,7 +1795,6 @@ fn r6_wave2_end_to_end_lavapipe_zero_vvl_sync2() {
             cmd_transition_image(
                 &ctx.device,
                 cmd,
-                fog_img,
                 ImageBarrierDesc {
                     image: fog_img,
                     aspect: vk::ImageAspectFlags::COLOR,
@@ -1819,30 +1885,65 @@ fn r6_wave2_end_to_end_lavapipe_zero_vvl_sync2() {
         let output_binding = ResolvedCanvas {
             image: out_image.image,
             view: out_image.view,
-            mip_views: Vec::new(),
+            sampled_view: out_image.view,
             format: vk::Format::R8G8B8A8_UNORM,
-            extent: vk::Extent2D {
-                width: 64,
-                height: 64,
-            },
+            extent: (64, 64, 1),
             mip_levels: 1,
-            samples: vk::SampleCountFlags::TYPE_1,
+            array_layers: 1,
+            aspect: vk::ImageAspectFlags::COLOR,
         };
         let ds = pool.descriptor_set();
+        let external_initial_states = ddgi_prev_initial_states(&plan);
+        let mut external_bindings = vec![(plan.output_canvas, output_binding)];
+        for (idx, canvas) in plan.canvases.iter().enumerate() {
+            if canvas.name == "ddgi_irradiance_prev" {
+                external_bindings.push((
+                    CanvasId::new(idx as u32),
+                    ResolvedCanvas {
+                        image: ddgi_irr_img.image,
+                        view: ddgi_irr_img.view,
+                        sampled_view: ddgi_irr_img.view,
+                        format: vk::Format::R16G16B16A16_SFLOAT,
+                        extent: (irr_dim, irr_dim, 1),
+                        mip_levels: 1,
+                        array_layers: 1,
+                        aspect: vk::ImageAspectFlags::COLOR,
+                    },
+                ));
+            } else if canvas.name == "ddgi_visibility_prev" {
+                external_bindings.push((
+                    CanvasId::new(idx as u32),
+                    ResolvedCanvas {
+                        image: ddgi_vis_img.image,
+                        view: ddgi_vis_img.view,
+                        sampled_view: ddgi_vis_img.view,
+                        format: vk::Format::R16G16B16A16_SFLOAT,
+                        extent: (irr_dim, irr_dim, 1),
+                        mip_levels: 1,
+                        array_layers: 1,
+                        aspect: vk::ImageAspectFlags::COLOR,
+                    },
+                ));
+            }
+        }
 
         submit_one_time(&ctx, cmd_pool, |cmd| {
-            executor.execute_plan_with_buffers(
+            executor.execute_plan_with_external_states(
                 cmd,
                 &plan,
                 64,
                 64,
-                &[(plan.output_canvas, output_binding)],
+                &external_bindings,
+                &external_initial_states,
                 &buffer_bindings,
+                &[],
                 |pass_ctx| {
-                    let pass_name = pass_ctx.pass_desc.name.as_str();
+                    let Some(pass_desc) = pass_ctx.pass_desc else {
+                        return Ok(Default::default());
+                    };
+                    let pass_name = pass_desc.name.as_str();
                     if pass_name == "hiz_cull_mdi_compact"
-                        && let Some(PassCommand::DispatchCompute(dc)) =
-                            pass_ctx.pass_desc.commands.first()
+                        && let Some(PassCommand::DispatchCompute(dc)) = pass_desc.commands.first()
                     {
                         // SAFETY: Valid compute pipeline and bindless descriptor set.
                         unsafe {
@@ -1874,8 +1975,7 @@ fn r6_wave2_end_to_end_lavapipe_zero_vvl_sync2() {
                             );
                         }
                     } else if pass_name == "volumetric_cloud_shadow"
-                        && let Some(PassCommand::DispatchCompute(dc)) =
-                            pass_ctx.pass_desc.commands.first()
+                        && let Some(PassCommand::DispatchCompute(dc)) = pass_desc.commands.first()
                     {
                         // SAFETY: Valid compute pipeline and bindless descriptor set.
                         unsafe {
@@ -1907,8 +2007,7 @@ fn r6_wave2_end_to_end_lavapipe_zero_vvl_sync2() {
                             );
                         }
                     } else if pass_name == "volumetric_fog_inject"
-                        && let Some(PassCommand::DispatchCompute(dc)) =
-                            pass_ctx.pass_desc.commands.first()
+                        && let Some(PassCommand::DispatchCompute(dc)) = pass_desc.commands.first()
                     {
                         // SAFETY: Valid compute pipeline and bindless descriptor set.
                         unsafe {
@@ -1986,7 +2085,6 @@ fn r6_wave2_end_to_end_lavapipe_zero_vvl_sync2() {
         cmd_transition_image(
             &ctx.device,
             cmd,
-            cloud_shadow_img.image,
             ImageBarrierDesc {
                 image: cloud_shadow_img.image,
                 aspect: vk::ImageAspectFlags::COLOR,
@@ -2063,11 +2161,10 @@ fn r6_wave2_end_to_end_lavapipe_zero_vvl_sync2() {
         ctx.device.destroy_pipeline(fog_pipe, None);
         ctx.device.destroy_pipeline_layout(fog_layout, None);
         ctx.device.destroy_shader_module(fog_shader, None);
-        ctx.device.destroy_sampler(linear_sampler, None);
     }
 
     executor.destroy();
-    cloud_noise.destroy(&ctx.device);
+    cloud_noise.destroy(&ctx, &mut pool);
     out_image.destroy(&ctx.device);
     cloud_shadow_img.destroy(&ctx.device);
     ddgi_irr_img.destroy(&ctx.device);
@@ -2086,6 +2183,7 @@ fn r6_wave2_end_to_end_lavapipe_zero_vvl_sync2() {
     fog_ddgi_buf.destroy(&ctx.device);
     fog_ubo_buf.destroy(&ctx.device);
     light_buf.destroy(&ctx.device);
+    hf_buf.destroy(&ctx.device);
     cam_ubo_buf.destroy(&ctx.device);
     pool.destroy();
 
