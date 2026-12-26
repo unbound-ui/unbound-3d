@@ -26,7 +26,7 @@ Texture2D bindless_textures[];
 SamplerState bindless_samplers[];
 
 [[vk::binding(2, 0)]]
-RWByteAddressBuffer bindless_storage_buffers[];
+ByteAddressBuffer bindless_storage_buffers[];
 
 [[vk::binding(5, 0)]]
 Texture3D bindless_textures_3d[];
@@ -38,7 +38,7 @@ struct PsInput {
     float soft_fade_distance : TEXCOORD2;
 };
 
-float4x4 load_mat4_col_major(RWByteAddressBuffer buf, uint byte_offset) {
+float4x4 load_mat4_col_major(ByteAddressBuffer buf, uint byte_offset) {
     float4 c0 = asfloat(buf.Load4(byte_offset));
     float4 c1 = asfloat(buf.Load4(byte_offset + 16u));
     float4 c2 = asfloat(buf.Load4(byte_offset + 32u));
@@ -46,7 +46,7 @@ float4x4 load_mat4_col_major(RWByteAddressBuffer buf, uint byte_offset) {
     return transpose(float4x4(c0, c1, c2, c3));
 }
 
-CameraUniform load_camera_uniform(RWByteAddressBuffer buf) {
+CameraUniform load_camera_uniform(ByteAddressBuffer buf) {
     CameraUniform cam;
     cam.view_proj = load_mat4_col_major(buf, 0u);
     cam.view = load_mat4_col_major(buf, 64u);
@@ -76,7 +76,7 @@ float4 main(PsInput input) : SV_Target0 {
     float4 fog = float4(0.0, 0.0, 0.0, 1.0);
 
     if (is_valid_handle(pc.camera_buffer_handle)) {
-        RWByteAddressBuffer cam_buf =
+        ByteAddressBuffer cam_buf =
             bindless_storage_buffers[NonUniformResourceIndex(pc.camera_buffer_handle)];
         CameraUniform cam = load_camera_uniform(cam_buf);
         float2 viewport = max(cam.clip_and_viewport.zw, float2(1.0, 1.0));

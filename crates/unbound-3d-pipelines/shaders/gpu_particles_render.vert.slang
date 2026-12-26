@@ -20,7 +20,7 @@ struct VfxRenderPushConstants {
 ConstantBuffer<VfxRenderPushConstants> pc;
 
 [[vk::binding(2, 0)]]
-RWByteAddressBuffer bindless_storage_buffers[];
+ByteAddressBuffer bindless_storage_buffers[];
 
 struct VsOutput {
     float4 sv_pos : SV_Position;
@@ -29,7 +29,7 @@ struct VsOutput {
     float soft_fade_distance : TEXCOORD2;
 };
 
-float4x4 load_mat4_col_major(RWByteAddressBuffer buf, uint byte_offset) {
+float4x4 load_mat4_col_major(ByteAddressBuffer buf, uint byte_offset) {
     float4 c0 = asfloat(buf.Load4(byte_offset));
     float4 c1 = asfloat(buf.Load4(byte_offset + 16u));
     float4 c2 = asfloat(buf.Load4(byte_offset + 32u));
@@ -37,7 +37,7 @@ float4x4 load_mat4_col_major(RWByteAddressBuffer buf, uint byte_offset) {
     return transpose(float4x4(c0, c1, c2, c3));
 }
 
-CameraUniform load_camera_uniform(RWByteAddressBuffer buf) {
+CameraUniform load_camera_uniform(ByteAddressBuffer buf) {
     CameraUniform cam;
     cam.view_proj = load_mat4_col_major(buf, 0u);
     cam.view = load_mat4_col_major(buf, 64u);
@@ -70,11 +70,11 @@ VsOutput main(uint vertex_id : SV_VulkanVertexID, uint instance_id : SV_VulkanIn
         return out_v;
     }
 
-    RWByteAddressBuffer cam_buf =
+    ByteAddressBuffer cam_buf =
         bindless_storage_buffers[NonUniformResourceIndex(pc.camera_buffer_handle)];
-    RWByteAddressBuffer alive_list =
+    ByteAddressBuffer alive_list =
         bindless_storage_buffers[NonUniformResourceIndex(pc.alive_bucket_list_handle)];
-    RWByteAddressBuffer particle_state =
+    ByteAddressBuffer particle_state =
         bindless_storage_buffers[NonUniformResourceIndex(pc.particle_state_handle)];
 
     CameraUniform cam = load_camera_uniform(cam_buf);
