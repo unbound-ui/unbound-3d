@@ -598,6 +598,27 @@ pub struct PassResourceBinding {
     pub access: PassResourceAccess,
 }
 
+impl PassResourceBinding {
+    /// Construct a resource binding targeting a canvas with the specified access intent.
+    #[inline]
+    #[must_use]
+    pub const fn new(canvas: CanvasId, access: PassResourceAccess) -> Self {
+        Self { canvas, access }
+    }
+}
+
+/// Compute the pixel extent `(width, height)` of a specific mip level in a 2D mip pyramid.
+#[inline]
+#[must_use]
+pub const fn mip_level_extent(base_width: u32, base_height: u32, mip_level: u32) -> (u32, u32) {
+    let shift = if mip_level >= 31 { 31 } else { mip_level };
+    let sw = base_width >> shift;
+    let sh = base_height >> shift;
+    let w = if sw > 1 { sw } else { 1 };
+    let h = if sh > 1 { sh } else { 1 };
+    (w, h)
+}
+
 /// Graphics Pass 单个颜色附件描述符。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ColorAttachmentDesc {
