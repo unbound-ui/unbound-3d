@@ -1,8 +1,10 @@
 pub mod anti_aliasing;
 pub mod bloom_tonemap;
 pub mod csm_shadow;
+pub mod ddgi;
 pub mod ddgi_bvh;
 mod ddgi_bvh_spv;
+mod ddgi_spv;
 pub mod decal_cluster;
 mod decal_shaders_spv;
 pub mod depth_normal_prepass;
@@ -45,6 +47,23 @@ pub use bloom_tonemap::{BloomTonemapConfig, BloomTonemapOutputs, BloomTonemapPar
 pub use csm_shadow::{
     CsmCascadeInfo, CsmCascadePlan, CsmShadowConfig, CsmShadowOutputs, CsmShadowPart,
     compute_csm_cascades,
+};
+pub use ddgi::{
+    DDGI_ATLAS_UPDATE_WORKGROUP_SIZE, DDGI_CLASSIFY_WORKGROUP_SIZE,
+    DDGI_DEFAULT_BACKFACE_SLEEP_RATIO, DDGI_DEFAULT_HYSTERESIS, DDGI_DEFAULT_MULTI_BOUNCE_WEIGHT,
+    DDGI_EVAL_WORKGROUP_SIZE, DDGI_INVALID_HANDLE, DDGI_IRRADIANCE_INNER_SIZE,
+    DDGI_IRRADIANCE_TILE_SIZE, DDGI_PROBE_STATE_ACTIVE, DDGI_PROBE_STATE_NEWLY_SCROLLED,
+    DDGI_PROBE_STATE_SLEEPING, DDGI_RELOCATE_WORKGROUP_SIZE, DDGI_SUDDEN_HYSTERESIS,
+    DDGI_TRACE_WORKGROUP_SIZE, DDGI_VISIBILITY_INNER_SIZE, DDGI_VISIBILITY_TILE_SIZE,
+    DdgiAtlasUpdatePushConstants, DdgiCascadeConfig, DdgiCascadeResources,
+    DdgiClassifyPushConstants, DdgiClearArgsPushConstants, DdgiComputePipelines,
+    DdgiDispatchIndirectArgs, DdgiEvalQueryGpu, DdgiEvalResultGpu, DdgiEvalSamplePushConstants,
+    DdgiOutputs, DdgiPart, DdgiPassConfig, DdgiProbeMetadata, DdgiRayPayload,
+    DdgiRelocatePushConstants, DdgiTraceShadePushConstants, GpuDdgiShadeParams,
+    GpuDdgiVolumeParams, compute_toroidal_scroll, ddgi_atlas_update_comp_spv,
+    ddgi_classify_comp_spv, ddgi_clear_args_comp_spv, ddgi_eval_sample_comp_spv,
+    ddgi_oct_decode_cpu, ddgi_oct_encode_cpu, ddgi_relocate_comp_spv, ddgi_trace_shade_comp_spv,
+    mark_newly_scrolled_probes,
 };
 pub use ddgi_bvh::{
     CpuBlasPool, CpuBvhMeshRef, DDGI_BVH_FRAME_RING_LEN, DDGI_BVH_HIT_FLAG_BACKFACE,
