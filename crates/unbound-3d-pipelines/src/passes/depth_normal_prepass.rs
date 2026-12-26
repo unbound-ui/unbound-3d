@@ -15,6 +15,7 @@ use unbound_3d_render::{
     VertexAttributeFormat, VertexBindingDesc, VertexInputLayout,
 };
 
+use crate::passes::decal_cluster::decal_stencil_write_state;
 use crate::passes::hiz_occlusion_cull_spv::{
     PREPASS_INSTANCED_FRAG_SPV, PREPASS_INSTANCED_VERT_SPV,
 };
@@ -250,6 +251,8 @@ pub struct DepthNormalPrepassConfig {
     pub default_roughness: f32,
     #[serde(default = "default_prepass_surface_flags")]
     pub default_surface_flags: SurfaceShadingFlags,
+    #[serde(default)]
+    pub decal_receiver_mask: Option<RenderLayerMask>,
 }
 
 impl DepthNormalPrepassConfig {
@@ -270,7 +273,14 @@ impl DepthNormalPrepassConfig {
             encoding: DepthNormalEncoding::LegacyRgb,
             default_roughness: default_prepass_roughness(),
             default_surface_flags: default_prepass_surface_flags(),
+            decal_receiver_mask: None,
         }
+    }
+
+    #[must_use]
+    pub const fn with_decal_receiver_mask(mut self, mask: Option<RenderLayerMask>) -> Self {
+        self.decal_receiver_mask = mask;
+        self
     }
 
     #[must_use]
@@ -312,6 +322,12 @@ impl DepthNormalPrepassConfig {
             return Err(RenderError::InvalidInput(format!(
                 "normal_format {:?} must be a color canvas format",
                 self.normal_format
+            )));
+        }
+        if self.decal_receiver_mask.is_some() && !self.depth_format.has_stencil() {
+            return Err(RenderError::InvalidInput(format!(
+                "decal_receiver_mask requires a depth+stencil format (e.g. D32FloatS8Uint), got {:?}",
+                self.depth_format
             )));
         }
         Ok(())
@@ -452,45 +468,97 @@ impl DepthNormalPrepassPart {
                 }
             };
 
-        let pipeline = plan.add_pipeline(ShaderPipelineDesc::graphics(GraphicsPipelineDesc {
-            vertex_shader: ShaderModuleDesc {
-                stage: ShaderStage::Vertex,
-                entry_point: "main".to_owned(),
-                spirv_words: vert_spv.to_vec(),
-                source_label: vert_label.to_owned(),
-                reflection: ShaderReflectionDesc {
-                    push_constant_size: push_size,
-                    workgroup_size: [0, 0, 0],
-                    bindings: Vec::new(),
-                },
-            },
-            fragment_shader: Some(ShaderModuleDesc {
-                stage: ShaderStage::Fragment,
-                entry_point: "main".to_owned(),
-                spirv_words: frag_spv.to_vec(),
-                source_label: frag_label.to_owned(),
-                reflection: ShaderReflectionDesc {
-                    push_constant_size: match self.config.encoding {
-                        DepthNormalEncoding::LegacyRgb => 0,
-                        DepthNormalEncoding::OctahedralRoughnessFlags => push_size,
+        let make_pipeline_desc = |stencil_state: StencilState| {
+            ShaderPipelineDesc::graphics(GraphicsPipelineDesc {
+                vertex_shader: ShaderModuleDesc {
+                    stage: ShaderStage::Vertex,
+                    entry_point: "main".to_owned(),
+                    spirv_words: vert_spv.to_vec(),
+                    source_label: vert_label.to_owned(),
+                    reflection: ShaderReflectionDesc {
+                        push_constant_size: push_size,
+                        workgroup_size: [0, 0, 0],
+                        bindings: Vec::new(),
                     },
-                    workgroup_size: [0, 0, 0],
-                    bindings: Vec::new(),
                 },
-            }),
-            vertex_layout: standard_pbr_vertex_layout(),
-            topology: PrimitiveTopology::TriangleList,
-            polygon_mode: PolygonMode::Fill,
-            cull_mode: self.config.cull_mode,
-            front_face: self.config.front_face,
-            depth_state,
-            stencil_state: StencilState::default(),
-            blend_states: vec![BlendState::OPAQUE],
-            color_formats: vec![self.config.normal_format],
-            depth_stencil_format: Some(self.config.depth_format),
-            msaa_samples: 1,
-            push_constant_size: push_size,
-        }));
+                fragment_shader: Some(ShaderModuleDesc {
+                    stage: ShaderStage::Fragment,
+                    entry_point: "main".to_owned(),
+                    spirv_words: frag_spv.to_vec(),
+                    source_label: frag_label.to_owned(),
+                    reflection: ShaderReflectionDesc {
+                        push_constant_size: match self.config.encoding {
+                            DepthNormalEncoding::LegacyRgb => 0,
+                            DepthNormalEncoding::OctahedralRoughnessFlags => push_size,
+                        },
+                        workgroup_size: [0, 0, 0],
+                        bindings: Vec::new(),
+                    },
+                }),
+                vertex_layout: standard_pbr_vertex_layout(),
+                topology: PrimitiveTopology::TriangleList,
+                polygon_mode: PolygonMode::Fill,
+                cull_mode: self.config.cull_mode,
+                front_face: self.config.front_face,
+                depth_state,
+                stencil_state,
+                blend_states: vec![BlendState::OPAQUE],
+                color_formats: vec![self.config.normal_format],
+                depth_stencil_format: Some(self.config.depth_format),
+                msaa_samples: 1,
+                push_constant_size: push_size,
+            })
+        };
+
+        let (pipeline, commands) = if let Some(receiver_mask) = self.config.decal_receiver_mask {
+            let receive_layers = self.config.layer_mask.intersection(receiver_mask);
+            let exclude_layers = self.config.layer_mask.difference(receiver_mask);
+            let mut draw_commands = Vec::with_capacity(2);
+            let mut primary_pipeline = None;
+
+            if !receive_layers.is_empty() {
+                let recv_pipe =
+                    plan.add_pipeline(make_pipeline_desc(decal_stencil_write_state(true)));
+                primary_pipeline.get_or_insert(recv_pipe);
+                draw_commands.push(PassCommand::Draw(DrawCommand {
+                    pipeline: recv_pipe,
+                    push_constants: push_bytes.clone(),
+                    primitive: DrawPrimitive::FilteredInstances {
+                        layer_mask: receive_layers,
+                        material_override: None,
+                    },
+                }));
+            }
+            if !exclude_layers.is_empty() {
+                let excl_pipe =
+                    plan.add_pipeline(make_pipeline_desc(decal_stencil_write_state(false)));
+                primary_pipeline.get_or_insert(excl_pipe);
+                draw_commands.push(PassCommand::Draw(DrawCommand {
+                    pipeline: excl_pipe,
+                    push_constants: push_bytes.clone(),
+                    primitive: DrawPrimitive::FilteredInstances {
+                        layer_mask: exclude_layers,
+                        material_override: None,
+                    },
+                }));
+            }
+            let primary = primary_pipeline
+                .unwrap_or_else(|| plan.add_pipeline(make_pipeline_desc(StencilState::default())));
+            (primary, draw_commands)
+        } else {
+            let single_pipe = plan.add_pipeline(make_pipeline_desc(StencilState::default()));
+            (
+                single_pipe,
+                vec![PassCommand::Draw(DrawCommand {
+                    pipeline: single_pipe,
+                    push_constants: push_bytes,
+                    primitive: DrawPrimitive::FilteredInstances {
+                        layer_mask: self.config.layer_mask,
+                        material_override: None,
+                    },
+                })],
+            )
+        };
 
         let clear_depth = if self.config.reverse_z { 0.0 } else { 1.0 };
 
@@ -524,14 +592,7 @@ impl DepthNormalPrepassPart {
             }),
             side_effect: self.config.side_effect,
             capture_output: self.config.capture_output,
-            commands: vec![PassCommand::Draw(DrawCommand {
-                pipeline,
-                push_constants: push_bytes,
-                primitive: DrawPrimitive::FilteredInstances {
-                    layer_mask: self.config.layer_mask,
-                    material_override: None,
-                },
-            })],
+            commands,
         });
 
         Ok(DepthNormalPrepassOutputs {
@@ -676,7 +737,12 @@ impl DepthNormalPrepassPart {
             cull_mode: self.config.cull_mode,
             front_face: self.config.front_face,
             depth_state,
-            stencil_state: StencilState::default(),
+            stencil_state: match self.config.decal_receiver_mask {
+                Some(mask) if self.config.depth_format.has_stencil() => {
+                    decal_stencil_write_state(self.config.layer_mask.intersects(mask))
+                }
+                _ => StencilState::default(),
+            },
             blend_states: vec![BlendState::OPAQUE],
             color_formats: vec![self.config.normal_format],
             depth_stencil_format: Some(self.config.depth_format),
@@ -1064,6 +1130,78 @@ mod tests {
         ] {
             let packed = pack_surface_shading_flags(flags);
             assert_eq!(unpack_surface_shading_flags(packed), flags);
+        }
+    }
+
+    #[test]
+    fn decal_receiver_mask_splits_prepass_into_bit0_stencil_psos_without_default_drift() {
+        use unbound_3d_render::{
+            CompareOp, DrawPrimitive, PassCommand, ShaderPipelineDesc, StencilOp,
+        };
+
+        let invalid_cfg = DepthNormalPrepassConfig::standard(RenderLayerMask::layer(0))
+            .with_decal_receiver_mask(Some(RenderLayerMask::layer(0)));
+        assert!(DepthNormalPrepassPart::new(invalid_cfg).is_err());
+
+        let mut cfg = DepthNormalPrepassConfig::standard(
+            RenderLayerMask::layer(0).union(RenderLayerMask::layer(1)),
+        )
+        .with_decal_receiver_mask(Some(RenderLayerMask::layer(0)));
+        cfg.depth_format = CanvasFormat::D32FloatS8Uint;
+        let part = DepthNormalPrepassPart::new(cfg).expect("valid decal hook config");
+
+        let mut plan = StrategyFramePlan::new(CanvasDesc {
+            name: "output".to_owned(),
+            format: CanvasFormat::Rgba8Srgb,
+            dimension: CanvasDimension::D2,
+            extent: CanvasExtent::FULL_VIEWPORT,
+            msaa_samples: 1,
+            mip_levels: 1,
+            lifetime: CanvasLifetime::Transient,
+            usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::TRANSFER_SRC,
+        });
+        let out = part
+            .attach(
+                &mut plan,
+                Mat4::IDENTITY.to_cols_array_2d(),
+                Mat4::IDENTITY.to_cols_array_2d(),
+            )
+            .expect("attach succeeds");
+
+        assert_eq!(plan.pipelines.len(), 2);
+        assert_eq!(plan.passes[0].commands.len(), 2);
+        assert_eq!(out.pipeline.raw(), 0);
+
+        let expected = [
+            (RenderLayerMask::layer(0), 0x01_u8),
+            (RenderLayerMask::layer(1), 0x00_u8),
+        ];
+        for (idx, (expected_mask, expected_ref)) in expected.into_iter().enumerate() {
+            match &plan.passes[0].commands[idx] {
+                PassCommand::Draw(draw) => {
+                    assert_eq!(draw.pipeline.raw() as usize, idx);
+                    match draw.primitive {
+                        DrawPrimitive::FilteredInstances { layer_mask, .. } => {
+                            assert_eq!(layer_mask, expected_mask);
+                        }
+                        _ => panic!("expected FilteredInstances draw"),
+                    }
+                }
+                _ => panic!("expected graphics Draw command"),
+            }
+            match &plan.pipelines[idx] {
+                ShaderPipelineDesc::Graphics(g) => {
+                    assert!(g.stencil_state.enabled);
+                    assert_eq!(g.stencil_state.front.write_mask, 0x01);
+                    assert_eq!(g.stencil_state.front.reference, expected_ref);
+                    assert_eq!(g.stencil_state.front.compare_op, CompareOp::Always);
+                    assert_eq!(g.stencil_state.front.pass_op, StencilOp::Replace);
+                    assert_eq!(g.stencil_state.front.fail_op, StencilOp::Keep);
+                    assert_eq!(g.stencil_state.front.depth_fail_op, StencilOp::Keep);
+                    assert_eq!(g.stencil_state.back, g.stencil_state.front);
+                }
+                _ => panic!("expected graphics pipeline"),
+            }
         }
     }
 }
