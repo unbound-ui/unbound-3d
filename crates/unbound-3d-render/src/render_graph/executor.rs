@@ -7,7 +7,8 @@ use std::time::Instant;
 use ash::vk;
 
 use crate::contract::pass_desc::{
-    CanvasFormat, CanvasId, CanvasLifetime, LoadOp, PassDesc, PassKind, PassResourceAccess, StoreOp,
+    CanvasDimension, CanvasFormat, CanvasId, CanvasLifetime, LoadOp, PassDesc, PassKind,
+    PassResourceAccess, StoreOp,
 };
 use crate::contract::strategy::StrategyFramePlan;
 use crate::diagnostics::{CullingDiagnostics, RenderDiagnosticsSnapshot};
@@ -17,6 +18,10 @@ use crate::render_graph::canvas_pool::{
 };
 use crate::render_graph::capture::{
     CapturedFrameReport, PassCaptureTarget, PendingCaptureReadback, canvas_capture_format_info,
+};
+use crate::render_graph::inspection::{
+    DebugInspectBlitRenderer, InspectablePassEntry, PassInspectionTarget,
+    is_canvas_live_inspectable,
 };
 use crate::render_graph::{
     CompiledRenderGraph, PassExecutionStats, PassId, RenderGraphError, ResourceId, ResourceState,
@@ -75,6 +80,8 @@ pub struct RenderGraphExecutor {
     canvas_pool: CanvasPool,
     last_diagnostics: RenderDiagnosticsSnapshot,
     frame_count: u64,
+    active_inspection: Option<PassInspectionTarget>,
+    inspect_blit: Option<DebugInspectBlitRenderer>,
 }
 
 impl RenderGraphExecutor {
@@ -86,7 +93,43 @@ impl RenderGraphExecutor {
             canvas_pool: CanvasPool::new(),
             last_diagnostics: RenderDiagnosticsSnapshot::default(),
             frame_count: 0,
+            active_inspection: None,
+            inspect_blit: None,
         }
+    }
+
+    /// 配置或关闭中间 Pass 零回读实时检视目标（`None` 恢复正常主输出且零像素漂移）。
+    pub fn set_active_inspection(
+        &mut self,
+        target: Option<PassInspectionTarget>,
+    ) -> RenderResult<()> {
+        if let Some(ref spec) = target {
+            spec.validate()?;
+        }
+        self.active_inspection = target;
+        Ok(())
+    }
+
+    /// 返回当前激活的实时检视目标配置。
+    #[must_use]
+    pub const fn active_inspection(&self) -> Option<&PassInspectionTarget> {
+        self.active_inspection.as_ref()
+    }
+
+    /// 清除当前实时检视目标，恢复正常主输出路径。
+    pub fn clear_active_inspection(&mut self) {
+        self.active_inspection = None;
+    }
+
+    /// 画风中立地枚举指定 [`StrategyFramePlan`] 中所有活跃 Pass 的可检视中间画布列表。
+    pub fn list_inspectable_passes(
+        &self,
+        plan: &StrategyFramePlan,
+        viewport_width: u32,
+        viewport_height: u32,
+    ) -> Result<Vec<InspectablePassEntry>, RenderGraphError> {
+        let compiled = self.compile_plan(plan, viewport_width, viewport_height)?;
+        Ok(compiled.enumerate_inspectable_passes(plan))
     }
 
     /// 返回最近一帧执行产出的确定性 [`RenderDiagnosticsSnapshot`]。
@@ -126,12 +169,24 @@ impl RenderGraphExecutor {
         viewport_width: u32,
         viewport_height: u32,
     ) -> Result<CompiledRenderGraph, RenderGraphError> {
+        self.compile_plan_with_inspection(plan, viewport_width, viewport_height, None)
+    }
+
+    /// 纯 CPU 编译指定 [`StrategyFramePlan`]，并在指定了实时检视画布时强制延长其瞬态生命周期至帧尾。
+    pub fn compile_plan_with_inspection(
+        &self,
+        plan: &StrategyFramePlan,
+        viewport_width: u32,
+        viewport_height: u32,
+        inspected_canvas: Option<CanvasId>,
+    ) -> Result<CompiledRenderGraph, RenderGraphError> {
         let history_states = self.canvas_pool.history_prev_states();
-        CompiledRenderGraph::from_strategy_plan(
+        CompiledRenderGraph::from_strategy_plan_with_inspection(
             plan,
             viewport_width,
             viewport_height,
             &history_states,
+            inspected_canvas,
         )
     }
 
@@ -272,6 +327,12 @@ impl RenderGraphExecutor {
         let planned_captures = resolve_capture_targets(plan, captures)?;
         let captured_canvas_ids: BTreeSet<CanvasId> =
             planned_captures.iter().map(|c| c.canvas_id).collect();
+        let planned_inspection = self
+            .active_inspection
+            .as_ref()
+            .map(|target| resolve_inspection_target(plan, target))
+            .transpose()?;
+        let inspected_canvas_id = planned_inspection.as_ref().map(|p| p.canvas_id);
 
         self.canvas_pool
             .sync_viewport(viewport_width, viewport_height);
@@ -302,6 +363,15 @@ impl RenderGraphExecutor {
             if captured_canvas_ids.contains(&canvas_id) {
                 usage |= vk::ImageUsageFlags::TRANSFER_SRC;
             }
+            if inspected_canvas_id == Some(canvas_id) {
+                usage |= vk::ImageUsageFlags::SAMPLED;
+                if canvas_id == plan.output_canvas {
+                    usage |= vk::ImageUsageFlags::TRANSFER_SRC;
+                }
+            }
+            if planned_inspection.is_some() && canvas_id == plan.output_canvas {
+                usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
+            }
             let pair = self
                 .canvas_pool
                 .ensure_history_canvas(&self.ctx, &desc.name, key, usage)?;
@@ -310,8 +380,21 @@ impl RenderGraphExecutor {
         self.canvas_pool
             .retain_history_pairs(&self.ctx.device, &active_history_names);
 
-        // 2. 基于最新 History 状态编译 RenderGraph（拓扑排序、环检测、冲突校验、死 Pass 剔除、别名规划）。
-        let compiled = self.compile_plan(plan, viewport_width, viewport_height)?;
+        // 2. 基于最新 History 状态编译 RenderGraph（拓扑排序、环检测、冲突校验、死 Pass 剔除、别名规划与实时检视生命周期保护）。
+        let compiled = self.compile_plan_with_inspection(
+            plan,
+            viewport_width,
+            viewport_height,
+            inspected_canvas_id,
+        )?;
+        if let Some(ref insp) = planned_inspection
+            && !compiled.is_pass_executed(insp.pass_id)
+        {
+            return Err(RenderError::InvalidInput(format!(
+                "cannot inspect pass '{}' because it was culled by dead-pass elimination",
+                insp.pass_name
+            )));
+        }
 
         // 2.5 校验所有被请求抓图的 Pass 均实际进入执行队列（严禁对已死 Pass 剔除的节点静默返回空图）。
         let mut captures_by_pass: BTreeMap<PassId, Vec<ResolvedCapturePlan>> = BTreeMap::new();
@@ -344,6 +427,15 @@ impl RenderGraphExecutor {
             let mut usage = canvas_usage_to_vk(spec.desc.usage);
             if captured_canvas_ids.contains(&spec.canvas_id) {
                 usage |= vk::ImageUsageFlags::TRANSFER_SRC;
+            }
+            if inspected_canvas_id == Some(spec.canvas_id) {
+                usage |= vk::ImageUsageFlags::SAMPLED;
+                if spec.canvas_id == plan.output_canvas {
+                    usage |= vk::ImageUsageFlags::TRANSFER_SRC;
+                }
+            }
+            if planned_inspection.is_some() && spec.canvas_id == plan.output_canvas {
+                usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
             }
             slot_specs
                 .entry(slot_id)
@@ -465,6 +557,7 @@ impl RenderGraphExecutor {
                     desc,
                     &canvas_map,
                     (viewport_width, viewport_height),
+                    inspected_canvas_id,
                 ) {
                     Ok(render_extent) => {
                         let mut ctx = PassExecutionContext {
@@ -530,6 +623,73 @@ impl RenderGraphExecutor {
             }
         }
 
+        // 5.5 若启用了实时中间 Pass 检视，在全部 Pass 执行完毕后执行纯 GPU `debug_inspect_blit`（零 CPU 回读），
+        //     将目标中间画布直接可视化输出至 `plan.output_canvas`。
+        let mut inspected_final_state_override: Option<(CanvasId, ResourceState)> = None;
+        if let Some(ref insp) = planned_inspection {
+            let source = match canvas_map.get(&insp.canvas_id).copied() {
+                Some(c) => c,
+                None => {
+                    destroy_indexed_pending(&self.ctx.device, indexed_pending);
+                    return Err(RenderError::InvalidInput(format!(
+                        "inspection pass '{}' missing resolved canvas '{}'",
+                        insp.pass_name, insp.canvas_name
+                    )));
+                }
+            };
+            let destination = match canvas_map.get(&plan.output_canvas).copied() {
+                Some(c) => c,
+                None => {
+                    destroy_indexed_pending(&self.ctx.device, indexed_pending);
+                    return Err(RenderError::InvalidInput(format!(
+                        "inspection output canvas {} not resolved",
+                        plan.output_canvas
+                    )));
+                }
+            };
+            let source_state = compiled
+                .canvas_resource_id(insp.canvas_id)
+                .map_or(ResourceState::Undefined, |res_id| {
+                    compiled.final_state_of(res_id)
+                });
+            let dest_state = compiled
+                .canvas_resource_id(plan.output_canvas)
+                .map_or(ResourceState::Undefined, |res_id| {
+                    compiled.final_state_of(res_id)
+                });
+
+            if self.inspect_blit.is_none() {
+                match DebugInspectBlitRenderer::new(&self.ctx.device) {
+                    Ok(renderer) => self.inspect_blit = Some(renderer),
+                    Err(err) => {
+                        destroy_indexed_pending(&self.ctx.device, indexed_pending);
+                        return Err(err);
+                    }
+                }
+            }
+            if let Some(ref mut blit) = self.inspect_blit {
+                match blit.record_blit(
+                    &self.ctx,
+                    cmd,
+                    source,
+                    insp.format,
+                    insp.dimension,
+                    source_state,
+                    destination,
+                    dest_state,
+                    &insp.target,
+                ) {
+                    Ok(new_source_state) => {
+                        inspected_final_state_override = Some((insp.canvas_id, new_source_state));
+                    }
+                    Err(err) => {
+                        destroy_indexed_pending(&self.ctx.device, indexed_pending);
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
         // 6. 先回写本帧只读过的 History 上一帧槽位终态，再翻转本帧写入过的 History Ping-Pong 槽位。
         for res_idx in 0..compiled.resource_count() {
             let res_id = ResourceId(res_idx as u32);
@@ -557,8 +717,12 @@ impl RenderGraphExecutor {
                 && !external_map.contains_key(&spec.canvas_id)
                 && compiled.is_resource_written_in_execution(res_id)
             {
+                let final_state = match inspected_final_state_override {
+                    Some((id, state)) if id == spec.canvas_id => state,
+                    _ => compiled.final_state_of(res_id),
+                };
                 self.canvas_pool
-                    .commit_history_frame(&spec.desc.name, compiled.final_state_of(res_id));
+                    .commit_history_frame(&spec.desc.name, final_state);
             }
         }
 
@@ -588,8 +752,11 @@ impl RenderGraphExecutor {
         Ok((snapshot, ordered_pending))
     }
 
-    /// 显式释放执行器画布池内全部 Vulkan 图像与设备内存（可幂等重复调用）。
+    /// 显式释放执行器画布池与实时检视管线的全部 Vulkan 资源（可幂等重复调用）。
     pub fn destroy(&mut self) {
+        if let Some(mut blit) = self.inspect_blit.take() {
+            blit.destroy(&self.ctx.device);
+        }
         self.canvas_pool.destroy(&self.ctx.device);
     }
 }
@@ -625,6 +792,7 @@ fn begin_dynamic_rendering_for_pass(
     desc: &PassDesc,
     canvas_map: &BTreeMap<CanvasId, ResolvedCanvas>,
     fallback_extent: (u32, u32),
+    force_store_canvas: Option<CanvasId>,
 ) -> RenderResult<(u32, u32)> {
     let mut render_extent: Option<(u32, u32)> = None;
     let mut color_infos = Vec::with_capacity(desc.color_attachments.len());
@@ -647,11 +815,16 @@ fn begin_dynamic_rendering_for_pass(
             LoadOp::Load | LoadOp::DontCare => vk::ClearValue::default(),
         };
 
+        let effective_store_op = if force_store_canvas == Some(att.canvas) {
+            StoreOp::Store
+        } else {
+            att.store_op
+        };
         let mut info = vk::RenderingAttachmentInfo::default()
             .image_view(resolved.view)
             .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
             .load_op(map_load_op(att.load_op))
-            .store_op(map_store_op(att.store_op))
+            .store_op(map_store_op(effective_store_op))
             .clear_value(clear_color);
 
         if let Some(resolve_id) = att.resolve_target {
@@ -708,12 +881,17 @@ fn begin_dynamic_rendering_for_pass(
             },
         };
 
+        let effective_depth_store_op = if force_store_canvas == Some(ds.canvas) {
+            StoreOp::Store
+        } else {
+            ds.depth_store_op
+        };
         depth_info = Some(
             vk::RenderingAttachmentInfo::default()
                 .image_view(resolved.view)
                 .image_layout(ds_layout)
                 .load_op(map_load_op(ds.depth_load_op))
-                .store_op(map_store_op(ds.depth_store_op))
+                .store_op(map_store_op(effective_depth_store_op))
                 .clear_value(clear_val),
         );
 
@@ -763,6 +941,76 @@ fn begin_dynamic_rendering_for_pass(
         device.cmd_set_scissor(cmd, 0, std::slice::from_ref(&render_area));
     }
     Ok((w.max(1), h.max(1)))
+}
+
+/// 经构图期校验解析后的单条实时中间 Pass 检视计划。
+struct ResolvedInspectionPlan {
+    pass_id: PassId,
+    pass_name: String,
+    canvas_id: CanvasId,
+    canvas_name: String,
+    format: CanvasFormat,
+    dimension: CanvasDimension,
+    target: PassInspectionTarget,
+}
+
+/// 校验并解析实时检视目标在 [`StrategyFramePlan`] 中对应的 Pass 与逻辑画布。
+fn resolve_inspection_target(
+    plan: &StrategyFramePlan,
+    target: &PassInspectionTarget,
+) -> RenderResult<ResolvedInspectionPlan> {
+    target.validate()?;
+    let Some((pass_idx, pass_desc)) = plan
+        .passes
+        .iter()
+        .enumerate()
+        .find(|(_, p)| p.name == target.capture.pass_name)
+    else {
+        return Err(RenderError::InvalidInput(format!(
+            "inspection target references unknown pass '{}'",
+            target.capture.pass_name
+        )));
+    };
+
+    let (canvas_id, _) =
+        resolve_pass_written_canvas(plan, pass_desc, target.capture.canvas_name.as_deref())?;
+    let canvas_desc = plan.canvases.get(canvas_id.raw() as usize).ok_or_else(|| {
+        RenderError::InvalidInput(format!(
+            "inspection target canvas {} out of bounds",
+            canvas_id.raw()
+        ))
+    })?;
+    if !is_canvas_live_inspectable(
+        canvas_desc.format,
+        canvas_desc.dimension,
+        canvas_desc.msaa_samples,
+    ) {
+        return Err(RenderError::InvalidInput(format!(
+            "inspection target canvas '{}' (format={:?}, dimension={:?}, msaa={}) is not live-inspectable",
+            canvas_desc.name, canvas_desc.format, canvas_desc.dimension, canvas_desc.msaa_samples
+        )));
+    }
+    let layer_count = match canvas_desc.dimension {
+        CanvasDimension::D2Array { layers } => layers.max(1),
+        _ => 1,
+    };
+    let effective_layer = target.effective_array_layer();
+    if effective_layer >= layer_count {
+        return Err(RenderError::InvalidInput(format!(
+            "inspection target canvas '{}' array_layer {} out of bounds (layers = {})",
+            canvas_desc.name, effective_layer, layer_count
+        )));
+    }
+
+    Ok(ResolvedInspectionPlan {
+        pass_id: PassId(pass_idx as u32),
+        pass_name: pass_desc.name.clone(),
+        canvas_id,
+        canvas_name: canvas_desc.name.clone(),
+        format: canvas_desc.format,
+        dimension: canvas_desc.dimension,
+        target: target.clone(),
+    })
 }
 
 /// 经构图期校验解析后的单条中间 Pass 抓图计划。
