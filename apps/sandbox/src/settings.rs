@@ -67,6 +67,8 @@ pub const BTN_SETTINGS_VP_NAV_STANDARD: u64 = 52_020;
 pub const BTN_SETTINGS_VP_NAV_BLENDER: u64 = 52_021;
 pub const BTN_SETTINGS_VP_NAV_MAYA: u64 = 52_022;
 pub const BTN_SETTINGS_VP_TURNTABLE: u64 = 52_030;
+pub const BTN_SETTINGS_VP_DEBUG_INSPECTOR: u64 = 52_031;
+pub const BTN_SETTINGS_VP_MIXED_LOOKDEV: u64 = 52_032;
 
 const NODE_SETTINGS_VP_SECTION: u64 = 52_100;
 const NODE_SETTINGS_VP_QUALITY_ROW: u64 = 52_110;
@@ -90,6 +92,10 @@ pub struct Viewport3DSettingsSnapshot {
     pub nav_preset: Viewport3DNavigationPreset,
     /// 是否启用自动转台。
     pub turntable_enabled: bool,
+    /// 是否显示通用 3D 渲染调试检视面板（`Viewport3DDebugInspectorPanel`）。
+    pub show_debug_inspector: bool,
+    /// 当前是否处于 R3 同屏混搭 LookDev 展厅预设。
+    pub mixed_style_lookdev: bool,
 }
 
 /// 统一设置中心宿主封装（持有 [`SettingsController`] 并管理自定义模块与持久化模式）。
@@ -492,6 +498,20 @@ impl SettingsRenderHooks for Viewport3DSettingsHooks {
                         ButtonDesc::toggle_button(
                             strings.settings_item_turntable,
                             snap.turntable_enabled,
+                        ),
+                    );
+                    row.button(
+                        BTN_SETTINGS_VP_DEBUG_INSPECTOR,
+                        ButtonDesc::toggle_button(
+                            strings.settings_item_debug_inspector,
+                            snap.show_debug_inspector,
+                        ),
+                    );
+                    row.button(
+                        BTN_SETTINGS_VP_MIXED_LOOKDEV,
+                        ButtonDesc::toggle_button(
+                            strings.settings_item_mixed_lookdev,
+                            snap.mixed_style_lookdev,
                         ),
                     );
                 });

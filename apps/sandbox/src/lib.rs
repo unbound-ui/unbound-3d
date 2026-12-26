@@ -21,15 +21,18 @@ use std::rc::Rc;
 
 use crate::i18n::{ActiveNoticeState, NoticeDescriptor, SandboxStrings};
 use crate::scenes::{
-    GeometryPreset, NavPresetConfirmModel, TEX_MATCAP, build_preset_scene, has_custom_nav_params,
+    GeometryPreset, MIXED_LOOKDEV_PBR_LAYER, MIXED_LOOKDEV_TOON_CLOTH_LAYER,
+    MIXED_LOOKDEV_TOON_FACE_LAYER, NavPresetConfirmModel, TEX_MATCAP,
+    apply_mixed_style_lookdev_scene, build_preset_scene, has_custom_nav_params,
     switch_nav_preset_preserving_custom, upload_showcase_textures,
 };
 use crate::settings::{
-    BTN_SETTINGS_VP_AABB, BTN_SETTINGS_VP_GRID, BTN_SETTINGS_VP_NAV_BLENDER,
-    BTN_SETTINGS_VP_NAV_MAYA, BTN_SETTINGS_VP_NAV_STANDARD, BTN_SETTINGS_VP_QUALITY_PREVIEW,
-    BTN_SETTINGS_VP_QUALITY_STUDIO, BTN_SETTINGS_VP_QUALITY_ULTRA, BTN_SETTINGS_VP_SHADOWS,
-    BTN_SETTINGS_VP_TURNTABLE, BTN_SETTINGS_VP_UP_AXIS, ShowcaseSettings, Viewport3DSettingsHooks,
-    Viewport3DSettingsSnapshot, resolve_theme_kind,
+    BTN_SETTINGS_VP_AABB, BTN_SETTINGS_VP_DEBUG_INSPECTOR, BTN_SETTINGS_VP_GRID,
+    BTN_SETTINGS_VP_MIXED_LOOKDEV, BTN_SETTINGS_VP_NAV_BLENDER, BTN_SETTINGS_VP_NAV_MAYA,
+    BTN_SETTINGS_VP_NAV_STANDARD, BTN_SETTINGS_VP_QUALITY_PREVIEW, BTN_SETTINGS_VP_QUALITY_STUDIO,
+    BTN_SETTINGS_VP_QUALITY_ULTRA, BTN_SETTINGS_VP_SHADOWS, BTN_SETTINGS_VP_TURNTABLE,
+    BTN_SETTINGS_VP_UP_AXIS, ShowcaseSettings, Viewport3DSettingsHooks, Viewport3DSettingsSnapshot,
+    resolve_theme_kind,
 };
 use crate::title_bar::{
     NODE_GLOBAL_UPDATE_BANNER, TitleBarAction, TitleBarRenderParams, emit_showcase_title_bar,
@@ -41,22 +44,23 @@ use crate::updater::{
 };
 use unbound_3d_core::{
     CullMode, DebugShadingMode, FrameVertexUpdate, FrontFace, LightingConfig, OrbitCamera,
-    RenderQualityTier, UpAxis,
+    RenderLayerMask, RenderQualityTier, UpAxis,
 };
 use unbound_3d_host::Viewport3DHostController;
 use unbound_3d_ui::{
-    CameraInspectorPart, ClipPlaneClampInfo, EscapeOutcome, LightDirectionPad3DDesc,
-    LightDirectionPadPart, OrientationGizmo3DDesc, Viewport3DCameraInspectorDesc,
-    Viewport3DController, Viewport3DDesc, Viewport3DDisplaySettings, Viewport3DEvent,
-    Viewport3DNavigationPreset, Viewport3DNodeBindings, Viewport3DScaleBarDesc, Viewport3DState,
-    Viewport3DStateHostExt, Viewport3DStatsData, Viewport3DStatsOverlayDesc, Viewport3DToolbarDesc,
+    CameraInspectorPart, ClipPlaneClampInfo, DebugLayerToggle, EscapeOutcome,
+    LightDirectionPad3DDesc, LightDirectionPadPart, OrientationGizmo3DDesc,
+    Viewport3DCameraInspectorDesc, Viewport3DController, Viewport3DDebugInspectorPanel,
+    Viewport3DDesc, Viewport3DDisplaySettings, Viewport3DEvent, Viewport3DNavigationPreset,
+    Viewport3DNodeBindings, Viewport3DScaleBarDesc, Viewport3DState, Viewport3DStateHostExt,
+    Viewport3DStatsData, Viewport3DStatsOverlayDesc, Viewport3DToolbarDesc,
     camera_inspector_drag_event, camera_inspector_event_for_hit,
     emit_light_direction_pad_3d_with_shaper, emit_orientation_gizmo_3d,
-    emit_viewport_3d_camera_inspector_with_shaper, emit_viewport_3d_scale_bar_with_shaper,
-    emit_viewport_3d_stats_overlay_with_shaper, emit_viewport_3d_toolbar_with_shaper,
-    light_pad_event_for_interaction, light_pad_event_for_part, mount_custom_3d_widget,
-    mount_viewport_3d_with_overlay, shading_mode_uses_shadows, shading_select_event,
-    translate_viewport_shortcut_with_state,
+    emit_viewport_3d_camera_inspector_with_shaper, emit_viewport_3d_debug_panel_with_shaper,
+    emit_viewport_3d_scale_bar_with_shaper, emit_viewport_3d_stats_overlay_with_shaper,
+    emit_viewport_3d_toolbar_with_shaper, light_pad_event_for_interaction,
+    light_pad_event_for_part, mount_custom_3d_widget, mount_viewport_3d_with_overlay,
+    shading_mode_uses_shadows, shading_select_event, translate_viewport_shortcut_with_state,
 };
 use unbound_app::prelude::{
     AlignX, AlignY, AppContext, AppEvent, AppKey, Application, ButtonDesc, ButtonVariant, Dim,
@@ -82,6 +86,8 @@ pub const NODE_TOOLBAR: u64 = 12_000;
 pub const NODE_STATS: u64 = 13_000;
 /// 右下角世界比例尺节点键。
 pub const NODE_SCALE_BAR: u64 = 14_000;
+/// 通用 3D 渲染调试检视面板（`Viewport3DDebugInspectorPanel`）节点键。
+pub const NODE_DEBUG_INSPECTOR_PANEL: u64 = 16_000;
 /// 侧边栏独立相机检视器节点键。
 pub const NODE_CAMERA_INSPECTOR: u64 = 21_000;
 /// 侧边栏独立光照方向与 IBL 面板节点键。
@@ -114,6 +120,7 @@ const BTN_PRESET_TORUS: u64 = 3_001;
 const BTN_PRESET_SPHERE: u64 = 3_002;
 const BTN_PRESET_CUBE: u64 = 3_003;
 const BTN_PRESET_LOOKDEV: u64 = 3_004;
+const BTN_PRESET_MIXED_LOOKDEV: u64 = 3_005;
 const BTN_SHADING_PREV: u64 = 3_010;
 const BTN_SHADING_NEXT: u64 = 3_011;
 const BTN_QUALITY_PREVIEW: u64 = 3_020;
@@ -151,12 +158,14 @@ const BTN_TOP_PRESET_TORUS: u64 = 4_031;
 const BTN_TOP_PRESET_SPHERE: u64 = 4_032;
 const BTN_TOP_PRESET_CUBE: u64 = 4_033;
 const BTN_TOP_PRESET_LOOKDEV: u64 = 4_034;
+const BTN_TOP_PRESET_MIXED_LOOKDEV: u64 = 4_035;
 const BTN_TOP_UNDO: u64 = 4_040;
 const BTN_TOP_REDO: u64 = 4_041;
 const BTN_TOP_INSPECTOR_TOGGLE: u64 = 4_042;
 const BTN_TOP_SHORTCUT_HELP: u64 = 4_043;
 const BTN_TOP_RESET_CAM: u64 = 4_044;
 const NODE_TOP_SCOPE_BADGE: u64 = 4_045;
+const BTN_TOP_DEBUG_INSPECTOR: u64 = 4_046;
 
 /// 右侧三 Tab 浮岛检查器与 `<920px` 窄窗抽屉节点键。
 const NODE_DRAWER_SCRIM: u64 = 4_100;
@@ -318,6 +327,10 @@ pub struct ShowcaseState {
     pub update_ui: UpdateUiProjection,
     /// 最近一次同步 `update_ui` 时使用的界面语种（用于静止态 `Tick` 零分配短路）。
     last_update_ui_locale: unbound_i18n::Locale,
+    /// 是否显示 `unbound-3d-ui` 通用 3D 渲染调试检视面板（默认关闭，切换至 R3 LookDev 展厅时自动展开）。
+    pub debug_inspector_open: bool,
+    /// 挂载于独立 3D 展厅的通用 `Viewport3DDebugInspectorPanel` 状态（零重复逻辑）。
+    pub debug_inspector_panel: Viewport3DDebugInspectorPanel,
 }
 
 impl ShowcaseState {
@@ -344,6 +357,8 @@ impl ShowcaseState {
             up_axis: self.viewport.up_axis(),
             nav_preset: self.viewport.navigation.preset,
             turntable_enabled: self.viewport.turntable_enabled,
+            show_debug_inspector: self.debug_inspector_open,
+            mixed_style_lookdev: self.preset == GeometryPreset::MixedStyleLookDev,
         }
     }
 
@@ -396,7 +411,35 @@ impl ShowcaseState {
                 compute_ground_elevation(bounds.min, bounds.max, self.viewport.up_axis());
         }
         self.anim_phase = 0.0;
-        host.set_mesh(mesh);
+        if preset == GeometryPreset::MixedStyleLookDev {
+            // R3 同屏混搭 LookDev 展厅：切换至 MixedStyleStrategy、上传分层柱廊与卡通角色并展开调试面板。
+            let lookdev_cam = OrbitCamera {
+                target: [0.0, 0.28, 0.0],
+                distance: 4.8,
+                orbit_yaw: 0.14,
+                orbit_pitch: 0.12,
+                ..OrbitCamera::default()
+            };
+            self.viewport.camera = lookdev_cam;
+            self.viewport.default_camera = lookdev_cam;
+            if let Err(err) = apply_mixed_style_lookdev_scene(host) {
+                eprintln!("unbound-3d-sandbox: apply_mixed_style_lookdev_scene failed: {err}");
+                host.set_mesh(mesh);
+            }
+            self.debug_inspector_open = true;
+            self.debug_inspector_panel.sync_from_host(host);
+        } else {
+            // 恢复默认单网格 DefaultPbrStrategy，清空多物体池与中间 Pass 检视覆盖。
+            host.clear_instances();
+            host.clear_pool_meshes();
+            let _ = host.set_pass_inspection(None);
+            host.set_debug_layer_visibility_mask(RenderLayerMask::ALL);
+            if host.active_strategy_name() != "default_pbr" {
+                host.reset_default_render_strategy();
+            }
+            host.set_mesh(mesh);
+            self.debug_inspector_panel.sync_from_host(host);
+        }
         self.sync_all_to_host(host);
     }
 
@@ -625,6 +668,14 @@ impl ShowcaseApp {
         }
     }
 
+    /// 供集成测试直接开关 `Viewport3DDebugInspectorPanel` 浮岛面板并同步宿主检视列表。
+    pub fn set_debug_inspector_open(&self, state: &mut ShowcaseState, open: bool) {
+        state.debug_inspector_open = open;
+        if open {
+            state.debug_inspector_panel.sync_from_host(&self.host);
+        }
+    }
+
     fn handle_settings_viewport_button(&mut self, state: &mut ShowcaseState, node: u64) -> bool {
         match node {
             BTN_SETTINGS_VP_QUALITY_PREVIEW => {
@@ -683,6 +734,22 @@ impl ShowcaseApp {
                     .apply_event(&Viewport3DEvent::ToggleTurntable);
                 true
             }
+            BTN_SETTINGS_VP_DEBUG_INSPECTOR => {
+                state.debug_inspector_open = !state.debug_inspector_open;
+                if state.debug_inspector_open {
+                    state.debug_inspector_panel.sync_from_host(&self.host);
+                }
+                true
+            }
+            BTN_SETTINGS_VP_MIXED_LOOKDEV => {
+                let target = if state.preset == GeometryPreset::MixedStyleLookDev {
+                    GeometryPreset::TorusKnot
+                } else {
+                    GeometryPreset::MixedStyleLookDev
+                };
+                state.load_preset(target, &self.host);
+                true
+            }
             _ => false,
         }
     }
@@ -719,6 +786,17 @@ impl ShowcaseApp {
             }
             BTN_TOP_PRESET_LOOKDEV | BTN_PRESET_LOOKDEV => {
                 state.load_preset(GeometryPreset::LookDevR1, &self.host);
+                true
+            }
+            BTN_TOP_PRESET_MIXED_LOOKDEV | BTN_PRESET_MIXED_LOOKDEV => {
+                state.load_preset(GeometryPreset::MixedStyleLookDev, &self.host);
+                true
+            }
+            BTN_TOP_DEBUG_INSPECTOR => {
+                state.debug_inspector_open = !state.debug_inspector_open;
+                if state.debug_inspector_open {
+                    state.debug_inspector_panel.sync_from_host(&self.host);
+                }
                 true
             }
             BTN_TOP_UNDO => {
@@ -1229,6 +1307,13 @@ impl ShowcaseApp {
                             state.preset == GeometryPreset::LookDevR1,
                         ),
                     );
+                    row.button(
+                        BTN_PRESET_MIXED_LOOKDEV,
+                        ButtonDesc::toggle_button(
+                            GeometryPreset::MixedStyleLookDev.label_for_locale(locale),
+                            state.preset == GeometryPreset::MixedStyleLookDev,
+                        ),
+                    );
                 });
 
                 // 着色步进与 MatCap 纹理开关。
@@ -1505,6 +1590,22 @@ impl Application for ShowcaseApp {
             active_light_pad_drag: None,
             update_ui: self.updater.ui_projection_for_locale(initial_locale),
             last_update_ui_locale: initial_locale,
+            debug_inspector_open: false,
+            debug_inspector_panel: Viewport3DDebugInspectorPanel::new().with_layer_toggles(vec![
+                DebugLayerToggle::new(
+                    MIXED_LOOKDEV_PBR_LAYER.raw().trailing_zeros(),
+                    "PBR Colonnade",
+                ),
+                DebugLayerToggle::new(
+                    MIXED_LOOKDEV_TOON_FACE_LAYER.raw().trailing_zeros(),
+                    "Toon Face",
+                ),
+                DebugLayerToggle::new(
+                    MIXED_LOOKDEV_TOON_CLOTH_LAYER.raw().trailing_zeros(),
+                    "Toon Cloth",
+                ),
+                DebugLayerToggle::new(3, "Layer 3"),
+            ]),
         };
         let _ = self.updater.on_startup();
         self.updater
@@ -1540,6 +1641,15 @@ impl Application for ShowcaseApp {
                 && state.step_vertex_animation(dt, &self.host)
             {
                 changed = true;
+            }
+            if state.debug_inspector_open
+                && self.host.shader_reload_status().pending_compilations > 0
+            {
+                let events = self.host.poll_shader_hot_reload();
+                if !events.is_empty() {
+                    state.debug_inspector_panel.sync_from_host(&self.host);
+                    changed = true;
+                }
             }
             let locale = state.settings.locale();
             let update_ui_changed = self.updater.sync_ui_projection_if_changed(
@@ -1772,7 +1882,13 @@ impl Application for ShowcaseApp {
                         state.last_update_ui_locale = locale;
                         changed = true;
                     }
-                } else if self.handle_button_click(state, *node) {
+                } else if self.handle_button_click(state, *node)
+                    || (state.debug_inspector_open
+                        && state
+                            .debug_inspector_panel
+                            .handle_hit_with_host(NODE_DEBUG_INSPECTOR_PANEL, *node, &self.host)
+                            .is_some())
+                {
                     click_consumed = true;
                     changed = true;
                 } else if let Some(ev) = camera_inspector_event_for_hit(
@@ -2161,6 +2277,40 @@ impl Application for ShowcaseApp {
                                     )
                                 },
                             );
+
+                            // R3 通用 3D 渲染调试检视面板（直接挂载 unbound-3d-ui 的 Viewport3DDebugInspectorPanel）。
+                            if state.debug_inspector_open {
+                                let mut panel_snapshot = state.debug_inspector_panel.clone();
+                                panel_snapshot.sync_from_host(&self.host);
+                                let panel_h = panel_snapshot
+                                    .compute_layout(Rect::new(0.0, 0.0, 280.0, 420.0))
+                                    .content_height
+                                    .clamp(160.0, 520.0);
+                                mount_custom_3d_widget(
+                                    ov,
+                                    NODE_DEBUG_INSPECTOR_PANEL,
+                                    full_overlay,
+                                    move |emit_ctx, text_ctx| {
+                                        let panel_rect = Rect::new(
+                                            emit_ctx.rect.origin.x + 12.0,
+                                            emit_ctx.rect.origin.y + 60.0,
+                                            280.0,
+                                            panel_h,
+                                        );
+                                        let mut desc = panel_snapshot.clone();
+                                        desc.z = emit_ctx.z_base;
+                                        emit_viewport_3d_debug_panel_with_shaper(
+                                            emit_ctx.key,
+                                            panel_rect,
+                                            &desc,
+                                            emit_ctx.state,
+                                            |text, origin, size| {
+                                                shape_with_text_ctx(text_ctx, text, origin, size)
+                                            },
+                                        )
+                                    },
+                                );
+                            }
                         },
                     );
                 });
@@ -2216,6 +2366,22 @@ impl Application for ShowcaseApp {
                                 ButtonDesc::toggle_button(
                                     GeometryPreset::LookDevR1.label_for_locale(locale),
                                     state.preset == GeometryPreset::LookDevR1,
+                                )
+                                .compact(),
+                            );
+                            bar.button(
+                                BTN_TOP_PRESET_MIXED_LOOKDEV,
+                                ButtonDesc::toggle_button(
+                                    GeometryPreset::MixedStyleLookDev.label_for_locale(locale),
+                                    state.preset == GeometryPreset::MixedStyleLookDev,
+                                )
+                                .compact(),
+                            );
+                            bar.button(
+                                BTN_TOP_DEBUG_INSPECTOR,
+                                ButtonDesc::toggle_button(
+                                    strings.settings_item_debug_inspector,
+                                    state.debug_inspector_open,
                                 )
                                 .compact(),
                             );

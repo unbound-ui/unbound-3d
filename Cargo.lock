@@ -2786,6 +2786,7 @@ name = "unbound-3d-sandbox"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "glam",
  "unbound-3d-core",
  "unbound-3d-host",
  "unbound-3d-pipelines",

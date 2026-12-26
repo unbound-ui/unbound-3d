@@ -20,6 +20,7 @@ path = "src/bin/unbound-3d-showcase-updater.rs"
 
 [dependencies]
 unbound-updater-core.workspace = true
+glam.workspace = true
 unbound-3d-core = { path = "../../crates/unbound-3d-core" }
 unbound-3d-host = { path = "../../crates/unbound-3d-host" }
 unbound-3d-pipelines = { path = "../../crates/unbound-3d-pipelines" }
