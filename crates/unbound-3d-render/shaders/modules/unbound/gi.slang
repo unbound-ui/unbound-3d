@@ -108,3 +108,157 @@ public float3 eval_ibl_multiscatter_brdf(
     float3 ibl_specular = max(prefiltered, float3(0.0)) * (fss_ess + fms_ems);
     return ibl_diffuse + ibl_specular;
 }
+
+public static const uint GI_SURFACE_FLAG_RECEIVE_IBL = 1u << 3u;
+public static const uint INDIRECT_DIFFUSE_SOURCE_CONSTANT = 0u;
+public static const uint INDIRECT_DIFFUSE_SOURCE_SH9_VOLUME = 1u;
+public static const uint INDIRECT_DIFFUSE_SOURCE_DDGI_ATLAS = 2u;
+
+static const uint GI_INVALID_HANDLE = 0xFFFFFFFFu;
+static const uint GI_SH9_VOLUME_FLAG_ENABLED = 1u << 0u;
+
+public struct GiSh9VolumeDesc {
+    public float3 aabb_min;
+    public float blend_distance;
+    public float3 inv_cell_size;
+    public int priority;
+    public uint3 grid_dims;
+    public uint probe_offset;
+    public uint probe_buffer_handle;
+    public uint flags;
+    public uint2 reserved;
+};
+
+public struct IndirectDiffuseSample {
+    public float3 irradiance;
+    public float confidence;
+    public uint source_kind;
+};
+
+static float gi_sh9_volume_edge_weight(GiSh9VolumeDesc desc, float3 world_pos) {
+    if ((desc.flags & GI_SH9_VOLUME_FLAG_ENABLED) == 0u) {
+        return 0.0;
+    }
+    if (desc.grid_dims.x == 0u || desc.grid_dims.y == 0u || desc.grid_dims.z == 0u) {
+        return 0.0;
+    }
+
+    float min_dist = 1e30;
+    bool has_bounded_axis = false;
+
+    if (desc.grid_dims.x > 1u && desc.inv_cell_size.x > 1e-8) {
+        float extent_x = float(desc.grid_dims.x - 1u) / desc.inv_cell_size.x;
+        float rel_x = world_pos.x - desc.aabb_min.x;
+        min_dist = min(min_dist, min(rel_x, extent_x - rel_x));
+        has_bounded_axis = true;
+    }
+    if (desc.grid_dims.y > 1u && desc.inv_cell_size.y > 1e-8) {
+        float extent_y = float(desc.grid_dims.y - 1u) / desc.inv_cell_size.y;
+        float rel_y = world_pos.y - desc.aabb_min.y;
+        min_dist = min(min_dist, min(rel_y, extent_y - rel_y));
+        has_bounded_axis = true;
+    }
+    if (desc.grid_dims.z > 1u && desc.inv_cell_size.z > 1e-8) {
+        float extent_z = float(desc.grid_dims.z - 1u) / desc.inv_cell_size.z;
+        float rel_z = world_pos.z - desc.aabb_min.z;
+        min_dist = min(min_dist, min(rel_z, extent_z - rel_z));
+        has_bounded_axis = true;
+    }
+
+    if (!has_bounded_axis) {
+        return 1.0;
+    }
+    if (min_dist < 0.0) {
+        return 0.0;
+    }
+    if (desc.blend_distance <= 1e-6) {
+        return 1.0;
+    }
+    return saturate(min_dist / desc.blend_distance);
+}
+
+public IndirectDiffuseSample eval_sh9_volume_indirect_diffuse(
+    GiSh9VolumeDesc vol,
+    uint probe_buf_handle,
+    float3 world_pos,
+    float3 world_normal,
+    uint surface_flags
+) {
+    IndirectDiffuseSample out_sample;
+    out_sample.irradiance = float3(0.0);
+    out_sample.confidence = 0.0;
+    out_sample.source_kind = INDIRECT_DIFFUSE_SOURCE_CONSTANT;
+
+    if ((surface_flags & GI_SURFACE_FLAG_RECEIVE_IBL) == 0u) {
+        return out_sample;
+    }
+    if (probe_buf_handle == GI_INVALID_HANDLE) {
+        return out_sample;
+    }
+    if (dot(world_normal, world_normal) <= 1e-12) {
+        return out_sample;
+    }
+
+    float edge_w = gi_sh9_volume_edge_weight(vol, world_pos);
+    if (edge_w <= 1e-6) {
+        return out_sample;
+    }
+
+    out_sample.confidence = edge_w;
+    out_sample.source_kind = INDIRECT_DIFFUSE_SOURCE_SH9_VOLUME;
+    return out_sample;
+}
+
+public IndirectDiffuseSample eval_ddgi_indirect_diffuse(
+    uint irradiance_tex_handle,
+    uint distance_tex_handle,
+    uint sampler_handle,
+    float3 world_pos,
+    float3 world_normal,
+    float3 view_dir,
+    float3 grid_origin,
+    float3 probe_spacing,
+    uint3 probe_counts,
+    float normal_bias,
+    float view_bias
+) {
+    IndirectDiffuseSample out_sample;
+    out_sample.irradiance = float3(0.0);
+    out_sample.confidence = 0.0;
+    out_sample.source_kind = INDIRECT_DIFFUSE_SOURCE_CONSTANT;
+
+    bool handles_valid = (irradiance_tex_handle != GI_INVALID_HANDLE)
+        && (distance_tex_handle != GI_INVALID_HANDLE)
+        && (sampler_handle != GI_INVALID_HANDLE);
+    bool grid_valid = (probe_counts.x > 0u)
+        && (probe_counts.y > 0u)
+        && (probe_counts.z > 0u)
+        && (probe_spacing.x > 1e-6)
+        && (probe_spacing.y > 1e-6)
+        && (probe_spacing.z > 1e-6);
+    if (!handles_valid || !grid_valid) {
+        return out_sample;
+    }
+
+    float n_len_sq = dot(world_normal, world_normal);
+    float3 n = (n_len_sq > 1e-12) ? (world_normal * rsqrt(n_len_sq)) : float3(0.0, 1.0, 0.0);
+    float v_len_sq = dot(view_dir, view_dir);
+    float3 v = (v_len_sq > 1e-12) ? (view_dir * rsqrt(v_len_sq)) : float3(0.0, 0.0, 1.0);
+    float3 biased_pos = world_pos + n * max(normal_bias, 0.0) + v * max(view_bias, 0.0);
+    float3 grid_extent = float3(probe_counts - uint3(1u, 1u, 1u)) * probe_spacing;
+    float3 rel = biased_pos - grid_origin;
+    bool inside = all(rel >= float3(0.0)) && all(rel <= grid_extent);
+    if (inside) {
+        out_sample.source_kind = INDIRECT_DIFFUSE_SOURCE_DDGI_ATLAS;
+    }
+    return out_sample;
+}
+
+public float3 blend_ssgi_energy_conserving(
+    float3 base_irradiance,
+    float3 ssgi_irradiance,
+    float w_ssgi_near
+) {
+    float w = saturate(w_ssgi_near);
+    return lerp(max(base_irradiance, float3(0.0)), max(ssgi_irradiance, float3(0.0)), w);
+}
