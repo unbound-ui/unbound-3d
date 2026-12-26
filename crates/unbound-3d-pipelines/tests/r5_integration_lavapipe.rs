@@ -96,9 +96,11 @@ fn make_frame_input(
 }
 
 fn build_ci_smoke_r5_strategy() -> DefaultPbrStrategy {
-    assert!(CI_SMOKE_MAX_PARTICLES <= 16_384);
-    assert!(CI_SMOKE_MAX_INSTANCES <= 4_096);
-    assert!(CI_SMOKE_MAX_ACTIVE_DECALS <= 128);
+    const {
+        assert!(CI_SMOKE_MAX_PARTICLES <= 16_384);
+        assert!(CI_SMOKE_MAX_INSTANCES <= 4_096);
+        assert!(CI_SMOKE_MAX_ACTIVE_DECALS <= 128);
+    }
     assert_eq!(
         VolumetricFogTier::LavapipeCi.grid_dims(),
         CI_SMOKE_FROXEL_DIMS
@@ -680,7 +682,9 @@ fn r5_stencil_bit_table_contract_and_isolation_guards() {
         STENCIL_RECEIVE_DECALS | STENCIL_STYLIZED_OUTLINE_EXCLUDE | STENCIL_SHADING_MODEL_TAG,
         STENCIL_BIT_TABLE_ALL_USED
     );
-    assert!(STENCIL_BIT_TABLE_ALL_USED < 0xFF);
+    const {
+        assert!(STENCIL_BIT_TABLE_ALL_USED < 0xFF);
+    }
 
     let pbr_write = stencil_shading_model_write_state(STENCIL_SHADING_MODEL_PBR, true, false);
     assert!(pbr_write.enabled);
@@ -891,7 +895,9 @@ fn r5_vvl_sync2_layer_extension_probe_and_mixed_style_lavapipe_smoke() {
     );
     let non_zero_pixels = final_cap
         .raw_bytes
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|px| px[0] > 0 || px[1] > 0 || px[2] > 0)
         .count();
     assert!(non_zero_pixels > 0, "rendered frame must not be black");
