@@ -7,11 +7,13 @@
 //! - [`DepthNormalPrepassPart`]：Depth + 编码法线预通道；
 //! - [`CsmShadowPart`]：CSM 多级联方向光阴影深度通道与纯 CPU 级联视锥分割；
 //! - [`BloomTonemapPart`]：可选 Bloom（亮部提取 + 9-tap 高斯模糊）+ ACES Filmic 色调映射与 sRGB 编码后处理；
-//! - [`SkyAtmospherePart`]：物理近似 Rayleigh/Mie 程序化大气天空盒与太阳盘 HDR 背景通道。
+//! - [`SkyAtmospherePart`]：物理近似 Rayleigh/Mie 程序化大气天空盒与太阳盘 HDR 背景通道；
+//! - [`HeightFogPart`]：HDR 距离/指数高度雾、太阳方向前向散射与天空地平线柔化后处理。
 
 pub mod bloom_tonemap;
 pub mod csm_shadow;
 pub mod depth_normal_prepass;
+pub mod height_fog;
 mod shaders_spv;
 pub mod sky_atmosphere;
 
@@ -29,6 +31,11 @@ pub use csm_shadow::{
 };
 pub use depth_normal_prepass::{
     DepthNormalPrepassConfig, DepthNormalPrepassOutputs, DepthNormalPrepassPart,
+};
+pub use height_fog::{
+    HEIGHT_FOG_SKY_DEPTH_THRESHOLD, HeightFogEvalCpu, HeightFogOutputs, HeightFogPart,
+    HeightFogPassConfig, HeightFogUniform, apply_height_fog_cpu, eval_fog_inscattering_color_cpu,
+    eval_height_fog_cpu, eval_sky_horizon_fog_cpu,
 };
 pub use sky_atmosphere::{
     SkyAtmosphereConfig, SkyAtmosphereOutputs, SkyAtmospherePart, evaluate_sky_radiance,
