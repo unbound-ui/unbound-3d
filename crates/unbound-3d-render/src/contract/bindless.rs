@@ -144,6 +144,12 @@ define_bindless_handle!(
     "BindlessSamplerHandle"
 );
 
+define_bindless_handle!(
+    /// Bindless 全局立方体贴图（`TextureCube[]`）槽位句柄（索引 `0` 为有效槽位，`u32::MAX` 为无效哨兵）。
+    BindlessCubemapHandle,
+    "BindlessCubemapHandle"
+);
+
 /// Bindless 资源句柄类别枚举（用于诊断、反射校验与资源生命周期追踪）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BindlessHandleKind {
@@ -155,6 +161,8 @@ pub enum BindlessHandleKind {
     Sampler,
     /// 全局通用材质槽位。
     Material,
+    /// 全局立方体贴图（`TextureCube[]`）槽位。
+    Cubemap,
 }
 
 /// Bindless 资源池只读查询契约（供多视口共享资产池与策略构图期校验消费）。
@@ -173,6 +181,11 @@ pub trait BindlessResourcePool: Send + Sync {
 
     /// 判断指定材质句柄当前是否仍处于有效存活状态。
     fn is_material_valid(&self, handle: MaterialHandle) -> bool;
+
+    /// 判断指定立方体贴图句柄当前是否仍处于有效存活状态。
+    fn is_cubemap_valid(&self, _handle: BindlessCubemapHandle) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -182,8 +195,8 @@ mod tests {
     use bytemuck::{Pod, Zeroable};
 
     use super::{
-        BindlessBufferHandle, BindlessHandleKind, BindlessSamplerHandle, BindlessTextureHandle,
-        FrameGeneration, MaterialHandle, RenderLayerMask,
+        BindlessBufferHandle, BindlessCubemapHandle, BindlessHandleKind, BindlessSamplerHandle,
+        BindlessTextureHandle, FrameGeneration, MaterialHandle, RenderLayerMask,
     };
 
     #[test]
@@ -192,6 +205,7 @@ mod tests {
         assert_eq!(align_of::<BindlessTextureHandle>(), 4);
         assert_eq!(size_of::<BindlessBufferHandle>(), 4);
         assert_eq!(size_of::<BindlessSamplerHandle>(), 4);
+        assert_eq!(size_of::<BindlessCubemapHandle>(), 4);
         assert_eq!(size_of::<FrameGeneration>(), 8);
 
         assert_eq!(
@@ -219,6 +233,21 @@ mod tests {
             BindlessSamplerHandle::INVALID
         );
         assert!(BindlessSamplerHandle::new(1).is_valid());
+        assert_eq!(
+            BindlessCubemapHandle::default(),
+            BindlessCubemapHandle::INVALID
+        );
+        assert!(!BindlessCubemapHandle::INVALID.is_valid());
+        assert!(BindlessCubemapHandle::new(0).is_valid());
+        assert_eq!(
+            BindlessCubemapHandle::new(2).to_string(),
+            "BindlessCubemapHandle(2)"
+        );
+        assert_eq!(
+            BindlessCubemapHandle::INVALID.to_string(),
+            "BindlessCubemapHandle(INVALID)"
+        );
+        assert_ne!(BindlessHandleKind::Cubemap, BindlessHandleKind::Texture);
 
         assert_eq!(FrameGeneration::ZERO.next(), FrameGeneration::new(1));
         assert_eq!(

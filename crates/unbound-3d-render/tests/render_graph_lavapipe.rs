@@ -8,12 +8,15 @@
 //! - 确定性 `RenderDiagnosticsSnapshot` 输出与 JSON 往返校验。
 
 use ash::vk;
-use unbound_3d_render::vk_helpers::{GpuBuffer, ImageBarrierDesc, cmd_transition_image};
+use unbound_3d_render::vk_helpers::{
+    GpuBuffer, ImageBarrierDesc, ImageSubresourceBarrierDesc, cmd_transition_image,
+    cmd_transition_image_subresource,
+};
 use unbound_3d_render::{
     CanvasDesc, CanvasDimension, CanvasExtent, CanvasFormat, CanvasLifetime, CanvasUsage,
-    ColorAttachmentDesc, DepthStencilAttachmentDesc, HeadlessDevice, LoadOp, PassDesc,
-    PassExecutionStats, PassKind, PassResourceAccess, PassResourceBinding, RenderGraphExecutor,
-    RenderPassStatus, StoreOp, StrategyFramePlan,
+    ColorAttachmentDesc, DepthStencilAttachmentDesc, HeadlessDevice, HistoryResetReason, LoadOp,
+    PassDesc, PassExecutionStats, PassKind, PassResourceAccess, PassResourceBinding,
+    RenderGraphExecutor, RenderPassStatus, StoreOp, StrategyFramePlan,
 };
 
 /// 最小 GLSL 450 计算着色器（已通过 `glslc --target-env=vulkan1.3 -O` 编译为 SPIR-V）：
@@ -264,6 +267,7 @@ fn lavapipe_graphics_compute_history_and_resize_roundtrip() {
             dimension: CanvasDimension::D2,
             extent: CanvasExtent::FULL_VIEWPORT,
             msaa_samples: 1,
+            mip_levels: 1,
             lifetime: CanvasLifetime::Transient,
             usage: CanvasUsage::TRANSFER_DST | CanvasUsage::TRANSFER_SRC,
         });
@@ -275,6 +279,7 @@ fn lavapipe_graphics_compute_history_and_resize_roundtrip() {
             dimension: CanvasDimension::D2,
             extent: CanvasExtent::FULL_VIEWPORT,
             msaa_samples: 1,
+            mip_levels: 1,
             lifetime: CanvasLifetime::Transient,
             usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::STORAGE,
         });
@@ -284,6 +289,7 @@ fn lavapipe_graphics_compute_history_and_resize_roundtrip() {
             dimension: CanvasDimension::D2,
             extent: CanvasExtent::FULL_VIEWPORT,
             msaa_samples: 1,
+            mip_levels: 1,
             lifetime: CanvasLifetime::Transient,
             usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::SAMPLED,
         });
@@ -293,6 +299,7 @@ fn lavapipe_graphics_compute_history_and_resize_roundtrip() {
             dimension: CanvasDimension::D2,
             extent: CanvasExtent::FULL_VIEWPORT,
             msaa_samples: 1,
+            mip_levels: 1,
             lifetime: CanvasLifetime::Transient,
             usage: CanvasUsage::DEPTH_STENCIL_ATTACHMENT,
         });
@@ -302,6 +309,7 @@ fn lavapipe_graphics_compute_history_and_resize_roundtrip() {
             dimension: CanvasDimension::D2,
             extent: CanvasExtent::FULL_VIEWPORT,
             msaa_samples: 1,
+            mip_levels: 1,
             lifetime: CanvasLifetime::History,
             usage: CanvasUsage::STORAGE | CanvasUsage::TRANSFER_SRC,
         });
@@ -311,6 +319,7 @@ fn lavapipe_graphics_compute_history_and_resize_roundtrip() {
             dimension: CanvasDimension::D2,
             extent: CanvasExtent::FULL_VIEWPORT,
             msaa_samples: 1,
+            mip_levels: 1,
             lifetime: CanvasLifetime::Transient,
             usage: CanvasUsage::COLOR_ATTACHMENT,
         });
@@ -635,6 +644,7 @@ fn lavapipe_transient_canvas_aliasing_reuses_physical_vram() {
         dimension: CanvasDimension::D2,
         extent: CanvasExtent::FULL_VIEWPORT,
         msaa_samples: 1,
+        mip_levels: 1,
         lifetime: CanvasLifetime::Transient,
         usage: CanvasUsage::COLOR_ATTACHMENT,
     });
@@ -645,6 +655,7 @@ fn lavapipe_transient_canvas_aliasing_reuses_physical_vram() {
         dimension: CanvasDimension::D2,
         extent: CanvasExtent::FULL_VIEWPORT,
         msaa_samples: 1,
+        mip_levels: 1,
         lifetime: CanvasLifetime::Transient,
         usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::SAMPLED,
     });
@@ -657,6 +668,7 @@ fn lavapipe_transient_canvas_aliasing_reuses_physical_vram() {
             height: 8,
         },
         msaa_samples: 1,
+        mip_levels: 1,
         lifetime: CanvasLifetime::History,
         usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::SAMPLED,
     });
@@ -767,6 +779,7 @@ fn lavapipe_transient_canvas_aliasing_reuses_physical_vram() {
         dimension: CanvasDimension::D2,
         extent: CanvasExtent::FULL_VIEWPORT,
         msaa_samples: 1,
+        mip_levels: 1,
         lifetime: CanvasLifetime::Transient,
         usage: CanvasUsage::COLOR_ATTACHMENT,
     });
@@ -777,6 +790,7 @@ fn lavapipe_transient_canvas_aliasing_reuses_physical_vram() {
         dimension: CanvasDimension::D2,
         extent: CanvasExtent::FULL_VIEWPORT,
         msaa_samples: 1,
+        mip_levels: 1,
         lifetime: CanvasLifetime::Transient,
         usage: CanvasUsage::COLOR_ATTACHMENT,
     });
@@ -848,6 +862,7 @@ fn lavapipe_allocates_3d_d2array_and_cubemap_canvases() {
             height: 16,
         },
         msaa_samples: 1,
+        mip_levels: 1,
         lifetime: CanvasLifetime::Transient,
         usage: CanvasUsage::STORAGE | CanvasUsage::SAMPLED,
     });
@@ -861,6 +876,7 @@ fn lavapipe_allocates_3d_d2array_and_cubemap_canvases() {
             height: 32,
         },
         msaa_samples: 1,
+        mip_levels: 1,
         lifetime: CanvasLifetime::Transient,
         usage: CanvasUsage::DEPTH_STENCIL_ATTACHMENT | CanvasUsage::SAMPLED,
     });
@@ -873,6 +889,7 @@ fn lavapipe_allocates_3d_d2array_and_cubemap_canvases() {
             height: 16,
         },
         msaa_samples: 1,
+        mip_levels: 1,
         lifetime: CanvasLifetime::Transient,
         usage: CanvasUsage::STORAGE | CanvasUsage::SAMPLED,
     });
@@ -941,4 +958,247 @@ fn lavapipe_allocates_3d_d2array_and_cubemap_canvases() {
             Ok(())
         })
         .expect("3D/D2Array/Cubemap canvases must allocate and transition cleanly on Lavapipe");
+}
+
+#[test]
+fn lavapipe_multi_mip_canvas_per_mip_views_and_barriers() {
+    let headless = HeadlessDevice::new().expect("headless Vulkan 1.3 Lavapipe device must init");
+    let ctx = headless.device_context().clone();
+    let mut executor = RenderGraphExecutor::new(ctx.clone());
+
+    let mut plan = StrategyFramePlan::new(CanvasDesc {
+        name: "hiz_pyramid".to_owned(),
+        format: CanvasFormat::R32Float,
+        dimension: CanvasDimension::D2,
+        extent: CanvasExtent::Absolute {
+            width: 16,
+            height: 16,
+        },
+        msaa_samples: 1,
+        mip_levels: 0, // 0 表示完整金字塔：floor(log2(16)) + 1 = 5
+        lifetime: CanvasLifetime::Transient,
+        usage: CanvasUsage::STORAGE | CanvasUsage::SAMPLED,
+    });
+    let pyramid_id = plan.output_canvas;
+    let prefilter_cube = plan.add_canvas(CanvasDesc {
+        name: "prefilter_env".to_owned(),
+        format: CanvasFormat::Rgba16Float,
+        dimension: CanvasDimension::Cube,
+        extent: CanvasExtent::Absolute {
+            width: 16,
+            height: 16,
+        },
+        msaa_samples: 1,
+        mip_levels: 3,
+        lifetime: CanvasLifetime::Transient,
+        usage: CanvasUsage::STORAGE | CanvasUsage::SAMPLED,
+    });
+
+    plan.add_pass(PassDesc {
+        name: "mip_chain_pass".to_owned(),
+        kind: PassKind::Compute,
+        accesses: vec![
+            PassResourceBinding {
+                canvas: pyramid_id,
+                access: PassResourceAccess::StorageWrite,
+            },
+            PassResourceBinding {
+                canvas: prefilter_cube,
+                access: PassResourceAccess::StorageWrite,
+            },
+        ],
+        color_attachments: Vec::new(),
+        depth_stencil_attachment: None,
+        side_effect: true,
+        capture_output: false,
+        commands: Vec::new(),
+    });
+
+    let mut verified_pyramid_image = vk::Image::null();
+    headless
+        .submit_one_time(|cmd| {
+            let snap = executor.execute_plan(cmd, &plan, 16, 16, &[], |p| {
+                let pyr = p.canvas(pyramid_id).expect("pyramid resolved");
+                let cube = p.canvas(prefilter_cube).expect("prefilter cube resolved");
+                assert_eq!(pyr.mip_levels, 5);
+                assert_eq!(cube.mip_levels, 3);
+                assert_eq!(cube.array_layers, 6);
+                verified_pyramid_image = pyr.image;
+
+                // 执行逐 mip 精细屏障原语：将 mip 0 过渡到 SHADER_READ_ONLY_OPTIMAL（供 mip 1 读取）
+                cmd_transition_image_subresource(
+                    &ctx.device,
+                    p.cmd,
+                    ImageSubresourceBarrierDesc::single_mip(
+                        pyr.image,
+                        vk::ImageAspectFlags::COLOR,
+                        0,
+                        1,
+                        vk::ImageLayout::GENERAL,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        vk::PipelineStageFlags2::COMPUTE_SHADER,
+                        vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                        vk::PipelineStageFlags2::COMPUTE_SHADER,
+                        vk::AccessFlags2::SHADER_SAMPLED_READ,
+                    ),
+                );
+                // 再恢复回 GENERAL，保证与后续执行器布局跟踪一致
+                cmd_transition_image_subresource(
+                    &ctx.device,
+                    p.cmd,
+                    ImageSubresourceBarrierDesc::single_mip(
+                        pyr.image,
+                        vk::ImageAspectFlags::COLOR,
+                        0,
+                        1,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        vk::ImageLayout::GENERAL,
+                        vk::PipelineStageFlags2::COMPUTE_SHADER,
+                        vk::AccessFlags2::SHADER_SAMPLED_READ,
+                        vk::PipelineStageFlags2::COMPUTE_SHADER,
+                        vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                    ),
+                );
+                Ok(PassExecutionStats::default())
+            })?;
+            assert_eq!(snap.executed_pass_count, 1);
+            Ok(())
+        })
+        .expect("multi-mip canvas allocation and per-mip barriers must succeed on Lavapipe");
+
+    assert_ne!(verified_pyramid_image, vk::Image::null());
+    // 验证 CanvasPool 已为每个瞬态槽位（slot 0 = hiz_pyramid 5-mip，slot 1 = prefilter_env 3-mip）分配独立有效的 per-mip ImageView
+    let mut seen_views = std::collections::HashSet::new();
+    for mip in 0..5 {
+        let view = executor
+            .canvas_pool()
+            .transient_mip_view(0, mip)
+            .expect("per-mip view must exist for slot 0");
+        assert_ne!(view, vk::ImageView::null());
+        assert!(seen_views.insert(view), "mip {mip} view must be unique");
+    }
+    assert!(
+        executor.canvas_pool().transient_mip_view(0, 5).is_none(),
+        "out-of-range mip must return None"
+    );
+    for mip in 0..3 {
+        let cube_mip_view = executor
+            .canvas_pool()
+            .transient_mip_view(1, mip)
+            .expect("cubemap per-mip view must exist for slot 1");
+        assert_ne!(cube_mip_view, vk::ImageView::null());
+    }
+    assert!(
+        executor.canvas_pool().transient_mip_view(1, 3).is_none(),
+        "out-of-range cubemap mip must return None"
+    );
+}
+
+#[test]
+fn lavapipe_history_invalidation_state_machine() {
+    let headless = HeadlessDevice::new().expect("headless Vulkan 1.3 Lavapipe device must init");
+    let ctx = headless.device_context().clone();
+    let mut executor = RenderGraphExecutor::new(ctx);
+
+    // 初始状态：首帧历史必然无效且标记 FIRST_FRAME
+    assert!(!executor.is_history_valid());
+    assert!(
+        executor
+            .pending_history_reset_reason()
+            .contains(HistoryResetReason::FIRST_FRAME)
+    );
+
+    let mut plan = StrategyFramePlan::new(CanvasDesc {
+        name: "history_color".to_owned(),
+        format: CanvasFormat::Rgba8Unorm,
+        dimension: CanvasDimension::D2,
+        extent: CanvasExtent::ViewportRelative {
+            scale_x_milli: 1000,
+            scale_y_milli: 1000,
+        },
+        msaa_samples: 1,
+        mip_levels: 1,
+        lifetime: CanvasLifetime::History,
+        usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::SAMPLED,
+    });
+    let hist_id = plan.output_canvas;
+    plan.add_pass(PassDesc {
+        name: "write_history".to_owned(),
+        kind: PassKind::Graphics,
+        accesses: vec![PassResourceBinding {
+            canvas: hist_id,
+            access: PassResourceAccess::ColorAttachmentWrite,
+        }],
+        color_attachments: vec![ColorAttachmentDesc {
+            canvas: hist_id,
+            load_op: LoadOp::Clear([0.2, 0.4, 0.6, 1.0]),
+            store_op: StoreOp::Store,
+            resolve_target: None,
+        }],
+        depth_stencil_attachment: None,
+        side_effect: true,
+        capture_output: false,
+        commands: Vec::new(),
+    });
+
+    // 帧 1 提交后历史恢复有效
+    headless
+        .submit_one_time(|cmd| {
+            let _ = executor.execute_plan(cmd, &plan, 16, 16, &[], |_| {
+                Ok(PassExecutionStats::default())
+            })?;
+            Ok(())
+        })
+        .expect("frame 1 execute");
+    assert!(executor.is_history_valid());
+    assert_eq!(
+        executor.pending_history_reset_reason(),
+        HistoryResetReason::NONE
+    );
+
+    // 显式触发 CAMERA_CUT | ENV_CHANGE 使历史失效
+    executor.invalidate_history(HistoryResetReason::CAMERA_CUT | HistoryResetReason::ENV_CHANGE);
+    assert!(!executor.is_history_valid());
+    assert!(
+        executor
+            .pending_history_reset_reason()
+            .contains(HistoryResetReason::CAMERA_CUT)
+    );
+    assert!(
+        executor
+            .pending_history_reset_reason()
+            .contains(HistoryResetReason::ENV_CHANGE)
+    );
+
+    // 帧 2 提交后再次恢复有效
+    headless
+        .submit_one_time(|cmd| {
+            let _ = executor.execute_plan(cmd, &plan, 16, 16, &[], |_| {
+                Ok(PassExecutionStats::default())
+            })?;
+            Ok(())
+        })
+        .expect("frame 2 execute");
+    assert!(executor.is_history_valid());
+    assert_eq!(
+        executor.pending_history_reset_reason(),
+        HistoryResetReason::NONE
+    );
+
+    // 视口 Resize 期间自动置位 RESIZE 失效标志，完成后恢复有效
+    headless
+        .submit_one_time(|cmd| {
+            let _ = executor.execute_plan(cmd, &plan, 32, 24, &[], |_| {
+                Ok(PassExecutionStats::default())
+            })?;
+            Ok(())
+        })
+        .expect("frame 3 resize execute");
+    // 手动单独验证 MANUAL_RESET 置位逻辑
+    executor.invalidate_history(HistoryResetReason::MANUAL_RESET);
+    let saw_manual_invalid = !executor.is_history_valid()
+        && executor
+            .pending_history_reset_reason()
+            .contains(HistoryResetReason::MANUAL_RESET);
+    assert!(saw_manual_invalid);
 }

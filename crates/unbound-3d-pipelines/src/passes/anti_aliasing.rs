@@ -425,6 +425,7 @@ impl AntiAliasingPart {
                     dimension: CanvasDimension::D2,
                     extent: CanvasExtent::FULL_VIEWPORT,
                     msaa_samples: 1,
+                    mip_levels: 1,
                     lifetime: CanvasLifetime::Transient,
                     usage: CanvasUsage::COLOR_ATTACHMENT
                         | CanvasUsage::SAMPLED
@@ -479,6 +480,7 @@ impl AntiAliasingPart {
                     dimension: CanvasDimension::D2,
                     extent: CanvasExtent::FULL_VIEWPORT,
                     msaa_samples: 1,
+                    mip_levels: 1,
                     lifetime: CanvasLifetime::Transient,
                     usage: CanvasUsage::COLOR_ATTACHMENT
                         | CanvasUsage::SAMPLED
@@ -1765,6 +1767,7 @@ mod tests {
             dimension: CanvasDimension::D2,
             extent: CanvasExtent::FULL_VIEWPORT,
             msaa_samples: 1,
+            mip_levels: 1,
             lifetime: CanvasLifetime::Transient,
             usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::TRANSFER_SRC,
         });
@@ -1774,6 +1777,7 @@ mod tests {
             dimension: CanvasDimension::D2,
             extent: CanvasExtent::FULL_VIEWPORT,
             msaa_samples: 1,
+            mip_levels: 1,
             lifetime: CanvasLifetime::Transient,
             usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::SAMPLED | CanvasUsage::TRANSFER_SRC,
         });

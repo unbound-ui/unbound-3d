@@ -3,8 +3,105 @@
 //! 主渲染通道采用 Vulkan Reverse-Z（`D32_SFLOAT`：近平面映射至 `1.0`，远平面映射至 `0.0`），
 //! 定向光阴影贴图维持标准正交 `[0, 1]`（近平面 `0.0`，远平面 `1.0`）。
 
+use bytemuck::{Pod, Zeroable};
 use glam::{Mat4 as GlamMat4, Vec3 as GlamVec3};
 use unbound_3d_core::{CameraProjection, CameraState};
+
+/// `CameraUniform.history_flags` 第 0 位：历史缓冲与上一帧相机矩阵有效标志（与 `unbound.camera` 一致）。
+pub const CAMERA_HISTORY_VALID: u32 = 1 << 0;
+
+/// 标准相机帧数据 Uniform 布局（`#[repr(C)]`，std140/std430 16 字节对齐，总长 384 字节）。
+///
+/// 字段顺序与对齐与 `shaders/modules/unbound/camera.slang` 中的 `CameraUniform` 逐字节一致，
+/// 保持与 R2 `#209` 冻结的 `mv = curr_uv - prev_uv` 运动矢量契约 100% 兼容。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct CameraUniform {
+    /// 世界空间到裁剪空间的视图投影矩阵（可包含当前帧 TAA 亚像素抖动）。
+    pub view_proj: Mat4Array,
+    /// 世界空间到观察空间的视图矩阵。
+    pub view: Mat4Array,
+    /// 裁剪空间到世界空间的逆视图投影矩阵。
+    pub inv_view_proj: Mat4Array,
+    /// `xyz` 为世界空间相机位置，`w` 为线性曝光系数。
+    pub camera_pos_exposure: [f32; 4],
+    /// `x` 为近裁剪面距离，`y` 为远裁剪面距离，`z` 为视口宽度，`w` 为视口高度。
+    pub clip_and_viewport: [f32; 4],
+    /// 当前帧未抖动（unjittered）视图投影矩阵，用于重投影与运动矢量计算。
+    pub unjittered_view_proj: Mat4Array,
+    /// 上一帧未抖动（unjittered）视图投影矩阵，用于 TAA/时序滤波重投影。
+    pub prev_view_proj: Mat4Array,
+    /// 当前帧亚像素抖动偏移。
+    pub jitter_offset: [f32; 2],
+    /// 上一帧亚像素抖动偏移。
+    pub prev_jitter_offset: [f32; 2],
+    /// 单调递增帧序号（用于时序相位与随机序列）。
+    pub frame_index: u32,
+    /// 时序历史状态位标志（bit0 = [`CAMERA_HISTORY_VALID`]）。
+    pub history_flags: u32,
+    /// 16 字节对齐保留填充。
+    pub _pad_history: [u32; 2],
+}
+
+impl Default for CameraUniform {
+    fn default() -> Self {
+        let identity = GlamMat4::IDENTITY.to_cols_array_2d();
+        Self {
+            view_proj: identity,
+            view: identity,
+            inv_view_proj: identity,
+            camera_pos_exposure: [0.0, 0.0, 0.0, 1.0],
+            clip_and_viewport: [0.1, 100.0, 1.0, 1.0],
+            unjittered_view_proj: identity,
+            prev_view_proj: identity,
+            jitter_offset: [0.0, 0.0],
+            prev_jitter_offset: [0.0, 0.0],
+            frame_index: 0,
+            history_flags: 0,
+            _pad_history: [0, 0],
+        }
+    }
+}
+
+impl CameraUniform {
+    /// 判断当前帧的相机历史与上一帧重投影矩阵是否有效。
+    #[inline]
+    #[must_use]
+    pub const fn is_history_valid(&self) -> bool {
+        (self.history_flags & CAMERA_HISTORY_VALID) != 0
+    }
+
+    /// 设置或清除 [`CAMERA_HISTORY_VALID`] 位标志。
+    #[inline]
+    pub fn set_history_valid(&mut self, valid: bool) {
+        if valid {
+            self.history_flags |= CAMERA_HISTORY_VALID;
+        } else {
+            self.history_flags &= !CAMERA_HISTORY_VALID;
+        }
+    }
+
+    /// 按当前与上一帧未抖动矩阵计算屏幕 UV 运动矢量（`mv = curr_uv - prev_uv`）。
+    ///
+    /// 当历史标志无效时安全返回 `[0.0, 0.0]`。
+    #[inline]
+    #[must_use]
+    pub fn motion_vector_for_world_pos(
+        &self,
+        curr_world_pos: [f32; 3],
+        prev_world_pos: Option<[f32; 3]>,
+    ) -> [f32; 2] {
+        if !self.is_history_valid() {
+            return [0.0, 0.0];
+        }
+        compute_motion_vector(
+            self.unjittered_view_proj,
+            Some(self.prev_view_proj),
+            curr_world_pos,
+            prev_world_pos,
+        )
+    }
+}
 
 /// 4x4 列主序原始浮点数组矩阵（与 GLSL `mat4` 内存布局一致，避免与 `unbound_3d_core::Mat4` 即 `glam::Mat4` 同名冲突）。
 pub type Mat4Array = [[f32; 4]; 4];
@@ -991,6 +1088,14 @@ mod tests {
     fn camera_slang_module_exports_cpu_parity_symbols_and_motion_vector_sign_contract() {
         let slang_src = include_str!("../shaders/modules/unbound/camera.slang");
         for symbol in [
+            "public static const uint CAMERA_HISTORY_VALID = 1u;",
+            "public float4x4 unjittered_view_proj;",
+            "public float4x4 prev_view_proj;",
+            "public float2 jitter_offset;",
+            "public float2 prev_jitter_offset;",
+            "public uint frame_index;",
+            "public uint history_flags;",
+            "public bool is_camera_history_valid(",
             "public float2 ndc_to_uv(",
             "public float2 uv_to_ndc(",
             "public float3 reconstruct_world_pos(",
@@ -998,12 +1103,68 @@ mod tests {
             "public float3 world_to_view_normal(",
             "public float2 compute_motion_vector_from_clip(",
             "public float2 compute_motion_vector(",
+            "public float2 compute_camera_motion_vector(",
             "return curr_uv - prev_uv;",
         ] {
             assert!(
                 slang_src.contains(symbol),
-                "camera.slang missing required R2 contract symbol: {symbol}"
+                "camera.slang missing required R2/R4 contract symbol: {symbol}"
             );
         }
+    }
+
+    #[test]
+    fn camera_uniform_rust_layout_matches_slang_std140_and_motion_vector_contract() {
+        use core::mem::{align_of, offset_of, size_of};
+
+        assert_eq!(size_of::<super::CameraUniform>(), 384);
+        assert_eq!(align_of::<super::CameraUniform>(), 4);
+        assert_eq!(offset_of!(super::CameraUniform, view_proj), 0);
+        assert_eq!(offset_of!(super::CameraUniform, view), 64);
+        assert_eq!(offset_of!(super::CameraUniform, inv_view_proj), 128);
+        assert_eq!(offset_of!(super::CameraUniform, camera_pos_exposure), 192);
+        assert_eq!(offset_of!(super::CameraUniform, clip_and_viewport), 208);
+        assert_eq!(offset_of!(super::CameraUniform, unjittered_view_proj), 224);
+        assert_eq!(offset_of!(super::CameraUniform, prev_view_proj), 288);
+        assert_eq!(offset_of!(super::CameraUniform, jitter_offset), 352);
+        assert_eq!(offset_of!(super::CameraUniform, prev_jitter_offset), 360);
+        assert_eq!(offset_of!(super::CameraUniform, frame_index), 368);
+        assert_eq!(offset_of!(super::CameraUniform, history_flags), 372);
+        assert_eq!(offset_of!(super::CameraUniform, _pad_history), 376);
+
+        let mut cam = super::CameraUniform::default();
+        assert!(!cam.is_history_valid());
+        let vp = super::perspective_rh_zo_reverse_z(
+            core::f32::consts::FRAC_PI_3,
+            16.0 / 9.0,
+            0.1,
+            100.0,
+        );
+        let view = super::look_at_rh([0.0, 1.0, 5.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let curr_vp = super::mul_mat4(vp, view);
+        cam.unjittered_view_proj = curr_vp;
+        cam.prev_view_proj = curr_vp;
+        // 历史无效时（如首帧）必须回退零速度。
+        assert_eq!(
+            cam.motion_vector_for_world_pos([0.5, 0.0, 0.0], Some([-0.5, 0.0, 0.0])),
+            [0.0, 0.0]
+        );
+        // 置位有效后与 R2 compute_motion_vector 严格等价。
+        cam.set_history_valid(true);
+        assert!(cam.is_history_valid());
+        assert_eq!(
+            cam.motion_vector_for_world_pos([0.5, 0.0, 0.0], Some([-0.5, 0.0, 0.0])),
+            super::compute_motion_vector(
+                curr_vp,
+                Some(curr_vp),
+                [0.5, 0.0, 0.0],
+                Some([-0.5, 0.0, 0.0])
+            )
+        );
+        // Pod 零拷贝往返。
+        let bytes = bytemuck::bytes_of(&cam);
+        assert_eq!(bytes.len(), 384);
+        let roundtrip: &super::CameraUniform = bytemuck::from_bytes(bytes);
+        assert_eq!(*roundtrip, cam);
     }
 }

@@ -107,6 +107,12 @@ impl ViewportTransientCanvases {
                     )));
                 }
                 CanvasDimension::Cube => (6, true),
+                CanvasDimension::CubeArray { .. } => {
+                    return Err(RenderError::InvalidInput(format!(
+                        "transient CubeArray canvas '{}' is not yet supported by ViewportTransientCanvases",
+                        desc.name
+                    )));
+                }
             };
             let key = CanvasAllocKey {
                 format: desc.format,

@@ -12,12 +12,13 @@ use ash::vk;
 
 use crate::contract::pass_desc::{
     CanvasDesc, CanvasDimension, CanvasFormat, CanvasId, CanvasLifetime, CanvasUsage,
+    HistoryResetReason,
 };
 use crate::error::{RenderError, RenderResult};
 use crate::render_graph::ResourceState;
 use crate::vk_helpers::{DeviceContext, ImageBarrierDesc, cmd_transition_image};
 
-/// 编译期解析后的单张逻辑画布规格（已解析具体像素尺寸与子资源维度）。
+/// 编译期解析后的单张逻辑画布规格（已解析具体像素尺寸、Mip 层数与子资源维度）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CanvasResourceSpec {
     /// 所属 `StrategyFramePlan` 中的画布句柄。
@@ -26,7 +27,9 @@ pub struct CanvasResourceSpec {
     pub desc: CanvasDesc,
     /// 已解析的三维像素尺寸 `(width, height, depth)`（均 `>= 1`）。
     pub resolved_extent: (u32, u32, u32),
-    /// 图像数组层数（`D2` / `D3` 为 `1`，`Cube` 为 `6`，`D2Array` 为 `layers`）。
+    /// 已解析的物理 Mipmap 层数（`>= 1`；当 `desc.mip_levels == 0` 时展开为完整金字塔）。
+    pub mip_levels: u32,
+    /// 图像数组层数（`D2` / `D3` 为 `1`，`Cube` 为 `6`，`D2Array` 为 `layers`，`CubeArray` 为 `layers * 6`）。
     pub array_layers: u32,
     /// 对应的 Vulkan 子资源方面掩码。
     pub aspect: vk::ImageAspectFlags,
@@ -52,13 +55,16 @@ impl CanvasResourceSpec {
             CanvasDimension::D2Array { layers } => (1, layers.max(1)),
             CanvasDimension::D3 { depth } => (depth.max(1), 1),
             CanvasDimension::Cube => (1, 6),
+            CanvasDimension::CubeArray { layers } => (1, layers.max(1).saturating_mul(6)),
         };
+        let mip_levels = desc.resolve_mip_levels(width, height);
         let aspect = canvas_format_aspect(desc.format);
         let is_history = desc.lifetime == CanvasLifetime::History;
         Self {
             canvas_id,
             desc,
             resolved_extent: (width, height, depth),
+            mip_levels,
             array_layers,
             aspect,
             is_history,
@@ -73,6 +79,7 @@ impl CanvasResourceSpec {
             format: self.desc.format,
             dimension: self.desc.dimension,
             extent: self.resolved_extent,
+            mip_levels: self.mip_levels,
             array_layers: self.array_layers,
             msaa_samples: self.desc.msaa_samples,
         }
@@ -88,6 +95,8 @@ pub struct TransientSlotKey {
     pub dimension: CanvasDimension,
     /// 已解析的三维像素尺寸 `(width, height, depth)`。
     pub extent: (u32, u32, u32),
+    /// 已解析的物理 Mipmap 层数。
+    pub mip_levels: u32,
     /// 图像数组层数。
     pub array_layers: u32,
     /// MSAA 采样数。
@@ -107,6 +116,8 @@ pub struct ResolvedCanvas {
     pub format: vk::Format,
     /// 物理三维像素尺寸 `(width, height, depth)`。
     pub extent: (u32, u32, u32),
+    /// 物理 Mipmap 层数。
+    pub mip_levels: u32,
     /// 物理图像数组层数。
     pub array_layers: u32,
     /// 子资源方面掩码。
@@ -192,6 +203,8 @@ struct AllocatedCanvasImage {
     view: vk::ImageView,
     /// 仅对组合深度+模板格式额外创建的纯 `DEPTH` 采样视图（满足 Vulkan 采样描述符单方面规范）。
     depth_sampled_view: Option<vk::ImageView>,
+    /// 当 `key.mip_levels > 1` 时为每个 Mip 级别创建的独立单级视图（`level_count = 1`）。
+    per_mip_views: Vec<vk::ImageView>,
     key: TransientSlotKey,
     usage: vk::ImageUsageFlags,
     aspect: vk::ImageAspectFlags,
@@ -199,7 +212,7 @@ struct AllocatedCanvasImage {
 }
 
 impl AllocatedCanvasImage {
-    /// 根据画布兼容键与合并用途分配物理 Vulkan 图像、设备本地内存与默认视图。
+    /// 根据画布兼容键与合并用途分配物理 Vulkan 图像、设备本地内存与默认/逐 Mip 视图。
     fn create(
         ctx: &DeviceContext,
         key: TransientSlotKey,
@@ -230,6 +243,11 @@ impl AllocatedCanvasImage {
                 vk::ImageViewType::CUBE,
                 vk::ImageCreateFlags::CUBE_COMPATIBLE,
             ),
+            CanvasDimension::CubeArray { .. } => (
+                vk::ImageType::TYPE_2D,
+                vk::ImageViewType::CUBE_ARRAY,
+                vk::ImageCreateFlags::CUBE_COMPATIBLE,
+            ),
         };
 
         let extent = vk::Extent3D {
@@ -237,6 +255,7 @@ impl AllocatedCanvasImage {
             height: key.extent.1.max(1),
             depth: key.extent.2.max(1),
         };
+        let mip_levels = key.mip_levels.max(1);
         let array_layers = key.array_layers.max(1);
 
         let image_info = vk::ImageCreateInfo::default()
@@ -244,7 +263,7 @@ impl AllocatedCanvasImage {
             .image_type(image_type)
             .format(vk_format)
             .extent(extent)
-            .mip_levels(1)
+            .mip_levels(mip_levels)
             .array_layers(array_layers)
             .samples(samples)
             .tiling(vk::ImageTiling::OPTIMAL)
@@ -298,7 +317,7 @@ impl AllocatedCanvasImage {
             .subresource_range(vk::ImageSubresourceRange {
                 aspect_mask: view_aspect,
                 base_mip_level: 0,
-                level_count: 1,
+                level_count: mip_levels,
                 base_array_layer: 0,
                 layer_count: array_layers,
             });
@@ -322,7 +341,7 @@ impl AllocatedCanvasImage {
                 .subresource_range(vk::ImageSubresourceRange {
                     aspect_mask: vk::ImageAspectFlags::DEPTH,
                     base_mip_level: 0,
-                    level_count: 1,
+                    level_count: mip_levels,
                     base_array_layer: 0,
                     layer_count: array_layers,
                 });
@@ -341,16 +360,67 @@ impl AllocatedCanvasImage {
             None
         };
 
+        let mut per_mip_views = Vec::new();
+        if mip_levels > 1 {
+            per_mip_views.reserve(mip_levels as usize);
+            let mip_aspect = if key.format.has_depth() && key.format.has_stencil() {
+                vk::ImageAspectFlags::DEPTH
+            } else {
+                aspect
+            };
+            for mip in 0..mip_levels {
+                let mip_view_info = vk::ImageViewCreateInfo::default()
+                    .image(image)
+                    .view_type(view_type)
+                    .format(vk_format)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: mip_aspect,
+                        base_mip_level: mip,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: array_layers,
+                    });
+                match unsafe { ctx.device.create_image_view(&mip_view_info, None) } {
+                    Ok(v) => per_mip_views.push(v),
+                    Err(err) => {
+                        unsafe {
+                            for created in per_mip_views {
+                                ctx.device.destroy_image_view(created, None);
+                            }
+                            if let Some(sampled) = depth_sampled_view {
+                                ctx.device.destroy_image_view(sampled, None);
+                            }
+                            ctx.device.destroy_image_view(view, None);
+                            ctx.device.free_memory(memory, None);
+                            ctx.device.destroy_image(image, None);
+                        }
+                        return Err(err.into());
+                    }
+                }
+            }
+        }
+
         Ok(Self {
             image,
             memory,
             view,
             depth_sampled_view,
+            per_mip_views,
             key,
             usage,
             aspect,
             vram_bytes: req.size,
         })
+    }
+
+    /// 按 Mip 级别查询单级 `vk::ImageView`（单级画布直接复用 `view`）。
+    #[must_use]
+    fn mip_view(&self, mip_level: u32) -> Option<vk::ImageView> {
+        if self.key.mip_levels <= 1 {
+            (mip_level == 0).then_some(self.depth_sampled_view.unwrap_or(self.view))
+        } else {
+            self.per_mip_views.get(mip_level as usize).copied()
+        }
     }
 
     /// 转换为只读 [`ResolvedCanvas`] 句柄。
@@ -362,14 +432,20 @@ impl AllocatedCanvasImage {
             sampled_view: self.depth_sampled_view.unwrap_or(self.view),
             format: canvas_format_to_vk(self.key.format),
             extent: self.key.extent,
+            mip_levels: self.key.mip_levels,
             array_layers: self.key.array_layers,
             aspect: self.aspect,
         }
     }
 
-    /// 释放该图像视图、图像句柄与设备内存。
+    /// 释放该图像视图、逐 Mip 视图、图像句柄与设备内存。
     fn destroy(&mut self, device: &ash::Device) {
         unsafe {
+            for mip_view in self.per_mip_views.drain(..) {
+                if mip_view != vk::ImageView::null() {
+                    device.destroy_image_view(mip_view, None);
+                }
+            }
             if let Some(sampled) = self.depth_sampled_view.take()
                 && sampled != vk::ImageView::null()
             {
@@ -476,6 +552,10 @@ pub struct CanvasPool {
     history_pairs: BTreeMap<String, HistoryPair>,
     /// 最近一次同步的视口像素尺寸。
     last_viewport: Option<(u32, u32)>,
+    /// 当前跨帧历史数据是否有效（首帧或触发 [`Self::invalidate_history`] 后为 `false`）。
+    history_valid: bool,
+    /// 最近一次触发的历史失效原因累计掩码（下一帧历史写回提交后自动清零）。
+    pending_history_reset: HistoryResetReason,
 }
 
 impl Default for CanvasPool {
@@ -485,14 +565,64 @@ impl Default for CanvasPool {
 }
 
 impl CanvasPool {
-    /// 创建空的 GPU 画布分配池。
+    /// 创建空的 GPU 画布分配池（首帧默认处于 `FIRST_FRAME` 历史无效态，防止采样清黑缓冲引发黑闪）。
     #[must_use]
     pub fn new() -> Self {
         Self {
             transient_slots: BTreeMap::new(),
             history_pairs: BTreeMap::new(),
             last_viewport: None,
+            history_valid: false,
+            pending_history_reset: HistoryResetReason::FIRST_FRAME,
         }
+    }
+
+    /// 显式使跨帧历史失效并记录原因（拉低 `is_history_valid()` 并重置上一帧槽位待清零标记）。
+    pub fn invalidate_history(&mut self, reason: HistoryResetReason) {
+        if reason.is_empty() {
+            return;
+        }
+        self.history_valid = false;
+        self.pending_history_reset |= reason;
+        for pair in self.history_pairs.values_mut() {
+            pair.previous_mut().initialized = false;
+        }
+    }
+
+    /// 返回当前帧的跨帧 `History` 数据是否有效（对应 `CameraUniform.history_flags` 的 `CAMERA_HISTORY_VALID` 位）。
+    #[must_use]
+    pub const fn is_history_valid(&self) -> bool {
+        self.history_valid
+    }
+
+    /// 返回当前尚未被新帧写回清除的历史失效原因位标志。
+    #[must_use]
+    pub const fn pending_history_reset_reason(&self) -> HistoryResetReason {
+        self.pending_history_reset
+    }
+
+    /// 查询指定瞬态别名槽位某一 Mip 级别的单级 `vk::ImageView`。
+    #[must_use]
+    pub fn transient_mip_view(&self, slot_id: u32, mip_level: u32) -> Option<vk::ImageView> {
+        self.transient_slots
+            .get(&slot_id)
+            .and_then(|img| img.mip_view(mip_level))
+    }
+
+    /// 查询指定 `History` 画布当前写入槽位某一 Mip 级别的单级 `vk::ImageView`。
+    #[must_use]
+    pub fn history_current_mip_view(&self, name: &str, mip_level: u32) -> Option<vk::ImageView> {
+        self.history_pairs
+            .get(name)
+            .and_then(|pair| pair.current().gpu.mip_view(mip_level))
+    }
+
+    /// 查询指定 `History` 画布上一帧只读槽位某一 Mip 级别的单级 `vk::ImageView`。
+    #[must_use]
+    pub fn history_previous_mip_view(&self, name: &str, mip_level: u32) -> Option<vk::ImageView> {
+        self.history_pairs
+            .get(name)
+            .and_then(|pair| pair.previous().gpu.mip_view(mip_level))
     }
 
     /// 返回当前池内所有瞬态槽位与跨帧历史槽位的真实 GPU 显存占用总字节数（别名复用槽位仅计一次）。
@@ -540,13 +670,17 @@ impl CanvasPool {
             .collect()
     }
 
-    /// 当视口尺寸变化时返回 `true` 并记录新尺寸（具体画布按解析尺寸差异自动按需重建）。
+    /// 当视口尺寸变化时返回 `true` 并记录新尺寸（非首帧变更时自动以 `RESIZE` 使历史失效）。
     pub fn sync_viewport(&mut self, viewport_width: u32, viewport_height: u32) -> bool {
         let next = (viewport_width.max(1), viewport_height.max(1));
         if self.last_viewport == Some(next) {
             return false;
         }
+        let had_viewport = self.last_viewport.is_some();
         self.last_viewport = Some(next);
+        if had_viewport {
+            self.invalidate_history(HistoryResetReason::RESIZE);
+        }
         true
     }
 
@@ -654,7 +788,7 @@ impl CanvasPool {
                 dst_access: vk::AccessFlags2::TRANSFER_WRITE,
                 old_layout: vk::ImageLayout::UNDEFINED,
                 new_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                mip_levels: 1,
+                mip_levels: resolved.mip_levels,
                 array_layers: resolved.array_layers,
             },
         );
@@ -662,7 +796,7 @@ impl CanvasPool {
         let range = vk::ImageSubresourceRange {
             aspect_mask: resolved.aspect,
             base_mip_level: 0,
-            level_count: 1,
+            level_count: resolved.mip_levels,
             base_array_layer: 0,
             layer_count: resolved.array_layers,
         };
@@ -730,13 +864,15 @@ impl CanvasPool {
         }
     }
 
-    /// 帧结束后提交本帧写入过的 `History` 画布终态并翻转其 Ping-Pong 槽位。
+    /// 帧结束后提交本帧写入过的 `History` 画布终态、翻转其 Ping-Pong 槽位并恢复历史有效标志。
     pub fn commit_history_frame(&mut self, name: &str, final_state: ResourceState) {
         if let Some(pair) = self.history_pairs.get_mut(name) {
             let cur = pair.current_mut();
             cur.last_state = final_state;
             cur.initialized = true;
             pair.current_idx = 1 - pair.current_idx;
+            self.history_valid = true;
+            self.pending_history_reset = HistoryResetReason::NONE;
         }
     }
 
@@ -749,5 +885,7 @@ impl CanvasPool {
             pair.destroy(device);
         }
         self.last_viewport = None;
+        self.history_valid = false;
+        self.pending_history_reset = HistoryResetReason::FIRST_FRAME;
     }
 }

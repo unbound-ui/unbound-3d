@@ -1364,6 +1364,9 @@ impl CompiledRenderGraph {
                         layers.max(1)
                     }
                     crate::contract::pass_desc::CanvasDimension::Cube => 6,
+                    crate::contract::pass_desc::CanvasDimension::CubeArray { layers } => {
+                        layers.max(1).saturating_mul(6)
+                    }
                     _ => 1,
                 };
                 entries.push(InspectablePassEntry {
@@ -1485,12 +1488,16 @@ impl CompiledRenderGraph {
             if let Some(&(_, image)) = bindings.iter().find(|(id, _)| *id == barrier.resource)
                 && image != vk::Image::null()
             {
-                let array_layers = self
+                let (mip_levels, array_layers) = self
                     .resources
                     .get(barrier.resource.0 as usize)
                     .and_then(|r| r.canvas_spec.as_ref())
-                    .map_or(1, |s| s.array_layers);
-                descs.push(barrier.to_image_barrier_desc_with_subresource(image, 1, array_layers));
+                    .map_or((1, 1), |s| (s.mip_levels, s.array_layers));
+                descs.push(barrier.to_image_barrier_desc_with_subresource(
+                    image,
+                    mip_levels,
+                    array_layers,
+                ));
             } else {
                 let resource_name = self
                     .resources
@@ -2325,6 +2332,7 @@ mod tests {
             format: CanvasFormat::Rgba8Unorm,
             dimension: CanvasDimension::D2,
             extent: CanvasExtent::FULL_VIEWPORT,
+            mip_levels: 1,
             msaa_samples: 1,
             lifetime: CanvasLifetime::Transient,
             usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::TRANSFER_SRC,
@@ -2336,6 +2344,7 @@ mod tests {
             format: CanvasFormat::Rgba8Unorm,
             dimension: CanvasDimension::D2,
             extent: CanvasExtent::FULL_VIEWPORT,
+            mip_levels: 1,
             msaa_samples: 1,
             lifetime: CanvasLifetime::Transient,
             usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::SAMPLED | CanvasUsage::STORAGE,
@@ -2345,6 +2354,7 @@ mod tests {
             format: CanvasFormat::Rgba16Float,
             dimension: CanvasDimension::D2,
             extent: CanvasExtent::FULL_VIEWPORT,
+            mip_levels: 1,
             msaa_samples: 1,
             lifetime: CanvasLifetime::Transient,
             usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::SAMPLED,
@@ -2354,6 +2364,7 @@ mod tests {
             format: CanvasFormat::D32FloatS8Uint,
             dimension: CanvasDimension::D2,
             extent: CanvasExtent::FULL_VIEWPORT,
+            mip_levels: 1,
             msaa_samples: 1,
             lifetime: CanvasLifetime::Transient,
             usage: CanvasUsage::DEPTH_STENCIL_ATTACHMENT | CanvasUsage::SAMPLED,
@@ -2363,6 +2374,7 @@ mod tests {
             format: CanvasFormat::Rgba8Unorm,
             dimension: CanvasDimension::D2,
             extent: CanvasExtent::FULL_VIEWPORT,
+            mip_levels: 1,
             msaa_samples: 1,
             lifetime: CanvasLifetime::History,
             usage: CanvasUsage::STORAGE | CanvasUsage::SAMPLED | CanvasUsage::TRANSFER_SRC,
@@ -2372,6 +2384,7 @@ mod tests {
             format: CanvasFormat::Rgba8Unorm,
             dimension: CanvasDimension::D2,
             extent: CanvasExtent::FULL_VIEWPORT,
+            mip_levels: 1,
             msaa_samples: 1,
             lifetime: CanvasLifetime::Transient,
             usage: CanvasUsage::STORAGE | CanvasUsage::SAMPLED,
@@ -2534,6 +2547,7 @@ mod tests {
                 format: CanvasFormat::Rgba8Unorm,
                 dimension: CanvasDimension::D2,
                 extent: CanvasExtent::FULL_VIEWPORT,
+                mip_levels: 1,
                 msaa_samples: 1,
                 lifetime: CanvasLifetime::Transient,
                 usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::STORAGE | CanvasUsage::SAMPLED,
@@ -2543,6 +2557,7 @@ mod tests {
                 format: CanvasFormat::Rgba16Float,
                 dimension: CanvasDimension::D2,
                 extent: CanvasExtent::FULL_VIEWPORT,
+                mip_levels: 1,
                 msaa_samples: 1,
                 lifetime: CanvasLifetime::Transient,
                 usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::STORAGE | CanvasUsage::SAMPLED,
@@ -2552,6 +2567,7 @@ mod tests {
                 format: CanvasFormat::Rgba16Float,
                 dimension: CanvasDimension::D2,
                 extent: CanvasExtent::FULL_VIEWPORT,
+                mip_levels: 1,
                 msaa_samples: 1,
                 lifetime: CanvasLifetime::Transient,
                 usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::STORAGE | CanvasUsage::SAMPLED,
@@ -2699,6 +2715,7 @@ mod tests {
             format: CanvasFormat::Rgba8Unorm,
             dimension: CanvasDimension::D2,
             extent: CanvasExtent::FULL_VIEWPORT,
+            mip_levels: 1,
             msaa_samples: 1,
             lifetime: CanvasLifetime::Transient,
             usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::STORAGE | CanvasUsage::TRANSFER_SRC,
@@ -2709,6 +2726,7 @@ mod tests {
             format: CanvasFormat::Rgba8Unorm,
             dimension: CanvasDimension::D2,
             extent: CanvasExtent::FULL_VIEWPORT,
+            mip_levels: 1,
             msaa_samples: 1,
             lifetime: CanvasLifetime::Transient,
             usage: CanvasUsage::STORAGE | CanvasUsage::TRANSFER_SRC,
@@ -2718,6 +2736,7 @@ mod tests {
             format: CanvasFormat::Rgba8Unorm,
             dimension: CanvasDimension::D2,
             extent: CanvasExtent::FULL_VIEWPORT,
+            mip_levels: 1,
             msaa_samples: 1,
             lifetime: CanvasLifetime::Transient,
             usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::SAMPLED,
@@ -2821,6 +2840,7 @@ mod tests {
             format: CanvasFormat::Rgba8Unorm,
             dimension: CanvasDimension::D2,
             extent: CanvasExtent::FULL_VIEWPORT,
+            mip_levels: 1,
             msaa_samples: 1,
             lifetime: CanvasLifetime::Transient,
             usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::TRANSFER_SRC,
@@ -2831,6 +2851,7 @@ mod tests {
             format: CanvasFormat::Rgba8Unorm,
             dimension: CanvasDimension::D2,
             extent: CanvasExtent::FULL_VIEWPORT,
+            mip_levels: 1,
             msaa_samples: 1,
             lifetime: CanvasLifetime::History,
             usage: CanvasUsage::STORAGE | CanvasUsage::SAMPLED,

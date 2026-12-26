@@ -192,6 +192,7 @@ impl RenderStrategy for StylizedToonStrategy {
             dimension: CanvasDimension::D2,
             extent: CanvasExtent::FULL_VIEWPORT,
             msaa_samples: 1,
+            mip_levels: 1,
             lifetime: CanvasLifetime::Transient,
             usage: CanvasUsage::STORAGE | CanvasUsage::SAMPLED | CanvasUsage::TRANSFER_SRC,
         });
@@ -203,6 +204,7 @@ impl RenderStrategy for StylizedToonStrategy {
             dimension: CanvasDimension::D2,
             extent: CanvasExtent::FULL_VIEWPORT,
             msaa_samples: 1,
+            mip_levels: 1,
             lifetime: CanvasLifetime::Transient,
             usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::STORAGE | CanvasUsage::TRANSFER_SRC,
         });
@@ -212,6 +214,7 @@ impl RenderStrategy for StylizedToonStrategy {
             dimension: CanvasDimension::D2,
             extent: CanvasExtent::FULL_VIEWPORT,
             msaa_samples: 1,
+            mip_levels: 1,
             lifetime: CanvasLifetime::Transient,
             usage: CanvasUsage::DEPTH_STENCIL_ATTACHMENT,
         });
@@ -465,6 +468,7 @@ impl RenderStrategy for StylizedToonStrategy {
                 dimension: CanvasDimension::D2,
                 extent: CanvasExtent::FULL_VIEWPORT,
                 msaa_samples: 1,
+                mip_levels: 1,
                 lifetime: CanvasLifetime::Transient,
                 usage: CanvasUsage::COLOR_ATTACHMENT,
             });

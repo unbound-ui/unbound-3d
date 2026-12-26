@@ -56,7 +56,8 @@ impl HeadlessDevice {
         let supported_features = unsafe { instance.get_physical_device_features(physical_device) };
         let enabled_features = vk::PhysicalDeviceFeatures::default()
             .fill_mode_non_solid(supported_features.fill_mode_non_solid == vk::TRUE)
-            .large_points(supported_features.large_points == vk::TRUE);
+            .large_points(supported_features.large_points == vk::TRUE)
+            .sampler_anisotropy(supported_features.sampler_anisotropy == vk::TRUE);
 
         let mut vk12_features = required_bindless_vulkan12_features();
         let mut vk13_features = vk::PhysicalDeviceVulkan13Features::default()
@@ -85,7 +86,8 @@ impl HeadlessDevice {
                 graphics_queue,
                 queue_family,
             )
-        };
+        }
+        .with_sampler_anisotropy_enabled(supported_features.sampler_anisotropy == vk::TRUE);
 
         let pool_info = vk::CommandPoolCreateInfo::default()
             .queue_family_index(queue_family)

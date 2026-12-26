@@ -10,14 +10,30 @@ use std::sync::Mutex;
 
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
+use unbound_3d_render::vk_helpers::{
+    GpuBuffer, GpuImage, ImageBarrierDesc, ImageDesc, cmd_transition_image, submit_one_time,
+};
 use unbound_3d_render::{
-    BindlessBufferHandle, BindlessPoolConfig, BindlessResourcePool, BindlessSamplerDesc,
-    BindlessSamplerHandle, BindlessTextureHandle, DeviceContext, FrameGeneration, HeadlessDevice,
-    MaterialHandle, TextureRgba8, VulkanBindlessPool, query_bindless_support,
-    required_bindless_vulkan12_features, validate_bindless_vulkan12_features,
+    BindlessBufferHandle, BindlessCubemapHandle, BindlessPoolConfig, BindlessResourcePool,
+    BindlessSamplerDesc, BindlessSamplerHandle, BindlessTextureHandle, BindlessTextureUploadDesc,
+    DeviceContext, FrameGeneration, HeadlessDevice, MaterialHandle, TextureRgba8,
+    VulkanBindlessPool, query_bindless_support, required_bindless_vulkan12_features,
+    validate_bindless_vulkan12_features,
 };
 
 const BINDLESS_E2E_COMP_SPV: &[u8] = include_bytes!("shaders/bindless_e2e.comp.spv");
+const BINDLESS_CUBE_E2E_COMP_SPV: &[u8] = include_bytes!("shaders/bindless_cube_e2e.comp.spv");
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct CubeSamplePushConstants {
+    cubemap_handle: BindlessCubemapHandle,
+    texture2d_handle: BindlessTextureHandle,
+    sampler_handle: BindlessSamplerHandle,
+    output_buffer_handle: BindlessBufferHandle,
+    dir: [f32; 3],
+    lod: f32,
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -85,6 +101,18 @@ struct BindlessValidationHarness {
 
 impl BindlessValidationHarness {
     fn new(
+        bindless_set_layout_fn: impl FnOnce(&DeviceContext) -> VulkanBindlessPool,
+    ) -> (Self, VulkanBindlessPool) {
+        Self::new_with_shader(
+            BINDLESS_E2E_COMP_SPV,
+            std::mem::size_of::<BindlessPushConstants>() as u32,
+            bindless_set_layout_fn,
+        )
+    }
+
+    fn new_with_shader(
+        spv_bytes: &[u8],
+        push_constant_size: u32,
         bindless_set_layout_fn: impl FnOnce(&DeviceContext) -> VulkanBindlessPool,
     ) -> (Self, VulkanBindlessPool) {
         let entry = unsafe { ash::Entry::load() }.expect("load Vulkan entry");
@@ -233,7 +261,7 @@ impl BindlessValidationHarness {
 
         let pool = bindless_set_layout_fn(&ctx);
 
-        let words: Vec<u32> = BINDLESS_E2E_COMP_SPV
+        let words: Vec<u32> = spv_bytes
             .as_chunks::<4>()
             .0
             .iter()
@@ -246,7 +274,7 @@ impl BindlessValidationHarness {
         let push_range = vk::PushConstantRange {
             stage_flags: vk::ShaderStageFlags::COMPUTE,
             offset: 0,
-            size: std::mem::size_of::<BindlessPushConstants>() as u32,
+            size: push_constant_size,
         };
         let set_layouts = [pool.descriptor_set_layout()];
         let layout_info = vk::PipelineLayoutCreateInfo::default()
@@ -287,6 +315,10 @@ impl BindlessValidationHarness {
     }
 
     fn dispatch_and_wait(&self, pool: &VulkanBindlessPool, pc: BindlessPushConstants, count: u32) {
+        self.dispatch_bytes_and_wait(pool, bytemuck::bytes_of(&pc), count);
+    }
+
+    fn dispatch_bytes_and_wait(&self, pool: &VulkanBindlessPool, pc_bytes: &[u8], count: u32) {
         let alloc_info = vk::CommandBufferAllocateInfo::default()
             .command_pool(self.command_pool)
             .level(vk::CommandBufferLevel::PRIMARY)
@@ -318,7 +350,7 @@ impl BindlessValidationHarness {
                 self.pipeline_layout,
                 vk::ShaderStageFlags::COMPUTE,
                 0,
-                bytemuck::bytes_of(&pc),
+                pc_bytes,
             );
             self.ctx.device.cmd_dispatch(cmd, count, 1, 1);
 
@@ -446,6 +478,7 @@ fn headless_renderer_enables_vulkan13_bindless_on_lavapipe() {
 fn bindless_e2e_multi_texture_material_and_custom_ssbo_with_validation_layer() {
     let config = BindlessPoolConfig {
         max_textures: 64,
+        max_cubemaps: 16,
         max_samplers: 16,
         max_storage_buffers: 32,
         max_materials: 64,
@@ -672,5 +705,460 @@ fn bindless_e2e_multi_texture_material_and_custom_ssbo_with_validation_layer() {
     assert_eq!(final_stats.vram_bytes, 0);
     drop(pool);
 
+    harness.destroy_device_and_assert_clean();
+}
+
+/// 将 f32 转为 IEEE 754 binary16（用于测试 `R16G16_SFLOAT` / `R16G16B16A16_SFLOAT` 上传）。
+fn f32_to_f16_bits(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let mant = (bits >> 13) & 0x03ff;
+    if exp <= 0 {
+        sign
+    } else if exp >= 31 {
+        sign | 0x7c00
+    } else {
+        sign | ((exp as u16) << 10) | (mant as u16)
+    }
+}
+
+/// 创建 2x2、2-mip、6 面 `R16G16B16A16_SFLOAT` Cubemap（mip 0 与 mip 1 使用不同纯色以便校验 LOD 采样）。
+fn create_test_cubemap_rgba16f(
+    ctx: &DeviceContext,
+    command_pool: vk::CommandPool,
+    mip0_rgba: [f32; 4],
+    mip1_rgba: [f32; 4],
+) -> GpuImage {
+    let gpu_img = GpuImage::new(
+        ctx,
+        ImageDesc {
+            width: 2,
+            height: 2,
+            mip_levels: 2,
+            array_layers: 6,
+            samples: vk::SampleCountFlags::TYPE_1,
+            format: vk::Format::R16G16B16A16_SFLOAT,
+            usage: vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+            view_type: vk::ImageViewType::CUBE,
+            flags: vk::ImageCreateFlags::CUBE_COMPATIBLE,
+            aspect: vk::ImageAspectFlags::COLOR,
+        },
+    )
+    .expect("create test cubemap GpuImage");
+
+    let px_bytes = |rgba: [f32; 4]| -> [u8; 8] {
+        let mut out = [0_u8; 8];
+        for (i, c) in rgba.iter().enumerate() {
+            out[i * 2..i * 2 + 2].copy_from_slice(&f32_to_f16_bits(*c).to_le_bytes());
+        }
+        out
+    };
+    // mip 0: 6 faces * 2x2 * 8B = 192B; mip 1: 6 faces * 1x1 * 8B = 48B
+    let p0 = px_bytes(mip0_rgba);
+    let p1 = px_bytes(mip1_rgba);
+    let mut staging_bytes = Vec::with_capacity(192 + 48);
+    for _ in 0..(6 * 4) {
+        staging_bytes.extend_from_slice(&p0);
+    }
+    let mip1_offset = staging_bytes.len() as u64;
+    for _ in 0..6 {
+        staging_bytes.extend_from_slice(&p1);
+    }
+
+    let mut staging = GpuBuffer::new(
+        ctx,
+        staging_bytes.len() as u64,
+        vk::BufferUsageFlags::TRANSFER_SRC,
+        vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+    )
+    .expect("create cubemap staging buffer");
+    staging
+        .write_bytes(&ctx.device, &staging_bytes)
+        .expect("write cubemap staging bytes");
+
+    submit_one_time(ctx, command_pool, |cmd| {
+        cmd_transition_image(
+            &ctx.device,
+            cmd,
+            ImageBarrierDesc {
+                image: gpu_img.image,
+                aspect: vk::ImageAspectFlags::COLOR,
+                old_layout: vk::ImageLayout::UNDEFINED,
+                new_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                src_stage: vk::PipelineStageFlags2::NONE,
+                src_access: vk::AccessFlags2::NONE,
+                dst_stage: vk::PipelineStageFlags2::COPY,
+                dst_access: vk::AccessFlags2::TRANSFER_WRITE,
+                mip_levels: 2,
+                array_layers: 6,
+            },
+        );
+        let regions = [
+            vk::BufferImageCopy {
+                buffer_offset: 0,
+                buffer_row_length: 0,
+                buffer_image_height: 0,
+                image_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 6,
+                },
+                image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                image_extent: vk::Extent3D {
+                    width: 2,
+                    height: 2,
+                    depth: 1,
+                },
+            },
+            vk::BufferImageCopy {
+                buffer_offset: mip1_offset,
+                buffer_row_length: 0,
+                buffer_image_height: 0,
+                image_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 1,
+                    base_array_layer: 0,
+                    layer_count: 6,
+                },
+                image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                image_extent: vk::Extent3D {
+                    width: 1,
+                    height: 1,
+                    depth: 1,
+                },
+            },
+        ];
+        unsafe {
+            ctx.device.cmd_copy_buffer_to_image(
+                cmd,
+                staging.buffer,
+                gpu_img.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &regions,
+            );
+        }
+        cmd_transition_image(
+            &ctx.device,
+            cmd,
+            ImageBarrierDesc {
+                image: gpu_img.image,
+                aspect: vk::ImageAspectFlags::COLOR,
+                old_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                src_stage: vk::PipelineStageFlags2::COPY,
+                src_access: vk::AccessFlags2::TRANSFER_WRITE,
+                dst_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+                dst_access: vk::AccessFlags2::SHADER_SAMPLED_READ,
+                mip_levels: 2,
+                array_layers: 6,
+            },
+        );
+        Ok(())
+    })
+    .expect("upload test cubemap");
+
+    staging.destroy(&ctx.device);
+    gpu_img
+}
+
+#[test]
+fn bindless_e2e_cubemap_sampling_replace_and_two_phase_reclaim_with_validation_layer() {
+    let config = BindlessPoolConfig {
+        max_textures: 64,
+        max_cubemaps: 16,
+        max_samplers: 16,
+        max_storage_buffers: 32,
+        max_materials: 64,
+        material_slot_bytes: 256,
+    };
+    let (harness, mut pool) = BindlessValidationHarness::new_with_shader(
+        BINDLESS_CUBE_E2E_COMP_SPV,
+        std::mem::size_of::<CubeSamplePushConstants>() as u32,
+        |ctx| VulkanBindlessPool::new(ctx.clone(), config).expect("create VulkanBindlessPool"),
+    );
+
+    // 1) 测试多 mip R16G16_SFLOAT 与 R16G16B16A16_SFLOAT 2D 纹理上传（如 BRDF LUT / IBL 贴图）
+    let mut rg16f_mip0 = Vec::with_capacity(2 * 2 * 4);
+    for _ in 0..4 {
+        rg16f_mip0.extend_from_slice(&f32_to_f16_bits(0.75).to_le_bytes());
+        rg16f_mip0.extend_from_slice(&f32_to_f16_bits(0.25).to_le_bytes());
+    }
+    let mut rg16f_mip1 = Vec::with_capacity(4);
+    rg16f_mip1.extend_from_slice(&f32_to_f16_bits(0.5).to_le_bytes());
+    rg16f_mip1.extend_from_slice(&f32_to_f16_bits(1.0).to_le_bytes());
+    let rg16f_tex = pool
+        .upload_texture_2d(
+            harness.command_pool,
+            &BindlessTextureUploadDesc {
+                width: 2,
+                height: 2,
+                format: vk::Format::R16G16_SFLOAT,
+                mip_data: &[&rg16f_mip0, &rg16f_mip1],
+            },
+        )
+        .expect("upload multi-mip R16G16_SFLOAT texture");
+    assert!(pool.is_texture_valid(rg16f_tex));
+
+    let mut rgba16f_mip0 = Vec::with_capacity(2 * 2 * 8);
+    for _ in 0..4 {
+        for c in [0.25_f32, 0.5, 0.75, 1.0] {
+            rgba16f_mip0.extend_from_slice(&f32_to_f16_bits(c).to_le_bytes());
+        }
+    }
+    let rgba16f_tex = pool
+        .upload_texture_2d(
+            harness.command_pool,
+            &BindlessTextureUploadDesc {
+                width: 2,
+                height: 2,
+                format: vk::Format::R16G16B16A16_SFLOAT,
+                mip_data: &[&rgba16f_mip0],
+            },
+        )
+        .expect("upload R16G16B16A16_SFLOAT texture");
+    assert!(pool.is_texture_valid(rgba16f_tex));
+
+    // 2) 测试带完整 LOD / 各向异性 / address_mode_w / mipmap_mode 的采样器创建（自动兼容 Lavapipe）
+    let sampler = pool
+        .create_sampler(BindlessSamplerDesc {
+            mag_filter: vk::Filter::LINEAR,
+            min_filter: vk::Filter::LINEAR,
+            mipmap_mode: vk::SamplerMipmapMode::LINEAR,
+            address_mode_u: vk::SamplerAddressMode::CLAMP_TO_EDGE,
+            address_mode_v: vk::SamplerAddressMode::CLAMP_TO_EDGE,
+            address_mode_w: vk::SamplerAddressMode::CLAMP_TO_EDGE,
+            min_lod: 0.0,
+            max_lod: 8.0,
+            max_anisotropy: Some(8.0),
+        })
+        .expect("create mipmapped sampler");
+
+    let output_buf = pool
+        .create_storage_buffer((std::mem::size_of::<[f32; 4]>() * 2) as u64, None)
+        .expect("create output SSBO");
+
+    // 3) 创建两个 2-mip Cubemap 并通过 register_external_cubemap 注册到 binding = 4
+    let cube_a_img = create_test_cubemap_rgba16f(
+        &harness.ctx,
+        harness.command_pool,
+        [1.0, 0.25, 0.0, 1.0],
+        [0.0, 0.5, 1.0, 1.0],
+    );
+    let cube_b_img = create_test_cubemap_rgba16f(
+        &harness.ctx,
+        harness.command_pool,
+        [0.25, 1.0, 0.5, 1.0],
+        [0.75, 0.0, 0.75, 1.0],
+    );
+
+    let cube_a_handle = pool
+        .register_external_cubemap(cube_a_img.view)
+        .expect("register external cubemap A");
+    assert!(pool.is_cubemap_valid(cube_a_handle));
+
+    // 验证 Trait 契约支持 cubemap 有效性查询
+    let check_trait: &dyn BindlessResourcePool = &pool;
+    assert!(check_trait.is_cubemap_valid(cube_a_handle));
+
+    // 采样 Cubemap A (LOD 0) 与 rg16f_tex (LOD 0)
+    harness.dispatch_bytes_and_wait(
+        &pool,
+        bytemuck::bytes_of(&CubeSamplePushConstants {
+            cubemap_handle: cube_a_handle,
+            texture2d_handle: rg16f_tex,
+            sampler_handle: sampler,
+            output_buffer_handle: output_buf,
+            dir: [1.0, 0.0, 0.0],
+            lod: 0.0,
+        }),
+        2,
+    );
+    let out0_bytes = pool
+        .read_storage_buffer(output_buf, std::mem::size_of::<[f32; 4]>() * 2)
+        .expect("read output SSBO mip0");
+    let out0: &[[f32; 4]] = bytemuck::cast_slice(&out0_bytes);
+    assert!(
+        (out0[0][0] - 1.0).abs() < 0.02,
+        "cube A mip0 got {:?}",
+        out0[0]
+    );
+    assert!(
+        (out0[0][1] - 0.25).abs() < 0.02,
+        "cube A mip0 got {:?}",
+        out0[0]
+    );
+    assert!(out0[0][2].abs() < 0.02, "cube A mip0 got {:?}", out0[0]);
+    assert!(
+        (out0[1][0] - 0.75).abs() < 0.02,
+        "rg16f mip0 got {:?}",
+        out0[1]
+    );
+    assert!(
+        (out0[1][1] - 0.25).abs() < 0.02,
+        "rg16f mip0 got {:?}",
+        out0[1]
+    );
+
+    // 采样 Cubemap A (LOD 1) 与 rg16f_tex (LOD 1)，验证多 mip 采样正确
+    harness.dispatch_bytes_and_wait(
+        &pool,
+        bytemuck::bytes_of(&CubeSamplePushConstants {
+            cubemap_handle: cube_a_handle,
+            texture2d_handle: rg16f_tex,
+            sampler_handle: sampler,
+            output_buffer_handle: output_buf,
+            dir: [0.0, 1.0, 0.0],
+            lod: 1.0,
+        }),
+        2,
+    );
+    let out1_bytes = pool
+        .read_storage_buffer(output_buf, std::mem::size_of::<[f32; 4]>() * 2)
+        .expect("read output SSBO mip1");
+    let out1: &[[f32; 4]] = bytemuck::cast_slice(&out1_bytes);
+    assert!(out1[0][0].abs() < 0.02, "cube A mip1 got {:?}", out1[0]);
+    assert!(
+        (out1[0][1] - 0.5).abs() < 0.02,
+        "cube A mip1 got {:?}",
+        out1[0]
+    );
+    assert!(
+        (out1[0][2] - 1.0).abs() < 0.02,
+        "cube A mip1 got {:?}",
+        out1[0]
+    );
+    assert!(
+        (out1[1][0] - 0.5).abs() < 0.02,
+        "rg16f mip1 got {:?}",
+        out1[1]
+    );
+    assert!(
+        (out1[1][1] - 1.0).abs() < 0.02,
+        "rg16f mip1 got {:?}",
+        out1[1]
+    );
+
+    // 4) 测试 replace_cubemap + defer_destroy_image 双段延迟回收（新槽位分配 + 旧槽位冷却）
+    let gen0 = pool.current_generation();
+    let cube_b_handle = pool
+        .replace_cubemap(cube_a_handle, cube_b_img.view)
+        .expect("replace cubemap A with B");
+    assert!(!pool.is_cubemap_valid(cube_a_handle));
+    assert!(pool.is_cubemap_valid(cube_b_handle));
+    assert_ne!(
+        cube_a_handle, cube_b_handle,
+        "replace_cubemap must allocate a fresh slot while old slot cools down"
+    );
+    // 将旧 Cubemap 底层 GpuImage 挂载到同一 FrameGeneration 延迟销毁队列
+    pool.defer_destroy_image(cube_a_img)
+        .expect("defer destroy cube A image");
+
+    // 立即使用新句柄采样 Cubemap B
+    harness.dispatch_bytes_and_wait(
+        &pool,
+        bytemuck::bytes_of(&CubeSamplePushConstants {
+            cubemap_handle: cube_b_handle,
+            texture2d_handle: rgba16f_tex,
+            sampler_handle: sampler,
+            output_buffer_handle: output_buf,
+            dir: [0.0, 0.0, -1.0],
+            lod: 0.0,
+        }),
+        2,
+    );
+    let out_b_bytes = pool
+        .read_storage_buffer(output_buf, std::mem::size_of::<[f32; 4]>() * 2)
+        .expect("read output SSBO cube B");
+    let out_b: &[[f32; 4]] = bytemuck::cast_slice(&out_b_bytes);
+    assert!(
+        (out_b[0][0] - 0.25).abs() < 0.02,
+        "cube B got {:?}",
+        out_b[0]
+    );
+    assert!(
+        (out_b[0][1] - 1.0).abs() < 0.02,
+        "cube B got {:?}",
+        out_b[0]
+    );
+    assert!(
+        (out_b[0][2] - 0.5).abs() < 0.02,
+        "cube B got {:?}",
+        out_b[0]
+    );
+    assert!(
+        (out_b[1][0] - 0.25).abs() < 0.02,
+        "rgba16f got {:?}",
+        out_b[1]
+    );
+    assert!(
+        (out_b[1][1] - 0.5).abs() < 0.02,
+        "rgba16f got {:?}",
+        out_b[1]
+    );
+    assert!(
+        (out_b[1][2] - 0.75).abs() < 0.02,
+        "rgba16f got {:?}",
+        out_b[1]
+    );
+
+    // 推进世代并回收 gen0：同时回收旧 cubemap 槽位与延迟销毁的 cube_a_img
+    let _ = pool.advance_generation();
+    let reclaimed0 = pool.reclaim(gen0).expect("reclaim gen0");
+    assert_eq!(reclaimed0.cubemaps_reclaimed, 1);
+    assert_eq!(reclaimed0.deferred_resources_reclaimed, 1);
+
+    // 5) 测试非拥有式 2D 纹理注册与注销 + unregister_cubemap 完整回收
+    let ext_2d_img = GpuImage::new(
+        &harness.ctx,
+        ImageDesc {
+            width: 2,
+            height: 2,
+            mip_levels: 1,
+            array_layers: 1,
+            samples: vk::SampleCountFlags::TYPE_1,
+            format: vk::Format::R8G8B8A8_UNORM,
+            usage: vk::ImageUsageFlags::SAMPLED,
+            view_type: vk::ImageViewType::TYPE_2D,
+            flags: vk::ImageCreateFlags::empty(),
+            aspect: vk::ImageAspectFlags::COLOR,
+        },
+    )
+    .expect("create external 2D image");
+    let ext_2d_handle = pool
+        .register_external_texture_2d(ext_2d_img.view)
+        .expect("register external 2D texture");
+    assert!(pool.is_texture_valid(ext_2d_handle));
+
+    let gen1 = pool.current_generation();
+    pool.unregister_texture_2d(ext_2d_handle)
+        .expect("unregister external 2D texture");
+    pool.defer_destroy_image(ext_2d_img)
+        .expect("defer destroy external 2D image");
+    pool.unregister_cubemap(cube_b_handle)
+        .expect("unregister cubemap B");
+    pool.defer_destroy_image(cube_b_img)
+        .expect("defer destroy cube B image");
+    pool.destroy_texture(rg16f_tex).expect("retire rg16f_tex");
+    pool.destroy_texture(rgba16f_tex)
+        .expect("retire rgba16f_tex");
+    pool.destroy_sampler(sampler).expect("retire sampler");
+    pool.destroy_storage_buffer(output_buf)
+        .expect("retire output_buf");
+
+    let _ = pool.advance_generation();
+    let reclaimed1 = pool.reclaim(gen1).expect("reclaim gen1");
+    assert_eq!(reclaimed1.textures_reclaimed, 3);
+    assert_eq!(reclaimed1.cubemaps_reclaimed, 1);
+    assert_eq!(reclaimed1.samplers_reclaimed, 1);
+    assert_eq!(reclaimed1.storage_buffers_reclaimed, 1);
+    assert_eq!(reclaimed1.deferred_resources_reclaimed, 2);
+
+    assert_eq!(pool.stats().total_live(), 0);
+    assert_eq!(pool.stats().total_pending_retire(), 0);
+
+    pool.destroy();
+    drop(pool);
     harness.destroy_device_and_assert_clean();
 }
