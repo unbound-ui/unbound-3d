@@ -1,5 +1,6 @@
 pub mod i18n;
 pub mod lookdev_r2;
+pub mod lookdev_r5;
 pub mod scenes;
 pub mod settings;
 pub mod title_bar;
