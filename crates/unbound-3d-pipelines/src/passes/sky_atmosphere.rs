@@ -1,3 +1,5 @@
+use core::mem::{offset_of, size_of};
+
 use bytemuck::{Pod, Zeroable};
 use serde::{Deserialize, Serialize};
 use unbound_3d_core::{CameraProjection, CameraState, CullMode, FrontFace};
@@ -23,6 +25,120 @@ struct SkyAtmospherePushConstants {
     horizon_tint_mie_g: [f32; 4],
     ground_color_disc_intensity: [f32; 4],
     atmosphere_params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable, Serialize, Deserialize)]
+pub struct SkyAtmosphereCouplingParams {
+    pub sun_direction: [f32; 3],
+    pub sun_elevation: f32,
+    pub sun_transmittance: [f32; 3],
+    pub sun_above_horizon: f32,
+    pub sun_direct_radiance: [f32; 3],
+    pub day_factor: f32,
+    pub ambient_zenith_radiance: [f32; 3],
+    pub twilight_factor: f32,
+    pub ambient_horizon_radiance: [f32; 3],
+    pub mie_anisotropy: f32,
+    pub ambient_ground_radiance: [f32; 3],
+    pub sky_luminance_scale: f32,
+}
+
+const _: () = {
+    assert!(size_of::<SkyAtmosphereCouplingParams>() == 96);
+    assert!(offset_of!(SkyAtmosphereCouplingParams, sun_direction) == 0);
+    assert!(offset_of!(SkyAtmosphereCouplingParams, sun_transmittance) == 16);
+    assert!(offset_of!(SkyAtmosphereCouplingParams, sun_direct_radiance) == 32);
+    assert!(offset_of!(SkyAtmosphereCouplingParams, ambient_zenith_radiance) == 48);
+    assert!(offset_of!(SkyAtmosphereCouplingParams, ambient_horizon_radiance) == 64);
+    assert!(offset_of!(SkyAtmosphereCouplingParams, ambient_ground_radiance) == 80);
+};
+
+impl SkyAtmosphereCouplingParams {
+    pub fn validate(&self) -> RenderResult<()> {
+        if !self.sun_direction.iter().all(|v| v.is_finite()) {
+            return Err(RenderError::InvalidInput(
+                "sky_atmosphere coupling sun_direction must be finite".to_owned(),
+            ));
+        }
+        let len_sq = dot3(self.sun_direction, self.sun_direction);
+        if !len_sq.is_finite() || len_sq <= 1e-12 {
+            return Err(RenderError::InvalidInput(
+                "sky_atmosphere coupling sun_direction must be non-zero".to_owned(),
+            ));
+        }
+        for (label, rgb) in [
+            ("sun_transmittance", self.sun_transmittance),
+            ("sun_direct_radiance", self.sun_direct_radiance),
+            ("ambient_zenith_radiance", self.ambient_zenith_radiance),
+            ("ambient_horizon_radiance", self.ambient_horizon_radiance),
+            ("ambient_ground_radiance", self.ambient_ground_radiance),
+        ] {
+            if !rgb.iter().all(|c| c.is_finite() && *c >= 0.0) {
+                return Err(RenderError::InvalidInput(format!(
+                    "sky_atmosphere coupling {label} ({rgb:?}) must be finite and >= 0.0"
+                )));
+            }
+        }
+        if !self.sun_transmittance.iter().all(|c| *c <= 1.0) {
+            return Err(RenderError::InvalidInput(format!(
+                "sky_atmosphere coupling sun_transmittance ({:?}) must be <= 1.0",
+                self.sun_transmittance
+            )));
+        }
+        for (label, scalar) in [
+            ("sun_above_horizon", self.sun_above_horizon),
+            ("day_factor", self.day_factor),
+            ("twilight_factor", self.twilight_factor),
+        ] {
+            if !scalar.is_finite() || !(0.0..=1.0).contains(&scalar) {
+                return Err(RenderError::InvalidInput(format!(
+                    "sky_atmosphere coupling {label} ({scalar}) must be in [0.0, 1.0]"
+                )));
+            }
+        }
+        if !self.sun_elevation.is_finite() || !(-1.0..=1.0).contains(&self.sun_elevation) {
+            return Err(RenderError::InvalidInput(format!(
+                "sky_atmosphere coupling sun_elevation ({}) must be in [-1.0, 1.0]",
+                self.sun_elevation
+            )));
+        }
+        if !self.mie_anisotropy.is_finite() || !(-0.99..=0.99).contains(&self.mie_anisotropy) {
+            return Err(RenderError::InvalidInput(format!(
+                "sky_atmosphere coupling mie_anisotropy ({}) must be in [-0.99, 0.99]",
+                self.mie_anisotropy
+            )));
+        }
+        if !self.sky_luminance_scale.is_finite() || self.sky_luminance_scale < 0.0 {
+            return Err(RenderError::InvalidInput(format!(
+                "sky_atmosphere coupling sky_luminance_scale ({}) must be finite and >= 0.0",
+                self.sky_luminance_scale
+            )));
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn sample_ambient_hemisphere(&self, normal_y: f32) -> [f32; 3] {
+        let ny = if normal_y.is_finite() {
+            normal_y.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        if ny >= 0.0 {
+            lerp3(
+                self.ambient_horizon_radiance,
+                self.ambient_zenith_radiance,
+                ny,
+            )
+        } else {
+            lerp3(
+                self.ambient_horizon_radiance,
+                self.ambient_ground_radiance,
+                -ny,
+            )
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -85,6 +201,11 @@ impl SkyAtmosphereConfig {
     #[must_use]
     pub fn normalized_sun_direction(&self) -> [f32; 3] {
         normalize3(self.sun_direction, [0.0, 1.0, 0.0])
+    }
+
+    #[must_use]
+    pub fn to_coupling_params(&self) -> SkyAtmosphereCouplingParams {
+        evaluate_sky_coupling(self)
     }
 
     #[must_use]
@@ -225,6 +346,11 @@ impl SkyAtmospherePart {
     #[must_use]
     pub const fn config(&self) -> &SkyAtmosphereConfig {
         &self.config
+    }
+
+    #[must_use]
+    pub fn coupling_params(&self) -> SkyAtmosphereCouplingParams {
+        evaluate_sky_coupling(&self.config)
     }
 
     pub fn set_sun_direction(&mut self, sun_direction: [f32; 3]) -> RenderResult<()> {
@@ -389,6 +515,115 @@ impl SkyAtmospherePart {
             depth_canvas,
             pipeline,
         })
+    }
+}
+
+#[must_use]
+pub fn evaluate_sky_transmittance(sun_direction: [f32; 3]) -> [f32; 3] {
+    let sun_dir = normalize3(sun_direction, [0.0, 1.0, 0.0]);
+    let sun_air_mass = 1.0 / (sun_dir[1].max(0.0) + 0.14);
+    [
+        (-0.058 * sun_air_mass * 0.55).exp(),
+        (-0.135 * sun_air_mass * 0.55).exp(),
+        (-0.331 * sun_air_mass * 0.55).exp(),
+    ]
+}
+
+#[must_use]
+pub fn evaluate_sky_coupling(config: &SkyAtmosphereConfig) -> SkyAtmosphereCouplingParams {
+    let sun_dir = config.normalized_sun_direction();
+    let sun_elev = sun_dir[1].clamp(-1.0, 1.0);
+    let day_factor = smoothstep(-0.12, 0.32, sun_elev);
+    let twilight_factor =
+        smoothstep(-0.22, 0.05, sun_elev) * (1.0 - smoothstep(0.08, 0.50, sun_elev));
+    let sun_above_horizon = smoothstep(-0.04, 0.04, sun_elev);
+    let sun_transmittance = evaluate_sky_transmittance(sun_dir);
+
+    let noon_zenith = [
+        config.zenith_tint[0].max(0.0) * 0.14,
+        config.zenith_tint[1].max(0.0) * 0.38,
+        config.zenith_tint[2].max(0.0) * 0.92,
+    ];
+    let twilight_zenith = [
+        config.zenith_tint[0].max(0.0) * 0.08,
+        config.zenith_tint[1].max(0.0) * 0.12,
+        config.zenith_tint[2].max(0.0) * 0.30,
+    ];
+    let base_zenith = lerp3([0.012, 0.018, 0.045], noon_zenith, day_factor);
+    let zenith_color = [
+        base_zenith[0] + twilight_zenith[0] * twilight_factor * 0.65,
+        base_zenith[1] + twilight_zenith[1] * twilight_factor * 0.65,
+        base_zenith[2] + twilight_zenith[2] * twilight_factor * 0.65,
+    ];
+
+    let day_horizon = [
+        config.horizon_tint[0].max(0.0) * 0.55,
+        config.horizon_tint[1].max(0.0) * 0.72,
+        config.horizon_tint[2].max(0.0) * 0.92,
+    ];
+    let sunset_horizon = [
+        config.horizon_tint[0].max(0.0) * 1.35,
+        config.horizon_tint[1].max(0.0) * 0.52,
+        config.horizon_tint[2].max(0.0) * 0.18,
+    ];
+    let base_horizon = lerp3([0.025, 0.032, 0.060], day_horizon, day_factor);
+    let horizon_color = [
+        base_horizon[0] + sunset_horizon[0] * twilight_factor * 1.15,
+        base_horizon[1] + sunset_horizon[1] * twilight_factor * 1.15,
+        base_horizon[2] + sunset_horizon[2] * twilight_factor * 1.15,
+    ];
+
+    let rayleigh_strength = config.rayleigh_strength.max(0.0);
+    let sun_intensity = config.sun_intensity.max(0.0);
+    let scale = config.exposure.max(0.0) * config.sky_luminance_scale.max(0.0);
+    let direct_scale = sun_intensity * sun_above_horizon * scale;
+    let sky_scale = rayleigh_strength * sun_intensity * scale;
+    let ground_day = 0.12 + 0.88 * day_factor;
+
+    SkyAtmosphereCouplingParams {
+        sun_direction: sun_dir,
+        sun_elevation: sun_elev,
+        sun_transmittance,
+        sun_above_horizon,
+        sun_direct_radiance: [
+            (sun_transmittance[0] * direct_scale).max(0.0),
+            (sun_transmittance[1] * direct_scale).max(0.0),
+            (sun_transmittance[2] * direct_scale).max(0.0),
+        ],
+        day_factor,
+        ambient_zenith_radiance: [
+            (zenith_color[0] * sky_scale).max(0.0),
+            (zenith_color[1] * sky_scale).max(0.0),
+            (zenith_color[2] * sky_scale).max(0.0),
+        ],
+        twilight_factor,
+        ambient_horizon_radiance: [
+            (horizon_color[0] * sky_scale).max(0.0),
+            (horizon_color[1] * sky_scale).max(0.0),
+            (horizon_color[2] * sky_scale).max(0.0),
+        ],
+        mie_anisotropy: config.mie_anisotropy.clamp(-0.95, 0.95),
+        ambient_ground_radiance: [
+            (config.ground_color[0].max(0.0)
+                * ground_day
+                * (0.45 + 0.55 * sun_transmittance[0])
+                * sun_intensity
+                * scale)
+                .max(0.0),
+            (config.ground_color[1].max(0.0)
+                * ground_day
+                * (0.45 + 0.55 * sun_transmittance[1])
+                * sun_intensity
+                * scale)
+                .max(0.0),
+            (config.ground_color[2].max(0.0)
+                * ground_day
+                * (0.45 + 0.55 * sun_transmittance[2])
+                * sun_intensity
+                * scale)
+                .max(0.0),
+        ],
+        sky_luminance_scale: scale,
     }
 }
 
@@ -576,6 +811,14 @@ fn build_push_constants(
             0.0,
         ],
     }
+}
+
+fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
 }
 
 fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
@@ -842,7 +1085,10 @@ mod tests {
         StrategyFramePlan,
     };
 
-    use super::{SkyAtmosphereConfig, SkyAtmospherePart, evaluate_sky_radiance};
+    use super::{
+        SkyAtmosphereConfig, SkyAtmospherePart, evaluate_sky_coupling, evaluate_sky_radiance,
+        evaluate_sky_transmittance,
+    };
 
     #[test]
     fn sky_atmosphere_validates_config_and_attaches_with_and_without_depth() {
@@ -952,5 +1198,48 @@ mod tests {
         assert!(ibl_sunset.validate().is_ok());
         assert!(ibl_noon.zenith_color[2] > ibl_noon.zenith_color[0]);
         assert!(ibl_sunset.horizon_color[0] > ibl_sunset.horizon_color[2]);
+    }
+
+    #[test]
+    fn sky_coupling_params_match_atmosphere_physics_across_elevations() {
+        let noon = SkyAtmosphereConfig::noon();
+        let sunset = SkyAtmosphereConfig::sunset();
+        let night = SkyAtmosphereConfig::from_sun_direction([0.0, -0.35, -0.94]);
+
+        let noon_part = SkyAtmospherePart::new(noon.clone()).expect("valid noon");
+        let noon_coupling = noon_part.coupling_params();
+        let sunset_coupling = sunset.to_coupling_params();
+        let night_coupling = evaluate_sky_coupling(&night);
+
+        assert_eq!(noon_coupling, evaluate_sky_coupling(&noon));
+        assert!(noon_coupling.validate().is_ok());
+        assert!(sunset_coupling.validate().is_ok());
+        assert!(night_coupling.validate().is_ok());
+
+        let noon_t = evaluate_sky_transmittance(noon.sun_direction);
+        for c in 0..3 {
+            assert!((noon_coupling.sun_transmittance[c] - noon_t[c]).abs() < 1e-5);
+        }
+        assert!(noon_coupling.sun_transmittance[2] > sunset_coupling.sun_transmittance[2]);
+        assert!(sunset_coupling.sun_transmittance[0] > sunset_coupling.sun_transmittance[2]);
+        assert!(noon_coupling.sun_direct_radiance[2] > sunset_coupling.sun_direct_radiance[2]);
+        assert_eq!(night_coupling.sun_above_horizon, 0.0);
+        assert_eq!(night_coupling.sun_direct_radiance, [0.0, 0.0, 0.0]);
+        assert!(
+            noon_coupling.ambient_zenith_radiance[2] > noon_coupling.ambient_zenith_radiance[0]
+        );
+        assert!(
+            sunset_coupling.ambient_horizon_radiance[0]
+                > sunset_coupling.ambient_horizon_radiance[2]
+        );
+
+        let top = noon_coupling.sample_ambient_hemisphere(1.0);
+        let mid = noon_coupling.sample_ambient_hemisphere(0.0);
+        let bot = noon_coupling.sample_ambient_hemisphere(-1.0);
+        for c in 0..3 {
+            assert!((top[c] - noon_coupling.ambient_zenith_radiance[c]).abs() < 1e-5);
+            assert!((mid[c] - noon_coupling.ambient_horizon_radiance[c]).abs() < 1e-5);
+            assert!((bot[c] - noon_coupling.ambient_ground_radiance[c]).abs() < 1e-5);
+        }
     }
 }
