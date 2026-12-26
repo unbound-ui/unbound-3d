@@ -8,16 +8,18 @@
 use std::collections::BTreeMap;
 
 use ash::vk;
+use unbound_3d_render::render_graph::{InspectablePassEntry, PassInspectionTarget};
 use unbound_3d_render::vk_helpers::{GpuImage, ImageBarrierDesc, ImageDesc, cmd_transition_image};
 use unbound_3d_render::{
-    CanvasDimension, CanvasFormat, CanvasLifetime, CanvasUsage, CompiledPipelineInfo,
-    CullingDiagnostics, DeviceContext, LoadOp, OutputColorContract, PassCommand, PassDesc,
-    PassExecutionContext, PassExecutionStats, PassKind, PassResourceAccess,
+    CanvasDimension, CanvasFormat, CanvasLifetime, CanvasUsage, CapturedCanvas,
+    CompiledPipelineInfo, CompiledRenderGraph, CullingDiagnostics, DeviceContext, LoadOp,
+    OutputColorContract, PassCaptureTarget, PassCommand, PassDesc, PassExecutionContext,
+    PassExecutionStats, PassKind, PassResourceAccess, PendingCaptureReadback,
     RenderDiagnosticsSnapshot, RenderError, RenderGraphExecutor, RenderPassDiagnostics,
     RenderPassStatus, RenderResourceDiagnostics, RenderResult, RenderStrategy, ShaderBindingDesc,
-    ShaderBindingKind, ShaderPipelineCache, ShaderPipelineDesc, ShaderPipelineHandle,
-    SimpleDrawResourceTable, StrategyFramePlan, build_pipeline_layout, record_dispatch_compute,
-    record_draw_command, shader_binding_kind_to_vk,
+    ShaderBindingKind, ShaderModuleDesc, ShaderPipelineCache, ShaderPipelineCacheKey,
+    ShaderPipelineDesc, ShaderPipelineHandle, SimpleDrawResourceTable, StrategyFramePlan,
+    build_pipeline_layout, record_dispatch_compute, record_draw_command, shader_binding_kind_to_vk,
 };
 
 pub use unbound_3d_pipelines::{DEFAULT_PBR_STRATEGY_NAME, DefaultPbrStrategy};
@@ -514,6 +516,27 @@ struct CachedCustomLayout {
     sorted_bindings: Vec<ShaderBindingDesc>,
 }
 
+/// 画风中立地在纯 CPU 侧枚举任意 [`StrategyFramePlan`] 的可检视中间画布列表。
+pub(crate) fn enumerate_plan_inspectable_passes(
+    plan: &StrategyFramePlan,
+    extent: (u32, u32),
+) -> RenderResult<Vec<InspectablePassEntry>> {
+    let compiled = CompiledRenderGraph::from_strategy_plan(
+        plan,
+        extent.0.max(1),
+        extent.1.max(1),
+        &BTreeMap::new(),
+    )?;
+    Ok(compiled.enumerate_inspectable_passes(plan))
+}
+
+/// 已在命令缓冲录制完毕、等待 GPU 帧代数完成以安全回读的中间 Pass 抓图条目。
+struct PendingHostCapture {
+    request_id: u64,
+    frame_index: u64,
+    pending: PendingCaptureReadback,
+}
+
 /// 宿主侧自定义 [`RenderStrategy`] 的真实 GPU 执行器（复用 `unbound-3d-render` 公开原语）。
 ///
 /// 负责在 `pre_render` 阶段通过 [`RenderGraphExecutor`] 与 [`ShaderPipelineCache`] 执行
@@ -526,6 +549,8 @@ pub(crate) struct CustomStrategyRunner {
     present_sampler: vk::Sampler,
     layouts: BTreeMap<CustomLayoutCacheKey, CachedCustomLayout>,
     retired_pools: Vec<(u64, vk::DescriptorPool)>,
+    pending_captures: Vec<PendingHostCapture>,
+    active_pipeline_keys: BTreeMap<usize, ShaderPipelineCacheKey>,
     present_set_layout: vk::DescriptorSetLayout,
     present_pipeline_layout: vk::PipelineLayout,
     present_pipelines: BTreeMap<(vk::Format, vk::Format, vk::SampleCountFlags), vk::Pipeline>,
@@ -600,6 +625,8 @@ impl CustomStrategyRunner {
             present_sampler,
             layouts: BTreeMap::new(),
             retired_pools: Vec::new(),
+            pending_captures: Vec::new(),
+            active_pipeline_keys: BTreeMap::new(),
             present_set_layout,
             present_pipeline_layout,
             present_pipelines: BTreeMap::new(),
@@ -607,7 +634,15 @@ impl CustomStrategyRunner {
         })
     }
 
-    /// 回收已完成帧代数 `<= completed_generation` 的临时描述符池。
+    /// 配置或清除零回读中间 Pass 实时检视目标（`None` 恢复正常主输出）。
+    pub(crate) fn set_active_inspection(
+        &mut self,
+        target: Option<PassInspectionTarget>,
+    ) -> RenderResult<()> {
+        self.executor.set_active_inspection(target)
+    }
+
+    /// 回收已完成帧代数 `<= completed_generation` 的临时描述符池与延迟退役管线。
     pub(crate) fn reclaim_retired(&mut self, completed_generation: u64) {
         let device = &self.ctx.device;
         let mut idx = 0;
@@ -621,6 +656,40 @@ impl CustomStrategyRunner {
                 idx += 1;
             }
         }
+        let _ = self.pipeline_cache.reclaim_retired_pipelines(device);
+    }
+
+    /// 回读所有 GPU 帧代数已完成的中间 Pass 抓图请求并立即释放对应 staging 缓冲。
+    pub(crate) fn drain_completed_captures(
+        &mut self,
+        completed_generation: u64,
+    ) -> Vec<(u64, u64, RenderResult<CapturedCanvas>)> {
+        let mut completed = Vec::new();
+        let mut idx = 0;
+        while idx < self.pending_captures.len() {
+            if self.pending_captures[idx].frame_index <= completed_generation {
+                let entry = self.pending_captures.remove(idx);
+                let result = entry.pending.read_and_destroy(&self.ctx.device);
+                completed.push((entry.request_id, entry.frame_index, result));
+            } else {
+                idx += 1;
+            }
+        }
+        completed
+    }
+
+    /// 在设备空闲（如 `on_detach`）时排空全部尚未回读的抓图请求。
+    pub(crate) fn drain_all_captures_idle(
+        &mut self,
+    ) -> Vec<(u64, u64, RenderResult<CapturedCanvas>)> {
+        let drained = core::mem::take(&mut self.pending_captures);
+        drained
+            .into_iter()
+            .map(|entry| {
+                let result = entry.pending.read_and_destroy(&self.ctx.device);
+                (entry.request_id, entry.frame_index, result)
+            })
+            .collect()
     }
 
     /// 返回当前自定义策略执行器在瞬态/历史画布池上占用的显存字节数。
@@ -634,16 +703,20 @@ impl CustomStrategyRunner {
         self.last_output_view = None;
     }
 
-    /// 在宿主 `pre_render` 命令缓冲区上执行完整的声明式 [`StrategyFramePlan`]。
+    /// 在宿主 `pre_render` 命令缓冲区上执行完整的声明式 [`StrategyFramePlan`]，
+    /// 支持零回读中间 Pass 实时检视、可选异步抓图拷贝录制与热重载着色器安全 PSO 热替换。
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn execute_plan(
         &mut self,
         cmd: vk::CommandBuffer,
         plan: &StrategyFramePlan,
         extent: (u32, u32),
         resource_table: &SimpleDrawResourceTable,
+        captures: &[(u64, PassCaptureTarget)],
+        shader_overrides: &BTreeMap<String, ShaderModuleDesc>,
         frame_index: u64,
         completed_generation: u64,
-    ) -> RenderResult<RenderDiagnosticsSnapshot> {
+    ) -> RenderResult<(RenderDiagnosticsSnapshot, Option<String>)> {
         self.reclaim_retired(completed_generation);
         self.last_output_view = None;
 
@@ -661,14 +734,54 @@ impl CustomStrategyRunner {
             )));
         }
 
-        // 预编译并缓存计划内所有管线布局与 PSO。
+        // 预编译并缓存计划内所有管线布局与 PSO；若存在热重载模块则尝试安全 PSO 热替换，失败时保留旧管线。
         let mut compiled_pipelines: Vec<CompiledPipelineInfo> =
             Vec::with_capacity(plan.pipelines.len());
         let mut layout_keys: Vec<CustomLayoutCacheKey> = Vec::with_capacity(plan.pipelines.len());
-        for desc in &plan.pipelines {
-            let key = self.ensure_layout(desc)?;
+        let mut hot_swap_warning: Option<String> = None;
+
+        for (p_idx, desc) in plan.pipelines.iter().enumerate() {
+            let effective_desc = apply_shader_overrides(desc, shader_overrides);
+            let key = self.ensure_layout(&effective_desc)?;
             let layout = self.layouts[&key].pipeline_layout;
-            let info = self.pipeline_cache.get_or_create(&self.ctx, desc, layout)?;
+            let desired_cache_key = effective_desc.cache_key();
+
+            let info = if let Some(&prev_cache_key) = self.active_pipeline_keys.get(&p_idx)
+                && prev_cache_key != desired_cache_key
+            {
+                match self.pipeline_cache.try_hot_swap_pipeline(
+                    &self.ctx,
+                    prev_cache_key,
+                    layout,
+                    &effective_desc,
+                    None,
+                ) {
+                    Ok(swapped) => {
+                        self.active_pipeline_keys.insert(p_idx, desired_cache_key);
+                        swapped.active
+                    }
+                    Err(err) => {
+                        hot_swap_warning = Some(format!(
+                            "pipeline #{p_idx} hot-swap failed (retained previous PSO): {err}"
+                        ));
+                        if let Some(prev_info) = self.pipeline_cache.lookup(prev_cache_key, layout)
+                        {
+                            prev_info
+                        } else {
+                            let fallback =
+                                self.pipeline_cache.get_or_create(&self.ctx, desc, layout)?;
+                            self.active_pipeline_keys.insert(p_idx, desc.cache_key());
+                            fallback
+                        }
+                    }
+                }
+            } else {
+                let compiled =
+                    self.pipeline_cache
+                        .get_or_create(&self.ctx, &effective_desc, layout)?;
+                self.active_pipeline_keys.insert(p_idx, desired_cache_key);
+                compiled
+            };
             compiled_pipelines.push(info);
             layout_keys.push(key);
         }
@@ -678,10 +791,18 @@ impl CustomStrategyRunner {
         let output_id = plan.output_canvas;
         let mut frame_pools: Vec<vk::DescriptorPool> = Vec::new();
         let mut output_image: Option<(vk::Image, vk::ImageView, PassResourceAccess)> = None;
+        let capture_targets: Vec<PassCaptureTarget> =
+            captures.iter().map(|(_, target)| target.clone()).collect();
+        let inspection_active = self.executor.active_inspection().is_some();
 
-        let snap_res = self
-            .executor
-            .execute_plan(cmd, plan, extent.0, extent.1, &[], |pass_ctx| {
+        let snap_res = self.executor.execute_plan_with_captures(
+            cmd,
+            plan,
+            extent.0,
+            extent.1,
+            &[],
+            &capture_targets,
+            |pass_ctx| {
                 let Some(pass_desc) = pass_ctx.pass_desc else {
                     return Ok(PassExecutionStats::default());
                 };
@@ -705,15 +826,29 @@ impl CustomStrategyRunner {
                     }
                 }
                 Ok(stats)
-            });
+            },
+        );
 
         for pool in frame_pools {
             self.retired_pools.push((frame_index, pool));
         }
 
-        let snap = snap_res?;
+        let (snap, pending_readbacks) = snap_res?;
+        for ((request_id, _), pending) in captures.iter().zip(pending_readbacks) {
+            self.pending_captures.push(PendingHostCapture {
+                request_id: *request_id,
+                frame_index,
+                pending,
+            });
+        }
 
-        if let Some((img, sampled_view, last_write_access)) = output_image {
+        if let Some((img, sampled_view, raw_last_write_access)) = output_image {
+            // 当启用了零回读中间 Pass 实时检视时，`debug_inspect_blit` 会作为最终颜色附件写入输出画布。
+            let last_write_access = if inspection_active {
+                PassResourceAccess::ColorAttachmentWrite
+            } else {
+                raw_last_write_access
+            };
             let (src_stage, src_access, old_layout) = match last_write_access {
                 PassResourceAccess::ColorAttachmentWrite => (
                     vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
@@ -755,7 +890,7 @@ impl CustomStrategyRunner {
             self.last_output_view = Some(sampled_view);
         }
 
-        Ok(snap)
+        Ok((snap, hot_swap_warning))
     }
 
     /// 在宿主 `HostManaged` 活跃动态渲染通道内将 `output_canvas` 1:1 采样绘制至宿主视口目标。
@@ -1040,6 +1175,10 @@ impl CustomStrategyRunner {
     pub(crate) fn destroy(&mut self) {
         let device = &self.ctx.device;
         self.last_output_view = None;
+        for pending in core::mem::take(&mut self.pending_captures) {
+            pending.pending.destroy(device);
+        }
+        self.active_pipeline_keys.clear();
         for (_, pipeline) in core::mem::take(&mut self.present_pipelines) {
             unsafe {
                 device.destroy_pipeline(pipeline, None);
@@ -1359,5 +1498,36 @@ fn custom_stage_mask_to_vk(mask: u32) -> vk::ShaderStageFlags {
         vk::ShaderStageFlags::ALL
     } else {
         flags
+    }
+}
+
+/// 若热重载着色器覆盖表命中某条管线的 `source_label`，返回替换后的管线描述副本。
+fn apply_shader_overrides(
+    desc: &ShaderPipelineDesc,
+    overrides: &BTreeMap<String, ShaderModuleDesc>,
+) -> ShaderPipelineDesc {
+    if overrides.is_empty() {
+        return desc.clone();
+    }
+    match desc {
+        ShaderPipelineDesc::Graphics(g) => {
+            let mut next = g.clone();
+            if let Some(updated) = overrides.get(&next.vertex_shader.source_label) {
+                next.vertex_shader = updated.clone();
+            }
+            if let Some(ref mut frag) = next.fragment_shader
+                && let Some(updated) = overrides.get(&frag.source_label)
+            {
+                *frag = updated.clone();
+            }
+            ShaderPipelineDesc::Graphics(next)
+        }
+        ShaderPipelineDesc::Compute(c) => {
+            let mut next = c.clone();
+            if let Some(updated) = overrides.get(&next.compute_shader.source_label) {
+                next.compute_shader = updated.clone();
+            }
+            ShaderPipelineDesc::Compute(next)
+        }
     }
 }

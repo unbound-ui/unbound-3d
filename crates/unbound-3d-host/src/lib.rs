@@ -16,6 +16,7 @@ pub mod shared_assets;
 pub mod strategy;
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -23,7 +24,8 @@ use ash::vk;
 pub use shared_assets::{SharedAssetDiagnostics, SharedHostAssetPool};
 use strategy::{
     CustomStrategyRunner, ViewportTransientCanvases, build_strategy_diagnostics,
-    extract_output_clear_color_srgb, validate_strategy_output_contract,
+    enumerate_plan_inspectable_passes, extract_output_clear_color_srgb,
+    validate_strategy_output_contract,
 };
 pub use strategy::{DEFAULT_PBR_STRATEGY_NAME, DefaultPbrStrategy};
 pub use unbound_3d_core::{BoundsMode, Mat3x4, SkinVertex};
@@ -32,12 +34,20 @@ use unbound_3d_core::{
     FrameVertexUpdate, FrontFace, LightingConfig, MeshData, OrbitCamera, RenderQualityTier, UpAxis,
 };
 use unbound_3d_pipelines::{PbrRenderer, RenderPassInput};
+pub use unbound_3d_render::render_graph::{
+    InspectablePassEntry, PassChannelRemap, PassInspectionTarget,
+};
+pub use unbound_3d_render::shader_toolchain::{
+    ShaderDependencyGraph, ShaderEntryReloadStatus, ShaderHotReloadStatus, ShaderReloadErrorSummary,
+};
 pub use unbound_3d_render::{
     BindlessBufferHandle, BindlessResourcePool, BindlessSamplerHandle, BindlessTextureHandle,
-    CullingDiagnostics, FrameGeneration, MaterialHandle, MeshId, OutputColorContract,
-    RenderDiagnosticsSnapshot, RenderLayerMask, RenderPassDiagnostics, RenderPassStatus,
-    RenderResourceDiagnostics, RenderStrategy, SceneInstance, StrategyFrameInput,
-    StrategyFramePlan,
+    CapturedCanvas, CapturedCanvasSummary, CullingDiagnostics, FrameGeneration, MaterialHandle,
+    MeshId, OutputColorContract, PassCaptureTarget, RenderDiagnosticsSnapshot, RenderLayerMask,
+    RenderPassDiagnostics, RenderPassStatus, RenderResourceDiagnostics, RenderResult,
+    RenderStrategy, SceneInstance, ShaderDiagnostic, ShaderHotReloader, ShaderModuleDesc,
+    ShaderReloadEvent, ShaderReloadPolicy, ShaderStage, ShaderToolchainError, ShaderWatchSpec,
+    SlangOptimizationLevel, SlangcToolchain, StrategyFrameInput, StrategyFramePlan,
 };
 use unbound_3d_render::{CanvasFormat, DeviceContext, RenderError, TextureRgba8};
 use unbound_app::ViewportPassFactory;
@@ -49,6 +59,19 @@ use unbound_ui::desktop::ViewportPassRegistrar;
 
 /// 宿主 3D 视口场景共享句柄别名（等价于 [`Viewport3DHostController`]）。
 pub type Scene3DHandle = Viewport3DHostController;
+
+/// 单次中间 Pass 离屏抓图完成后的快照结果（含原始像素回读与确定性观测摘要）。
+#[derive(Debug, Clone)]
+pub struct PassCaptureSnapshot {
+    /// 由 [`Viewport3DHostController::capture_pass_snapshot`] 分配的请求编号。
+    pub request_id: u64,
+    /// 实际录制该抓图拷贝的帧号。
+    pub frame_index: u64,
+    /// GPU 回读的原始画布像素载荷。
+    pub canvas: CapturedCanvas,
+    /// 预计算的确定性摘要（尺寸、像素格式与 64 位 FNV-1a 哈希）。
+    pub summary: CapturedCanvasSummary,
+}
 
 /// 宿主桥接运行时诊断快照（用于 VRAM 观测与 `DeviceLost` 恢复验证）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -409,6 +432,10 @@ pub struct HostSceneSnapshot {
     pub strategy_revision: u64,
     /// 共享资产池中当前注册的通用材质数量。
     pub material_count: usize,
+    /// 当前调试层可见性掩码（默认 [`RenderLayerMask::ALL`]）。
+    pub debug_layer_visibility_mask: RenderLayerMask,
+    /// 当前激活的零回读中间 Pass 实时检视目标（`None` 表示正常 Beauty 输出）。
+    pub active_pass_inspection: Option<PassInspectionTarget>,
 }
 
 struct HostSceneState {
@@ -437,6 +464,16 @@ struct HostSceneState {
     wireframe_opacity: f32,
     roughness_override: Option<f32>,
     metallic_override: Option<f32>,
+    debug_layer_visibility_mask: RenderLayerMask,
+    active_pass_inspection: Option<PassInspectionTarget>,
+    last_viewport_extent: Option<(u32, u32)>,
+    next_capture_request_id: u64,
+    pending_capture_requests: Vec<(u64, PassCaptureTarget)>,
+    completed_captures: Vec<PassCaptureSnapshot>,
+    last_captured_snapshot: Option<PassCaptureSnapshot>,
+    shader_reloader: Option<ShaderHotReloader>,
+    hot_reloaded_shaders: BTreeMap<String, ShaderModuleDesc>,
+    last_shader_reload_status: ShaderHotReloadStatus,
     strategy: Box<dyn RenderStrategy>,
     is_default_pbr_strategy: bool,
     strategy_revision: u64,
@@ -444,6 +481,33 @@ struct HostSceneState {
     diagnostics: HostDiagnosticsSnapshot,
     last_render_diagnostics: RenderDiagnosticsSnapshot,
     last_error: Option<String>,
+}
+
+fn empty_shader_reload_status() -> ShaderHotReloadStatus {
+    ShaderHotReloadStatus {
+        watched_count: 0,
+        pending_compilations: 0,
+        total_reloads_succeeded: 0,
+        total_reloads_failed: 0,
+        last_compile_duration_ms: None,
+        last_error: None,
+        entries: Vec::new(),
+    }
+}
+
+fn filter_instances_by_layer_mask(
+    instances: &[SceneInstance],
+    mask: RenderLayerMask,
+) -> Vec<SceneInstance> {
+    if mask == RenderLayerMask::ALL {
+        instances.to_vec()
+    } else {
+        instances
+            .iter()
+            .filter(|inst| inst.layer_mask.intersects(mask))
+            .cloned()
+            .collect()
+    }
 }
 
 fn lock_state(state: &Mutex<HostSceneState>) -> std::sync::MutexGuard<'_, HostSceneState> {
@@ -480,6 +544,16 @@ impl Default for HostSceneState {
             wireframe_opacity: 0.75,
             roughness_override: None,
             metallic_override: None,
+            debug_layer_visibility_mask: RenderLayerMask::ALL,
+            active_pass_inspection: None,
+            last_viewport_extent: None,
+            next_capture_request_id: 1,
+            pending_capture_requests: Vec::new(),
+            completed_captures: Vec::new(),
+            last_captured_snapshot: None,
+            shader_reloader: None,
+            hot_reloaded_shaders: BTreeMap::new(),
+            last_shader_reload_status: empty_shader_reload_status(),
             strategy: Box::new(DefaultPbrStrategy::new()),
             is_default_pbr_strategy: true,
             strategy_revision: 0,
@@ -600,6 +674,259 @@ impl Viewport3DHostController {
     #[must_use]
     pub fn last_strategy_plan(&self) -> Option<StrategyFramePlan> {
         lock_state(&self.state).last_strategy_plan.clone()
+    }
+
+    /// 画风中立地枚举当前视口 [`RenderStrategy`] 产出的全部可检视中间画布列表。
+    ///
+    /// 若尚未渲染过任何帧，则基于当前影子状态在纯 CPU 侧自动构建并编译一帧计划以完成枚举，
+    /// 严禁硬编码任何 PBR Pass 名称。
+    #[must_use]
+    pub fn list_inspectable_passes(&self) -> Vec<InspectablePassEntry> {
+        let mut state = lock_state(&self.state);
+        let extent = state.last_viewport_extent.unwrap_or((1280, 720));
+        if let Some(ref plan) = state.last_strategy_plan {
+            return enumerate_plan_inspectable_passes(plan, extent).unwrap_or_default();
+        }
+        let camera = state.camera_override.unwrap_or_default();
+        let render_scale =
+            sanitize_render_scale_override(state.render_scale_override).unwrap_or(1.0);
+        let input = StrategyFrameInput {
+            viewport_width: extent.0.max(1),
+            viewport_height: extent.1.max(1),
+            render_scale,
+            frame_index: 0,
+            frame_generation: FrameGeneration::new(0),
+            delta_seconds: 0.0,
+            camera,
+            output_canvas_name: "output_color".to_owned(),
+            output_format: CanvasFormat::Rgba8Unorm,
+            prev_view_proj: None,
+            jitter_ndc: [0.0, 0.0],
+            prev_jitter_ndc: [0.0, 0.0],
+        };
+        let Ok(plan) = state.strategy.build_frame_plan(&input) else {
+            return Vec::new();
+        };
+        if plan.validate().is_err() {
+            return Vec::new();
+        }
+        enumerate_plan_inspectable_passes(&plan, extent).unwrap_or_default()
+    }
+
+    /// 配置或关闭零回读中间 Pass 实时检视目标（`None` 恢复正常 Beauty 主输出）。
+    ///
+    /// 传入非法目标（空 Pass/画布名、非法深度裁剪范围或非正 HDR 亮度上限）时立即 Fail-Fast 报错，
+    /// 不修改当前已生效状态。
+    pub fn set_pass_inspection(&self, target: Option<PassInspectionTarget>) -> RenderResult<()> {
+        if let Some(ref spec) = target {
+            spec.validate()?;
+        }
+        let mut state = lock_state(&self.state);
+        state.active_pass_inspection = target;
+        Ok(())
+    }
+
+    /// 返回当前激活的零回读中间 Pass 实时检视目标（`None` 表示正常 Beauty 输出）。
+    #[must_use]
+    pub fn active_pass_inspection(&self) -> Option<PassInspectionTarget> {
+        lock_state(&self.state).active_pass_inspection.clone()
+    }
+
+    /// 请求在下一帧抓取指定中间 Pass 输出画布的离屏快照，返回单调递增的请求编号。
+    ///
+    /// 抓图拷贝将在 `pre_render` 命令缓冲中录制，并在 GPU 完成对应帧代数后安全回读；
+    /// 调用方可通过 [`Self::poll_captured_snapshots`] 或 [`Self::last_captured_snapshot`] 取回结果。
+    pub fn capture_pass_snapshot(&self, target: PassCaptureTarget) -> RenderResult<u64> {
+        if target.pass_name.trim().is_empty() {
+            return Err(RenderError::InvalidInput(
+                "capture target pass_name must not be empty".to_owned(),
+            ));
+        }
+        if let Some(ref canvas_name) = target.canvas_name
+            && canvas_name.trim().is_empty()
+        {
+            return Err(RenderError::InvalidInput(
+                "capture target canvas_name must not be empty".to_owned(),
+            ));
+        }
+        let mut state = lock_state(&self.state);
+        let request_id = state.next_capture_request_id;
+        state.next_capture_request_id = state.next_capture_request_id.saturating_add(1);
+        state.pending_capture_requests.push((request_id, target));
+        Ok(request_id)
+    }
+
+    /// 排空并返回所有已由 GPU 回读完成的中间 Pass 快照列表。
+    #[must_use]
+    pub fn poll_captured_snapshots(&self) -> Vec<PassCaptureSnapshot> {
+        let mut state = lock_state(&self.state);
+        core::mem::take(&mut state.completed_captures)
+    }
+
+    /// 返回最近一次完成的中间 Pass 快照（便于调试面板持续展示摘要）。
+    #[must_use]
+    pub fn last_captured_snapshot(&self) -> Option<PassCaptureSnapshot> {
+        lock_state(&self.state).last_captured_snapshot.clone()
+    }
+
+    /// 返回当前排队等待 GPU 执行的抓图请求数量。
+    #[must_use]
+    pub fn pending_capture_count(&self) -> usize {
+        lock_state(&self.state).pending_capture_requests.len()
+    }
+
+    /// 设置调试层可见性掩码（默认 [`RenderLayerMask::ALL`] 全部可见）。
+    ///
+    /// 仅与该掩码相交的 [`SceneInstance`] 会被提交至当前视口渲染，立即触发实例修订号递增。
+    pub fn set_debug_layer_visibility_mask(&self, mask: RenderLayerMask) {
+        let mut state = lock_state(&self.state);
+        if state.debug_layer_visibility_mask != mask {
+            state.debug_layer_visibility_mask = mask;
+            state.instances_revision = state.instances_revision.wrapping_add(1);
+        }
+    }
+
+    /// 返回当前生效的调试层可见性掩码。
+    #[must_use]
+    pub fn debug_layer_visibility_mask(&self) -> RenderLayerMask {
+        lock_state(&self.state).debug_layer_visibility_mask
+    }
+
+    /// 返回按当前 [`Self::debug_layer_visibility_mask`] 过滤后的可见场景实例副本（用于 CPU 确定性校验）。
+    #[must_use]
+    pub fn visible_instances_for_debug_mask(&self) -> Vec<SceneInstance> {
+        let state = lock_state(&self.state);
+        filter_instances_by_layer_mask(&state.instances, state.debug_layer_visibility_mask)
+    }
+
+    /// 挂载外部构造的 [`ShaderHotReloader`] 实例（不引入 OS 文件监控依赖）。
+    pub fn attach_shader_hot_reloader(&self, reloader: ShaderHotReloader) {
+        let mut state = lock_state(&self.state);
+        state.last_shader_reload_status = reloader.status();
+        state.shader_reloader = Some(reloader);
+    }
+
+    /// 使用指定 [`SlangcToolchain`] 初始化内置异步 [`ShaderHotReloader`]。
+    pub fn configure_shader_hot_reload(&self, toolchain: SlangcToolchain) {
+        self.attach_shader_hot_reloader(ShaderHotReloader::new(toolchain));
+    }
+
+    /// 卸载当前挂载的 [`ShaderHotReloader`] 并清空热重载模块覆盖缓存。
+    pub fn detach_shader_hot_reloader(&self) {
+        let mut state = lock_state(&self.state);
+        state.shader_reloader = None;
+        state.hot_reloaded_shaders.clear();
+        state.last_shader_reload_status = empty_shader_reload_status();
+    }
+
+    /// 注册受监控的 `.slang` 着色器并立即编译初始版本（要求已挂载热重载器）。
+    pub fn register_watched_shader(
+        &self,
+        spec: ShaderWatchSpec,
+    ) -> Result<u64, ShaderToolchainError> {
+        let mut state = lock_state(&self.state);
+        let reloader = state.shader_reloader.as_mut().ok_or_else(|| {
+            ShaderToolchainError::InvalidRequest("shader hot reloader is not attached".to_owned())
+        })?;
+        let shader_id = spec.id.clone();
+        let _ = reloader.register_and_compile(spec)?;
+        let ver = reloader.current_version(&shader_id).unwrap_or(1);
+        state.last_shader_reload_status = reloader.status();
+        Ok(ver)
+    }
+
+    /// 注册已有初始 SPIR-V 模块的受监控 `.slang` 着色器（不触发阻塞编译）。
+    pub fn register_watched_shader_with_initial(
+        &self,
+        spec: ShaderWatchSpec,
+        initial_module: ShaderModuleDesc,
+    ) -> Result<(), ShaderToolchainError> {
+        let mut state = lock_state(&self.state);
+        let reloader = state.shader_reloader.as_mut().ok_or_else(|| {
+            ShaderToolchainError::InvalidRequest("shader hot reloader is not attached".to_owned())
+        })?;
+        reloader.register_with_initial_module(spec, initial_module)?;
+        state.last_shader_reload_status = reloader.status();
+        Ok(())
+    }
+
+    /// 向热重载依赖图推送变更文件路径（宿主中立，零 OS watcher 依赖），
+    /// 仅异步增量重编受影响的入口着色器，返回本次入队的着色器 ID 列表。
+    #[must_use]
+    pub fn notify_shader_paths_changed(&self, changed_paths: &[PathBuf]) -> Vec<String> {
+        let mut state = lock_state(&self.state);
+        let Some(reloader) = state.shader_reloader.as_mut() else {
+            return Vec::new();
+        };
+        let queued = reloader.notify_paths_changed(changed_paths);
+        state.last_shader_reload_status = reloader.status();
+        queued
+    }
+
+    /// 手动触发指定着色器的后台异步重编译。
+    pub fn trigger_shader_reload(&self, id: &str) -> Result<u64, ShaderToolchainError> {
+        let mut state = lock_state(&self.state);
+        let reloader = state.shader_reloader.as_mut().ok_or_else(|| {
+            ShaderToolchainError::InvalidRequest("shader hot reloader is not attached".to_owned())
+        })?;
+        let ver = reloader.enqueue_async_reload(id)?;
+        state.last_shader_reload_status = reloader.status();
+        Ok(ver)
+    }
+
+    /// 手动触发全部已注册着色器的后台异步重编译（供调试面板一键重载按钮调用）。
+    #[must_use]
+    pub fn trigger_shader_reload_all(&self) -> Vec<String> {
+        let mut state = lock_state(&self.state);
+        let Some(reloader) = state.shader_reloader.as_mut() else {
+            return Vec::new();
+        };
+        let ids: Vec<String> = reloader
+            .status()
+            .entries
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect();
+        let mut queued = Vec::new();
+        for id in ids {
+            if reloader.enqueue_async_reload(&id).is_ok() {
+                queued.push(id);
+            }
+        }
+        state.last_shader_reload_status = reloader.status();
+        queued
+    }
+
+    /// 非阻塞轮询后台 Slang 异步编译结果；编译成功时自动更新热替换覆盖表并同步状态快照，
+    /// 编译失败时保留上一版有效模块并输出结构化诊断。
+    #[must_use]
+    pub fn poll_shader_hot_reload(&self) -> Vec<ShaderReloadEvent> {
+        let mut state = lock_state(&self.state);
+        let Some(reloader) = state.shader_reloader.as_mut() else {
+            return Vec::new();
+        };
+        let events = reloader.poll_async_results();
+        let status = reloader.status();
+        for event in &events {
+            if let ShaderReloadEvent::Updated { id, module, .. } = event {
+                state
+                    .hot_reloaded_shaders
+                    .insert(id.clone(), module.clone());
+            }
+        }
+        state.last_shader_reload_status = status;
+        events
+    }
+
+    /// 返回结构化 Slang 热重载状态快照（含受监控数量、编译中任务数、成败计数与结构化错误诊断）。
+    #[must_use]
+    pub fn shader_reload_status(&self) -> ShaderHotReloadStatus {
+        let state = lock_state(&self.state);
+        if let Some(ref reloader) = state.shader_reloader {
+            reloader.status()
+        } else {
+            state.last_shader_reload_status.clone()
+        }
     }
 
     /// 自定义 DevTools VRAM 盘点使用的调试标签。
@@ -940,6 +1267,8 @@ impl Viewport3DHostController {
             active_strategy_name: state.strategy.name().to_owned(),
             strategy_revision: state.strategy_revision,
             material_count,
+            debug_layer_visibility_mask: state.debug_layer_visibility_mask,
+            active_pass_inspection: state.active_pass_inspection.clone(),
         }
     }
 
@@ -1111,6 +1440,7 @@ impl CustomViewportPass for Unbound3DViewportPass {
             vert_rev,
             instances_snapshot,
             instances_rev,
+            debug_layer_mask,
         ) = {
             let state = lock_state(&self.state);
             (
@@ -1121,6 +1451,7 @@ impl CustomViewportPass for Unbound3DViewportPass {
                 state.vertex_revision,
                 Arc::clone(&state.instances),
                 state.instances_revision,
+                state.debug_layer_visibility_mask,
             )
         };
 
@@ -1172,8 +1503,10 @@ impl CustomViewportPass for Unbound3DViewportPass {
                     self.synced_pool_meshes
                         .insert(mesh_id, (entry.mesh_revision, entry.vertex_revision));
                 }
-                if !instances_snapshot.is_empty() {
-                    renderer.set_instances(&instances_snapshot);
+                let filtered_instances =
+                    filter_instances_by_layer_mask(&instances_snapshot, debug_layer_mask);
+                if !filtered_instances.is_empty() {
+                    renderer.set_instances(&filtered_instances);
                 }
                 self.synced_instances_revision = instances_rev;
                 if !skin_matrices_snapshot.is_empty() {
@@ -1222,7 +1555,9 @@ impl CustomViewportPass for Unbound3DViewportPass {
     }
 
     fn on_detach(&mut self, _dev: &ViewportDeviceContext<'_>) {
+        let mut drained_captures = Vec::new();
         if let Some(mut runner) = self.custom_runner.take() {
+            drained_captures = runner.drain_all_captures_idle();
             runner.destroy();
         }
         if let Some(ref device_ctx) = self.device_ctx {
@@ -1253,6 +1588,19 @@ impl CustomViewportPass for Unbound3DViewportPass {
         self.last_frame_index = 0;
 
         let mut state = lock_state(&self.state);
+        for (request_id, frame_index, result) in drained_captures {
+            if let Ok(canvas) = result {
+                let summary = canvas.summary();
+                let snapshot = PassCaptureSnapshot {
+                    request_id,
+                    frame_index,
+                    canvas,
+                    summary,
+                };
+                state.last_captured_snapshot = Some(snapshot.clone());
+                state.completed_captures.push(snapshot);
+            }
+        }
         // 仅触发策略 `on_detach` 生命周期钩子而不丢弃策略实例，保证 `DeviceLost` 重建后自动恢复原策略。
         state.strategy.on_detach();
         state.diagnostics.detach_count = state.diagnostics.detach_count.saturating_add(1);
@@ -1292,6 +1640,34 @@ impl CustomViewportPass for Unbound3DViewportPass {
         });
         self.last_frame_instant = Some(now);
 
+        // 1.5 排空 GPU 帧代数已完成的离屏抓图回读，避免长期滞留 staging 缓冲。
+        if let Some(runner) = self.custom_runner.as_mut() {
+            let ready_captures = runner.drain_completed_captures(ctx.frame.completed_generation);
+            if !ready_captures.is_empty() {
+                let mut state = lock_state(&self.state);
+                for (request_id, frame_index, result) in ready_captures {
+                    match result {
+                        Ok(canvas) => {
+                            let summary = canvas.summary();
+                            let snapshot = PassCaptureSnapshot {
+                                request_id,
+                                frame_index,
+                                canvas,
+                                summary,
+                            };
+                            state.last_captured_snapshot = Some(snapshot.clone());
+                            state.completed_captures.push(snapshot);
+                        }
+                        Err(err) => {
+                            state.last_error = Some(format!(
+                                "pass capture readback (request #{request_id}) failed: {err}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
         // 2. 构建画风中立帧输入并驱动本视口独立挂载的 `RenderStrategy` 产图与校验。
         let (
             is_default_pbr,
@@ -1303,8 +1679,11 @@ impl CustomViewportPass for Unbound3DViewportPass {
             pending_vertices,
             vert_rev,
             pending_instances,
+            debug_layer_mask,
+            active_inspection,
         ) = {
             let mut state = lock_state(&self.state);
+            state.last_viewport_extent = Some(ctx.extent);
             let camera = state.camera_override.unwrap_or_default();
             let render_scale =
                 sanitize_render_scale_override(state.render_scale_override).unwrap_or(1.0);
@@ -1394,6 +1773,8 @@ impl CustomViewportPass for Unbound3DViewportPass {
                 vert_change,
                 state.vertex_revision,
                 instances_change,
+                state.debug_layer_visibility_mask,
+                state.active_pass_inspection.clone(),
             )
         };
 
@@ -1433,24 +1814,38 @@ impl CustomViewportPass for Unbound3DViewportPass {
                 }
                 self.last_custom_clear_srgb = None;
 
-                let current_instances = {
-                    let state = lock_state(&self.state);
-                    Arc::clone(&state.instances)
+                let (current_instances, capture_requests, shader_overrides) = {
+                    let mut state = lock_state(&self.state);
+                    (
+                        Arc::clone(&state.instances),
+                        core::mem::take(&mut state.pending_capture_requests),
+                        state.hot_reloaded_shaders.clone(),
+                    )
                 };
+                let filtered_instances =
+                    filter_instances_by_layer_mask(&current_instances, debug_layer_mask);
                 let resource_table = self
                     .asset_pool
-                    .build_draw_resource_table(device_raw, &current_instances);
+                    .build_draw_resource_table(device_raw, &filtered_instances);
 
                 if let Some(runner) = self.custom_runner.as_mut() {
+                    if let Err(err) = runner.set_active_inspection(active_inspection) {
+                        frame_error = Some(format!("pass inspection setup failed: {err}"));
+                    }
                     match runner.execute_plan(
                         ctx.cmd,
                         &plan,
                         ctx.extent,
                         &resource_table,
+                        &capture_requests,
+                        &shader_overrides,
                         ctx.frame.frame_index,
                         ctx.frame.completed_generation,
                     ) {
-                        Ok(render_diag) => {
+                        Ok((render_diag, hot_swap_warning)) => {
+                            if let Some(warn) = hot_swap_warning {
+                                frame_error = Some(warn);
+                            }
                             self.last_frame_used_custom_runner = true;
                             let vram = self.vram_bytes();
                             let mut state = lock_state(&self.state);
@@ -1637,10 +2032,11 @@ impl CustomViewportPass for Unbound3DViewportPass {
         }
 
         if let Some((instances, rev)) = pending_instances {
-            if instances.is_empty() {
+            let filtered = filter_instances_by_layer_mask(instances.as_slice(), debug_layer_mask);
+            if filtered.is_empty() {
                 renderer.clear_instances();
             } else {
-                renderer.set_instances(&instances);
+                renderer.set_instances(&filtered);
             }
             self.synced_instances_revision = rev;
         }

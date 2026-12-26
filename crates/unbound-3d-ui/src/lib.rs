@@ -19,6 +19,7 @@ pub mod orientation_gizmo_3d;
 pub mod state;
 pub mod viewport_3d;
 pub mod viewport_3d_camera_inspector;
+pub mod viewport_3d_debug_panel;
 pub mod viewport_3d_scale_bar;
 pub mod viewport_3d_stats_overlay;
 pub mod viewport_3d_toolbar;
@@ -29,7 +30,11 @@ pub use controller::{
     translate_viewport_shortcut_with_scope, translate_viewport_shortcut_with_state,
 };
 #[cfg(feature = "host-bridge")]
-pub use host_bridge::{Viewport3DStateHostExt, sync_state_to_host_controller};
+pub use host_bridge::{
+    Viewport3DStateHostExt, apply_debug_panel_action_to_host, badge_from_reload_status,
+    build_buffer_options_from_entries, capture_badge_from_host, inspection_target_for_option,
+    remap_display_label, sync_debug_panel_from_host, sync_state_to_host_controller,
+};
 pub use light_direction_pad_3d::{
     KEY_LIGHT_COLOR_SWATCHES, LIGHT_PAD_3D_DEFAULT_PAD_SIZE, LIGHT_PAD_3D_DEFAULT_WIDTH,
     LIGHT_PAD_3D_DEFAULT_Z, LIGHT_PAD_MAX_ENV_INTENSITY, LIGHT_PAD_MAX_EXPOSURE,
@@ -76,6 +81,16 @@ pub use viewport_3d_camera_inspector::{
     clip_plane_slider_bounds, compute_camera_inspector_layout, emit_viewport_3d_camera_inspector,
     emit_viewport_3d_camera_inspector_with_shaper, evaluate_clip_plane_manual,
     format_camera_metric, make_manual_far_checked, make_manual_near_checked,
+};
+pub use viewport_3d_debug_panel::{
+    CaptureSnapshotBadge, DEBUG_INSPECTOR_BG_SUB_OFFSET, DEBUG_INSPECTOR_CAPTURE_SUB_OFFSET,
+    DEBUG_INSPECTOR_DEFAULT_WIDTH, DEBUG_INSPECTOR_DEFAULT_Z, DEBUG_INSPECTOR_DROPDOWN_SUB_OFFSET,
+    DEBUG_INSPECTOR_LAYER_BASE_OFFSET, DEBUG_INSPECTOR_LAYERS_ALL_SUB_OFFSET,
+    DEBUG_INSPECTOR_MAX_OPTIONS, DEBUG_INSPECTOR_OPTION_BASE_OFFSET,
+    DEBUG_INSPECTOR_RELOAD_SUB_OFFSET, DebugBufferOption, DebugInspectorAction,
+    DebugInspectorLayout, DebugInspectorPart, DebugLayerToggle, ShaderReloadBadgeState,
+    Viewport3DDebugInspectorLabels, Viewport3DDebugInspectorPanel, emit_viewport_3d_debug_panel,
+    emit_viewport_3d_debug_panel_with_shaper,
 };
 pub use viewport_3d_scale_bar::{
     VIEWPORT_3D_SCALE_BAR_BG_SUB_OFFSET, VIEWPORT_3D_SCALE_BAR_DEFAULT_MARGIN,
@@ -1349,6 +1364,179 @@ mod tests {
                 light_rect,
                 &light_desc,
             )
+        );
+    }
+
+    #[test]
+    fn debug_inspector_panel_emits_primitives_and_handles_dropdown_layers_and_reload_hits() {
+        let mut panel = crate::Viewport3DDebugInspectorPanel::new()
+            .with_buffer_options(vec![
+                crate::DebugBufferOption::beauty(),
+                crate::DebugBufferOption {
+                    id: "prepass::depth::0".to_owned(),
+                    label: "Depth (depth_buf)".to_owned(),
+                    pass_name: Some("prepass".to_owned()),
+                    canvas_name: Some("depth_buf".to_owned()),
+                    remap_label: "Linear Depth".to_owned(),
+                    array_layer: 0,
+                    array_layers: 1,
+                    inspectable: true,
+                },
+            ])
+            .with_reload_badge(crate::ShaderReloadBadgeState::Error {
+                shader_id: "toon_fs".to_owned(),
+                summary: "unexpected token".to_owned(),
+                location: Some("toon.frag.slang:18".to_owned()),
+                retained_version: 2,
+                total_failed: 1,
+            });
+
+        let rect = Rect::new(0.0, 0.0, crate::DEBUG_INSPECTOR_DEFAULT_WIDTH, 320.0);
+        let base_id = 9000_u64;
+        let out = panel.emit(base_id, rect, ControlState::default());
+        assert!(!out.primitives.is_empty());
+        assert!(out.hit.is_some());
+        assert!(!out.sub_hits.is_empty());
+        assert_eq!(out.surfaces.len(), 1);
+        assert!(panel.reload_badge.diagnostic_line().is_some());
+
+        // 展开下拉菜单并选中 Depth 缓冲。
+        let open_act = panel.handle_hit(
+            base_id,
+            crate::DebugInspectorPart::DropdownTrigger.hit_node(base_id),
+        );
+        assert_eq!(
+            open_act,
+            Some(crate::DebugInspectorAction::ToggleDropdown { open: true })
+        );
+        assert!(panel.dropdown_open);
+
+        let select_act = panel.handle_hit(
+            base_id,
+            crate::DebugInspectorPart::DropdownOption(1).hit_node(base_id),
+        );
+        assert_eq!(
+            select_act,
+            Some(crate::DebugInspectorAction::SelectBuffer { index: 1 })
+        );
+        assert!(!panel.dropdown_open);
+        assert_eq!(panel.selected_buffer_index, 1);
+
+        // 切换 Layer 0 开关后再点击 All 恢复全显。
+        let toggle_act = panel.handle_hit(
+            base_id,
+            crate::DebugInspectorPart::LayerToggle(0).hit_node(base_id),
+        );
+        assert!(matches!(
+            toggle_act,
+            Some(crate::DebugInspectorAction::ToggleLayerBit { bit_index: 0, .. })
+        ));
+        assert_ne!(
+            panel.layer_visibility_mask,
+            unbound_3d_core::RenderLayerMask::ALL
+        );
+
+        let all_act = panel.handle_hit(
+            base_id,
+            crate::DebugInspectorPart::LayerAllButton.hit_node(base_id),
+        );
+        assert_eq!(all_act, Some(crate::DebugInspectorAction::ShowAllLayers));
+        assert_eq!(
+            panel.layer_visibility_mask,
+            unbound_3d_core::RenderLayerMask::ALL
+        );
+
+        // 触发抓图与热重载按钮。
+        assert_eq!(
+            panel.handle_hit(
+                base_id,
+                crate::DebugInspectorPart::CaptureButton.hit_node(base_id)
+            ),
+            Some(crate::DebugInspectorAction::CaptureSnapshot)
+        );
+        assert_eq!(
+            panel.handle_hit(
+                base_id,
+                crate::DebugInspectorPart::ReloadButton.hit_node(base_id)
+            ),
+            Some(crate::DebugInspectorAction::TriggerShaderReload)
+        );
+    }
+
+    #[cfg(feature = "host-bridge")]
+    #[test]
+    fn debug_inspector_panel_syncs_and_drives_host_controller() {
+        let host = unbound_3d_host::Viewport3DHostController::new(ViewportId::new(21499));
+        let mut panel = crate::Viewport3DDebugInspectorPanel::new();
+        panel.sync_from_host(&host);
+        // 默认策略下至少包含 Beauty 与自动枚举的缓冲条目。
+        assert!(!panel.buffer_options.is_empty());
+        assert!(panel.buffer_options[0].is_beauty());
+
+        let base_id = 12_000_u64;
+        // 切换第 0 层可见性并验证同步写回宿主控制器。
+        let _ = panel.handle_hit_with_host(
+            base_id,
+            crate::DebugInspectorPart::LayerToggle(0).hit_node(base_id),
+            &host,
+        );
+        assert_eq!(
+            host.debug_layer_visibility_mask(),
+            panel.layer_visibility_mask
+        );
+        assert_ne!(
+            host.debug_layer_visibility_mask(),
+            unbound_3d_core::RenderLayerMask::ALL
+        );
+
+        // 点击 All 恢复全显。
+        let _ = panel.handle_hit_with_host(
+            base_id,
+            crate::DebugInspectorPart::LayerAllButton.hit_node(base_id),
+            &host,
+        );
+        assert_eq!(
+            host.debug_layer_visibility_mask(),
+            unbound_3d_core::RenderLayerMask::ALL
+        );
+
+        // 验证热重载错误诊断状态映射。
+        let fake_err_status = unbound_3d_host::ShaderHotReloadStatus {
+            watched_count: 2,
+            pending_compilations: 0,
+            total_reloads_succeeded: 1,
+            total_reloads_failed: 1,
+            last_compile_duration_ms: Some(15),
+            last_error: Some((
+                "toon_fs".to_owned(),
+                unbound_3d_host::ShaderReloadErrorSummary {
+                    summary: "syntax error near '}'".to_owned(),
+                    source_path: None,
+                    diagnostics: Vec::new(),
+                },
+            )),
+            entries: vec![unbound_3d_host::ShaderEntryReloadStatus {
+                id: "toon_fs".to_owned(),
+                source_path: std::path::PathBuf::from("toon.frag.slang"),
+                version: 3,
+                compiling: false,
+                last_compile_duration_ms: Some(15),
+                last_error: None,
+                tracked_dependency_count: 2,
+            }],
+        };
+        let badge = crate::badge_from_reload_status(&fake_err_status);
+        assert!(matches!(
+            badge,
+            crate::ShaderReloadBadgeState::Error {
+                retained_version: 3,
+                ..
+            }
+        ));
+        assert!(
+            badge
+                .diagnostic_line()
+                .is_some_and(|line| line.contains("syntax error"))
         );
     }
 }

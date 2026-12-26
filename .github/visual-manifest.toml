@@ -104,6 +104,7 @@ id = "showcase-inspector"
 name = "侧边检视器与光照面板"
 watch_paths = [
   "crates/unbound-3d-ui/src/viewport_3d_camera_inspector.rs",
+  "crates/unbound-3d-ui/src/viewport_3d_debug_panel.rs",
   "crates/unbound-3d-ui/src/light_direction_pad_3d.rs",
   "apps/sandbox/src/lib.rs",
 ]
@@ -159,5 +160,17 @@ viewport = "1280x800"
 overlay = false
 states = [
   { id = "default", description = "light_direction_pad_3d 默认主光与环境光配置态", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs --board-id showcase-inspector" },
+]
+flows = []
+
+[[surfaces]]
+id = "debug-inspector"
+board = "showcase-inspector"
+name = "渲染调试检视面板"
+description = "侧边栏通用 viewport_3d_debug_panel 中间 Pass 缓冲切换、一键抓图、RenderLayerMask 分层开关与 Slang 热重载状态面板"
+viewport = "1280x800"
+overlay = false
+states = [
+  { id = "default", description = "viewport_3d_debug_panel 默认调试检视态", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs --board-id showcase-inspector" },
 ]
 flows = []
