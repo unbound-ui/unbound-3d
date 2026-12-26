@@ -447,6 +447,7 @@ impl DecalClusterPart {
             name: self.config.pass_name.clone(),
             kind: PassKind::Compute,
             accesses: Vec::new(),
+            buffer_accesses: Vec::new(),
             color_attachments: Vec::new(),
             depth_stencil_attachment: None,
             side_effect: self.config.side_effect,

@@ -40,16 +40,20 @@ use unbound_3d_render::{
 
 use crate::hdri::HdriImage;
 use crate::ibl_bake::{EnvironmentConstants, GiProbeBindings, IblBakeConfig, IblRuntime};
+use crate::passes::anti_aliasing::AntiAliasingPassConfig;
 use crate::passes::bloom_tonemap::{BloomTonemapConfig, BloomTonemapPart, MAX_BLOOM_MIP_LEVELS};
 use crate::passes::csm_shadow::{
     CsmAtlasTile, CsmPcfKernel, CsmShadowConfig, CsmShadowUniform, compute_csm_atlas_tiles,
     compute_csm_cascades_with_aspect,
 };
+use crate::passes::gtao::GtaoPassConfig;
+use crate::passes::height_fog::HeightFogPassConfig;
 use crate::passes::sky_atmosphere::{SkyAtmosphereConfig, SkyAtmospherePart};
 use crate::pipeline::{
     PbrPipelineSet, TonemapPipelineKey, build_shadow_pipeline, build_skinned_shadow_pipeline,
     build_tonemap_pipeline,
 };
+use crate::strategy::DefaultPbrConfig;
 
 const PBR_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pbr.vert.spv"));
 const PBR_SKINNED_VERT_SPV: &[u8] =
@@ -63,25 +67,45 @@ const TONEMAP_FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tonema
 #[derive(Debug, Clone)]
 pub struct RenderPassInput {
     pub camera: CameraState,
+
     pub lighting: LightingConfig,
+
     pub quality_tier: RenderQualityTier,
+
     pub shadows_enabled: bool,
+
     pub debug_mode: DebugShadingMode,
+
     pub cull_mode: CullMode,
+
     pub front_face: FrontFace,
+
     pub matcap_texture_id: Option<u32>,
+
     pub show_ground_grid: bool,
+
     pub show_aabb_bounds: bool,
+
     pub up_axis: UpAxis,
+
     pub ground_elevation: f32,
+
     pub clear_color: [f32; 4],
+
     pub target_width: u32,
+
     pub target_height: u32,
+
     pub render_scale: f32,
+
     pub requested_msaa: u32,
+
     pub roughness_override: Option<f32>,
+
     pub metallic_override: Option<f32>,
+
     pub wireframe_color: [f32; 4],
+
     pub wireframe_opacity: f32,
 }
 
@@ -118,15 +142,25 @@ impl RenderPassInput {
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct FrameUniform {
     pub view_proj: [[f32; 4]; 4],
+
     pub view: [[f32; 4]; 4],
+
     pub light_view_proj: [[f32; 4]; 4],
+
     pub camera_pos_exposure: [f32; 4],
+
     pub light_dir_intensity: [f32; 4],
+
     pub light_color_env_intensity: [f32; 4],
+
     pub env_params: [f32; 4],
+
     pub shadow_params: [f32; 4],
+
     pub debug_params: [f32; 4],
+
     pub wireframe_color_opacity: [f32; 4],
+
     pub material_override_params: [f32; 4],
 }
 
@@ -259,9 +293,13 @@ impl FrameUniform {
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct MaterialUniform {
     pub base_color: [f32; 4],
+
     pub emissive_strength: [f32; 4],
+
     pub pbr_params: [f32; 4],
+
     pub alpha_flags: [f32; 4],
+
     pub extra_flags: [f32; 4],
 }
 
@@ -494,9 +532,13 @@ impl ShadowTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HelperLinesKey {
     pub show_ground_grid: bool,
+
     pub show_aabb_bounds: bool,
+
     pub up_axis_code: u8,
+
     pub ground_elevation_bits: u32,
+
     pub bounds_bits: Option<([u32; 3], [u32; 3])>,
 }
 
@@ -881,6 +923,11 @@ pub struct PbrRenderer {
     sky_pipelines: Vec<(vk::SampleCountFlags, vk::Pipeline)>,
 
     bloom_config: BloomTonemapConfig,
+    gtao_config: unbound_3d_core::GtaoConfig,
+    height_fog_config: unbound_3d_core::HeightFogConfig,
+    anti_aliasing_config: unbound_3d_core::AntiAliasingConfig,
+    transparent_refraction_enabled: bool,
+    motion_vectors_enabled: bool,
     bloom_active_this_frame: bool,
     bloom_sampler_layout_1: vk::DescriptorSetLayout,
     bloom_sampler_layout_2: vk::DescriptorSetLayout,
@@ -902,6 +949,7 @@ pub struct PbrRenderer {
     pbr_vert_module: vk::ShaderModule,
     pbr_skinned_vert_module: vk::ShaderModule,
     pbr_frag_module: vk::ShaderModule,
+
     pbr_pipelines: Vec<PbrPipelineSet>,
 
     tonemap_pipeline_layout: vk::PipelineLayout,
@@ -913,18 +961,23 @@ pub struct PbrRenderer {
     submesh_order_scratch: Vec<usize>,
     material_table: Option<MaterialGpuTable>,
     materials_dirty: bool,
+
     mesh_pool: BTreeMap<MeshId, PoolMeshEntry>,
     scene_instances: Vec<SceneInstance>,
     resolved_instances: Vec<ResolvedInstance>,
     unbounded_instance_slots: Vec<u32>,
     scene_bvh: Bvh,
     bvh_dirty: bool,
+
     skin_palette_pool: SkinningPalettePool,
     skin_matrices_cpu: Vec<Mat3x4>,
     skin_matrices_dirty: bool,
     bound_skin_buffer: vk::Buffer,
+
     identity_instance_buffer: GpuBuffer,
+
     main_instance_buffer: Option<GpuBuffer>,
+
     shadow_instance_buffer: Option<GpuBuffer>,
     cull_slot_scratch: Vec<u32>,
     main_gpu_instances_scratch: Vec<GpuInstanceData>,
@@ -1494,6 +1547,11 @@ impl PbrRenderer {
             sky_frag_module,
             sky_pipelines: Vec::new(),
             bloom_config: BloomTonemapConfig::tonemap_only(1.0),
+            gtao_config: unbound_3d_core::GtaoConfig::default(),
+            height_fog_config: unbound_3d_core::HeightFogConfig::default(),
+            anti_aliasing_config: unbound_3d_core::AntiAliasingConfig::default(),
+            transparent_refraction_enabled: false,
+            motion_vectors_enabled: false,
             bloom_active_this_frame: false,
             bloom_sampler_layout_1,
             bloom_sampler_layout_2,
@@ -1772,6 +1830,91 @@ impl PbrRenderer {
     pub fn set_bloom_config(&mut self, config: BloomTonemapConfig) -> RenderResult<()> {
         config.validate()?;
         self.bloom_config = config;
+        Ok(())
+    }
+
+    #[must_use]
+    pub const fn gtao_config(&self) -> unbound_3d_core::GtaoConfig {
+        self.gtao_config
+    }
+
+    pub fn set_gtao_config(&mut self, config: unbound_3d_core::GtaoConfig) -> RenderResult<()> {
+        GtaoPassConfig::standard(config).validate()?;
+        self.gtao_config = config;
+        Ok(())
+    }
+
+    #[must_use]
+    pub const fn height_fog_config(&self) -> unbound_3d_core::HeightFogConfig {
+        self.height_fog_config
+    }
+
+    pub fn set_height_fog_config(
+        &mut self,
+        config: unbound_3d_core::HeightFogConfig,
+    ) -> RenderResult<()> {
+        HeightFogPassConfig::new(config).validate()?;
+        self.height_fog_config = config;
+        Ok(())
+    }
+
+    #[must_use]
+    pub const fn anti_aliasing_config(&self) -> unbound_3d_core::AntiAliasingConfig {
+        self.anti_aliasing_config
+    }
+
+    pub fn set_anti_aliasing_config(
+        &mut self,
+        config: unbound_3d_core::AntiAliasingConfig,
+    ) -> RenderResult<()> {
+        AntiAliasingPassConfig::from_aa_config(config).validate()?;
+        self.anti_aliasing_config = config;
+        Ok(())
+    }
+
+    #[must_use]
+    pub const fn transparent_refraction_enabled(&self) -> bool {
+        self.transparent_refraction_enabled
+    }
+
+    pub fn set_transparent_refraction_enabled(&mut self, enabled: bool) {
+        self.transparent_refraction_enabled = enabled;
+    }
+
+    #[must_use]
+    pub const fn motion_vectors_enabled(&self) -> bool {
+        self.motion_vectors_enabled
+    }
+
+    pub fn set_motion_vectors_enabled(&mut self, enabled: bool) {
+        self.motion_vectors_enabled = enabled;
+    }
+
+    #[must_use]
+    pub const fn default_pbr_config(
+        &self,
+        quality_tier: RenderQualityTier,
+        shadows_enabled: bool,
+        debug_mode: DebugShadingMode,
+    ) -> DefaultPbrConfig {
+        DefaultPbrConfig {
+            quality_tier,
+            shadows_enabled,
+            debug_mode,
+            gtao: self.gtao_config,
+            height_fog: self.height_fog_config,
+            anti_aliasing: self.anti_aliasing_config,
+            transparent_refraction_enabled: self.transparent_refraction_enabled,
+            motion_vectors_enabled: self.motion_vectors_enabled,
+        }
+    }
+
+    pub fn apply_default_pbr_config(&mut self, config: &DefaultPbrConfig) -> RenderResult<()> {
+        self.set_gtao_config(config.gtao)?;
+        self.set_height_fog_config(config.height_fog)?;
+        self.set_anti_aliasing_config(config.anti_aliasing)?;
+        self.set_transparent_refraction_enabled(config.transparent_refraction_enabled);
+        self.set_motion_vectors_enabled(config.motion_vectors_enabled);
         Ok(())
     }
 
@@ -2189,6 +2332,7 @@ impl PbrRenderer {
                     }
                 };
                 effective_csm.cascade_count = cascade_count;
+
                 effective_csm.resolution = if cascade_count > 1 {
                     (shadow_cfg.resolution / 2).max(1)
                 } else {
@@ -3147,6 +3291,7 @@ impl PbrRenderer {
         unsafe {
             let pipelines = &self.pbr_pipelines[pipeline_set_idx];
             self.ctx.device.cmd_begin_rendering(cmd, &rendering_info);
+
             let viewport = vk::Viewport {
                 x: 0.0,
                 y: targets.height as f32,
@@ -3372,6 +3517,7 @@ impl PbrRenderer {
                 self.ctx.device.cmd_draw(cmd, 3, 1, 0, 0);
                 draw_calls = draw_calls.saturating_add(1);
                 triangles = triangles.saturating_add(1);
+
                 self.ctx.device.cmd_set_viewport(cmd, 0, &[viewport]);
             }
 

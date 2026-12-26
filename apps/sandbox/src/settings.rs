@@ -25,8 +25,11 @@ use crate::scenes::LookDevSunPreset;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LookDevR1Settings {
     pub sky_enabled: bool,
+
     pub sun_preset: LookDevSunPreset,
+
     pub bloom_enabled: bool,
+
     pub local_lights_enabled: bool,
 }
 
@@ -56,27 +59,46 @@ pub const BTN_SETTINGS_VP_NAV_MAYA: u64 = 52_022;
 pub const BTN_SETTINGS_VP_TURNTABLE: u64 = 52_030;
 pub const BTN_SETTINGS_VP_DEBUG_INSPECTOR: u64 = 52_031;
 pub const BTN_SETTINGS_VP_MIXED_LOOKDEV: u64 = 52_032;
+pub const BTN_SETTINGS_VP_R2_GTAO: u64 = 52_040;
+pub const BTN_SETTINGS_VP_R2_HEIGHT_FOG: u64 = 52_041;
+pub const BTN_SETTINGS_VP_R2_REFRACTION: u64 = 52_042;
+pub const BTN_SETTINGS_VP_R2_MOTION_VECTORS: u64 = 52_043;
+pub const BTN_SETTINGS_VP_R2_AA_OFF: u64 = 52_044;
+pub const BTN_SETTINGS_VP_R2_AA_FXAA: u64 = 52_045;
+pub const BTN_SETTINGS_VP_R2_AA_SMAA: u64 = 52_046;
 
 const NODE_SETTINGS_VP_SECTION: u64 = 52_100;
 const NODE_SETTINGS_VP_QUALITY_ROW: u64 = 52_110;
 const NODE_SETTINGS_VP_TOGGLES_ROW: u64 = 52_120;
 const NODE_SETTINGS_VP_NAV_ROW: u64 = 52_130;
+const NODE_SETTINGS_VP_R2_ROW: u64 = 52_140;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Viewport3DSettingsSnapshot {
     pub quality_tier: RenderQualityTier,
+
     pub shadows_enabled: bool,
+
     pub show_grid: bool,
+
     pub show_aabb: bool,
+
     pub up_axis: UpAxis,
+
     pub nav_preset: Viewport3DNavigationPreset,
+
     pub turntable_enabled: bool,
+
     pub show_debug_inspector: bool,
+
     pub mixed_style_lookdev: bool,
+
+    pub lookdev_r2: crate::lookdev_r2::LookDevR2Settings,
 }
 
 pub struct ShowcaseSettings {
     controller: SettingsController,
+
     pub last_theme_preference: ThemePreference,
 }
 
@@ -351,6 +373,7 @@ fn default_settings_file_path() -> PathBuf {
 
 pub struct Viewport3DSettingsHooks {
     pub snapshot: Viewport3DSettingsSnapshot,
+
     pub locale: Locale,
 }
 
@@ -459,6 +482,58 @@ impl SettingsRenderHooks for Viewport3DSettingsHooks {
                         ButtonDesc::toggle_button(
                             strings.settings_item_mixed_lookdev,
                             snap.mixed_style_lookdev,
+                        ),
+                    );
+                });
+
+                col.row_wrap(NODE_SETTINGS_VP_R2_ROW, 8.0, |row| {
+                    row.button(
+                        BTN_SETTINGS_VP_R2_GTAO,
+                        ButtonDesc::toggle_button(
+                            strings.settings_item_r2_gtao,
+                            snap.lookdev_r2.gtao_enabled,
+                        ),
+                    );
+                    row.button(
+                        BTN_SETTINGS_VP_R2_HEIGHT_FOG,
+                        ButtonDesc::toggle_button(
+                            strings.settings_item_r2_height_fog,
+                            snap.lookdev_r2.height_fog_enabled,
+                        ),
+                    );
+                    row.button(
+                        BTN_SETTINGS_VP_R2_REFRACTION,
+                        ButtonDesc::toggle_button(
+                            strings.settings_item_r2_refraction,
+                            snap.lookdev_r2.refraction_enabled,
+                        ),
+                    );
+                    row.button(
+                        BTN_SETTINGS_VP_R2_MOTION_VECTORS,
+                        ButtonDesc::toggle_button(
+                            strings.settings_item_r2_motion_vectors,
+                            snap.lookdev_r2.motion_vectors_enabled,
+                        ),
+                    );
+                    row.button(
+                        BTN_SETTINGS_VP_R2_AA_OFF,
+                        ButtonDesc::toggle_button(
+                            strings.settings_item_r2_aa_off,
+                            snap.lookdev_r2.aa_mode == unbound_3d_core::AntiAliasingMode::Off,
+                        ),
+                    );
+                    row.button(
+                        BTN_SETTINGS_VP_R2_AA_FXAA,
+                        ButtonDesc::toggle_button(
+                            strings.settings_item_r2_aa_fxaa,
+                            snap.lookdev_r2.aa_mode == unbound_3d_core::AntiAliasingMode::Fxaa,
+                        ),
+                    );
+                    row.button(
+                        BTN_SETTINGS_VP_R2_AA_SMAA,
+                        ButtonDesc::toggle_button(
+                            strings.settings_item_r2_aa_smaa,
+                            snap.lookdev_r2.aa_mode == unbound_3d_core::AntiAliasingMode::Smaa,
                         ),
                     );
                 });

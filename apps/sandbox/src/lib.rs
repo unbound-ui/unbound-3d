@@ -1,4 +1,5 @@
 pub mod i18n;
+pub mod lookdev_r2;
 pub mod scenes;
 pub mod settings;
 pub mod title_bar;
@@ -8,6 +9,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::i18n::{ActiveNoticeState, NoticeDescriptor, SandboxStrings};
+use crate::lookdev_r2::LookDevR2Settings;
 use crate::scenes::{
     GeometryPreset, MIXED_LOOKDEV_PBR_LAYER, MIXED_LOOKDEV_TOON_CLOTH_LAYER,
     MIXED_LOOKDEV_TOON_FACE_LAYER, NavPresetConfirmModel, TEX_MATCAP,
@@ -18,9 +20,11 @@ use crate::settings::{
     BTN_SETTINGS_VP_AABB, BTN_SETTINGS_VP_DEBUG_INSPECTOR, BTN_SETTINGS_VP_GRID,
     BTN_SETTINGS_VP_MIXED_LOOKDEV, BTN_SETTINGS_VP_NAV_BLENDER, BTN_SETTINGS_VP_NAV_MAYA,
     BTN_SETTINGS_VP_NAV_STANDARD, BTN_SETTINGS_VP_QUALITY_PREVIEW, BTN_SETTINGS_VP_QUALITY_STUDIO,
-    BTN_SETTINGS_VP_QUALITY_ULTRA, BTN_SETTINGS_VP_SHADOWS, BTN_SETTINGS_VP_TURNTABLE,
-    BTN_SETTINGS_VP_UP_AXIS, ShowcaseSettings, Viewport3DSettingsHooks, Viewport3DSettingsSnapshot,
-    resolve_theme_kind,
+    BTN_SETTINGS_VP_QUALITY_ULTRA, BTN_SETTINGS_VP_R2_AA_FXAA, BTN_SETTINGS_VP_R2_AA_OFF,
+    BTN_SETTINGS_VP_R2_AA_SMAA, BTN_SETTINGS_VP_R2_GTAO, BTN_SETTINGS_VP_R2_HEIGHT_FOG,
+    BTN_SETTINGS_VP_R2_MOTION_VECTORS, BTN_SETTINGS_VP_R2_REFRACTION, BTN_SETTINGS_VP_SHADOWS,
+    BTN_SETTINGS_VP_TURNTABLE, BTN_SETTINGS_VP_UP_AXIS, ShowcaseSettings, Viewport3DSettingsHooks,
+    Viewport3DSettingsSnapshot, resolve_theme_kind,
 };
 use crate::title_bar::{
     NODE_GLOBAL_UPDATE_BANNER, TitleBarAction, TitleBarRenderParams, emit_showcase_title_bar,
@@ -64,12 +68,19 @@ use unbound_widgets::{TITLE_BAR_HEIGHT, UpdateBannerAction};
 pub const SHOWCASE_VIEWPORT_ID: ViewportId = ViewportId::new(1);
 
 pub const NODE_VIEWPORT: u64 = 10_000;
+
 pub const NODE_GIZMO: u64 = 11_000;
+
 pub const NODE_TOOLBAR: u64 = 12_000;
+
 pub const NODE_STATS: u64 = 13_000;
+
 pub const NODE_SCALE_BAR: u64 = 14_000;
+
 pub const NODE_DEBUG_INSPECTOR_PANEL: u64 = 16_000;
+
 pub const NODE_CAMERA_INSPECTOR: u64 = 21_000;
+
 pub const NODE_LIGHT_PAD: u64 = 22_000;
 
 const NODE_WINDOW_SHELL: u64 = 900;
@@ -100,6 +111,7 @@ const BTN_PRESET_SPHERE: u64 = 3_002;
 const BTN_PRESET_CUBE: u64 = 3_003;
 const BTN_PRESET_LOOKDEV: u64 = 3_004;
 const BTN_PRESET_MIXED_LOOKDEV: u64 = 3_005;
+const BTN_PRESET_LOOKDEV_R2: u64 = 3_006;
 const BTN_SHADING_PREV: u64 = 3_010;
 const BTN_SHADING_NEXT: u64 = 3_011;
 const BTN_QUALITY_PREVIEW: u64 = 3_020;
@@ -137,6 +149,7 @@ const BTN_TOP_PRESET_SPHERE: u64 = 4_032;
 const BTN_TOP_PRESET_CUBE: u64 = 4_033;
 const BTN_TOP_PRESET_LOOKDEV: u64 = 4_034;
 const BTN_TOP_PRESET_MIXED_LOOKDEV: u64 = 4_035;
+const BTN_TOP_PRESET_LOOKDEV_R2: u64 = 4_036;
 const BTN_TOP_UNDO: u64 = 4_040;
 const BTN_TOP_REDO: u64 = 4_041;
 const BTN_TOP_INSPECTOR_TOGGLE: u64 = 4_042;
@@ -183,13 +196,16 @@ const MAX_ANIM_DT_SECS: f32 = 0.1;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveView {
     Viewport,
+
     Settings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InspectorTab {
     Camera,
+
     LightingMaterial,
+
     SceneUpdates,
 }
 
@@ -228,39 +244,74 @@ fn compute_ground_elevation(min: [f32; 3], max: [f32; 3], up_axis: UpAxis) -> f3
 
 pub struct ShowcaseState {
     pub active_view: ActiveView,
+
     pub settings: ShowcaseSettings,
+
     pub viewport: Viewport3DState,
+
     pub controller: Viewport3DController,
+
     pub preset: GeometryPreset,
+
     pub base_positions: Vec<[f32; 3]>,
+
     pub base_normals: Vec<[f32; 3]>,
+
     pub vertex_count: u32,
+
     pub triangle_count: u32,
+
     pub quality_tier: RenderQualityTier,
+
     pub shadows_enabled: bool,
+
     pub cull_mode: CullMode,
+
     pub front_face: FrontFace,
+
     pub animate_vertices: bool,
+
     pub anim_phase: f32,
+
     pub custom_matcap_enabled: bool,
+
     pub inspector_open: bool,
+
     pub inspector_tab: InspectorTab,
+
     pub shading_picker_open: bool,
+
     pub shortcut_help_open: bool,
+
     pub active_notice: ActiveNoticeState,
+
     pub nav_confirm: NavPresetConfirmModel,
+
     pub clip_clamp_info: Option<ClipPlaneClampInfo>,
+
     pub text_input_paused: bool,
+
     pub last_window_size: Vec2,
+
     pub last_viewport_rect: Rc<Cell<Rect>>,
+
     pub last_camera_inspector_rect: Rc<Cell<Rect>>,
+
     pub last_light_pad_rect: Rc<Cell<Rect>>,
+
     active_inspector_drag: Option<CameraInspectorPart>,
+
     active_light_pad_drag: Option<LightDirectionPadPart>,
+
     pub update_ui: UpdateUiProjection,
+
     last_update_ui_locale: unbound_i18n::Locale,
+
     pub debug_inspector_open: bool,
+
     pub debug_inspector_panel: Viewport3DDebugInspectorPanel,
+
+    pub lookdev_r2: LookDevR2Settings,
 }
 
 impl ShowcaseState {
@@ -286,6 +337,7 @@ impl ShowcaseState {
             turntable_enabled: self.viewport.turntable_enabled,
             show_debug_inspector: self.debug_inspector_open,
             mixed_style_lookdev: self.preset == GeometryPreset::MixedStyleLookDev,
+            lookdev_r2: self.lookdev_r2,
         }
     }
 
@@ -657,6 +709,34 @@ impl ShowcaseApp {
                 state.load_preset(target, &self.host);
                 true
             }
+            BTN_SETTINGS_VP_R2_GTAO => {
+                state.lookdev_r2.gtao_enabled = !state.lookdev_r2.gtao_enabled;
+                true
+            }
+            BTN_SETTINGS_VP_R2_HEIGHT_FOG => {
+                state.lookdev_r2.height_fog_enabled = !state.lookdev_r2.height_fog_enabled;
+                true
+            }
+            BTN_SETTINGS_VP_R2_REFRACTION => {
+                state.lookdev_r2.refraction_enabled = !state.lookdev_r2.refraction_enabled;
+                true
+            }
+            BTN_SETTINGS_VP_R2_MOTION_VECTORS => {
+                state.lookdev_r2.motion_vectors_enabled = !state.lookdev_r2.motion_vectors_enabled;
+                true
+            }
+            BTN_SETTINGS_VP_R2_AA_OFF => {
+                state.lookdev_r2.aa_mode = unbound_3d_core::AntiAliasingMode::Off;
+                true
+            }
+            BTN_SETTINGS_VP_R2_AA_FXAA => {
+                state.lookdev_r2.aa_mode = unbound_3d_core::AntiAliasingMode::Fxaa;
+                true
+            }
+            BTN_SETTINGS_VP_R2_AA_SMAA => {
+                state.lookdev_r2.aa_mode = unbound_3d_core::AntiAliasingMode::Smaa;
+                true
+            }
             _ => false,
         }
     }
@@ -692,6 +772,10 @@ impl ShowcaseApp {
             }
             BTN_TOP_PRESET_LOOKDEV | BTN_PRESET_LOOKDEV => {
                 state.load_preset(GeometryPreset::LookDevR1, &self.host);
+                true
+            }
+            BTN_TOP_PRESET_LOOKDEV_R2 | BTN_PRESET_LOOKDEV_R2 => {
+                state.load_preset(GeometryPreset::LookDevR2, &self.host);
                 true
             }
             BTN_TOP_PRESET_MIXED_LOOKDEV | BTN_PRESET_MIXED_LOOKDEV => {
@@ -1205,6 +1289,13 @@ impl ShowcaseApp {
                         ),
                     );
                     row.button(
+                        BTN_PRESET_LOOKDEV_R2,
+                        ButtonDesc::toggle_button(
+                            GeometryPreset::LookDevR2.label_for_locale(locale),
+                            state.preset == GeometryPreset::LookDevR2,
+                        ),
+                    );
+                    row.button(
                         BTN_PRESET_MIXED_LOOKDEV,
                         ButtonDesc::toggle_button(
                             GeometryPreset::MixedStyleLookDev.label_for_locale(locale),
@@ -1339,6 +1430,7 @@ impl ShowcaseApp {
                         );
                     });
                 }
+
                 col.row_wrap(NODE_NAV_ADV_ROW, 6.0, |row| {
                     row.button(
                         BTN_NAV_INVERT_Y,
@@ -1463,6 +1555,7 @@ impl Application for ShowcaseApp {
             animate_vertices: false,
             anim_phase: 0.0,
             custom_matcap_enabled: true,
+
             inspector_open: false,
             inspector_tab: InspectorTab::SceneUpdates,
             shading_picker_open: false,
@@ -1495,6 +1588,7 @@ impl Application for ShowcaseApp {
                 ),
                 DebugLayerToggle::new(3, "Layer 3"),
             ]),
+            lookdev_r2: LookDevR2Settings::default(),
         };
         let _ = self.updater.on_startup();
         self.updater
@@ -1996,6 +2090,7 @@ impl Application for ShowcaseApp {
             }
 
             let is_narrow = state.is_narrow();
+
             let hide_corner_huds = is_narrow && state.inspector_open;
             let effective_stats_collapsed = is_narrow || state.viewport.stats_collapsed;
 
@@ -2236,6 +2331,14 @@ impl Application for ShowcaseApp {
                                 ButtonDesc::toggle_button(
                                     GeometryPreset::LookDevR1.label_for_locale(locale),
                                     state.preset == GeometryPreset::LookDevR1,
+                                )
+                                .compact(),
+                            );
+                            bar.button(
+                                BTN_TOP_PRESET_LOOKDEV_R2,
+                                ButtonDesc::toggle_button(
+                                    GeometryPreset::LookDevR2.label_for_locale(locale),
+                                    state.preset == GeometryPreset::LookDevR2,
                                 )
                                 .compact(),
                             );
@@ -2527,10 +2630,10 @@ mod tests {
             let mesh = build_preset_scene(preset);
             assert!(!mesh.vertices.is_empty());
             assert!(!mesh.indices.is_empty());
-            let expected = if preset == GeometryPreset::LookDevR1 {
-                14
-            } else {
-                3
+            let expected = match preset {
+                GeometryPreset::LookDevR1 => 14,
+                GeometryPreset::LookDevR2 => 6,
+                _ => 3,
             };
             assert_eq!(mesh.submeshes.len(), expected);
             assert_eq!(mesh.materials.len(), expected);
@@ -2829,6 +2932,7 @@ mod tests {
             compute_ground_elevation([0.0, 0.0, 0.0], [f32::INFINITY, 1.0, 1.0], UpAxis::ZUp),
             0.0
         );
+
         let huge = compute_ground_elevation([-1e20, -1e20, -1e20], [1e20, 1e20, 1e20], UpAxis::YUp);
         assert!(huge.is_finite() && huge < -1e20);
 

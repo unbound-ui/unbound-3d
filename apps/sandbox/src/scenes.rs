@@ -14,36 +14,53 @@ use unbound_3d_pipelines::{BloomTonemapConfig, CsmShadowConfig, PbrRenderer, Sky
 use unbound_3d_render::{MeshId, RenderResult, SceneInstance, TextureRgba8};
 
 pub const TEX_BASE_COLOR: u32 = 1;
+
 pub const TEX_NORMAL: u32 = 2;
+
 pub const TEX_ORM: u32 = 3;
+
 pub const TEX_EMISSIVE: u32 = 4;
+
 pub const TEX_MASK_ALBEDO: u32 = 5;
+
 pub const TEX_MATCAP: u32 = 6;
 
 pub const MIXED_LOOKDEV_PBR_LAYER: RenderLayerMask = RenderLayerMask::layer(0);
+
 pub const MIXED_LOOKDEV_TOON_FACE_LAYER: RenderLayerMask = RenderLayerMask::layer(1);
+
 pub const MIXED_LOOKDEV_TOON_CLOTH_LAYER: RenderLayerMask = RenderLayerMask::layer(2);
 
 pub const MIXED_LOOKDEV_MESH_COLONNADE: MeshId = MeshId::new(101);
+
 pub const MIXED_LOOKDEV_MESH_FORE_PILLAR: MeshId = MeshId::new(102);
+
 pub const MIXED_LOOKDEV_MESH_TOON_FACE: MeshId = MeshId::new(103);
+
 pub const MIXED_LOOKDEV_MESH_TOON_CLOTH: MeshId = MeshId::new(104);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GeometryPreset {
     TorusKnot,
+
     UvSphere,
+
     BeveledCube,
+
     LookDevR1,
+
+    LookDevR2,
+
     MixedStyleLookDev,
 }
 
 impl GeometryPreset {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::TorusKnot,
         Self::UvSphere,
         Self::BeveledCube,
         Self::LookDevR1,
+        Self::LookDevR2,
         Self::MixedStyleLookDev,
     ];
 
@@ -54,6 +71,7 @@ impl GeometryPreset {
             Self::UvSphere => "UV Sphere",
             Self::BeveledCube => "BeveledCube",
             Self::LookDevR1 => "LookDev Studio",
+            Self::LookDevR2 => "LookDev R2",
             Self::MixedStyleLookDev => "R3 LookDev",
         }
     }
@@ -66,6 +84,7 @@ impl GeometryPreset {
             Self::UvSphere => strings.preset_uv_sphere,
             Self::BeveledCube => strings.preset_beveled_cube,
             Self::LookDevR1 => strings.preset_lookdev_r1,
+            Self::LookDevR2 => strings.preset_lookdev_r2,
             Self::MixedStyleLookDev => strings.preset_mixed_style_lookdev,
         }
     }
@@ -76,7 +95,8 @@ impl GeometryPreset {
             Self::TorusKnot => Self::UvSphere,
             Self::UvSphere => Self::BeveledCube,
             Self::BeveledCube => Self::LookDevR1,
-            Self::LookDevR1 => Self::MixedStyleLookDev,
+            Self::LookDevR1 => Self::LookDevR2,
+            Self::LookDevR2 => Self::MixedStyleLookDev,
             Self::MixedStyleLookDev => Self::TorusKnot,
         }
     }
@@ -86,7 +106,9 @@ impl GeometryPreset {
 pub enum LookDevSunPreset {
     #[default]
     Noon,
+
     GoldenHour,
+
     Sunset,
 }
 
@@ -133,10 +155,15 @@ impl LookDevSunPreset {
 #[derive(Debug, Clone)]
 pub struct LookDevR1Scene {
     pub mesh: MeshData,
+
     pub point_lights: Vec<PointLightDesc>,
+
     pub spot_lights: Vec<SpotLightDesc>,
+
     pub sun_preset: LookDevSunPreset,
+
     pub csm_config: CsmShadowConfig,
+
     pub bloom_config: BloomTonemapConfig,
 }
 
@@ -495,6 +522,12 @@ pub fn build_preset_scene(preset: GeometryPreset) -> MeshData {
     if preset == GeometryPreset::LookDevR1 {
         return build_lookdev_r1_mesh();
     }
+    if preset == GeometryPreset::LookDevR2 {
+        return crate::lookdev_r2::build_lookdev_r2_scene(
+            crate::lookdev_r2::LookDevR2Settings::default(),
+        )
+        .mesh;
+    }
     if preset == GeometryPreset::MixedStyleLookDev {
         return build_mixed_style_lookdev_scene().combined_mesh;
     }
@@ -507,7 +540,9 @@ pub fn build_preset_scene(preset: GeometryPreset) -> MeshData {
         GeometryPreset::TorusKnot => append_torus_knot(&mut vertices, &mut indices, 96, 18),
         GeometryPreset::UvSphere => append_uv_sphere(&mut vertices, &mut indices, 0.92, 24, 36),
         GeometryPreset::BeveledCube => append_beveled_cube(&mut vertices, &mut indices, 0.78, 0.14),
-        GeometryPreset::LookDevR1 | GeometryPreset::MixedStyleLookDev => {
+        GeometryPreset::LookDevR1
+        | GeometryPreset::LookDevR2
+        | GeometryPreset::MixedStyleLookDev => {
             unreachable!("handled above")
         }
     }
@@ -1010,9 +1045,13 @@ fn build_matcap_texture(size: u32) -> Option<TextureRgba8> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct NavPresetSwitchOutcome {
     pub previous: unbound_3d_ui::Viewport3DNavigationConfig,
+
     pub next: unbound_3d_ui::Viewport3DNavigationConfig,
+
     pub preserved_custom: bool,
+
     pub changed_preset: bool,
+
     pub notice: Option<crate::i18n::NoticeDescriptor>,
 }
 
@@ -1111,11 +1150,17 @@ impl NavPresetConfirmModel {
 #[derive(Debug, Clone)]
 pub struct MixedStyleLookDevScene {
     pub colonnade_mesh: MeshData,
+
     pub fore_pillar_mesh: MeshData,
+
     pub toon_face_mesh: MeshData,
+
     pub toon_cloth_mesh: MeshData,
+
     pub combined_mesh: MeshData,
+
     pub instances: Vec<SceneInstance>,
+
     pub config: MixedStyleConfig,
 }
 
@@ -1234,6 +1279,7 @@ pub fn build_mixed_style_lookdev_config() -> MixedStyleConfig {
         .with_base_color([0.98, 0.87, 0.78, 1.0])
         .with_outline([0.12, 0.08, 0.14, 1.0], 0.020, 0.5, 25.0)
         .with_reception_weights(MaterialReceptionWeights::TOON_FACE);
+
     let cloth_mat = ToonMaterial::default()
         .with_base_color([0.30, 0.54, 0.90, 1.0])
         .with_outline([0.08, 0.08, 0.16, 1.0], 0.024, 0.5, 25.0)
@@ -1258,6 +1304,7 @@ pub fn build_mixed_style_lookdev_scene() -> MixedStyleLookDevScene {
     let stone_floor = [0.64, 0.62, 0.58];
     let stone_wall = [0.74, 0.72, 0.68];
     let stone_pillar = [0.82, 0.79, 0.73];
+
     append_colored_box(
         &mut col_v,
         &mut col_i,
@@ -1265,6 +1312,7 @@ pub fn build_mixed_style_lookdev_scene() -> MixedStyleLookDevScene {
         [3.0, -0.85, 2.0],
         stone_floor,
     );
+
     append_colored_box(
         &mut col_v,
         &mut col_i,
@@ -1272,6 +1320,7 @@ pub fn build_mixed_style_lookdev_scene() -> MixedStyleLookDevScene {
         [3.0, 2.2, -1.9],
         stone_wall,
     );
+
     for &x in &[-2.1_f32, -1.15, 1.15, 2.1] {
         for &z in &[-1.35_f32, 0.15] {
             append_colored_box(
@@ -1297,6 +1346,7 @@ pub fn build_mixed_style_lookdev_scene() -> MixedStyleLookDevScene {
             );
         }
     }
+
     append_colored_box(
         &mut col_v,
         &mut col_i,
@@ -1344,6 +1394,7 @@ pub fn build_mixed_style_lookdev_scene() -> MixedStyleLookDevScene {
 
     let mut cloth_v = Vec::new();
     let mut cloth_i = Vec::new();
+
     append_colored_box(
         &mut cloth_v,
         &mut cloth_i,
@@ -1351,6 +1402,7 @@ pub fn build_mixed_style_lookdev_scene() -> MixedStyleLookDevScene {
         [0.34, 0.36, 0.22],
         [0.32, 0.56, 0.92],
     );
+
     append_colored_box(
         &mut cloth_v,
         &mut cloth_i,
@@ -1358,6 +1410,7 @@ pub fn build_mixed_style_lookdev_scene() -> MixedStyleLookDevScene {
         [0.44, -0.18, 0.28],
         [0.24, 0.42, 0.78],
     );
+
     append_colored_box(
         &mut cloth_v,
         &mut cloth_i,
@@ -1365,6 +1418,7 @@ pub fn build_mixed_style_lookdev_scene() -> MixedStyleLookDevScene {
         [0.40, 0.40, 0.26],
         [0.95, 0.68, 0.22],
     );
+
     append_colored_box(
         &mut cloth_v,
         &mut cloth_i,
@@ -1618,10 +1672,10 @@ mod nav_preset_tests {
     fn all_preset_geometries_have_outward_ccw_winding() {
         for preset in super::GeometryPreset::ALL {
             let mesh = super::build_preset_scene(preset);
-            if preset == super::GeometryPreset::LookDevR1 {
-                assert_eq!(mesh.submeshes.len(), 14);
-            } else {
-                assert_eq!(mesh.submeshes.len(), 3);
+            match preset {
+                super::GeometryPreset::LookDevR1 => assert_eq!(mesh.submeshes.len(), 14),
+                super::GeometryPreset::LookDevR2 => assert_eq!(mesh.submeshes.len(), 6),
+                _ => assert_eq!(mesh.submeshes.len(), 3),
             }
             for (sub_idx, submesh) in mesh.submeshes.iter().enumerate() {
                 let start = submesh.index_offset as usize;

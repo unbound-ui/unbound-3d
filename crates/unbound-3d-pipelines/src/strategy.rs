@@ -1,4 +1,7 @@
-use unbound_3d_core::{DebugShadingMode, GpuLightBuffer, RenderLayerMask, RenderQualityTier};
+use unbound_3d_core::{
+    AntiAliasingConfig, AntiAliasingMode, DebugShadingMode, GpuLightBuffer, GtaoConfig,
+    HeightFogConfig, RenderLayerMask, RenderQualityTier,
+};
 use unbound_3d_render::math::camera_view_and_proj;
 use unbound_3d_render::{
     CanvasDesc, CanvasDimension, CanvasExtent, CanvasFormat, CanvasLifetime, CanvasUsage,
@@ -8,15 +11,23 @@ use unbound_3d_render::{
 };
 
 use crate::ibl_bake::GiProbeBindings;
+use crate::passes::anti_aliasing::{AntiAliasingPart, AntiAliasingPassConfig};
 use crate::passes::bloom_tonemap::{BloomTonemapConfig, BloomTonemapPart, MAX_BLOOM_MIP_LEVELS};
 use crate::passes::csm_shadow::{CsmPcfKernel, CsmShadowConfig, CsmShadowPart};
 use crate::passes::depth_normal_prepass::{DepthNormalPrepassConfig, DepthNormalPrepassPart};
+use crate::passes::gtao::{GtaoCameraParams, GtaoPart, GtaoPassConfig};
+use crate::passes::height_fog::{HeightFogPart, HeightFogPassConfig};
 use crate::passes::hiz_pyramid::{HiZPyramidConfig, HiZPyramidPart};
 use crate::passes::motion_vectors::{
-    MotionVectorsConfig, MotionVectorsFrameParams, MotionVectorsPart,
+    DynamicMotionDraw, MotionVectorsConfig, MotionVectorsFrameParams, MotionVectorsPart,
 };
+use crate::passes::scene_snapshot::{SceneSnapshotConfig, SceneSnapshotPart};
 use crate::passes::sky_atmosphere::{SkyAtmosphereConfig, SkyAtmospherePart};
 use crate::passes::ssr::{SsrConfig, SsrFrameParams, SsrInputs, SsrPart};
+use crate::passes::transparent_refraction::{
+    TransparentHeightFogHook, TransparentRefractionConfig, TransparentRefractionMaterialParams,
+    TransparentRefractionPart,
+};
 
 pub const DEFAULT_PBR_STRATEGY_NAME: &str = "default_pbr";
 
@@ -27,11 +38,36 @@ const IDENTITY_MAT4: [[f32; 4]; 4] = [
     [0.0, 0.0, 0.0, 1.0],
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+fn mul_mat4_col_major(a: [[f32; 4]; 4], b: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    let mut out = [[0.0_f32; 4]; 4];
+    for col in 0..4 {
+        for row in 0..4 {
+            out[col][row] = a[0][row] * b[col][0]
+                + a[1][row] * b[col][1]
+                + a[2][row] * b[col][2]
+                + a[3][row] * b[col][3];
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DefaultPbrConfig {
     pub quality_tier: RenderQualityTier,
+
     pub shadows_enabled: bool,
+
     pub debug_mode: DebugShadingMode,
+
+    pub gtao: GtaoConfig,
+
+    pub height_fog: HeightFogConfig,
+
+    pub anti_aliasing: AntiAliasingConfig,
+
+    pub transparent_refraction_enabled: bool,
+
+    pub motion_vectors_enabled: bool,
 }
 
 impl Default for DefaultPbrConfig {
@@ -40,6 +76,11 @@ impl Default for DefaultPbrConfig {
             quality_tier: RenderQualityTier::Studio,
             shadows_enabled: true,
             debug_mode: DebugShadingMode::SolidLit,
+            gtao: GtaoConfig::default(),
+            height_fog: HeightFogConfig::default(),
+            anti_aliasing: AntiAliasingConfig::default(),
+            transparent_refraction_enabled: false,
+            motion_vectors_enabled: false,
         }
     }
 }
@@ -77,6 +118,9 @@ pub struct DefaultPbrStrategy {
     ssr_config: Option<SsrConfig>,
     sky_atmosphere: Option<SkyAtmosphereConfig>,
     bloom_config: BloomTonemapConfig,
+    active_layers: RenderLayerMask,
+    transparent_material: TransparentRefractionMaterialParams,
+    dynamic_motion_draws: Vec<DynamicMotionDraw>,
     last_extent: Option<(u32, u32)>,
     detach_count: u64,
 }
@@ -106,6 +150,9 @@ impl DefaultPbrStrategy {
             ssr_config: None,
             sky_atmosphere: Some(SkyAtmosphereConfig::noon()),
             bloom_config: BloomTonemapConfig::with_bloom(1.0, 0.25, 1.0),
+            active_layers: RenderLayerMask::ALL,
+            transparent_material: TransparentRefractionMaterialParams::default(),
+            dynamic_motion_draws: Vec::new(),
             last_extent: None,
             detach_count: 0,
         }
@@ -219,6 +266,127 @@ impl DefaultPbrStrategy {
     }
 
     #[must_use]
+    pub const fn gtao_config(&self) -> GtaoConfig {
+        self.config.gtao
+    }
+
+    pub fn set_gtao_config(&mut self, config: GtaoConfig) -> RenderResult<()> {
+        GtaoPassConfig::standard(config).validate()?;
+        self.config.gtao = config;
+        Ok(())
+    }
+
+    #[must_use]
+    pub const fn height_fog_config(&self) -> HeightFogConfig {
+        self.config.height_fog
+    }
+
+    pub fn set_height_fog_config(&mut self, config: HeightFogConfig) -> RenderResult<()> {
+        HeightFogPassConfig::new(config).validate()?;
+        self.config.height_fog = config;
+        Ok(())
+    }
+
+    #[must_use]
+    pub const fn anti_aliasing_config(&self) -> AntiAliasingConfig {
+        self.config.anti_aliasing
+    }
+
+    pub fn set_anti_aliasing_config(&mut self, config: AntiAliasingConfig) -> RenderResult<()> {
+        AntiAliasingPassConfig::from_aa_config(config).validate()?;
+        self.config.anti_aliasing = config;
+        Ok(())
+    }
+
+    #[must_use]
+    pub const fn transparent_refraction_enabled(&self) -> bool {
+        self.config.transparent_refraction_enabled
+    }
+
+    pub fn set_transparent_refraction_enabled(&mut self, enabled: bool) {
+        self.config.transparent_refraction_enabled = enabled;
+    }
+
+    #[must_use]
+    pub const fn transparent_material(&self) -> TransparentRefractionMaterialParams {
+        self.transparent_material
+    }
+
+    pub fn set_transparent_material(&mut self, material: TransparentRefractionMaterialParams) {
+        self.transparent_material = material.sanitized();
+    }
+
+    #[must_use]
+    pub const fn motion_vectors_enabled(&self) -> bool {
+        self.config.motion_vectors_enabled
+    }
+
+    pub fn set_motion_vectors_enabled(&mut self, enabled: bool) {
+        self.config.motion_vectors_enabled = enabled;
+    }
+
+    pub fn set_dynamic_motion_draws(&mut self, draws: Vec<DynamicMotionDraw>) -> RenderResult<()> {
+        for draw in &draws {
+            draw.validate()?;
+        }
+        self.dynamic_motion_draws = draws;
+        Ok(())
+    }
+
+    #[must_use]
+    pub const fn active_layers(&self) -> RenderLayerMask {
+        self.active_layers
+    }
+
+    pub fn set_active_layers(&mut self, layers: RenderLayerMask) {
+        self.active_layers = layers;
+    }
+
+    #[must_use]
+    pub fn effective_gtao_enabled(&self) -> bool {
+        self.config.gtao.enabled
+            && self.config.debug_mode == DebugShadingMode::SolidLit
+            && self.config.gtao.layer_mask.intersects(self.active_layers)
+    }
+
+    #[must_use]
+    pub fn effective_motion_vectors_enabled(&self) -> bool {
+        self.config.motion_vectors_enabled && self.config.debug_mode == DebugShadingMode::SolidLit
+    }
+
+    #[must_use]
+    pub fn effective_prepass_enabled(&self) -> bool {
+        self.effective_gtao_enabled() || self.effective_motion_vectors_enabled()
+    }
+
+    #[must_use]
+    pub fn effective_height_fog_enabled(&self) -> bool {
+        self.config.height_fog.enabled
+            && self.config.debug_mode == DebugShadingMode::SolidLit
+            && self
+                .config
+                .height_fog
+                .layer_mask
+                .intersects(self.active_layers)
+    }
+
+    #[must_use]
+    pub fn effective_transparent_refraction_enabled(&self) -> bool {
+        self.config.transparent_refraction_enabled
+            && self.config.debug_mode == DebugShadingMode::SolidLit
+    }
+
+    #[must_use]
+    pub fn effective_anti_aliasing_mode(&self) -> AntiAliasingMode {
+        match self.config.debug_mode {
+            DebugShadingMode::SolidLit | DebugShadingMode::SolidWithWireframe => {
+                self.config.anti_aliasing.mode
+            }
+            _ => AntiAliasingMode::Off,
+        }
+    }
+
+    #[must_use]
     pub const fn effective_csm_cascade_count(&self) -> u32 {
         if self.config.effective_shadow_resolution() == 0 {
             return 0;
@@ -295,6 +463,78 @@ impl RenderStrategy for DefaultPbrStrategy {
         let mut plan = StrategyFramePlan::new(output_desc);
         let output_id = plan.output_canvas;
 
+        let gtao_enabled = self.effective_gtao_enabled();
+        let sky_enabled = self.effective_sky_enabled();
+        let ssr_enabled = self.effective_ssr_enabled();
+        let hiz_enabled = self.effective_hiz_enabled();
+        let camera_uniform = input.build_camera_uniform();
+        let motion_vectors_enabled = self.effective_motion_vectors_enabled() || ssr_enabled;
+        let prepass_enabled = gtao_enabled || motion_vectors_enabled || ssr_enabled;
+        let height_fog_enabled = self.effective_height_fog_enabled();
+        let transparent_refraction_enabled = self.effective_transparent_refraction_enabled();
+        let effective_aa_mode = self.effective_anti_aliasing_mode();
+
+        let camera_params = if prepass_enabled || transparent_refraction_enabled {
+            Some(GtaoCameraParams::from_camera_state(
+                &input.camera,
+                viewport_width,
+                viewport_height,
+            ))
+        } else {
+            None
+        };
+        let camera_view_proj = if ssr_enabled {
+            camera_view_and_proj(&input.camera, aspect).1
+        } else {
+            camera_params
+                .as_ref()
+                .map(|cam| mul_mat4_col_major(cam.proj, cam.view))
+                .unwrap_or(IDENTITY_MAT4)
+        };
+
+        let mut gtao_ao_canvas = None;
+        let mut prepass_out = None;
+        let mut motion_out = None;
+        if prepass_enabled {
+            let prepass_layers = if ssr_enabled {
+                RenderLayerMask::ALL
+            } else {
+                self.active_layers
+            };
+            let prepass_part =
+                DepthNormalPrepassPart::new(DepthNormalPrepassConfig::standard(prepass_layers))?;
+            let prepass_outputs =
+                prepass_part.attach(&mut plan, camera_view_proj, IDENTITY_MAT4)?;
+
+            if gtao_enabled && let Some(cam) = &camera_params {
+                let gtao_part = GtaoPart::new(GtaoPassConfig::standard(self.config.gtao))?;
+                let gtao_outputs = gtao_part.attach(
+                    &mut plan,
+                    prepass_outputs.depth_canvas,
+                    prepass_outputs.normal_canvas,
+                    cam,
+                    viewport_width,
+                    viewport_height,
+                    self.active_layers,
+                )?;
+                gtao_ao_canvas = gtao_outputs.ao_canvas;
+            }
+
+            if motion_vectors_enabled {
+                let mv_part = MotionVectorsPart::new(MotionVectorsConfig::standard())?;
+                let mv_params = MotionVectorsFrameParams::from_frame_input(camera_view_proj, input);
+                let mv_outputs = mv_part.attach(
+                    &mut plan,
+                    prepass_outputs.depth_canvas,
+                    &mv_params,
+                    &self.dynamic_motion_draws,
+                )?;
+                motion_out = Some(mv_outputs);
+            }
+
+            prepass_out = Some(prepass_outputs);
+        }
+
         let shadow_res = self.config.effective_shadow_resolution();
         let csm_shadow_canvases = if shadow_res > 0 {
             let mut effective_csm = self.csm_config.clone();
@@ -312,25 +552,6 @@ impl RenderStrategy for DefaultPbrStrategy {
             csm_outputs.shadow_canvases
         } else {
             Vec::new()
-        };
-
-        let sky_enabled = self.effective_sky_enabled();
-        let ssr_enabled = self.effective_ssr_enabled();
-        let hiz_enabled = self.effective_hiz_enabled();
-        let camera_uniform = input.build_camera_uniform();
-
-        let (prepass_out, motion_out) = if ssr_enabled {
-            let (_view, view_proj) = camera_view_and_proj(&input.camera, aspect);
-            let prepass_part = DepthNormalPrepassPart::new(DepthNormalPrepassConfig::standard(
-                RenderLayerMask::ALL,
-            ))?;
-            let prepass = prepass_part.attach(&mut plan, view_proj, IDENTITY_MAT4)?;
-            let mv_part = MotionVectorsPart::new(MotionVectorsConfig::standard())?;
-            let mv_params = MotionVectorsFrameParams::from_frame_input(view_proj, input);
-            let mv = mv_part.attach(&mut plan, prepass.depth_canvas, &mv_params, &[])?;
-            (Some(prepass), Some(mv))
-        } else {
-            (None, None)
         };
 
         let hdr_color_id = plan.add_canvas(CanvasDesc {
@@ -357,7 +578,8 @@ impl RenderStrategy for DefaultPbrStrategy {
         } else {
             None
         };
-        let hdr_depth_id = if let Some(ref prepass) = prepass_out {
+        let reuse_prepass_depth = ssr_enabled && prepass_out.is_some();
+        let hdr_depth_id = if reuse_prepass_depth && let Some(ref prepass) = prepass_out {
             prepass.depth_canvas
         } else {
             plan.add_canvas(CanvasDesc {
@@ -372,10 +594,18 @@ impl RenderStrategy for DefaultPbrStrategy {
             })
         };
 
-        let mut main_accesses = Vec::with_capacity(csm_shadow_canvases.len() + 3);
+        let mut main_accesses = Vec::with_capacity(
+            csm_shadow_canvases.len() + usize::from(gtao_ao_canvas.is_some()) + 3,
+        );
         for &shadow_canvas in &csm_shadow_canvases {
             main_accesses.push(PassResourceBinding {
                 canvas: shadow_canvas,
+                access: PassResourceAccess::SampledRead,
+            });
+        }
+        if let Some(ao_canvas) = gtao_ao_canvas {
+            main_accesses.push(PassResourceBinding {
+                canvas: ao_canvas,
                 access: PassResourceAccess::SampledRead,
             });
         }
@@ -413,6 +643,11 @@ impl RenderStrategy for DefaultPbrStrategy {
             });
         }
 
+        let keep_hdr_depth = sky_enabled
+            || height_fog_enabled
+            || transparent_refraction_enabled
+            || hiz_enabled
+            || reuse_prepass_depth;
         plan.add_pass(PassDesc {
             name: "main_hdr_pbr".to_owned(),
             kind: PassKind::Graphics,
@@ -421,19 +656,19 @@ impl RenderStrategy for DefaultPbrStrategy {
             color_attachments: main_color_attachments,
             depth_stencil_attachment: Some(DepthStencilAttachmentDesc {
                 canvas: hdr_depth_id,
-                depth_load_op: if prepass_out.is_some() {
+                depth_load_op: if reuse_prepass_depth {
                     LoadOp::Load
                 } else {
                     LoadOp::Clear(0.0)
                 },
-                depth_store_op: if sky_enabled || hiz_enabled || prepass_out.is_some() {
+                depth_store_op: if keep_hdr_depth {
                     StoreOp::Store
                 } else {
                     StoreOp::DontCare
                 },
                 stencil_load_op: LoadOp::DontCare,
                 stencil_store_op: StoreOp::DontCare,
-                read_only: prepass_out.is_some(),
+                read_only: reuse_prepass_depth,
             }),
             side_effect: false,
             capture_output: false,
@@ -506,6 +741,57 @@ impl RenderStrategy for DefaultPbrStrategy {
             )?;
         }
 
+        let mut post_hdr_canvas = active_hdr_color_id;
+        if height_fog_enabled {
+            let sun_dir = self
+                .sky_atmosphere
+                .as_ref()
+                .map_or([0.28, 0.88, -0.38], |sky| sky.sun_direction);
+            let fog_part = HeightFogPart::from_fog(self.config.height_fog)?;
+            let fog_outputs = fog_part.attach_transient(
+                &mut plan,
+                post_hdr_canvas,
+                hdr_depth_id,
+                &input.camera,
+                sun_dir,
+                viewport_width,
+                viewport_height,
+            )?;
+            post_hdr_canvas = fog_outputs.output_canvas;
+        }
+
+        if transparent_refraction_enabled {
+            let mut snapshot_cfg = SceneSnapshotConfig::full_resolution();
+            snapshot_cfg.depth_snapshot_enabled = true;
+            let snapshot_part = SceneSnapshotPart::new(snapshot_cfg)?;
+            if let Some(snapshot_outputs) = snapshot_part.attach_if_needed(
+                &mut plan,
+                post_hdr_canvas,
+                Some(hdr_depth_id),
+                true,
+            )? {
+                let mut fog_hook =
+                    TransparentHeightFogHook::from_height_fog_config(&self.config.height_fog);
+                if !height_fog_enabled {
+                    fog_hook.enabled = false;
+                }
+                let sampled_depth = snapshot_outputs.depth_canvas.unwrap_or(hdr_depth_id);
+                let refraction_part = TransparentRefractionPart::new(
+                    TransparentRefractionConfig::standard(self.active_layers),
+                )?;
+                let _refraction_outputs = refraction_part.attach_if_needed(
+                    &mut plan,
+                    post_hdr_canvas,
+                    hdr_depth_id,
+                    snapshot_outputs.color_canvas,
+                    sampled_depth,
+                    camera_view_proj,
+                    self.transparent_material,
+                    fog_hook,
+                    true,
+                )?;
+            }
+        }
         let mut effective_bloom = self.bloom_config.clone();
         effective_bloom.bloom_enabled = self.effective_bloom_enabled();
         effective_bloom.apply_srgb_encoding = true;
@@ -513,13 +799,46 @@ impl RenderStrategy for DefaultPbrStrategy {
             effective_bloom.mip_levels = effective_bloom.mip_levels.clamp(5, MAX_BLOOM_MIP_LEVELS);
         }
         let bloom_part = BloomTonemapPart::new(effective_bloom)?;
-        let _bloom_outputs = bloom_part.attach(
-            &mut plan,
-            active_hdr_color_id,
-            output_id,
-            viewport_width,
-            viewport_height,
-        )?;
+        if matches!(
+            effective_aa_mode,
+            AntiAliasingMode::Fxaa | AntiAliasingMode::Smaa
+        ) {
+            let tonemap_ldr_id = plan.add_canvas(CanvasDesc {
+                name: "tonemap_ldr".to_owned(),
+                format: input.output_format,
+                dimension: CanvasDimension::D2,
+                extent: CanvasExtent::FULL_VIEWPORT,
+                msaa_samples: 1,
+                mip_levels: 1,
+                lifetime: CanvasLifetime::Transient,
+                usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::SAMPLED,
+            });
+            let _bloom_outputs = bloom_part.attach(
+                &mut plan,
+                post_hdr_canvas,
+                tonemap_ldr_id,
+                viewport_width,
+                viewport_height,
+            )?;
+            let mut effective_aa = self.config.anti_aliasing;
+            effective_aa.mode = effective_aa_mode;
+            let aa_part = AntiAliasingPart::from_aa_config(effective_aa)?;
+            let _aa_outputs = aa_part.attach(
+                &mut plan,
+                tonemap_ldr_id,
+                output_id,
+                viewport_width,
+                viewport_height,
+            )?;
+        } else {
+            let _bloom_outputs = bloom_part.attach(
+                &mut plan,
+                post_hdr_canvas,
+                output_id,
+                viewport_width,
+                viewport_height,
+            )?;
+        }
 
         plan.validate()?;
         Ok(plan)
