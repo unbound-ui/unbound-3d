@@ -1,6 +1,8 @@
 pub mod anti_aliasing;
 pub mod bloom_tonemap;
 pub mod csm_shadow;
+pub mod decal_cluster;
+mod decal_shaders_spv;
 pub mod depth_normal_prepass;
 pub mod gtao;
 pub mod height_fog;
@@ -33,6 +35,16 @@ pub use bloom_tonemap::{BloomTonemapConfig, BloomTonemapOutputs, BloomTonemapPar
 pub use csm_shadow::{
     CsmCascadeInfo, CsmCascadePlan, CsmShadowConfig, CsmShadowOutputs, CsmShadowPart,
     compute_csm_cascades,
+};
+pub use decal_cluster::{
+    CLUSTER_DIM, DECAL_BLEND_ALPHA, DECAL_BLEND_EMISSIVE, DECAL_BLEND_MULTIPLY,
+    DECAL_BLEND_NORMAL_ONLY, DECAL_CLUSTER_COUNT, DECAL_CULL_WORKGROUP_SIZE,
+    DECAL_FLAG_AFFECT_ALBEDO, DECAL_FLAG_AFFECT_NORMAL, DECAL_FLAG_AFFECT_ORM,
+    DECAL_FLAG_TOON_MODULATE, DECAL_FLAGS_DEFAULT, DecalBlendMode, DecalClusterConfig,
+    DecalClusterCullPushConstants, DecalClusterHeader, DecalClusterOutputs, DecalClusterPart,
+    GpuDecalData, INVALID_DECAL_HANDLE, MAX_ACTIVE_DECALS, MAX_DECALS_PER_CLUSTER,
+    STENCIL_RECEIVE_DECALS, compute_decal_cluster_coord_cpu, compute_decal_cluster_index_cpu,
+    decal_stencil_write_state, flatten_decal_cluster_coord_cpu,
 };
 pub use depth_normal_prepass::{
     DepthNormalEncoding, DepthNormalPrepassConfig, DepthNormalPrepassOutputs,
