@@ -872,6 +872,537 @@ impl ToonMaterial {
     }
 }
 
+/// 清漆（Clearcoat）PBR 材质扩展参数（对应 256B `PbrMaterialSlot` 偏移 `80..128`）。
+///
+/// 在基础 PBR 微表面之上叠加一层高光泽透明清漆膜，采用能量守恒双层 BRDF：
+/// 清漆层 Fresnel 反射将按比例衰减底层漫反射与镜面反射能量。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClearcoatExtension {
+    /// 清漆覆盖强度因子（`[0.0, 1.0]`，默认 `1.0`；`0.0` 等效关闭）。
+    pub factor: f32,
+    /// 清漆层微表面粗糙度（`[0.045, 1.0]`，默认 `0.1`）。
+    pub roughness: f32,
+    /// 清漆介质折射率 IOR（`[1.0, 3.0]`，默认 `1.5`，对应 `F0 = 0.04`）。
+    pub ior: f32,
+    /// 清漆层切线空间法线缩放系数（默认 `1.0`）。
+    pub normal_scale: f32,
+    /// 清漆层线性 RGB 染色乘子（默认 `[1.0, 1.0, 1.0]` 无偏色）。
+    pub tint: [f32; 3],
+    /// 可选线性清漆强度贴图槽位。
+    pub factor_texture: Option<TextureSlot>,
+    /// 可选线性清漆粗糙度贴图槽位。
+    pub roughness_texture: Option<TextureSlot>,
+    /// 可选线性清漆切线空间法线贴图槽位。
+    pub normal_texture: Option<TextureSlot>,
+    /// 可选 Bindless 采样器索引（`None` 时编码为 `u32::MAX`）。
+    pub sampler_index: Option<u32>,
+}
+
+impl Default for ClearcoatExtension {
+    fn default() -> Self {
+        Self {
+            factor: 1.0,
+            roughness: 0.1,
+            ior: 1.5,
+            normal_scale: 1.0,
+            tint: [1.0, 1.0, 1.0],
+            factor_texture: None,
+            roughness_texture: None,
+            normal_texture: None,
+            sampler_index: None,
+        }
+    }
+}
+
+impl ClearcoatExtension {
+    /// 清漆层最小允许粗糙度下限（与 256B 布局契约 `[0.045, 1.0]` 对齐）。
+    pub const MIN_ROUGHNESS: f32 = 0.045;
+
+    /// 显式构造清漆扩展（指定强度因子与粗糙度）。
+    #[must_use]
+    pub const fn new(factor: f32, roughness: f32) -> Self {
+        Self {
+            factor,
+            roughness,
+            ior: 1.5,
+            normal_scale: 1.0,
+            tint: [1.0, 1.0, 1.0],
+            factor_texture: None,
+            roughness_texture: None,
+            normal_texture: None,
+            sampler_index: None,
+        }
+    }
+
+    /// 设置清漆折射率 IOR。
+    #[must_use]
+    pub const fn with_ior(mut self, ior: f32) -> Self {
+        self.ior = ior;
+        self
+    }
+
+    /// 设置清漆法线扰动缩放系数。
+    #[must_use]
+    pub const fn with_normal_scale(mut self, normal_scale: f32) -> Self {
+        self.normal_scale = normal_scale;
+        self
+    }
+
+    /// 设置清漆线性 RGB 染色乘子。
+    #[must_use]
+    pub const fn with_tint(mut self, tint: [f32; 3]) -> Self {
+        self.tint = tint;
+        self
+    }
+
+    /// 绑定清漆强度贴图（自动规范为线性空间）。
+    #[must_use]
+    pub const fn with_factor_texture(mut self, mut slot: TextureSlot) -> Self {
+        slot.color_space = TextureColorSpace::Linear;
+        self.factor_texture = Some(slot);
+        self
+    }
+
+    /// 绑定清漆粗糙度贴图（自动规范为线性空间）。
+    #[must_use]
+    pub const fn with_roughness_texture(mut self, mut slot: TextureSlot) -> Self {
+        slot.color_space = TextureColorSpace::Linear;
+        self.roughness_texture = Some(slot);
+        self
+    }
+
+    /// 绑定清漆法线贴图（自动规范为线性空间）。
+    #[must_use]
+    pub const fn with_normal_texture(mut self, mut slot: TextureSlot) -> Self {
+        slot.color_space = TextureColorSpace::Linear;
+        self.normal_texture = Some(slot);
+        self
+    }
+
+    /// 设置 Bindless 采样器索引。
+    #[must_use]
+    pub const fn with_sampler_index(mut self, sampler_index: u32) -> Self {
+        self.sampler_index = Some(sampler_index);
+        self
+    }
+
+    /// 返回钳制至 `[0.0, 1.0]` 的清漆强度因子（非有限值回退 `0.0`）。
+    #[must_use]
+    pub fn clamped_factor(&self) -> f32 {
+        sanitize_unit(self.factor, 0.0)
+    }
+
+    /// 返回钳制至 `[0.045, 1.0]` 的清漆粗糙度（非有限值回退 `0.1`）。
+    #[must_use]
+    pub fn clamped_roughness(&self) -> f32 {
+        if self.roughness.is_finite() {
+            canonicalize_f32(self.roughness.clamp(Self::MIN_ROUGHNESS, 1.0))
+        } else {
+            0.1
+        }
+    }
+
+    /// 返回钳制至 `[1.0, 3.0]` 的清漆折射率（非有限值回退 `1.5`）。
+    #[must_use]
+    pub fn clamped_ior(&self) -> f32 {
+        if self.ior.is_finite() {
+            canonicalize_f32(self.ior.clamp(1.0, 3.0))
+        } else {
+            1.5
+        }
+    }
+
+    /// 返回消毒后的清漆法线缩放系数（非有限值回退 `1.0`）。
+    #[must_use]
+    pub fn clamped_normal_scale(&self) -> f32 {
+        sanitize_finite(self.normal_scale, 1.0)
+    }
+
+    /// 返回消毒后的清漆染色 RGB（非负有限值，非有限回退 `1.0`）。
+    #[must_use]
+    pub fn clamped_tint(&self) -> [f32; 3] {
+        [
+            sanitize_non_negative(self.tint[0], 1.0),
+            sanitize_non_negative(self.tint[1], 1.0),
+            sanitize_non_negative(self.tint[2], 1.0),
+        ]
+    }
+
+    /// 校验全部清漆参数是否有限且处于物理合法区间。
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.factor.is_finite()
+            && (0.0..=1.0).contains(&self.factor)
+            && self.roughness.is_finite()
+            && (Self::MIN_ROUGHNESS..=1.0).contains(&self.roughness)
+            && self.ior.is_finite()
+            && (1.0..=3.0).contains(&self.ior)
+            && self.normal_scale.is_finite()
+            && self.tint.iter().all(|c| c.is_finite() && *c >= 0.0)
+    }
+
+    /// 确定性消毒清漆参数与贴图色彩空间约定。
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        Self {
+            factor: self.clamped_factor(),
+            roughness: self.clamped_roughness(),
+            ior: self.clamped_ior(),
+            normal_scale: self.clamped_normal_scale(),
+            tint: self.clamped_tint(),
+            factor_texture: self.factor_texture.map(|mut slot| {
+                slot.color_space = TextureColorSpace::Linear;
+                slot
+            }),
+            roughness_texture: self.roughness_texture.map(|mut slot| {
+                slot.color_space = TextureColorSpace::Linear;
+                slot
+            }),
+            normal_texture: self.normal_texture.map(|mut slot| {
+                slot.color_space = TextureColorSpace::Linear;
+                slot
+            }),
+            sampler_index: self.sampler_index,
+        }
+    }
+}
+
+/// 次表面散射（Subsurface Scattering / SSS）PBR 材质扩展参数（对应 256B `PbrMaterialSlot` 偏移 `128..176`）。
+///
+/// 采用实时 Wrap Diffuse + 视角相关背光透射近似，适用于皮肤、玉石、蜡质与叶片等半透介质。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubsurfaceExtension {
+    /// 次表面散射线性 RGB 颜色（默认暖红色 `[1.0, 0.35, 0.2]`）。
+    pub scatter_color: [f32; 3],
+    /// 次表面散射综合强度因子（`[0.0, 1.0]`，默认 `0.5`；`0.0` 等效关闭）。
+    pub strength: f32,
+    /// 局部薄壁透射缩放系数（`>= 0.0`，默认 `1.0`）。
+    pub thickness_scale: f32,
+    /// 表面法线对背光透射方向的扰动因子（`[0.0, 1.0]`，默认 `0.35`）。
+    pub distortion: f32,
+    /// 背光透射视角衰减幂次（`[0.1, 64.0]`，默认 `2.0`）。
+    pub power: f32,
+    /// 环境次表面补光项（`[0.0, 1.0]`，默认 `0.15`）。
+    pub ambient_scatter: f32,
+    /// 可选线性厚度/透射贴图槽位。
+    pub thickness_texture: Option<TextureSlot>,
+    /// 可选线性散射 Profile LUT 贴图槽位。
+    pub profile_lut_texture: Option<TextureSlot>,
+    /// 可选 Bindless 采样器索引（`None` 时编码为 `u32::MAX`）。
+    pub sampler_index: Option<u32>,
+    /// 预留散射 Profile ID（默认 `0`）。
+    pub profile_id: u32,
+}
+
+impl Default for SubsurfaceExtension {
+    fn default() -> Self {
+        Self {
+            scatter_color: [1.0, 0.35, 0.2],
+            strength: 0.5,
+            thickness_scale: 1.0,
+            distortion: 0.35,
+            power: 2.0,
+            ambient_scatter: 0.15,
+            thickness_texture: None,
+            profile_lut_texture: None,
+            sampler_index: None,
+            profile_id: 0,
+        }
+    }
+}
+
+impl SubsurfaceExtension {
+    /// 显式构造次表面散射扩展（指定线性散射颜色与强度）。
+    #[must_use]
+    pub const fn new(scatter_color: [f32; 3], strength: f32) -> Self {
+        Self {
+            scatter_color,
+            strength,
+            thickness_scale: 1.0,
+            distortion: 0.35,
+            power: 2.0,
+            ambient_scatter: 0.15,
+            thickness_texture: None,
+            profile_lut_texture: None,
+            sampler_index: None,
+            profile_id: 0,
+        }
+    }
+
+    /// 设置局部透射厚度缩放系数。
+    #[must_use]
+    pub const fn with_thickness_scale(mut self, thickness_scale: f32) -> Self {
+        self.thickness_scale = thickness_scale;
+        self
+    }
+
+    /// 设置法线扰动系数。
+    #[must_use]
+    pub const fn with_distortion(mut self, distortion: f32) -> Self {
+        self.distortion = distortion;
+        self
+    }
+
+    /// 设置背光透射幂次。
+    #[must_use]
+    pub const fn with_power(mut self, power: f32) -> Self {
+        self.power = power;
+        self
+    }
+
+    /// 设置环境散射补光项。
+    #[must_use]
+    pub const fn with_ambient_scatter(mut self, ambient_scatter: f32) -> Self {
+        self.ambient_scatter = ambient_scatter;
+        self
+    }
+
+    /// 绑定厚度贴图（自动规范为线性空间）。
+    #[must_use]
+    pub const fn with_thickness_texture(mut self, mut slot: TextureSlot) -> Self {
+        slot.color_space = TextureColorSpace::Linear;
+        self.thickness_texture = Some(slot);
+        self
+    }
+
+    /// 绑定散射 Profile LUT 贴图（自动规范为线性空间）。
+    #[must_use]
+    pub const fn with_profile_lut_texture(mut self, mut slot: TextureSlot) -> Self {
+        slot.color_space = TextureColorSpace::Linear;
+        self.profile_lut_texture = Some(slot);
+        self
+    }
+
+    /// 设置 Bindless 采样器索引。
+    #[must_use]
+    pub const fn with_sampler_index(mut self, sampler_index: u32) -> Self {
+        self.sampler_index = Some(sampler_index);
+        self
+    }
+
+    /// 设置散射 Profile 编号。
+    #[must_use]
+    pub const fn with_profile_id(mut self, profile_id: u32) -> Self {
+        self.profile_id = profile_id;
+        self
+    }
+
+    /// 返回消毒后的线性散射 RGB（非负有限值，非有限回退默认值）。
+    #[must_use]
+    pub fn clamped_scatter_color(&self) -> [f32; 3] {
+        [
+            sanitize_non_negative(self.scatter_color[0], 1.0),
+            sanitize_non_negative(self.scatter_color[1], 0.35),
+            sanitize_non_negative(self.scatter_color[2], 0.2),
+        ]
+    }
+
+    /// 返回钳制至 `[0.0, 1.0]` 的散射强度（非有限值回退 `0.0`）。
+    #[must_use]
+    pub fn clamped_strength(&self) -> f32 {
+        sanitize_unit(self.strength, 0.0)
+    }
+
+    /// 返回非负有限厚度缩放系数（非有限值回退 `1.0`）。
+    #[must_use]
+    pub fn clamped_thickness_scale(&self) -> f32 {
+        sanitize_non_negative(self.thickness_scale, 1.0)
+    }
+
+    /// 返回钳制至 `[0.0, 1.0]` 的法线扰动系数（非有限值回退 `0.35`）。
+    #[must_use]
+    pub fn clamped_distortion(&self) -> f32 {
+        sanitize_unit(self.distortion, 0.35)
+    }
+
+    /// 返回钳制至 `[0.1, 64.0]` 的透射幂次（非有限值回退 `2.0`）。
+    #[must_use]
+    pub fn clamped_power(&self) -> f32 {
+        if self.power.is_finite() {
+            canonicalize_f32(self.power.clamp(0.1, 64.0))
+        } else {
+            2.0
+        }
+    }
+
+    /// 返回钳制至 `[0.0, 1.0]` 的环境散射项（非有限值回退 `0.15`）。
+    #[must_use]
+    pub fn clamped_ambient_scatter(&self) -> f32 {
+        sanitize_unit(self.ambient_scatter, 0.15)
+    }
+
+    /// 校验全部次表面散射参数是否有限且处于合法区间。
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.scatter_color
+            .iter()
+            .all(|c| c.is_finite() && *c >= 0.0)
+            && self.strength.is_finite()
+            && (0.0..=1.0).contains(&self.strength)
+            && self.thickness_scale.is_finite()
+            && self.thickness_scale >= 0.0
+            && self.distortion.is_finite()
+            && (0.0..=1.0).contains(&self.distortion)
+            && self.power.is_finite()
+            && (0.1..=64.0).contains(&self.power)
+            && self.ambient_scatter.is_finite()
+            && (0.0..=1.0).contains(&self.ambient_scatter)
+    }
+
+    /// 确定性消毒次表面散射参数与贴图色彩空间约定。
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        Self {
+            scatter_color: self.clamped_scatter_color(),
+            strength: self.clamped_strength(),
+            thickness_scale: self.clamped_thickness_scale(),
+            distortion: self.clamped_distortion(),
+            power: self.clamped_power(),
+            ambient_scatter: self.clamped_ambient_scatter(),
+            thickness_texture: self.thickness_texture.map(|mut slot| {
+                slot.color_space = TextureColorSpace::Linear;
+                slot
+            }),
+            profile_lut_texture: self.profile_lut_texture.map(|mut slot| {
+                slot.color_space = TextureColorSpace::Linear;
+                slot
+            }),
+            sampler_index: self.sampler_index,
+            profile_id: self.profile_id,
+        }
+    }
+}
+
+/// 各向异性（Anisotropy）PBR 材质扩展参数（对应 256B `PbrMaterialSlot` 偏移 `176..224`）。
+///
+/// 基于切线/副切线旋转坐标系构建 Anisotropic GGX 微表面分布，适用于拉丝金属、唱片纹与发丝高光。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnisotropyExtension {
+    /// 各向异性拉伸强度（`[-1.0, 1.0]`，正值沿切线拉伸、负值沿副切线拉伸，`0.0` 退化为各向同性）。
+    pub strength: f32,
+    /// 切线坐标系旋转角（弧度，默认 `0.0`）。
+    pub rotation: f32,
+    /// 切线方向对应的 UV 通道索引（默认 `0`）。
+    pub tangent_uv_channel: u32,
+    /// 可选线性各向异性强度贴图槽位。
+    pub anisotropy_texture: Option<TextureSlot>,
+    /// 可选线性各向异性方向贴图槽位。
+    pub direction_texture: Option<TextureSlot>,
+    /// 可选 Bindless 采样器索引（`None` 时编码为 `u32::MAX`）。
+    pub sampler_index: Option<u32>,
+}
+
+impl Default for AnisotropyExtension {
+    fn default() -> Self {
+        Self {
+            strength: 0.5,
+            rotation: 0.0,
+            tangent_uv_channel: 0,
+            anisotropy_texture: None,
+            direction_texture: None,
+            sampler_index: None,
+        }
+    }
+}
+
+impl AnisotropyExtension {
+    /// 显式构造各向异性扩展（指定强度与旋转弧度）。
+    #[must_use]
+    pub const fn new(strength: f32, rotation: f32) -> Self {
+        Self {
+            strength,
+            rotation,
+            tangent_uv_channel: 0,
+            anisotropy_texture: None,
+            direction_texture: None,
+            sampler_index: None,
+        }
+    }
+
+    /// 设置切线 UV 通道编号。
+    #[must_use]
+    pub const fn with_tangent_uv_channel(mut self, channel: u32) -> Self {
+        self.tangent_uv_channel = channel;
+        self
+    }
+
+    /// 绑定各向异性强度贴图（自动规范为线性空间）。
+    #[must_use]
+    pub const fn with_anisotropy_texture(mut self, mut slot: TextureSlot) -> Self {
+        slot.color_space = TextureColorSpace::Linear;
+        self.anisotropy_texture = Some(slot);
+        self
+    }
+
+    /// 绑定各向异性方向贴图（自动规范为线性空间）。
+    #[must_use]
+    pub const fn with_direction_texture(mut self, mut slot: TextureSlot) -> Self {
+        slot.color_space = TextureColorSpace::Linear;
+        self.direction_texture = Some(slot);
+        self
+    }
+
+    /// 设置 Bindless 采样器索引。
+    #[must_use]
+    pub const fn with_sampler_index(mut self, sampler_index: u32) -> Self {
+        self.sampler_index = Some(sampler_index);
+        self
+    }
+
+    /// 返回钳制至 `[-1.0, 1.0]` 的各向异性强度（非有限值回退 `0.0`）。
+    #[must_use]
+    pub fn clamped_strength(&self) -> f32 {
+        if self.strength.is_finite() {
+            canonicalize_f32(self.strength.clamp(-1.0, 1.0))
+        } else {
+            0.0
+        }
+    }
+
+    /// 返回消毒后的切线旋转角（弧度，非有限值回退 `0.0`）。
+    #[must_use]
+    pub fn clamped_rotation(&self) -> f32 {
+        sanitize_finite(self.rotation, 0.0)
+    }
+
+    /// 返回预先计算好的 `(cos(rotation), sin(rotation))` 旋转向量。
+    #[must_use]
+    pub fn rotation_cos_sin(&self) -> (f32, f32) {
+        let angle = self.clamped_rotation();
+        (canonicalize_f32(angle.cos()), canonicalize_f32(angle.sin()))
+    }
+
+    /// 校验全部各向异性参数是否有限且处于合法区间。
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.strength.is_finite()
+            && (-1.0..=1.0).contains(&self.strength)
+            && self.rotation.is_finite()
+    }
+
+    /// 确定性消毒各向异性参数与贴图色彩空间约定。
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        Self {
+            strength: self.clamped_strength(),
+            rotation: self.clamped_rotation(),
+            tangent_uv_channel: self.tangent_uv_channel,
+            anisotropy_texture: self.anisotropy_texture.map(|mut slot| {
+                slot.color_space = TextureColorSpace::Linear;
+                slot
+            }),
+            direction_texture: self.direction_texture.map(|mut slot| {
+                slot.color_space = TextureColorSpace::Linear;
+                slot
+            }),
+            sampler_index: self.sampler_index,
+        }
+    }
+}
+
 /// 完整 Metallic-Roughness PBR 材质描述。
 ///
 /// 贴图通道色彩空间约定：
@@ -912,6 +1443,12 @@ pub struct PbrMaterial {
     pub orm_texture: Option<TextureSlot>,
     /// sRGB `Emissive` 纹理槽位。
     pub emissive_texture: Option<TextureSlot>,
+    /// 可选清漆（Clearcoat）双层高光扩展（默认 `None`，零额外带宽与 ALU 开销）。
+    pub clearcoat: Option<ClearcoatExtension>,
+    /// 可选次表面散射（Subsurface Scattering）扩展（默认 `None`，零额外带宽与 ALU 开销）。
+    pub subsurface: Option<SubsurfaceExtension>,
+    /// 可选各向异性（Anisotropy）微表面扩展（默认 `None`，零额外带宽与 ALU 开销）。
+    pub anisotropy: Option<AnisotropyExtension>,
 }
 
 impl Default for PbrMaterial {
@@ -933,6 +1470,9 @@ impl Default for PbrMaterial {
             normal_texture: None,
             orm_texture: None,
             emissive_texture: None,
+            clearcoat: None,
+            subsurface: None,
+            anisotropy: None,
         }
     }
 }
@@ -1048,6 +1588,27 @@ impl PbrMaterial {
         self
     }
 
+    /// 启用清漆（Clearcoat）材质扩展。
+    #[must_use]
+    pub const fn with_clearcoat(mut self, clearcoat: ClearcoatExtension) -> Self {
+        self.clearcoat = Some(clearcoat);
+        self
+    }
+
+    /// 启用次表面散射（Subsurface Scattering）材质扩展。
+    #[must_use]
+    pub const fn with_subsurface(mut self, subsurface: SubsurfaceExtension) -> Self {
+        self.subsurface = Some(subsurface);
+        self
+    }
+
+    /// 启用各向异性（Anisotropy）材质扩展。
+    #[must_use]
+    pub const fn with_anisotropy(mut self, anisotropy: AnisotropyExtension) -> Self {
+        self.anisotropy = Some(anisotropy);
+        self
+    }
+
     /// 返回经微表面下限钳制后的有效粗糙度（`[0.04, 1.0]`，非有限值回退至默认值 `0.5`）。
     #[must_use]
     pub fn clamped_roughness(&self) -> f32 {
@@ -1159,6 +1720,18 @@ impl PbrMaterial {
             && self.thickness.is_finite()
             && self.thickness >= 0.0
             && self.alpha_mode.is_valid()
+            && self
+                .clearcoat
+                .as_ref()
+                .is_none_or(ClearcoatExtension::is_valid)
+            && self
+                .subsurface
+                .as_ref()
+                .is_none_or(SubsurfaceExtension::is_valid)
+            && self
+                .anisotropy
+                .as_ref()
+                .is_none_or(AnisotropyExtension::is_valid)
     }
 
     /// 确定性消毒全部材质标量、颜色、透明模式与贴图色彩空间约定。
@@ -1193,6 +1766,9 @@ impl PbrMaterial {
                 slot.color_space = TextureColorSpace::Srgb;
                 slot
             }),
+            clearcoat: self.clearcoat.map(ClearcoatExtension::sanitized),
+            subsurface: self.subsurface.map(SubsurfaceExtension::sanitized),
+            anisotropy: self.anisotropy.map(AnisotropyExtension::sanitized),
         }
     }
 }
@@ -1361,6 +1937,9 @@ mod tests {
             normal_texture: Some(TextureSlot::srgb(2)),
             orm_texture: Some(TextureSlot::srgb(3)),
             emissive_texture: Some(TextureSlot::linear(4)),
+            clearcoat: None,
+            subsurface: None,
+            anisotropy: None,
         };
         assert!(!dirty.is_valid());
         assert!(!dirty.alpha_mode.is_valid());
@@ -1457,5 +2036,91 @@ mod tests {
         assert_eq!(decoded.transmission, 0.0);
         assert_eq!(decoded.ior, 1.5);
         assert_eq!(decoded.thickness, 0.0);
+        assert!(decoded.clearcoat.is_none());
+        assert!(decoded.subsurface.is_none());
+        assert!(decoded.anisotropy.is_none());
+    }
+
+    #[test]
+    fn pbr_material_extensions_validate_sanitize_and_roundtrip_json() {
+        use super::{AnisotropyExtension, ClearcoatExtension, SubsurfaceExtension};
+
+        let mat = PbrMaterial::default()
+            .with_clearcoat(
+                ClearcoatExtension::new(0.85, 0.08)
+                    .with_ior(1.6)
+                    .with_tint([0.95, 0.98, 1.0])
+                    .with_factor_texture(TextureSlot::srgb(10)),
+            )
+            .with_subsurface(
+                SubsurfaceExtension::new([1.0, 0.25, 0.15], 0.7)
+                    .with_thickness_scale(0.8)
+                    .with_distortion(0.4)
+                    .with_power(3.0)
+                    .with_ambient_scatter(0.2),
+            )
+            .with_anisotropy(
+                AnisotropyExtension::new(0.75, core::f32::consts::FRAC_PI_4)
+                    .with_tangent_uv_channel(1),
+            );
+        assert!(mat.is_valid());
+
+        let json = serde_json::to_string(&mat).expect("serialize pbr extensions");
+        let back: PbrMaterial = serde_json::from_str(&json).expect("deserialize pbr extensions");
+        assert_eq!(back, mat);
+        assert_eq!(
+            back.clearcoat
+                .expect("clearcoat")
+                .factor_texture
+                .expect("factor tex")
+                .color_space,
+            TextureColorSpace::Linear
+        );
+
+        let dirty = PbrMaterial::default()
+            .with_clearcoat(ClearcoatExtension {
+                factor: 2.0,
+                roughness: 0.001,
+                ior: f32::NAN,
+                normal_scale: f32::INFINITY,
+                tint: [-1.0, f32::NAN, 0.5],
+                ..ClearcoatExtension::default()
+            })
+            .with_subsurface(SubsurfaceExtension {
+                scatter_color: [-0.5, f32::NAN, 0.8],
+                strength: f32::INFINITY,
+                thickness_scale: -2.0,
+                distortion: 5.0,
+                power: 0.01,
+                ambient_scatter: -0.5,
+                ..SubsurfaceExtension::default()
+            })
+            .with_anisotropy(AnisotropyExtension {
+                strength: -2.5,
+                rotation: f32::NAN,
+                ..AnisotropyExtension::default()
+            });
+        assert!(!dirty.is_valid());
+        let clean = dirty.sanitized();
+        assert!(clean.is_valid());
+        let cc = clean.clearcoat.expect("sanitized clearcoat");
+        assert_eq!(cc.factor, 1.0);
+        assert_eq!(cc.roughness, ClearcoatExtension::MIN_ROUGHNESS);
+        assert_eq!(cc.ior, 1.5);
+        assert_eq!(cc.normal_scale, 1.0);
+        assert_eq!(cc.tint, [0.0, 1.0, 0.5]);
+
+        let sss = clean.subsurface.expect("sanitized subsurface");
+        assert_eq!(sss.scatter_color, [0.0, 0.35, 0.8]);
+        assert_eq!(sss.strength, 0.0);
+        assert_eq!(sss.thickness_scale, 0.0);
+        assert_eq!(sss.distortion, 1.0);
+        assert_eq!(sss.power, 0.1);
+        assert_eq!(sss.ambient_scatter, 0.0);
+
+        let aniso = clean.anisotropy.expect("sanitized anisotropy");
+        assert_eq!(aniso.strength, -1.0);
+        assert_eq!(aniso.rotation, 0.0);
+        assert_eq!(aniso.rotation_cos_sin(), (1.0, 0.0));
     }
 }

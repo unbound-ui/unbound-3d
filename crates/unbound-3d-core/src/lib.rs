@@ -44,9 +44,9 @@ pub use lighting::{
 };
 pub use lod::LodHysteresisSelector;
 pub use material::{
-    AlphaMode, MaterialHandle, MaterialReceptionWeights, PbrMaterial, SurfaceShadingFlags,
-    TextureColorSpace, TextureSlot, ToonMaterial, WrapMode, linear_channel_to_srgb, linear_to_srgb,
-    sanitize_linear_color,
+    AlphaMode, AnisotropyExtension, ClearcoatExtension, MaterialHandle, MaterialReceptionWeights,
+    PbrMaterial, SubsurfaceExtension, SurfaceShadingFlags, TextureColorSpace, TextureSlot,
+    ToonMaterial, WrapMode, linear_channel_to_srgb, linear_to_srgb, sanitize_linear_color,
 };
 pub use math::{
     Mat3, Mat4, Quat, Vec2, Vec3, Vec4, canonical_f32_bits, compose_trs, mat4_from_cols_array_2d,

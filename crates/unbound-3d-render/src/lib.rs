@@ -19,6 +19,7 @@ pub mod error;
 pub mod headless;
 pub mod helpers;
 pub mod instancing;
+pub mod material;
 pub mod math;
 pub mod mesh_gpu;
 pub mod offscreen_qa;
@@ -74,6 +75,11 @@ pub use helpers::{GroundGridConfig, LineVertex, UpAxis};
 pub use instancing::{
     GpuInstanceData, InstanceBatch, InstanceSortKey, MeshId, ResolvedInstance, SceneInstance,
     build_scene_bvh, cull_and_batch_view, cull_and_batch_view_with_layer_mask,
+};
+pub use material::{
+    MAT_EXT_BLOCK_NONE, MAT_FLAG_ANISOTROPY, MAT_FLAG_CLEARCOAT, MAT_FLAG_RECEIVE_DECALS,
+    MAT_FLAG_SUBSURFACE, MAT_FLAG_TRANSMISSION_INLINE, MAT_FLAGS_PBR_EXT_MASK, MAT_TEX_HANDLE_NONE,
+    PbrMaterialSlot,
 };
 pub use math::{
     CAMERA_HISTORY_VALID, CameraUniform, Mat4Array, camera_view_and_proj,
