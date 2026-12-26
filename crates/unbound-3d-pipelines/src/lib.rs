@@ -32,13 +32,17 @@ pub use light_culling::{
 };
 pub use material::{PbrMaterialHandle, PbrMaterialTextureFlags};
 pub use passes::{
-    BloomTonemapConfig, BloomTonemapOutputs, BloomTonemapPart, CsmCascadeInfo, CsmCascadePlan,
-    CsmShadowConfig, CsmShadowOutputs, CsmShadowPart, DepthNormalPrepassConfig,
-    DepthNormalPrepassOutputs, DepthNormalPrepassPart, GtaoCameraParams, GtaoOutputs, GtaoPart,
-    GtaoPassConfig, HEIGHT_FOG_SKY_DEPTH_THRESHOLD, HeightFogEvalCpu, HeightFogOutputs,
-    HeightFogPart, HeightFogPassConfig, HeightFogUniform, apply_height_fog_cpu,
-    compute_csm_cascades, eval_fog_inscattering_color_cpu, eval_height_fog_cpu,
-    eval_sky_horizon_fog_cpu, standard_pbr_vertex_layout,
+    AntiAliasingOutputs, AntiAliasingPart, AntiAliasingPassConfig, BloomTonemapConfig,
+    BloomTonemapOutputs, BloomTonemapPart, CsmCascadeInfo, CsmCascadePlan, CsmShadowConfig,
+    CsmShadowOutputs, CsmShadowPart, DEFAULT_FXAA_EDGE_THRESHOLD, DEFAULT_SMAA_MAX_SEARCH_STEPS,
+    DepthNormalPrepassConfig, DepthNormalPrepassOutputs, DepthNormalPrepassPart, DynamicMotionDraw,
+    GtaoCameraParams, GtaoOutputs, GtaoPart, GtaoPassConfig, HEIGHT_FOG_SKY_DEPTH_THRESHOLD,
+    HeightFogEvalCpu, HeightFogOutputs, HeightFogPart, HeightFogPassConfig, HeightFogUniform,
+    MAX_SMAA_SEARCH_STEPS, MotionVectorDynamicInstanceGpu, MotionVectorsConfig,
+    MotionVectorsFrameParams, MotionVectorsOutputs, MotionVectorsPart, apply_height_fog_cpu,
+    compute_csm_cascades, compute_motion_vector_cpu, eval_fog_inscattering_color_cpu,
+    eval_height_fog_cpu, eval_sky_horizon_fog_cpu, pack_dynamic_motion_instances,
+    standard_pbr_vertex_layout,
 };
 pub use pipeline::{PbrPipelineKey, PbrPipelineVariant, resolve_pbr_pipeline_key};
 pub use renderer::{
