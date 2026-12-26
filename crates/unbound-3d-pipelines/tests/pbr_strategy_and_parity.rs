@@ -1,6 +1,7 @@
 use unbound_3d_core::{
-    AlphaMode, CameraProjection, CameraState, DebugShadingMode, LightingConfig, MaterialHandle,
-    MeshData, PbrMaterial, PbrVertex, RenderQualityTier, Submesh,
+    AlphaMode, AntiAliasingConfig, AntiAliasingMode, CameraProjection, CameraState,
+    DebugShadingMode, GtaoConfig, HeightFogConfig, LightingConfig, MaterialHandle, MeshData,
+    PbrMaterial, PbrVertex, RenderQualityTier, Submesh,
 };
 use unbound_3d_pipelines::passes::{HiZPyramidConfig, SsrConfig};
 use unbound_3d_pipelines::sh9::{SH9_VOLUME_FLAG_ENABLED, Sh9VolumeDescInput};
@@ -219,6 +220,7 @@ fn migrated_default_pbr_renders_all_three_quality_tiers_on_lavapipe() {
             quality_tier: tier,
             shadows_enabled: true,
             debug_mode: DebugShadingMode::SolidLit,
+            ..DefaultPbrConfig::default()
         };
         let mut input = RenderPassInput::new(64, 64);
         input.camera = CameraState {
@@ -255,7 +257,6 @@ fn default_pbr_strategy_wires_gi_probes_hiz_ssr_and_history_flags() {
     assert!(strategy.hiz_config().is_none());
     assert!(strategy.ssr_config().is_none());
 
-    // Default plan must allocate zero History canvases and zero Hi-Z / SSR passes.
     let base_input = StrategyFrameInput::new(320, 180);
     let base_plan = strategy
         .build_frame_plan(&base_input)
@@ -273,7 +274,6 @@ fn default_pbr_strategy_wires_gi_probes_hiz_ssr_and_history_flags() {
         "default PBR plan must not attach SSR passes"
     );
 
-    // Non-history Hi-Z with disabled SSR must still allocate zero History canvases.
     strategy
         .set_hiz_config(Some(HiZPyramidConfig {
             is_history: false,
@@ -307,7 +307,6 @@ fn default_pbr_strategy_wires_gi_probes_hiz_ssr_and_history_flags() {
         "disabled SSR must not attach SSR passes"
     );
 
-    // Enabling Hi-Z + SSR + GI probe bindings must wire Hi-Z, Split-Specular-IBL, and SSR passes.
     let probes = GiProbeBindings {
         reflection_probe_buffer: 7,
         reflection_probe_count: 2,
@@ -433,7 +432,6 @@ fn pbr_renderer_wires_sh9_volume_handle_and_reverts_cleanly_on_lavapipe() {
         far: 20.0,
         projection: CameraProjection::Orthographic { half_height: 1.5 },
     };
-    // Isolate diffuse IBL by disabling the direct key light.
     input.lighting = LightingConfig::default();
     input.lighting.key_light_intensity = 0.0;
     input.shadows_enabled = false;
@@ -448,7 +446,6 @@ fn pbr_renderer_wires_sh9_volume_handle_and_reverts_cleanly_on_lavapipe() {
         sky_rgba[center_idx + 2],
     ];
 
-    // Bake and upload a uniform bright-green SH9 volume covering the quad at z = 0.
     let green_probe = bake_sh9_probe_from_radiance_fn(16, |_| [0.02, 2.2, 0.02]);
     let probes = vec![green_probe; 8];
     let vol_input = Sh9VolumeDescInput {
@@ -487,7 +484,6 @@ fn pbr_renderer_wires_sh9_volume_handle_and_reverts_cleanly_on_lavapipe() {
         "wired SH9 green volume must dominate diffuse IBL (sky={sky_px:?}, sh9={sh9_px:?})"
     );
 
-    // Clearing GI probe bindings must revert cleanly back to Sky IBL.
     renderer
         .clear_gi_probe_bindings()
         .expect("clear GI probe bindings");
@@ -510,4 +506,126 @@ fn pbr_renderer_wires_sh9_volume_handle_and_reverts_cleanly_on_lavapipe() {
     uploaded_vol
         .destroy(pool)
         .expect("destroy uploaded SH9 volume");
+}
+
+#[test]
+fn default_pbr_strategy_assembles_full_r2_pass_chain_in_order() {
+    let mut cfg = DefaultPbrConfig::default();
+    cfg.gtao = GtaoConfig {
+        enabled: true,
+        ..GtaoConfig::default()
+    };
+    cfg.height_fog = HeightFogConfig {
+        enabled: true,
+        ..HeightFogConfig::default()
+    };
+    cfg.anti_aliasing = AntiAliasingConfig {
+        mode: AntiAliasingMode::Smaa,
+        ..AntiAliasingConfig::default()
+    };
+    cfg.transparent_refraction_enabled = true;
+    cfg.motion_vectors_enabled = true;
+
+    let mut strategy = DefaultPbrStrategy::with_config(cfg);
+    assert_eq!(
+        strategy.output_color_contract(),
+        OutputColorContract::SrgbEncodedUnorm8
+    );
+
+    let input = StrategyFrameInput::new(320, 180);
+    let plan = strategy
+        .build_frame_plan(&input)
+        .expect("full R2 frame plan should validate cleanly");
+    let pass_names: Vec<&str> = plan.passes.iter().map(|p| p.name.as_str()).collect();
+
+    let pos = |needle: &str| -> usize {
+        pass_names
+            .iter()
+            .position(|name| name.contains(needle))
+            .unwrap_or_else(|| panic!("missing pass containing `{needle}` in {pass_names:?}"))
+    };
+
+    let idx_prepass = pos("depth_normal_prepass");
+    let idx_gtao = pos("gtao");
+    let idx_mv = pos("motion_vectors");
+    let idx_csm = pos("csm_shadow");
+    let idx_main = pos("main_hdr_pbr");
+    let idx_sky = pos("sky_atmosphere");
+    let idx_fog = pos("height_fog");
+    let idx_snap = pos("scene_color_snapshot");
+    let idx_refract = pos("transparent_refraction");
+    let idx_tonemap = pos("tonemap");
+    let idx_smaa = pos("smaa");
+
+    assert!(idx_prepass < idx_gtao, "prepass must precede GTAO");
+    assert!(idx_prepass < idx_mv, "prepass must precede motion vectors");
+    assert!(idx_gtao < idx_main, "GTAO must precede main PBR pass");
+    assert!(idx_csm < idx_main, "CSM shadows must precede main PBR pass");
+    assert!(idx_main < idx_sky, "main PBR must precede sky atmosphere");
+    assert!(idx_sky < idx_fog, "sky atmosphere must precede height fog");
+    assert!(
+        idx_fog < idx_snap,
+        "height fog must precede opaque scene snapshot"
+    );
+    assert!(
+        idx_snap < idx_refract,
+        "scene snapshot must precede transparent refraction"
+    );
+    assert!(
+        idx_refract < idx_tonemap,
+        "transparent refraction must precede bloom/tonemap"
+    );
+    assert!(
+        idx_tonemap < idx_smaa,
+        "bloom/tonemap must precede post-tonemap SMAA"
+    );
+}
+
+#[test]
+fn default_pbr_strategy_r2_toggles_and_debug_mode_aa_bypass() {
+    let mut strategy = DefaultPbrStrategy::new();
+    let input = StrategyFrameInput::new(256, 256);
+
+    let r1_plan = strategy
+        .build_frame_plan(&input)
+        .expect("default R1 plan should succeed");
+    assert!(
+        !r1_plan
+            .passes
+            .iter()
+            .any(|p| p.name.contains("gtao") || p.name.contains("height_fog")),
+        "default config must not inject R2 passes when disabled"
+    );
+
+    strategy
+        .set_anti_aliasing_config(AntiAliasingConfig {
+            mode: AntiAliasingMode::Fxaa,
+            ..AntiAliasingConfig::default()
+        })
+        .expect("valid FXAA config");
+
+    for mode in DebugShadingMode::ALL {
+        strategy.set_debug_mode(mode);
+        let plan = strategy
+            .build_frame_plan(&input)
+            .expect("debug mode frame plan must validate");
+        let has_fxaa = plan.passes.iter().any(|p| p.name.contains("fxaa"));
+        let expected_fxaa = matches!(
+            mode,
+            DebugShadingMode::SolidLit | DebugShadingMode::SolidWithWireframe
+        );
+        assert_eq!(
+            has_fxaa, expected_fxaa,
+            "unexpected FXAA presence for debug mode {mode:?}"
+        );
+    }
+}
+
+#[test]
+fn default_pbr_strategy_has_zero_ash_private_backdoors() {
+    let source = include_str!("../src/strategy.rs");
+    assert!(
+        !source.contains("ash::"),
+        "DefaultPbrStrategy must remain 100% parity-compliant with zero ash:: backdoors"
+    );
 }
