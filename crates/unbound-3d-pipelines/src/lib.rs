@@ -22,6 +22,7 @@ mod pipeline;
 pub mod reflection_probe;
 pub mod renderer;
 pub mod sh9;
+pub mod sh9_bake;
 pub mod shadow_cascades;
 pub mod strategy;
 
