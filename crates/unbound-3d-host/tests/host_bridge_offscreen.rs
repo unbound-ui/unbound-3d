@@ -799,6 +799,7 @@ fn host_bridge_multi_viewport_shares_global_gpu_assets_and_isolates_strategies()
                     canvas: scratch_id,
                     access: PassResourceAccess::ColorAttachmentWrite,
                 }],
+                buffer_accesses: Vec::new(),
                 color_attachments: vec![ColorAttachmentDesc {
                     canvas: scratch_id,
                     load_op: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
@@ -823,6 +824,7 @@ fn host_bridge_multi_viewport_shares_global_gpu_assets_and_isolates_strategies()
                         access: PassResourceAccess::ColorAttachmentWrite,
                     },
                 ],
+                buffer_accesses: Vec::new(),
                 color_attachments: vec![ColorAttachmentDesc {
                     canvas: output_id,
                     load_op: LoadOp::Clear(self.linear_rgba),

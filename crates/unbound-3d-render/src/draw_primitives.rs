@@ -6,7 +6,8 @@ use unbound_3d_core::{AlphaMode, MaterialHandle, RenderLayerMask};
 use crate::batching::{DrawSortKey, RenderPassBucket};
 use crate::contract::bindless::BindlessBufferHandle;
 use crate::contract::pass_desc::{
-    AlphaModeFilter, DispatchComputeCommand, DrawCommand, DrawPrimitive, DrawSortMode,
+    AlphaModeFilter, DispatchComputeCommand, DispatchComputeIndirectCommand, DrawCommand,
+    DrawPrimitive, DrawSortMode,
 };
 use crate::error::{RenderError, RenderResult};
 use crate::instancing::{MeshId, SceneInstance};
@@ -819,6 +820,99 @@ pub fn record_draw_primitive(
                 filtered_out_instances: 0,
             })
         }
+        DrawPrimitive::IndirectCount {
+            mesh_id,
+            indirect_buffer,
+            indirect_offset_bytes,
+            count_buffer,
+            count_offset_bytes,
+            max_draw_count,
+            stride_bytes,
+        } => {
+            if !indirect_buffer.is_valid() {
+                return Err(RenderError::InvalidInput(
+                    "IndirectCount draw requires a valid indirect_buffer handle".to_owned(),
+                ));
+            }
+            if !count_buffer.is_valid() {
+                return Err(RenderError::InvalidInput(
+                    "IndirectCount draw requires a valid count_buffer handle".to_owned(),
+                ));
+            }
+            if !count_offset_bytes.is_multiple_of(4) {
+                return Err(RenderError::InvalidInput(format!(
+                    "IndirectCount count_offset_bytes ({count_offset_bytes}) must be 4-byte aligned"
+                )));
+            }
+            let mesh = resolver.resolve_mesh(mesh_id).ok_or_else(|| {
+                RenderError::InvalidInput(format!(
+                    "IndirectCount draw mesh_id {} not found in resource resolver",
+                    mesh_id.raw()
+                ))
+            })?;
+            validate_indirect_draw_params(
+                indirect_offset_bytes,
+                max_draw_count,
+                stride_bytes,
+                mesh.index_buffer.is_some(),
+            )?;
+
+            let ind_buf = resolver.resolve_buffer(indirect_buffer).ok_or_else(|| {
+                RenderError::InvalidInput(format!(
+                    "IndirectCount draw indirect_buffer {indirect_buffer} not found in resource resolver"
+                ))
+            })?;
+            if ind_buf == vk::Buffer::null() {
+                return Err(RenderError::InvalidInput(format!(
+                    "IndirectCount draw indirect_buffer {indirect_buffer} resolved to null vk::Buffer"
+                )));
+            }
+            let cnt_buf = resolver.resolve_buffer(count_buffer).ok_or_else(|| {
+                RenderError::InvalidInput(format!(
+                    "IndirectCount draw count_buffer {count_buffer} not found in resource resolver"
+                ))
+            })?;
+            if cnt_buf == vk::Buffer::null() {
+                return Err(RenderError::InvalidInput(format!(
+                    "IndirectCount draw count_buffer {count_buffer} resolved to null vk::Buffer"
+                )));
+            }
+            if max_draw_count == 0 {
+                return Ok(DrawExecutionStats::default());
+            }
+
+            bind_mesh_and_optional_instance_buffers(device, cmd, mesh, None);
+            if mesh.index_buffer.is_some() {
+                unsafe {
+                    device.cmd_draw_indexed_indirect_count(
+                        cmd,
+                        ind_buf,
+                        indirect_offset_bytes,
+                        cnt_buf,
+                        count_offset_bytes,
+                        max_draw_count,
+                        stride_bytes,
+                    );
+                }
+            } else {
+                unsafe {
+                    device.cmd_draw_indirect_count(
+                        cmd,
+                        ind_buf,
+                        indirect_offset_bytes,
+                        cnt_buf,
+                        count_offset_bytes,
+                        max_draw_count,
+                        stride_bytes,
+                    );
+                }
+            }
+            Ok(DrawExecutionStats {
+                draw_calls: max_draw_count,
+                instances_drawn: 0,
+                filtered_out_instances: 0,
+            })
+        }
         DrawPrimitive::FilteredInstances {
             layer_mask,
             material_override,
@@ -1016,6 +1110,61 @@ pub fn record_dispatch_compute(
             dispatch.group_count[1],
             dispatch.group_count[2],
         );
+    }
+    Ok(())
+}
+
+pub fn record_dispatch_compute_indirect(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    pipeline_info: &CompiledPipelineInfo,
+    dispatch: &DispatchComputeIndirectCommand,
+    resolver: &dyn DrawResourceResolver,
+) -> RenderResult<()> {
+    if pipeline_info.bind_point != vk::PipelineBindPoint::COMPUTE {
+        return Err(RenderError::InvalidInput(
+            "cannot record DispatchComputeIndirect with a non-compute pipeline".to_owned(),
+        ));
+    }
+    validate_push_constant_slice(&dispatch.push_constants, pipeline_info.push_constant_size)?;
+    if !dispatch.indirect_buffer.is_valid() {
+        return Err(RenderError::InvalidInput(
+            "DispatchComputeIndirect requires a valid indirect_buffer handle".to_owned(),
+        ));
+    }
+    if !dispatch.offset_bytes.is_multiple_of(4) {
+        return Err(RenderError::InvalidInput(format!(
+            "DispatchComputeIndirect offset_bytes ({}) must be 4-byte aligned",
+            dispatch.offset_bytes
+        )));
+    }
+    let ind_buf = resolver
+        .resolve_buffer(dispatch.indirect_buffer)
+        .ok_or_else(|| {
+            RenderError::InvalidInput(format!(
+                "DispatchComputeIndirect indirect_buffer {} not found in resource resolver",
+                dispatch.indirect_buffer
+            ))
+        })?;
+    if ind_buf == vk::Buffer::null() {
+        return Err(RenderError::InvalidInput(format!(
+            "DispatchComputeIndirect indirect_buffer {} resolved to null vk::Buffer",
+            dispatch.indirect_buffer
+        )));
+    }
+
+    unsafe {
+        device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline_info.pipeline);
+        if !dispatch.push_constants.is_empty() {
+            device.cmd_push_constants(
+                cmd,
+                pipeline_info.layout,
+                pipeline_info.push_constant_stages,
+                0,
+                &dispatch.push_constants,
+            );
+        }
+        device.cmd_dispatch_indirect(cmd, ind_buf, dispatch.offset_bytes);
     }
     Ok(())
 }

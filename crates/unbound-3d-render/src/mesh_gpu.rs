@@ -3,6 +3,8 @@ use unbound_3d_core::{
     Aabb, AlphaMode, FrameVertexUpdate, MeshData, PbrMaterial, PbrVertex, Submesh,
 };
 
+use crate::bindless::VulkanBindlessPool;
+use crate::contract::BindlessBufferHandle;
 use crate::error::{RenderError, RenderResult};
 use crate::vk_helpers::{DeviceContext, GpuBuffer};
 
@@ -18,6 +20,9 @@ pub struct GpuMesh {
     vbo_hot_update_count: u64,
     static_submesh_order: Vec<usize>,
     blend_start_index: usize,
+    vbo_ssbo_handles: Vec<BindlessBufferHandle>,
+    skin_vbo_ssbo_handle: Option<BindlessBufferHandle>,
+    ibo_ssbo_handle: Option<BindlessBufferHandle>,
 }
 
 impl GpuMesh {
@@ -42,7 +47,7 @@ impl GpuMesh {
             let buf = GpuBuffer::new(
                 ctx,
                 vbo_bytes.len() as vk::DeviceSize,
-                vk::BufferUsageFlags::VERTEX_BUFFER,
+                vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::STORAGE_BUFFER,
                 host_props,
             )?;
             buf.write_bytes(&ctx.device, vbo_bytes)?;
@@ -54,7 +59,7 @@ impl GpuMesh {
             let buf = GpuBuffer::new(
                 ctx,
                 skin_bytes.len() as vk::DeviceSize,
-                vk::BufferUsageFlags::VERTEX_BUFFER,
+                vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::STORAGE_BUFFER,
                 host_props,
             )?;
             buf.write_bytes(&ctx.device, skin_bytes)?;
@@ -66,7 +71,7 @@ impl GpuMesh {
         let ibo = GpuBuffer::new(
             ctx,
             ibo_bytes.len() as vk::DeviceSize,
-            vk::BufferUsageFlags::INDEX_BUFFER,
+            vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::STORAGE_BUFFER,
             host_props,
         )?;
         ibo.write_bytes(&ctx.device, ibo_bytes)?;
@@ -83,6 +88,9 @@ impl GpuMesh {
             vbo_hot_update_count: 0,
             static_submesh_order,
             blend_start_index,
+            vbo_ssbo_handles: Vec::new(),
+            skin_vbo_ssbo_handle: None,
+            ibo_ssbo_handle: None,
         })
     }
 
@@ -140,6 +148,113 @@ impl GpuMesh {
     #[must_use]
     pub const fn ibo(&self) -> vk::Buffer {
         self.ibo.buffer
+    }
+
+    pub fn register_bindless_ssbos(&mut self, pool: &mut VulkanBindlessPool) -> RenderResult<()> {
+        if self.vbo_ring.is_empty() {
+            return Err(RenderError::InvalidInput(
+                "cannot register bindless SSBOs on a destroyed GpuMesh".to_owned(),
+            ));
+        }
+        if !self.vbo_ssbo_handles.is_empty() || self.ibo_ssbo_handle.is_some() {
+            return Ok(());
+        }
+
+        let mut registered_vbos = Vec::with_capacity(self.vbo_ring.len());
+        for buf in &self.vbo_ring {
+            match pool.register_external_storage_buffer(buf.buffer, buf.size) {
+                Ok(handle) => registered_vbos.push(handle),
+                Err(err) => {
+                    for handle in registered_vbos {
+                        let _ = pool.unregister_storage_buffer(handle);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        let skin_handle = if let Some(skin) = &self.skin_vbo {
+            match pool.register_external_storage_buffer(skin.buffer, skin.size) {
+                Ok(handle) => Some(handle),
+                Err(err) => {
+                    for handle in registered_vbos {
+                        let _ = pool.unregister_storage_buffer(handle);
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+
+        let ibo_handle = match pool.register_external_storage_buffer(self.ibo.buffer, self.ibo.size)
+        {
+            Ok(handle) => handle,
+            Err(err) => {
+                for handle in registered_vbos {
+                    let _ = pool.unregister_storage_buffer(handle);
+                }
+                if let Some(handle) = skin_handle {
+                    let _ = pool.unregister_storage_buffer(handle);
+                }
+                return Err(err);
+            }
+        };
+
+        self.vbo_ssbo_handles = registered_vbos;
+        self.skin_vbo_ssbo_handle = skin_handle;
+        self.ibo_ssbo_handle = Some(ibo_handle);
+        Ok(())
+    }
+
+    pub fn unregister_bindless_ssbos(&mut self, pool: &mut VulkanBindlessPool) -> RenderResult<()> {
+        for handle in self.vbo_ssbo_handles.drain(..) {
+            if handle.is_valid() {
+                pool.unregister_storage_buffer(handle)?;
+            }
+        }
+        if let Some(handle) = self.skin_vbo_ssbo_handle.take()
+            && handle.is_valid()
+        {
+            pool.unregister_storage_buffer(handle)?;
+        }
+        if let Some(handle) = self.ibo_ssbo_handle.take()
+            && handle.is_valid()
+        {
+            pool.unregister_storage_buffer(handle)?;
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn active_vbo_ssbo_handle(&self) -> BindlessBufferHandle {
+        self.vbo_ssbo_handles
+            .get(self.active_vbo_slot)
+            .copied()
+            .unwrap_or(BindlessBufferHandle::INVALID)
+    }
+
+    #[must_use]
+    pub fn ibo_ssbo_handle(&self) -> BindlessBufferHandle {
+        self.ibo_ssbo_handle
+            .unwrap_or(BindlessBufferHandle::INVALID)
+    }
+
+    #[must_use]
+    pub const fn skin_vbo_ssbo_handle(&self) -> Option<BindlessBufferHandle> {
+        self.skin_vbo_ssbo_handle
+    }
+
+    #[must_use]
+    pub fn active_vbo_byte_len(&self) -> u64 {
+        self.vbo_ring
+            .get(self.active_vbo_slot)
+            .map_or(0, |b| b.size)
+    }
+
+    #[must_use]
+    pub const fn ibo_byte_len(&self) -> u64 {
+        self.ibo.size
     }
 
     #[must_use]

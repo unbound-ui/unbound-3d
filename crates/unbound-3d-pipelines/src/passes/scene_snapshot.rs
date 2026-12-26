@@ -192,6 +192,7 @@ impl SceneSnapshotPart {
                     access: PassResourceAccess::ColorAttachmentWrite,
                 },
             ],
+            buffer_accesses: Vec::new(),
             color_attachments: vec![ColorAttachmentDesc {
                 canvas: color_canvas,
                 load_op: LoadOp::DontCare,
@@ -254,6 +255,7 @@ impl SceneSnapshotPart {
                         access: PassResourceAccess::ColorAttachmentWrite,
                     },
                 ],
+                buffer_accesses: Vec::new(),
                 color_attachments: vec![ColorAttachmentDesc {
                     canvas: d_canvas,
                     load_op: LoadOp::DontCare,

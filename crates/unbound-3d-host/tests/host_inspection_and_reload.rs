@@ -112,6 +112,7 @@ impl RenderStrategy for MultiBufferCustomStrategy {
                     access: PassResourceAccess::DepthStencilWrite,
                 },
             ],
+            buffer_accesses: Vec::new(),
             color_attachments: vec![ColorAttachmentDesc {
                 canvas: normal_id,
                 load_op: LoadOp::Clear([0.0, 0.0, 1.0, 1.0]),
@@ -138,6 +139,7 @@ impl RenderStrategy for MultiBufferCustomStrategy {
                 canvas: csm_id,
                 access: PassResourceAccess::DepthStencilWrite,
             }],
+            buffer_accesses: Vec::new(),
             color_attachments: Vec::new(),
             depth_stencil_attachment: Some(DepthStencilAttachmentDesc {
                 canvas: csm_id,
@@ -169,6 +171,7 @@ impl RenderStrategy for MultiBufferCustomStrategy {
                     access: PassResourceAccess::StorageWrite,
                 },
             ],
+            buffer_accesses: Vec::new(),
             color_attachments: Vec::new(),
             depth_stencil_attachment: None,
             side_effect: false,
@@ -197,6 +200,7 @@ impl RenderStrategy for MultiBufferCustomStrategy {
                     access: PassResourceAccess::ColorAttachmentWrite,
                 },
             ],
+            buffer_accesses: Vec::new(),
             color_attachments: vec![ColorAttachmentDesc {
                 canvas: hdr_id,
                 load_op: LoadOp::Clear([0.05, 0.05, 0.08, 1.0]),
@@ -222,6 +226,7 @@ impl RenderStrategy for MultiBufferCustomStrategy {
                     access: PassResourceAccess::ColorAttachmentWrite,
                 },
             ],
+            buffer_accesses: Vec::new(),
             color_attachments: vec![ColorAttachmentDesc {
                 canvas: bloom_id,
                 load_op: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
@@ -251,6 +256,7 @@ impl RenderStrategy for MultiBufferCustomStrategy {
                     access: PassResourceAccess::ColorAttachmentWrite,
                 },
             ],
+            buffer_accesses: Vec::new(),
             color_attachments: vec![ColorAttachmentDesc {
                 canvas: out_id,
                 load_op: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),

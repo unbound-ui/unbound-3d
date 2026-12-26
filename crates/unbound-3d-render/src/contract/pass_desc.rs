@@ -503,6 +503,51 @@ pub const fn mip_level_extent(base_width: u32, base_height: u32, mip_level: u32)
     (w, h)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PassBufferAccess {
+    ShaderRead,
+    ShaderWrite,
+    ShaderReadWrite,
+    IndirectCommandRead,
+    VertexOrIndexRead,
+    TransferSrc,
+    TransferDst,
+}
+
+impl PassBufferAccess {
+    #[inline]
+    #[must_use]
+    pub const fn is_write(self) -> bool {
+        matches!(
+            self,
+            Self::ShaderWrite | Self::ShaderReadWrite | Self::TransferDst
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PassBufferBinding {
+    pub buffer: BindlessBufferHandle,
+    pub access: PassBufferAccess,
+    #[serde(default)]
+    pub offset_bytes: u64,
+    #[serde(default)]
+    pub size_bytes: u64,
+}
+
+impl PassBufferBinding {
+    #[inline]
+    #[must_use]
+    pub const fn whole(buffer: BindlessBufferHandle, access: PassBufferAccess) -> Self {
+        Self {
+            buffer,
+            access,
+            offset_bytes: 0,
+            size_bytes: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ColorAttachmentDesc {
     pub canvas: CanvasId,
@@ -525,6 +570,7 @@ pub struct DepthStencilAttachmentDesc {
 pub enum PassCommand {
     Draw(DrawCommand),
     DispatchCompute(DispatchComputeCommand),
+    DispatchComputeIndirect(DispatchComputeIndirectCommand),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -637,6 +683,15 @@ pub enum DrawPrimitive {
         draw_count: u32,
         stride_bytes: u32,
     },
+    IndirectCount {
+        mesh_id: MeshId,
+        indirect_buffer: BindlessBufferHandle,
+        indirect_offset_bytes: u64,
+        count_buffer: BindlessBufferHandle,
+        count_offset_bytes: u64,
+        max_draw_count: u32,
+        stride_bytes: u32,
+    },
 }
 
 impl DrawPrimitive {
@@ -714,11 +769,21 @@ pub struct DispatchComputeCommand {
     pub group_count: [u32; 3],
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DispatchComputeIndirectCommand {
+    pub pipeline: ShaderPipelineHandle,
+    pub push_constants: Vec<u8>,
+    pub indirect_buffer: BindlessBufferHandle,
+    pub offset_bytes: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PassDesc {
     pub name: String,
     pub kind: PassKind,
     pub accesses: Vec<PassResourceBinding>,
+    #[serde(default)]
+    pub buffer_accesses: Vec<PassBufferBinding>,
     pub color_attachments: Vec<ColorAttachmentDesc>,
     pub depth_stencil_attachment: Option<DepthStencilAttachmentDesc>,
     pub side_effect: bool,

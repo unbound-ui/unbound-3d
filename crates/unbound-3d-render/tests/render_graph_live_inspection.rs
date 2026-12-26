@@ -278,6 +278,7 @@ fn strategy_agnostic_enumeration_lists_all_intermediate_canvases_without_pbr_har
                 access: PassResourceAccess::ColorAttachmentWrite,
             },
         ],
+        buffer_accesses: Vec::new(),
         color_attachments: vec![ColorAttachmentDesc {
             canvas: out_id,
             load_op: LoadOp::Clear([0.9, 0.85, 0.75, 1.0]),
@@ -302,6 +303,7 @@ fn strategy_agnostic_enumeration_lists_all_intermediate_canvases_without_pbr_har
                 access: PassResourceAccess::ColorAttachmentWrite,
             },
         ],
+        buffer_accesses: Vec::new(),
         color_attachments: vec![ColorAttachmentDesc {
             canvas: halftone_ao,
             load_op: LoadOp::Clear([0.5, 0.0, 0.0, 1.0]),
@@ -320,6 +322,7 @@ fn strategy_agnostic_enumeration_lists_all_intermediate_canvases_without_pbr_har
             canvas: cascade_atlas,
             access: PassResourceAccess::DepthStencilWrite,
         }],
+        buffer_accesses: Vec::new(),
         color_attachments: Vec::new(),
         depth_stencil_attachment: None,
         side_effect: false,
@@ -339,6 +342,7 @@ fn strategy_agnostic_enumeration_lists_all_intermediate_canvases_without_pbr_har
                 access: PassResourceAccess::DepthStencilWrite,
             },
         ],
+        buffer_accesses: Vec::new(),
         color_attachments: vec![ColorAttachmentDesc {
             canvas: brush_normal,
             load_op: LoadOp::Clear([0.0, 1.0, 0.0, 1.0]),
@@ -364,6 +368,7 @@ fn strategy_agnostic_enumeration_lists_all_intermediate_canvases_without_pbr_har
             canvas: dead_canvas,
             access: PassResourceAccess::ColorAttachmentWrite,
         }],
+        buffer_accesses: Vec::new(),
         color_attachments: Vec::new(),
         depth_stencil_attachment: None,
         side_effect: false,
@@ -469,6 +474,7 @@ fn transient_lifetime_extension_prevents_aliasing_overwrite_and_zero_drift_when_
             canvas: early_color,
             access: PassResourceAccess::ColorAttachmentWrite,
         }],
+        buffer_accesses: Vec::new(),
         color_attachments: vec![ColorAttachmentDesc {
             canvas: early_color,
             load_op: LoadOp::Clear([0.25, 0.75, 0.5, 1.0]),
@@ -493,6 +499,7 @@ fn transient_lifetime_extension_prevents_aliasing_overwrite_and_zero_drift_when_
                 access: PassResourceAccess::ColorAttachmentWrite,
             },
         ],
+        buffer_accesses: Vec::new(),
         color_attachments: vec![ColorAttachmentDesc {
             canvas: mid_hdr,
             load_op: LoadOp::Clear([0.5, 0.5, 0.5, 1.0]),
@@ -521,6 +528,7 @@ fn transient_lifetime_extension_prevents_aliasing_overwrite_and_zero_drift_when_
                 access: PassResourceAccess::ColorAttachmentWrite,
             },
         ],
+        buffer_accesses: Vec::new(),
         color_attachments: vec![
             ColorAttachmentDesc {
                 canvas: late_scratch,
@@ -676,6 +684,7 @@ fn lavapipe_depth_linearization_for_d32_and_d32s8_with_dont_care_store_upgrade()
                         access: PassResourceAccess::ColorAttachmentWrite,
                     },
                 ],
+                buffer_accesses: Vec::new(),
                 color_attachments: vec![ColorAttachmentDesc {
                     canvas: out_id,
                     load_op: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
@@ -814,6 +823,7 @@ fn lavapipe_world_normal_ao_grayscale_hdr_false_color_and_csm_d2array_slices() {
             canvas: csm_id,
             access: PassResourceAccess::TransferDst,
         }],
+        buffer_accesses: Vec::new(),
         color_attachments: Vec::new(),
         depth_stencil_attachment: None,
         side_effect: false,
@@ -849,6 +859,7 @@ fn lavapipe_world_normal_ao_grayscale_hdr_false_color_and_csm_d2array_slices() {
                 access: PassResourceAccess::ColorAttachmentWrite,
             },
         ],
+        buffer_accesses: Vec::new(),
         color_attachments: vec![
             ColorAttachmentDesc {
                 canvas: normal_id,

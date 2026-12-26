@@ -103,6 +103,7 @@ fn append_clear_output_pass(plan: &mut StrategyFramePlan, clear_rgba: [f32; 4]) 
             canvas: output_canvas,
             access: PassResourceAccess::ColorAttachmentWrite,
         }],
+        buffer_accesses: Vec::new(),
         color_attachments: vec![ColorAttachmentDesc {
             canvas: output_canvas,
             load_op: LoadOp::Clear(clear_rgba),

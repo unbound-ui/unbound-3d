@@ -602,6 +602,7 @@ impl CsmShadowPart {
                     canvas: shadow_canvas,
                     access: PassResourceAccess::DepthStencilWrite,
                 }],
+                buffer_accesses: Vec::new(),
                 color_attachments: Vec::new(),
                 depth_stencil_attachment: Some(DepthStencilAttachmentDesc {
                     canvas: shadow_canvas,

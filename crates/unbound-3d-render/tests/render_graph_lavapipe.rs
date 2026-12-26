@@ -325,6 +325,7 @@ fn lavapipe_graphics_compute_history_and_resize_roundtrip() {
                     access: PassResourceAccess::DepthStencilWrite,
                 },
             ],
+            buffer_accesses: Vec::new(),
             color_attachments: vec![
                 ColorAttachmentDesc {
                     canvas: mrt0,
@@ -369,6 +370,7 @@ fn lavapipe_graphics_compute_history_and_resize_roundtrip() {
                     access: PassResourceAccess::StorageWrite,
                 },
             ],
+            buffer_accesses: Vec::new(),
             color_attachments: Vec::new(),
             depth_stencil_attachment: None,
             side_effect: false,
@@ -389,6 +391,7 @@ fn lavapipe_graphics_compute_history_and_resize_roundtrip() {
                     access: PassResourceAccess::TransferDst,
                 },
             ],
+            buffer_accesses: Vec::new(),
             color_attachments: Vec::new(),
             depth_stencil_attachment: None,
             side_effect: true,
@@ -403,6 +406,7 @@ fn lavapipe_graphics_compute_history_and_resize_roundtrip() {
                 canvas: dead_rt,
                 access: PassResourceAccess::ColorAttachmentWrite,
             }],
+            buffer_accesses: Vec::new(),
             color_attachments: vec![ColorAttachmentDesc {
                 canvas: dead_rt,
                 load_op: LoadOp::Clear([1.0, 0.0, 1.0, 1.0]),
@@ -652,6 +656,7 @@ fn lavapipe_transient_canvas_aliasing_reuses_physical_vram() {
             canvas: tmp_a,
             access: PassResourceAccess::ColorAttachmentWrite,
         }],
+        buffer_accesses: Vec::new(),
         color_attachments: vec![ColorAttachmentDesc {
             canvas: tmp_a,
             load_op: LoadOp::Clear([1.0, 0.0, 0.0, 1.0]),
@@ -676,6 +681,7 @@ fn lavapipe_transient_canvas_aliasing_reuses_physical_vram() {
                 access: PassResourceAccess::ColorAttachmentWrite,
             },
         ],
+        buffer_accesses: Vec::new(),
         color_attachments: vec![ColorAttachmentDesc {
             canvas: bridge,
             load_op: LoadOp::Clear([0.5, 0.0, 0.0, 1.0]),
@@ -700,6 +706,7 @@ fn lavapipe_transient_canvas_aliasing_reuses_physical_vram() {
                 access: PassResourceAccess::ColorAttachmentWrite,
             },
         ],
+        buffer_accesses: Vec::new(),
         color_attachments: vec![ColorAttachmentDesc {
             canvas: tmp_b,
             load_op: LoadOp::Clear([0.0, 1.0, 0.0, 1.0]),
@@ -779,6 +786,7 @@ fn lavapipe_transient_canvas_aliasing_reuses_physical_vram() {
                 access: PassResourceAccess::ColorAttachmentWrite,
             },
         ],
+        buffer_accesses: Vec::new(),
         color_attachments: vec![
             ColorAttachmentDesc {
                 canvas: ov_a,
@@ -873,6 +881,7 @@ fn lavapipe_allocates_3d_d2array_and_cubemap_canvases() {
             canvas: array_id,
             access: PassResourceAccess::DepthStencilWrite,
         }],
+        buffer_accesses: Vec::new(),
         color_attachments: Vec::new(),
         depth_stencil_attachment: None,
         side_effect: false,
@@ -896,6 +905,7 @@ fn lavapipe_allocates_3d_d2array_and_cubemap_canvases() {
                 access: PassResourceAccess::StorageWrite,
             },
         ],
+        buffer_accesses: Vec::new(),
         color_attachments: Vec::new(),
         depth_stencil_attachment: None,
         side_effect: true,
@@ -979,6 +989,7 @@ fn lavapipe_multi_mip_canvas_per_mip_views_and_barriers() {
                 access: PassResourceAccess::StorageWrite,
             },
         ],
+        buffer_accesses: Vec::new(),
         color_attachments: Vec::new(),
         depth_stencil_attachment: None,
         side_effect: true,
@@ -1097,6 +1108,7 @@ fn lavapipe_history_invalidation_state_machine() {
             canvas: hist_id,
             access: PassResourceAccess::ColorAttachmentWrite,
         }],
+        buffer_accesses: Vec::new(),
         color_attachments: vec![ColorAttachmentDesc {
             canvas: hist_id,
             load_op: LoadOp::Clear([0.2, 0.4, 0.6, 1.0]),

@@ -497,6 +497,7 @@ impl SsrPart {
                     access: PassResourceAccess::StorageWrite,
                 },
             ],
+            buffer_accesses: Vec::new(),
             color_attachments: Vec::new(),
             depth_stencil_attachment: None,
             side_effect: self.config.side_effect,
@@ -596,6 +597,7 @@ impl SsrPart {
                     access: PassResourceAccess::ColorAttachmentWrite,
                 },
             ],
+            buffer_accesses: Vec::new(),
             color_attachments: vec![ColorAttachmentDesc {
                 canvas: output_hdr_canvas,
                 load_op: LoadOp::DontCare,

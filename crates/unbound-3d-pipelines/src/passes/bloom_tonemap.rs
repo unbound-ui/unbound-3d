@@ -321,6 +321,7 @@ impl BloomTonemapPart {
                         access: PassResourceAccess::ColorAttachmentWrite,
                     },
                 ],
+                buffer_accesses: Vec::new(),
                 color_attachments: vec![ColorAttachmentDesc {
                     canvas: bright_id,
                     load_op: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
@@ -379,6 +380,7 @@ impl BloomTonemapPart {
                             access: PassResourceAccess::ColorAttachmentWrite,
                         },
                     ],
+                    buffer_accesses: Vec::new(),
                     color_attachments: vec![ColorAttachmentDesc {
                         canvas: blurred_id,
                         load_op: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
@@ -453,6 +455,7 @@ impl BloomTonemapPart {
                                 access: PassResourceAccess::ColorAttachmentWrite,
                             },
                         ],
+                        buffer_accesses: Vec::new(),
                         color_attachments: vec![ColorAttachmentDesc {
                             canvas: dst_canvas,
                             load_op: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
@@ -540,6 +543,7 @@ impl BloomTonemapPart {
                                 access: PassResourceAccess::ColorAttachmentWrite,
                             },
                         ],
+                        buffer_accesses: Vec::new(),
                         color_attachments: vec![ColorAttachmentDesc {
                             canvas: dst_canvas,
                             load_op: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
@@ -624,6 +628,7 @@ impl BloomTonemapPart {
             name: self.config.tonemap_pass_name.clone(),
             kind: PassKind::Graphics,
             accesses: tonemap_accesses,
+            buffer_accesses: Vec::new(),
             color_attachments: vec![ColorAttachmentDesc {
                 canvas: output_canvas,
                 load_op: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),

@@ -337,6 +337,7 @@ impl RenderStrategy for StylizedToonStrategy {
                     access: PassResourceAccess::DepthStencilWrite,
                 },
             ],
+            buffer_accesses: Vec::new(),
             color_attachments: vec![ColorAttachmentDesc {
                 canvas: scene_color,
                 load_op: LoadOp::Clear([0.04, 0.06, 0.12, 1.0]),
@@ -376,6 +377,7 @@ impl RenderStrategy for StylizedToonStrategy {
                     access: PassResourceAccess::DepthStencilRead,
                 },
             ],
+            buffer_accesses: Vec::new(),
             color_attachments: vec![ColorAttachmentDesc {
                 canvas: scene_color,
                 load_op: LoadOp::Load,
@@ -422,6 +424,7 @@ impl RenderStrategy for StylizedToonStrategy {
                     access: PassResourceAccess::StorageWrite,
                 },
             ],
+            buffer_accesses: Vec::new(),
             color_attachments: Vec::new(),
             depth_stencil_attachment: None,
             side_effect: true,
@@ -455,6 +458,7 @@ impl RenderStrategy for StylizedToonStrategy {
                     canvas: dead_canvas,
                     access: PassResourceAccess::ColorAttachmentWrite,
                 }],
+                buffer_accesses: Vec::new(),
                 color_attachments: vec![ColorAttachmentDesc {
                     canvas: dead_canvas,
                     load_op: LoadOp::Clear([1.0, 0.0, 1.0, 1.0]),

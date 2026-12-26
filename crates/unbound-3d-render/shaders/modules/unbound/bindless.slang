@@ -13,6 +13,9 @@ public static const uint BINDLESS_SAMPLERS_BINDING = 1u;
 public static const uint BINDLESS_STORAGE_BUFFERS_BINDING = 2u;
 public static const uint BINDLESS_MATERIALS_BINDING = 3u;
 public static const uint BINDLESS_CUBEMAPS_BINDING = 4u;
+public static const uint BINDLESS_TEXTURES_3D_BINDING = 5u;
+public static const uint BINDLESS_STORAGE_IMAGES_2D_BINDING = 6u;
+public static const uint BINDLESS_STORAGE_IMAGES_3D_BINDING = 7u;
 
 /// 校验 Bindless 贴图、缓冲、采样器或材质句柄是否有效。
 public bool is_valid_handle(uint handle) {
@@ -105,4 +108,76 @@ public T load_bindless_material<T>(
         return fallback_value;
     }
     return materials[material_handle];
+}
+
+/// 通过 `NonUniformResourceIndex` 按显式 Mip 级别采样 Bindless 3D 体纹理（`binding = 5`）。
+public float4 sample_bindless_3d_lod(
+    Texture3D textures3d[],
+    SamplerState samplers[],
+    uint tex3d_handle,
+    uint sampler_handle,
+    float3 uvw,
+    float lod,
+    float4 fallback_color
+) {
+    if (!is_valid_handle(tex3d_handle) || !is_valid_handle(sampler_handle)) {
+        return fallback_color;
+    }
+    return textures3d[NonUniformResourceIndex(tex3d_handle)].SampleLevel(
+        samplers[NonUniformResourceIndex(sampler_handle)],
+        uvw,
+        lod
+    );
+}
+
+/// 通过 `NonUniformResourceIndex` 从 Bindless 2D 存储图像（`binding = 6`）读取纹素。
+public float4 load_bindless_rw_2d(
+    RWTexture2D<float4> rw_images2d[],
+    uint rw_handle,
+    int2 coord,
+    float4 fallback_color
+) {
+    if (!is_valid_handle(rw_handle)) {
+        return fallback_color;
+    }
+    return rw_images2d[NonUniformResourceIndex(rw_handle)][coord];
+}
+
+/// 通过 `NonUniformResourceIndex` 向 Bindless 2D 存储图像（`binding = 6`）写入纹素。
+public void store_bindless_rw_2d(
+    RWTexture2D<float4> rw_images2d[],
+    uint rw_handle,
+    int2 coord,
+    float4 value
+) {
+    if (!is_valid_handle(rw_handle)) {
+        return;
+    }
+    rw_images2d[NonUniformResourceIndex(rw_handle)][coord] = value;
+}
+
+/// 通过 `NonUniformResourceIndex` 从 Bindless 3D 存储图像（`binding = 7`）读取体素。
+public float4 load_bindless_rw_3d(
+    RWTexture3D<float4> rw_images3d[],
+    uint rw_handle,
+    int3 coord,
+    float4 fallback_color
+) {
+    if (!is_valid_handle(rw_handle)) {
+        return fallback_color;
+    }
+    return rw_images3d[NonUniformResourceIndex(rw_handle)][coord];
+}
+
+/// 通过 `NonUniformResourceIndex` 向 Bindless 3D 存储图像（`binding = 7`）写入体素。
+public void store_bindless_rw_3d(
+    RWTexture3D<float4> rw_images3d[],
+    uint rw_handle,
+    int3 coord,
+    float4 value
+) {
+    if (!is_valid_handle(rw_handle)) {
+        return;
+    }
+    rw_images3d[NonUniformResourceIndex(rw_handle)][coord] = value;
 }

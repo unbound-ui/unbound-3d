@@ -117,7 +117,6 @@ impl DeviceContext {
 struct MappedPtr(std::ptr::NonNull<u8>);
 
 // SAFETY: Vulkan `HOST_VISIBLE | HOST_COHERENT` 持久映射地址在释放前保持有效，
-// 并发访问由调用方的 `&mut` 或外部同步机制保证。
 unsafe impl Send for MappedPtr {}
 // SAFETY: 同上。
 unsafe impl Sync for MappedPtr {}
@@ -400,6 +399,102 @@ impl GpuImage {
         })
     }
 
+    pub fn new_3d(
+        ctx: &DeviceContext,
+        width: u32,
+        height: u32,
+        depth: u32,
+        mip_levels: u32,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+    ) -> RenderResult<Self> {
+        let w = width.max(1);
+        let h = height.max(1);
+        let d = depth.max(1);
+        let mips = mip_levels.max(1);
+        let image_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_3D)
+            .format(format)
+            .extent(vk::Extent3D {
+                width: w,
+                height: h,
+                depth: d,
+            })
+            .mip_levels(mips)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+
+        let image = unsafe { ctx.device.create_image(&image_info, None)? };
+        let req = unsafe { ctx.device.get_image_memory_requirements(image) };
+        let mem_type = match ctx
+            .find_memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        {
+            Ok(idx) => idx,
+            Err(err) => {
+                unsafe { ctx.device.destroy_image(image, None) };
+                return Err(err);
+            }
+        };
+
+        let alloc_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(mem_type);
+        let memory = match unsafe { ctx.device.allocate_memory(&alloc_info, None) } {
+            Ok(mem) => mem,
+            Err(err) => {
+                unsafe { ctx.device.destroy_image(image, None) };
+                return Err(err.into());
+            }
+        };
+
+        if let Err(err) = unsafe { ctx.device.bind_image_memory(image, memory, 0) } {
+            unsafe {
+                ctx.device.free_memory(memory, None);
+                ctx.device.destroy_image(image, None);
+            }
+            return Err(err.into());
+        }
+
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_3D)
+            .format(format)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: mips,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+
+        let view = match unsafe { ctx.device.create_image_view(&view_info, None) } {
+            Ok(v) => v,
+            Err(err) => {
+                unsafe {
+                    ctx.device.free_memory(memory, None);
+                    ctx.device.destroy_image(image, None);
+                }
+                return Err(err.into());
+            }
+        };
+
+        Ok(Self {
+            image,
+            memory,
+            view,
+            width: w,
+            height: h,
+            mip_levels: mips,
+            array_layers: 1,
+            format,
+            size: req.size,
+        })
+    }
+
     pub fn destroy(&mut self, device: &ash::Device) {
         unsafe {
             if self.view != vk::ImageView::null() {
@@ -488,6 +583,61 @@ pub fn cmd_transition_images(
         .map(build_image_memory_barrier2)
         .collect();
     let dep_info = vk::DependencyInfo::default().image_memory_barriers(&barriers);
+    unsafe {
+        device.cmd_pipeline_barrier2(cmd, &dep_info);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BufferBarrierDesc {
+    pub buffer: vk::Buffer,
+    pub src_stage: vk::PipelineStageFlags2,
+    pub src_access: vk::AccessFlags2,
+    pub dst_stage: vk::PipelineStageFlags2,
+    pub dst_access: vk::AccessFlags2,
+    pub offset: vk::DeviceSize,
+    pub size: vk::DeviceSize,
+}
+
+#[inline]
+fn build_buffer_memory_barrier2(desc: BufferBarrierDesc) -> vk::BufferMemoryBarrier2<'static> {
+    vk::BufferMemoryBarrier2::default()
+        .src_stage_mask(desc.src_stage)
+        .src_access_mask(desc.src_access)
+        .dst_stage_mask(desc.dst_stage)
+        .dst_access_mask(desc.dst_access)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .buffer(desc.buffer)
+        .offset(desc.offset)
+        .size(desc.size)
+}
+
+pub fn cmd_pipeline_buffer_barriers(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    descs: &[BufferBarrierDesc],
+) {
+    if descs.is_empty() {
+        return;
+    }
+    if descs.len() <= 4 {
+        let mut stack = [vk::BufferMemoryBarrier2::default(); 4];
+        for (slot, &desc) in stack.iter_mut().zip(descs.iter()) {
+            *slot = build_buffer_memory_barrier2(desc);
+        }
+        let dep_info = vk::DependencyInfo::default().buffer_memory_barriers(&stack[..descs.len()]);
+        unsafe {
+            device.cmd_pipeline_barrier2(cmd, &dep_info);
+        }
+        return;
+    }
+    let barriers: Vec<vk::BufferMemoryBarrier2<'static>> = descs
+        .iter()
+        .copied()
+        .map(build_buffer_memory_barrier2)
+        .collect();
+    let dep_info = vk::DependencyInfo::default().buffer_memory_barriers(&barriers);
     unsafe {
         device.cmd_pipeline_barrier2(cmd, &dep_info);
     }
