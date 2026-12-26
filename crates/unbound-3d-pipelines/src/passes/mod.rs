@@ -6,12 +6,14 @@
 //! 外部自定义 `RenderStrategy` 可自由挑选复用而无需整套接入 PBR：
 //! - [`DepthNormalPrepassPart`]：Depth + 编码法线预通道；
 //! - [`CsmShadowPart`]：CSM 多级联方向光阴影深度通道与纯 CPU 级联视锥分割；
-//! - [`BloomTonemapPart`]：可选 Bloom（亮部提取 + 9-tap 高斯模糊）+ ACES Filmic 色调映射与 sRGB 编码后处理。
+//! - [`BloomTonemapPart`]：可选 Bloom（亮部提取 + 9-tap 高斯模糊）+ ACES Filmic 色调映射与 sRGB 编码后处理；
+//! - [`SkyAtmospherePart`]：物理近似 Rayleigh/Mie 程序化大气天空盒与太阳盘 HDR 背景通道。
 
 pub mod bloom_tonemap;
 pub mod csm_shadow;
 pub mod depth_normal_prepass;
 mod shaders_spv;
+pub mod sky_atmosphere;
 
 use core::mem::{offset_of, size_of};
 
@@ -27,6 +29,9 @@ pub use csm_shadow::{
 };
 pub use depth_normal_prepass::{
     DepthNormalPrepassConfig, DepthNormalPrepassOutputs, DepthNormalPrepassPart,
+};
+pub use sky_atmosphere::{
+    SkyAtmosphereConfig, SkyAtmosphereOutputs, SkyAtmospherePart, evaluate_sky_radiance,
 };
 
 /// 构造标准 [`PbrVertex`]（64 字节步长，`location 0 = position`，`location 1 = normal`）的顶点输入布局，
