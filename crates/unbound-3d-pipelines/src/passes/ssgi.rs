@@ -38,6 +38,14 @@ pub const SSGI_FLAG_HISTORY_VALID: u32 = 1 << 0;
 
 pub const SSGI_FLAG_LINEAR_FALLBACK: u32 = 1 << 1;
 
+pub const SSGI_FLAG_IS_ORTHO: u32 = 1 << 2;
+
+#[inline]
+#[must_use]
+fn is_orthographic_projection(proj: &[[f32; 4]; 4]) -> bool {
+    proj[3][3].abs() > 0.5 && proj[2][3].abs() < 0.5
+}
+
 const PREPASS_SURFACE_FLAG_RECEIVE_IBL_BIT: u32 = 1 << 3;
 
 const PREPASS_SURFACE_FLAG_CAST_OUTLINE_BIT: u32 = 1 << 5;
@@ -365,6 +373,9 @@ impl SsgiPart {
         }
         if matches!(self.config.trace_mode, SsgiTraceMode::LinearFallback) {
             mode_flags |= SSGI_FLAG_LINEAR_FALLBACK;
+        }
+        if is_orthographic_projection(&params.proj) {
+            mode_flags |= SSGI_FLAG_IS_ORTHO;
         }
         let proj00 = params.proj[0][0];
         let proj11 = params.proj[1][1];
@@ -981,6 +992,55 @@ mod tests {
             } else {
                 baseline_proj_params = Some(pc.proj_params);
             }
+            assert_eq!(
+                (pc.view_row2_flags[3] as u32) & SSGI_FLAG_IS_ORTHO,
+                0,
+                "perspective camera {idx} must not set SSGI_FLAG_IS_ORTHO"
+            );
         }
+    }
+
+    #[test]
+    fn ssgi_orthographic_camera_sets_is_ortho_flag_and_roundtrips_projection() {
+        assert_eq!(core::mem::size_of::<SsgiTracePushConstants>(), 128);
+        assert_eq!(core::mem::size_of::<SsgiTracePushConstants>() % 16, 0);
+
+        let part = SsgiPart::new(SsgiConfig::standard()).expect("valid standard ssgi cfg");
+        let width = 1920_u32;
+        let height = 1080_u32;
+        let aspect = viewport_aspect(width as f32, height as f32);
+        let half_height = 4.0_f32;
+        let half_width = half_height * aspect;
+        let near = 0.25_f32;
+        let far = 120.0_f32;
+
+        let ortho_cam = CameraState {
+            position: [-2.0, 5.0, 8.0],
+            target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            projection: unbound_3d_core::CameraProjection::Orthographic { half_height },
+            near,
+            far,
+        };
+        let params = SsgiFrameParams::from_camera(&ortho_cam, width, height, 6, true, 7);
+        let pc = part.build_trace_push_constants(&params, width, height);
+        let flags = pc.view_row2_flags[3] as u32;
+        assert_ne!(flags & SSGI_FLAG_HISTORY_VALID, 0);
+        assert_ne!(flags & SSGI_FLAG_IS_ORTHO, 0);
+        assert!((pc.proj_params[0] - (1.0 / half_width)).abs() < 1e-6);
+        assert!((pc.proj_params[1] - (1.0 / half_height)).abs() < 1e-6);
+        assert!((pc.proj_params[2] - half_width).abs() < 1e-5);
+        assert!((pc.proj_params[3] - half_height).abs() < 1e-5);
+
+        let sample_vp = [-1.5_f32, 2.0_f32, -28.0_f32];
+        let rz = (far - (-sample_vp[2])) / (far - near);
+        let uv_x = sample_vp[0] * pc.proj_params[0] * 0.5 + 0.5;
+        let uv_y = sample_vp[1] * pc.proj_params[1] * 0.5 + 0.5;
+        let rec_lin_z = far - rz.clamp(0.0, 1.0) * (far - near);
+        let rec_x = (uv_x * 2.0 - 1.0) * pc.proj_params[2];
+        let rec_y = (uv_y * 2.0 - 1.0) * pc.proj_params[3];
+        assert!((rec_x - sample_vp[0]).abs() < 1e-5);
+        assert!((rec_y - sample_vp[1]).abs() < 1e-5);
+        assert!((-rec_lin_z - sample_vp[2]).abs() < 1e-4);
     }
 }
