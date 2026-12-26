@@ -1,0 +1,38 @@
+{
+  "bindings": [
+    {
+      "binding": 0,
+      "count": 1,
+      "kind": "UniformBuffer",
+      "set": 0,
+      "stage_mask": 1
+    },
+    {
+      "binding": 8,
+      "count": 1,
+      "kind": "StorageBuffer",
+      "set": 0,
+      "stage_mask": 1
+    },
+    {
+      "binding": 9,
+      "count": 1,
+      "kind": "StorageBuffer",
+      "set": 0,
+      "stage_mask": 1
+    },
+    {
+      "binding": 0,
+      "count": 1,
+      "kind": "UniformBuffer",
+      "set": 1,
+      "stage_mask": 1
+    }
+  ],
+  "push_constant_size": 16,
+  "workgroup_size": [
+    0,
+    0,
+    0
+  ]
+}

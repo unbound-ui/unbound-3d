@@ -13,6 +13,8 @@ pub mod headless;
 pub mod ibl;
 pub mod light_culling;
 pub mod material;
+pub mod mixed_style;
+mod mixed_style_spv;
 pub mod passes;
 mod pipeline;
 pub mod renderer;
@@ -31,6 +33,12 @@ pub use light_culling::{
     LightCullingStats, LightInput, LightKind, pack_gpu_light_buffer_from_culled,
 };
 pub use material::{PbrMaterialHandle, PbrMaterialTextureFlags};
+pub use mixed_style::{
+    DEFAULT_MIXED_PBR_LAYER, DEFAULT_MIXED_TOON_LAYER, MIXED_HDR_COLOR_CANVAS_NAME,
+    MIXED_HDR_OUTLINE_PASS_NAME, MIXED_HDR_PBR_PASS_NAME, MIXED_HDR_TOON_PASS_NAME,
+    MIXED_STYLE_STRATEGY_NAME, MixedStyleConfig, MixedStyleFrameTopology, MixedStyleLayerConfig,
+    MixedStylePassCounts, MixedStylePbrSettings, MixedStyleStrategy, ToonLayerOverride,
+};
 pub use passes::{
     AntiAliasingOutputs, AntiAliasingPart, AntiAliasingPassConfig, BloomTonemapConfig,
     BloomTonemapOutputs, BloomTonemapPart, CsmCascadeInfo, CsmCascadePlan, CsmShadowConfig,
