@@ -6,6 +6,7 @@
 //! 外部自定义 `RenderStrategy` 可自由挑选复用而无需整套接入 PBR：
 //! - [`DepthNormalPrepassPart`]：Depth + 编码法线预通道；
 //! - [`CsmShadowPart`]：CSM 多级联方向光阴影深度通道与纯 CPU 级联视锥分割；
+//! - [`GtaoPart`]：复用 DepthNormal 的画风中立 GTAO Compute Pass 与双边降噪；
 //! - [`BloomTonemapPart`]：可选 Bloom（亮部提取 + 9-tap 高斯模糊）+ ACES Filmic 色调映射与 sRGB 编码后处理；
 //! - [`SkyAtmospherePart`]：物理近似 Rayleigh/Mie 程序化大气天空盒与太阳盘 HDR 背景通道；
 //! - [`HeightFogPart`]：HDR 距离/指数高度雾、太阳方向前向散射与天空地平线柔化后处理。
@@ -13,6 +14,7 @@
 pub mod bloom_tonemap;
 pub mod csm_shadow;
 pub mod depth_normal_prepass;
+pub mod gtao;
 pub mod height_fog;
 mod shaders_spv;
 pub mod sky_atmosphere;
@@ -31,6 +33,11 @@ pub use csm_shadow::{
 };
 pub use depth_normal_prepass::{
     DepthNormalPrepassConfig, DepthNormalPrepassOutputs, DepthNormalPrepassPart,
+};
+pub use gtao::{
+    DEFAULT_GTAO_BILATERAL_DEPTH_SIGMA, DEFAULT_GTAO_BILATERAL_NORMAL_POWER,
+    DEFAULT_GTAO_BILATERAL_RADIUS_SCALE, GTAO_WORKGROUP_SIZE, GtaoCameraParams, GtaoOutputs,
+    GtaoPart, GtaoPassConfig,
 };
 pub use height_fog::{
     HEIGHT_FOG_SKY_DEPTH_THRESHOLD, HeightFogEvalCpu, HeightFogOutputs, HeightFogPart,
