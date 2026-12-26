@@ -124,16 +124,22 @@ impl VvlHarness {
         } else {
             Vec::new()
         };
-        let has_debug_utils = available_exts.iter().chain(vvl_ext_props.iter()).any(|ext| {
-            // SAFETY: extension_name is a NUL-terminated Vulkan C string.
-            let name = unsafe { CStr::from_ptr(ext.extension_name.as_ptr()) };
-            name == debug_utils::NAME
-        });
-        let has_val_features = available_exts.iter().chain(vvl_ext_props.iter()).any(|ext| {
-            // SAFETY: extension_name is a NUL-terminated Vulkan C string.
-            let name = unsafe { CStr::from_ptr(ext.extension_name.as_ptr()) };
-            name == ash::ext::validation_features::NAME
-        });
+        let has_debug_utils = available_exts
+            .iter()
+            .chain(vvl_ext_props.iter())
+            .any(|ext| {
+                // SAFETY: extension_name is a NUL-terminated Vulkan C string.
+                let name = unsafe { CStr::from_ptr(ext.extension_name.as_ptr()) };
+                name == debug_utils::NAME
+            });
+        let has_val_features = available_exts
+            .iter()
+            .chain(vvl_ext_props.iter())
+            .any(|ext| {
+                // SAFETY: extension_name is a NUL-terminated Vulkan C string.
+                let name = unsafe { CStr::from_ptr(ext.extension_name.as_ptr()) };
+                name == ash::ext::validation_features::NAME
+            });
 
         let require_vvl = vvl_is_strictly_required();
         if require_vvl {
