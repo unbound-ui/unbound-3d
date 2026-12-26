@@ -39,10 +39,13 @@ pub use passes::{
     GtaoCameraParams, GtaoOutputs, GtaoPart, GtaoPassConfig, HEIGHT_FOG_SKY_DEPTH_THRESHOLD,
     HeightFogEvalCpu, HeightFogOutputs, HeightFogPart, HeightFogPassConfig, HeightFogUniform,
     MAX_SMAA_SEARCH_STEPS, MotionVectorDynamicInstanceGpu, MotionVectorsConfig,
-    MotionVectorsFrameParams, MotionVectorsOutputs, MotionVectorsPart, apply_height_fog_cpu,
+    MotionVectorsFrameParams, MotionVectorsOutputs, MotionVectorsPart, SceneSnapshotConfig,
+    SceneSnapshotOutputs, SceneSnapshotPart, TransparentDrawInput, TransparentHeightFogHook,
+    TransparentRefractionConfig, TransparentRefractionMaterialParams, TransparentRefractionOutputs,
+    TransparentRefractionPart, TransparentRefractionPushConstants, apply_height_fog_cpu,
     compute_csm_cascades, compute_motion_vector_cpu, eval_fog_inscattering_color_cpu,
     eval_height_fog_cpu, eval_sky_horizon_fog_cpu, pack_dynamic_motion_instances,
-    standard_pbr_vertex_layout,
+    standard_pbr_vertex_layout, transparent_pbr_vertex_layout,
 };
 pub use pipeline::{PbrPipelineKey, PbrPipelineVariant, resolve_pbr_pipeline_key};
 pub use renderer::{
