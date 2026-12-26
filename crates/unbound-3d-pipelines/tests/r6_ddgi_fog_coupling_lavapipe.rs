@@ -299,7 +299,7 @@ fn r6_w1d_ddgi_volumetric_fog_coupling_monotonic_and_vvl_clean() {
     }
 
     let ctx = harness.device_context().clone();
-    let command_pool = command_pool();
+    let command_pool = harness.command_pool();
 
     let mut pool = VulkanBindlessPool::new(ctx.clone(), BindlessPoolConfig::standard())
         .expect("create bindless pool");
