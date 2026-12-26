@@ -333,6 +333,7 @@ fn export_normalized_reflection(raw_path: &Path, out_path: &Path, stage: &str, e
         }
     }
     bindings.sort_by_key(|(set, slot, _, _)| (*set, *slot));
+    bindings.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
 
     let binding_values: Vec<Value> = bindings
         .into_iter()

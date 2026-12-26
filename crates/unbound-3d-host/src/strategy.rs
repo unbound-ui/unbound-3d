@@ -666,8 +666,15 @@ impl CustomStrategyRunner {
         self.executor.vram_bytes()
     }
 
+    /// Clears the last presented output view cache.
     pub(crate) fn clear_last_output(&mut self) {
         self.last_output_view = None;
+    }
+
+    /// Returns whether cross-frame history canvases are currently valid in the render graph executor.
+    #[must_use]
+    pub(crate) const fn is_history_valid(&self) -> bool {
+        self.executor.is_history_valid()
     }
 
     #[expect(clippy::too_many_arguments)]

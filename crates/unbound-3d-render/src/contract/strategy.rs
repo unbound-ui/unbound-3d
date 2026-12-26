@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 
+use glam::Mat4 as GlamMat4;
 use serde::{Deserialize, Serialize};
 use unbound_3d_core::CameraState;
 
@@ -10,6 +11,7 @@ use crate::contract::pass_desc::{
 };
 use crate::contract::shader_pipeline::{ShaderPipelineDesc, ShaderPipelineHandle};
 use crate::error::{RenderError, RenderResult};
+use crate::math::{CAMERA_HISTORY_VALID, CameraUniform, camera_view_and_proj, viewport_aspect};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum OutputColorContract {
@@ -32,11 +34,17 @@ pub struct StrategyFrameInput {
     pub prev_view_proj: Option<[[f32; 4]; 4]>,
     #[serde(default)]
     pub jitter_ndc: [f32; 2],
+    /// Previous frame subpixel NDC jitter offset (defaults to `[0.0, 0.0]`).
     #[serde(default)]
     pub prev_jitter_ndc: [f32; 2],
+    /// Whether cross-frame history canvases are valid for this frame
+    /// (synchronized with `RenderGraphExecutor::is_history_valid()` and mapped to `CAMERA_HISTORY_VALID`).
+    #[serde(default)]
+    pub history_valid: bool,
 }
 
 impl StrategyFrameInput {
+    /// Constructs a style-neutral frame input for the given viewport dimensions.
     #[must_use]
     pub fn new(viewport_width: u32, viewport_height: u32) -> Self {
         Self {
@@ -52,15 +60,18 @@ impl StrategyFrameInput {
             prev_view_proj: None,
             jitter_ndc: [0.0, 0.0],
             prev_jitter_ndc: [0.0, 0.0],
+            history_valid: false,
         }
     }
 
+    /// Sets the previous-frame unjittered view-projection matrix (`None` indicates first frame or cut).
     #[must_use]
     pub const fn with_prev_view_proj(mut self, prev_view_proj: Option<[[f32; 4]; 4]>) -> Self {
         self.prev_view_proj = prev_view_proj;
         self
     }
 
+    /// Sets current and previous NDC subpixel jitter offsets.
     #[must_use]
     pub const fn with_jitter_ndc(
         mut self,
@@ -72,11 +83,72 @@ impl StrategyFrameInput {
         self
     }
 
+    /// Sets whether temporal history canvases are valid for this frame.
+    #[must_use]
+    pub const fn with_history_valid(mut self, history_valid: bool) -> Self {
+        self.history_valid = history_valid;
+        self
+    }
+
+    /// Returns whether this frame carries a valid finite previous-frame view-projection matrix.
     #[inline]
     #[must_use]
     pub fn has_valid_camera_history(&self) -> bool {
         self.prev_view_proj
             .is_some_and(|m| m.iter().flatten().all(|v| v.is_finite()))
+    }
+
+    /// Returns the `CameraUniform.history_flags` bitmask (`CAMERA_HISTORY_VALID` when valid).
+    #[inline]
+    #[must_use]
+    pub const fn effective_history_flags(&self) -> u32 {
+        if self.history_valid {
+            CAMERA_HISTORY_VALID
+        } else {
+            0
+        }
+    }
+
+    /// Builds a [`CameraUniform`] synchronized with this frame input and `history_valid` state.
+    #[must_use]
+    pub fn build_camera_uniform(&self) -> CameraUniform {
+        let w = self.viewport_width.max(1) as f32;
+        let h = self.viewport_height.max(1) as f32;
+        let aspect = viewport_aspect(w, h);
+        let (view, view_proj) = camera_view_and_proj(&self.camera, aspect);
+        let inv_mat = GlamMat4::from_cols_array_2d(&view_proj).inverse();
+        let inv_view_proj = if inv_mat.is_finite() {
+            inv_mat.to_cols_array_2d()
+        } else {
+            CameraUniform::default().inv_view_proj
+        };
+        let prev_view_proj = self.prev_view_proj.unwrap_or(view_proj);
+        let mut uniform = CameraUniform {
+            view_proj,
+            view,
+            inv_view_proj,
+            camera_pos_exposure: [
+                self.camera.position[0],
+                self.camera.position[1],
+                self.camera.position[2],
+                1.0,
+            ],
+            clip_and_viewport: [
+                self.camera.near.max(1e-4),
+                self.camera.far.max(self.camera.near + 1e-3),
+                w,
+                h,
+            ],
+            unjittered_view_proj: view_proj,
+            prev_view_proj,
+            jitter_offset: self.jitter_ndc,
+            prev_jitter_offset: self.prev_jitter_ndc,
+            frame_index: self.frame_index as u32,
+            history_flags: 0,
+            _pad_history: [0; 2],
+        };
+        uniform.set_history_valid(self.history_valid);
+        uniform
     }
 }
 

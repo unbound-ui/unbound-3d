@@ -165,17 +165,33 @@ impl OffscreenGraphSession {
             .set_filtered_instances(instances, None, 1);
     }
 
+    /// Returns whether cross-frame history canvases are currently valid in the underlying executor.
+    #[must_use]
+    pub const fn is_history_valid(&self) -> bool {
+        self.executor.is_history_valid()
+    }
+
+    /// Explicitly invalidates cross-frame history canvases with the given reset reason.
+    pub fn invalidate_history(&mut self, reason: crate::contract::pass_desc::HistoryResetReason) {
+        self.executor.invalidate_history(reason);
+    }
+
+    /// Executes a single [`RenderStrategy`] frame plan and reads back requested pass captures.
+    ///
+    /// Synchronizes `input.history_valid` with `executor.is_history_valid()` before building the plan.
     pub fn execute_strategy_with_captures<S: RenderStrategy>(
         &mut self,
         strategy: &mut S,
         input: &StrategyFrameInput,
         captures: &[PassCaptureTarget],
     ) -> RenderResult<CapturedFrameReport> {
-        let plan = strategy.build_frame_plan(input)?;
+        let mut effective_input = input.clone();
+        effective_input.history_valid = self.executor.is_history_valid();
+        let plan = strategy.build_frame_plan(&effective_input)?;
         self.execute_plan_with_captures(
             &plan,
-            input.viewport_width,
-            input.viewport_height,
+            effective_input.viewport_width,
+            effective_input.viewport_height,
             captures,
         )
     }
@@ -250,8 +266,12 @@ impl OffscreenGraphSession {
 
         let push_constant_size = desc.push_constant_size();
         let push_constant_stages = match desc {
-            ShaderPipelineDesc::Graphics(_) => {
-                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT
+            ShaderPipelineDesc::Graphics(g) => {
+                if g.fragment_shader.is_some() {
+                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT
+                } else {
+                    vk::ShaderStageFlags::VERTEX
+                }
             }
             ShaderPipelineDesc::Compute(_) => vk::ShaderStageFlags::COMPUTE,
         };

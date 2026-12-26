@@ -147,6 +147,56 @@ impl HeadlessPbrRenderer {
         self.renderer.commit_pending_ibl()
     }
 
+    /// Returns a read-only reference to the underlying global Bindless pool.
+    #[must_use]
+    pub const fn bindless_pool(&self) -> &unbound_3d_render::VulkanBindlessPool {
+        self.renderer.bindless_pool()
+    }
+
+    /// Returns a mutable reference to the underlying global Bindless pool for uploading GI probes.
+    pub fn bindless_pool_mut(&mut self) -> &mut unbound_3d_render::VulkanBindlessPool {
+        self.renderer.bindless_pool_mut()
+    }
+
+    /// Returns the currently bound reflection probe and SH9 volume handles.
+    #[must_use]
+    pub const fn gi_probe_bindings(&self) -> crate::ibl_bake::GiProbeBindings {
+        self.renderer.gi_probe_bindings()
+    }
+
+    /// Updates both reflection probe and SH9 volume bindings in `EnvironmentConstants`.
+    pub fn set_gi_probe_bindings(
+        &mut self,
+        bindings: crate::ibl_bake::GiProbeBindings,
+    ) -> RenderResult<()> {
+        self.renderer.set_gi_probe_bindings(bindings)
+    }
+
+    /// Binds a reflection probe SSBO handle and active probe count.
+    pub fn set_reflection_probe_buffer(
+        &mut self,
+        handle: unbound_3d_render::BindlessBufferHandle,
+        probe_count: u32,
+    ) -> RenderResult<()> {
+        self.renderer
+            .set_reflection_probe_buffer(handle, probe_count)
+    }
+
+    /// Binds an SH9 light probe volume descriptor SSBO handle and count.
+    pub fn set_sh9_volume_buffer(
+        &mut self,
+        handle: unbound_3d_render::BindlessBufferHandle,
+        volume_count: u32,
+    ) -> RenderResult<()> {
+        self.renderer.set_sh9_volume_buffer(handle, volume_count)
+    }
+
+    /// Clears all GI probe bindings back to disabled.
+    pub fn clear_gi_probe_bindings(&mut self) -> RenderResult<()> {
+        self.renderer.clear_gi_probe_bindings()
+    }
+
+    /// Advances the bindless frame generation and reclaims retired resources.
     pub fn reclaim_bindless(&mut self) -> RenderResult<BindlessReclaimStats> {
         self.renderer.reclaim_bindless()
     }

@@ -609,6 +609,7 @@ impl Viewport3DHostController {
             prev_view_proj: None,
             jitter_ndc: [0.0, 0.0],
             prev_jitter_ndc: [0.0, 0.0],
+            history_valid: false,
         };
         let Ok(plan) = state.strategy.build_frame_plan(&input) else {
             return Vec::new();
@@ -1517,6 +1518,12 @@ impl CustomViewportPass for Unbound3DViewportPass {
                 state.strategy.on_resize(ctx.extent.0, ctx.extent.1);
             }
 
+            let history_valid = !extent_changed
+                && !strategy_changed
+                && self
+                    .custom_runner
+                    .as_ref()
+                    .is_some_and(CustomStrategyRunner::is_history_valid);
             let strategy_input = StrategyFrameInput {
                 viewport_width: ctx.extent.0,
                 viewport_height: ctx.extent.1,
@@ -1530,6 +1537,7 @@ impl CustomViewportPass for Unbound3DViewportPass {
                 prev_view_proj: None,
                 jitter_ndc: [0.0, 0.0],
                 prev_jitter_ndc: [0.0, 0.0],
+                history_valid,
             };
 
             let plan_res = state

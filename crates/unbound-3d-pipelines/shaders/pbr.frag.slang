@@ -3,6 +3,8 @@
 import unbound.bindless;
 import unbound.csm_shadow;
 import unbound.gi;
+import unbound.gi_reflection_probe;
+import unbound.gi_sh9_volume;
 import unbound.lighting;
 
 import unbound.pbr_extensions;
@@ -67,6 +69,12 @@ SamplerState bindless_samplers[];
 [[vk::binding(2, 2)]]
 StructuredBuffer<GpuSh9Probe> bindless_sh9_probes[];
 
+[[vk::binding(2, 2)]]
+StructuredBuffer<GpuReflectionProbe> bindless_reflection_probes[];
+
+[[vk::binding(2, 2)]]
+StructuredBuffer<GpuSh9VolumeDesc> bindless_sh9_volumes[];
+
 [[vk::binding(4, 2)]]
 TextureCube bindless_cubemaps[];
 
@@ -114,20 +122,65 @@ float3 sample_ibl_prefilter(float3 dir, float roughness) {
     return pre_a;
 }
 
-// 通过全局 Bindless Set 2 SSBO 评估双槽位 L2 球谐漫反射辐照度 `E(n)`。
-float3 sample_ibl_irradiance(float3 normal) {
-    float3 irr_a = float3(0.0);
+// Loads the dual-slot global sky SH9 probe from Bindless Set 2 SSBOs.
+GpuSh9Probe sample_sky_sh9_probe() {
+    GpuSh9Probe probe_a = sh9_probe_zero();
     if (is_valid_handle(env_ubo.sh9_id_a)) {
-        GpuSh9Probe probe_a = bindless_sh9_probes[NonUniformResourceIndex(env_ubo.sh9_id_a)][0];
-        irr_a = eval_sh9_irradiance(probe_a, normal);
+        probe_a = bindless_sh9_probes[NonUniformResourceIndex(env_ubo.sh9_id_a)][0];
     }
     float blend = saturate(env_ubo.env_blend);
     if (blend > 1e-4 && is_valid_handle(env_ubo.sh9_id_b)) {
         GpuSh9Probe probe_b = bindless_sh9_probes[NonUniformResourceIndex(env_ubo.sh9_id_b)][0];
-        float3 irr_b = eval_sh9_irradiance(probe_b, normal);
-        return lerp(irr_a, irr_b, blend);
+        return sh9_probe_lerp(probe_a, probe_b, blend);
     }
-    return irr_a;
+    return probe_a;
+}
+
+// Evaluates indirect diffuse irradiance E(n) from SH9 Light Probe Volumes when bound,
+// smoothly falling back to the global dual-slot sky SH9 probe with zero overhead when unbound.
+float3 sample_ibl_irradiance(float3 world_pos, float3 world_normal, float3 n_env) {
+    GpuSh9Probe sky_probe = sample_sky_sh9_probe();
+    if (!is_valid_handle(env_ubo.sh9_volume_buffer_handle) || env_ubo.sh9_volume_count == 0u) {
+        return eval_sh9_irradiance(sky_probe, n_env);
+    }
+
+    uint vol_count = min(env_ubo.sh9_volume_count, 8u);
+    int best_priority = -2147483647 - 1;
+    float best_edge = 0.0;
+    int best_idx = -1;
+
+    for (uint i = 0u; i < vol_count; ++i) {
+        GpuSh9VolumeDesc desc =
+            bindless_sh9_volumes[NonUniformResourceIndex(env_ubo.sh9_volume_buffer_handle)][i];
+        if (!is_valid_handle(desc.probe_buffer_handle)) {
+            continue;
+        }
+        float edge_w = sh9_volume_edge_weight(desc, world_pos);
+        if (edge_w <= 1e-6) {
+            continue;
+        }
+        if (best_idx < 0 || desc.priority > best_priority ||
+            (desc.priority == best_priority && edge_w > best_edge)) {
+            best_idx = int(i);
+            best_priority = desc.priority;
+            best_edge = edge_w;
+        }
+    }
+
+    if (best_idx < 0) {
+        return eval_sh9_irradiance(sky_probe, n_env);
+    }
+
+    GpuSh9VolumeDesc chosen =
+        bindless_sh9_volumes[NonUniformResourceIndex(env_ubo.sh9_volume_buffer_handle)][uint(best_idx)];
+    GpuSh9Probe resolved = sample_sh9_volume(
+        chosen,
+        bindless_sh9_probes[NonUniformResourceIndex(chosen.probe_buffer_handle)],
+        world_pos,
+        world_normal,
+        sky_probe
+    );
+    return eval_sh9_irradiance(resolved, world_normal);
 }
 
 // 通过全局 Bindless Set 2 采样单例 Split-Sum BRDF LUT。
@@ -292,27 +345,42 @@ float sample_shadow_pcf(float3 world_pos, float3 n_geom, float ndotl, float line
     return lit / 9.0;
 }
 
+// Split-Specular-IBL fragment output: SV_Target0 carries full HDR color (unchanged for
+// single-MRT pipelines), and SV_Target1 exports specular IBL after Reflection Probes,
+// Clearcoat, env_intensity, and AO for energy-conserving SSR compositing.
+struct FsOutput {
+    float4 color : SV_Target0;
+    float4 spec_ibl : SV_Target1;
+};
+
+FsOutput make_debug_output(float4 color) {
+    FsOutput out_fs;
+    out_fs.color = color;
+    out_fs.spec_ibl = float4(0.0, 0.0, 0.0, 1.0);
+    return out_fs;
+}
+
 [shader("fragment")]
-float4 main(
+FsOutput main(
     FsInput input,
     float4 frag_coord : SV_Position,
     bool is_front_face : SV_IsFrontFace
-) : SV_Target0 {
-    // 10: Overdraw 叠加过度绘制热力图（尽早输出避免丢弃或光照开销）。
+) {
+    // 10: Overdraw heatmap (early return to avoid lighting cost).
     if (pc.debug_mode == 10u) {
-        return float4(0.18, 0.06, 0.02, 1.0);
+        return make_debug_output(float4(0.18, 0.06, 0.02, 1.0));
     }
 
-    // 1: Wireframe 线框着色（消费宿主同步的线框颜色与不透明度）。
+    // 1: Wireframe shading.
     if (pc.debug_mode == 1u) {
         float wire_alpha = clamp(frame_ubo.wireframe_color_opacity.a, 0.0, 1.0);
         float3 wire_rgb = max(frame_ubo.wireframe_color_opacity.rgb, float3(0.0));
-        return float4(wire_rgb, wire_alpha);
+        return make_debug_output(float4(wire_rgb, wire_alpha));
     }
 
-    // 3: PointCloud 点云着色。
+    // 3: PointCloud shading.
     if (pc.debug_mode == 3u) {
-        return float4(1.0, 0.72, 0.12, 1.0);
+        return make_debug_output(float4(1.0, 0.72, 0.12, 1.0));
     }
 
     // sRGB BaseColor 解码至线性空间，并叠加每实例线性颜色/透明度调制因子。
@@ -354,12 +422,12 @@ float4 main(
         n = safe_normalize(t_vec * n_map.x + b_vec * n_map.y + n_geom * n_map.z, n_geom);
     }
 
-    // 2: Normals 世界空间法线可视化。
+    // 2: Normals world-space visualization.
     if (pc.debug_mode == 2u) {
-        return float4(srgb_to_linear(n * 0.5 + 0.5), 1.0);
+        return make_debug_output(float4(srgb_to_linear(n * 0.5 + 0.5), 1.0));
     }
 
-    // 4: Faceted 屏幕空间导数平直刻面着色。
+    // 4: Faceted screen-space derivative flat shading.
     if (pc.debug_mode == 4u) {
         float3 dfx = ddx(input.v_world_pos);
         float3 dfy = ddy(input.v_world_pos);
@@ -370,31 +438,31 @@ float4 main(
         float3 l_dir = safe_normalize(frame_ubo.light_dir_intensity.xyz, float3(0.55, 0.78, 0.55));
         float ndl = max(dot(n_flat, l_dir), 0.0);
         float3 flat_col = float3(0.12) + float3(0.78) * ndl;
-        return float4(flat_col, 1.0);
+        return make_debug_output(float4(flat_col, 1.0));
     }
 
-    // 6: UvChecker 棋盘格 UV 诊断。
+    // 6: UvChecker checkerboard diagnostic.
     if (pc.debug_mode == 6u) {
         float2 cell = floor(input.v_uv0 * 8.0);
         float checker = glsl_mod(cell.x + cell.y, 2.0);
         float3 tint = float3(frac(input.v_uv0.x), frac(input.v_uv0.y), 0.35);
         float3 col = lerp(float3(0.08, 0.08, 0.12), tint, checker);
-        return float4(col, 1.0);
+        return make_debug_output(float4(col, 1.0));
     }
 
-    // 7: Tangent 切线向量与手性可视化。
+    // 7: Tangent vector and handedness diagnostic.
     if (pc.debug_mode == 7u) {
         float3 t_col = t_vec * 0.5 + 0.5;
         float h_tint = (handedness < 0.0) ? 0.55 : 1.0;
-        return float4(srgb_to_linear(t_col * h_tint), 1.0);
+        return make_debug_output(float4(srgb_to_linear(t_col * h_tint), 1.0));
     }
 
-    // 8: VertexColor 原始顶点色直出。
+    // 8: VertexColor raw passthrough.
     if (pc.debug_mode == 8u) {
-        return float4(srgb_to_linear(input.v_color), 1.0);
+        return make_debug_output(float4(srgb_to_linear(input.v_color), 1.0));
     }
 
-    // 9: Depth Reverse-Z 线性化深度可视化（近亮远暗：near -> 1.0, far -> 0.0）。
+    // 9: Depth Reverse-Z linear visualization.
     if (pc.debug_mode == 9u) {
         float d = clamp(frag_coord.z, 0.0, 1.0);
         float near_p = max(frame_ubo.env_params.z, 1e-6);
@@ -407,15 +475,15 @@ float4 main(
             norm_d = clamp((linear - near_p) / (far_p - near_p), 0.0, 1.0);
         }
         float vis = 1.0 - norm_d;
-        return float4(float3(vis), 1.0);
+        return make_debug_output(float4(float3(vis), 1.0));
     }
 
-    // 11: MatCap 单槽球面环境映射。
+    // 11: MatCap spherical environment mapping.
     if (pc.debug_mode == 11u) {
         float3 view_n = safe_normalize(mul(frame_ubo.view, float4(n, 0.0)).xyz, float3(0.0, 0.0, 1.0));
         float2 matcap_uv = float2(view_n.x * 0.49 + 0.5, 0.5 - view_n.y * 0.49);
         float3 mc = srgb_to_linear(u_matcap_tex.Sample(matcap_uv).rgb);
-        return float4(mc, alpha);
+        return make_debug_output(float4(mc, alpha));
     }
 
     // 0 (SolidLit) / 5 (SolidWithWireframe 首遍): 完整 PBR + IBL + CSM 主光阴影 + 多点光/聚光直接光照。
@@ -500,21 +568,55 @@ float4 main(
     float env_intensity = max(frame_ubo.light_color_env_intensity.w, 0.0);
     float env_rot = frame_ubo.env_params.x;
     float3 n_env = rotate_y(n, env_rot);
-    float3 r_env = rotate_y(reflect(-v, n), env_rot);
+    float3 r_world = reflect(-v, n);
+    float3 r_env = rotate_y(r_world, env_rot);
 
-    float3 irradiance = sample_ibl_irradiance(n_env);
-    float3 prefiltered = sample_ibl_prefilter(r_env, roughness);
+    float3 irradiance = sample_ibl_irradiance(input.v_world_pos, n, n_env);
+    float3 sky_prefiltered = sample_ibl_prefilter(r_env, roughness);
+
+    // Evaluate Reflection Probes once per fragment and share selection with Clearcoat.
+    bool has_reflection_probes =
+        is_valid_handle(env_ubo.probe_buffer_handle) && env_ubo.probe_count > 0u;
+    ProbeSelection probe_sel;
+    probe_sel.first.index = -1;
+    probe_sel.first.priority = -2147483647 - 1;
+    probe_sel.first.weight = 0.0;
+    probe_sel.second = probe_sel.first;
+    probe_sel.total_weight = 0.0;
+
+    float3 prefiltered = sky_prefiltered;
+    if (has_reflection_probes) {
+        probe_sel = select_top2_probes(
+            bindless_reflection_probes[NonUniformResourceIndex(env_ubo.probe_buffer_handle)],
+            env_ubo.probe_count,
+            input.v_world_pos
+        );
+        ProbeEvalResult base_probe = eval_reflection_probes_and_fallback(
+            bindless_cubemaps,
+            bindless_samplers,
+            bindless_reflection_probes[NonUniformResourceIndex(env_ubo.probe_buffer_handle)],
+            probe_sel,
+            input.v_world_pos,
+            r_world,
+            roughness,
+            sky_prefiltered
+        );
+        prefiltered = base_probe.final_ibl;
+    }
+
     float2 env_brdf = sample_ibl_brdf_lut(ndotv, roughness);
-    float3 ambient = eval_ibl_multiscatter_brdf(
+    IblSplitResult ibl_split = eval_ibl_multiscatter_brdf_split(
         f0,
         metallic,
         albedo,
         env_brdf,
         irradiance,
         prefiltered
-    ) * env_intensity * ao;
+    );
+    float3 ibl_diffuse = ibl_split.diffuse * env_intensity * ao;
+    float3 spec_ibl_after_probe = ibl_split.specular * env_intensity * ao;
 
-    // 高级 PBR 材质扩展独立钩子（普通材质 has_pbr_ext == false 时零读取、零 ALU 早退）。
+    // Advanced PBR material extension hooks (zero read / zero ALU early exit when disabled).
     if (has_pbr_ext) {
         if ((mat_flags & MAT_FLAG_SUBSURFACE) != 0u) {
             direct += evaluate_subsurface_scattering(
@@ -543,8 +645,23 @@ float4 main(
 
             float cc_roughness = clamp(mat_ubo.clearcoat_params.y, 0.045, 1.0);
             float cc_ndotv = max(dot(n_geom, v), 1e-4);
-            float3 r_cc_env = rotate_y(reflect(-v, n_geom), env_rot);
-            float3 cc_prefiltered = sample_ibl_prefilter(r_cc_env, cc_roughness);
+            float3 r_cc_world = reflect(-v, n_geom);
+            float3 r_cc_env = rotate_y(r_cc_world, env_rot);
+            float3 cc_sky_prefiltered = sample_ibl_prefilter(r_cc_env, cc_roughness);
+            float3 cc_prefiltered = cc_sky_prefiltered;
+            if (has_reflection_probes) {
+                ProbeEvalResult cc_probe = eval_reflection_probes_and_fallback(
+                    bindless_cubemaps,
+                    bindless_samplers,
+                    bindless_reflection_probes[NonUniformResourceIndex(env_ubo.probe_buffer_handle)],
+                    probe_sel,
+                    input.v_world_pos,
+                    r_cc_world,
+                    cc_roughness,
+                    cc_sky_prefiltered
+                );
+                cc_prefiltered = cc_probe.final_ibl;
+            }
             float2 cc_env_brdf = sample_ibl_brdf_lut(cc_ndotv, cc_roughness);
             float3 cc_tint = max(mat_ubo.clearcoat_tint_pad.rgb, float3(0.0));
             float3 cc_ibl = cc_prefiltered
@@ -552,9 +669,13 @@ float4 main(
                 * cc_tint
                 * env_intensity
                 * ao;
-            ambient = ambient * (1.0 - cc.view_fresnel) + cc_ibl;
+            float cc_attenuation = 1.0 - cc.view_fresnel;
+            ibl_diffuse *= cc_attenuation;
+            spec_ibl_after_probe = spec_ibl_after_probe * cc_attenuation + cc_ibl;
         }
     }
+
+    float3 ambient = ibl_diffuse + spec_ibl_after_probe;
 
     float3 emissive = srgb_to_linear(mat_ubo.emissive_strength.rgb)
         * max(mat_ubo.emissive_strength.w, 0.0)
@@ -563,5 +684,8 @@ float4 main(
         emissive *= srgb_to_linear(u_emissive_tex.Sample(input.v_uv0).rgb);
     }
 
-    return float4(direct + ambient + emissive, alpha);
+    FsOutput out_fs;
+    out_fs.color = float4(direct + ambient + emissive, alpha);
+    out_fs.spec_ibl = float4(max(spec_ibl_after_probe, float3(0.0)), 1.0);
+    return out_fs;
 }

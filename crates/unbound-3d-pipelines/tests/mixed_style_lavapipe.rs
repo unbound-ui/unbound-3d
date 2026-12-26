@@ -4,15 +4,16 @@ use unbound_3d_core::{
     CameraProjection, CameraState, MaterialHandle, MaterialReceptionWeights, PbrVertex,
     RenderLayerMask, ToonMaterial,
 };
+use unbound_3d_pipelines::passes::{HiZPyramidConfig, SsrConfig};
 use unbound_3d_pipelines::{
-    IntermediateCaptureInspector, MIXED_HDR_OUTLINE_PASS_NAME, MIXED_HDR_PBR_PASS_NAME,
-    MIXED_HDR_TOON_PASS_NAME, MixedStyleConfig, MixedStyleStrategy, PassCaptureRequestSet,
-    ToonLayerOverride, compute_rgba8_channel_stats,
+    GiProbeBindings, IntermediateCaptureInspector, MIXED_HDR_OUTLINE_PASS_NAME,
+    MIXED_HDR_PBR_PASS_NAME, MIXED_HDR_TOON_PASS_NAME, MixedStyleConfig, MixedStyleStrategy,
+    PassCaptureRequestSet, ToonLayerOverride, compute_rgba8_channel_stats,
 };
 use unbound_3d_render::{
-    MeshId, RenderPassStatus, RenderStrategy, RenderableInstanceEntry, ShaderStage,
-    SlangOptimizationLevel, SlangcCompileRequest, SlangcToolchain, StrategyFrameInput,
-    builtin_slang_module_root,
+    CanvasLifetime, HistoryResetReason, MeshId, OffscreenGraphSession, RenderPassStatus,
+    RenderStrategy, RenderableInstanceEntry, ShaderStage, SlangOptimizationLevel,
+    SlangcCompileRequest, SlangcToolchain, StrategyFrameInput, builtin_slang_module_root,
 };
 
 fn build_quad(
@@ -408,4 +409,106 @@ fn toon_entry_shaders_compile_and_pass_spirv_val() {
             "compiled SPIR-V for {file_name} must be non-empty"
         );
     }
+}
+
+#[test]
+fn mixed_style_strategy_wires_gi_probes_hiz_ssr_and_session_history_validity() {
+    // 1. Default MixedStyleStrategy must skip Hi-Z / SSR and allocate zero History canvases.
+    let mut default_strategy =
+        MixedStyleStrategy::new().expect("default MixedStyleStrategy must init");
+    let base_input = StrategyFrameInput::new(320, 180);
+    let base_plan = default_strategy
+        .build_frame_plan(&base_input)
+        .expect("default MixedStyleStrategy plan must build");
+    base_plan
+        .validate()
+        .expect("default MixedStyleStrategy plan must validate");
+    assert!(
+        !base_plan
+            .canvases
+            .iter()
+            .any(|c| c.lifetime == CanvasLifetime::History),
+        "default MixedStyleStrategy must not allocate History canvases"
+    );
+    let base_topo = default_strategy
+        .last_topology()
+        .expect("topology must be recorded");
+    assert!(base_topo.hiz_pass_name.is_none());
+    assert!(base_topo.ssr_trace_pass_name.is_none());
+    assert!(base_topo.ssr_composite_pass_name.is_none());
+
+    // 2. Enabling GI probe bindings + Hi-Z + SSR must attach passes and validate cleanly.
+    let cfg = MixedStyleConfig {
+        gi_probe_bindings: GiProbeBindings {
+            reflection_probe_buffer: 3,
+            reflection_probe_count: 1,
+            sh9_volume_buffer: 5,
+            sh9_volume_count: 1,
+        },
+        hiz_config: Some(HiZPyramidConfig {
+            is_history: false,
+            ..HiZPyramidConfig::default()
+        }),
+        ssr_config: Some(SsrConfig {
+            enabled: true,
+            ..SsrConfig::default()
+        }),
+        ..MixedStyleConfig::default()
+    };
+    let mut wired_strategy =
+        MixedStyleStrategy::with_config(cfg).expect("wired MixedStyleStrategy must init");
+    let wired_plan = wired_strategy
+        .build_frame_plan(&base_input)
+        .expect("wired MixedStyleStrategy plan must build");
+    wired_plan
+        .validate()
+        .expect("wired MixedStyleStrategy plan must validate");
+    assert!(
+        !wired_plan
+            .canvases
+            .iter()
+            .any(|c| c.lifetime == CanvasLifetime::History),
+        "non-history Hi-Z in MixedStyleStrategy must not allocate History canvases"
+    );
+    let wired_topo = wired_strategy
+        .last_topology()
+        .expect("wired topology must be recorded");
+    assert!(wired_topo.hiz_pass_name.is_some());
+    assert_eq!(wired_topo.ssr_trace_pass_name.as_deref(), Some("ssr_trace"));
+    assert_eq!(
+        wired_topo.ssr_composite_pass_name.as_deref(),
+        Some("ssr_composite")
+    );
+
+    // 3. Verify OffscreenGraphSession exposes executor.is_history_valid() transitions.
+    let mut session = OffscreenGraphSession::new().expect("offscreen graph session must init");
+    assert!(
+        !session.is_history_valid(),
+        "fresh session must start with invalid history before frame 0"
+    );
+    let mut history_strategy = MixedStyleStrategy::with_config(MixedStyleConfig {
+        hiz_config: Some(HiZPyramidConfig {
+            is_history: true,
+            ..HiZPyramidConfig::default()
+        }),
+        ssr_config: Some(SsrConfig {
+            enabled: true,
+            ..SsrConfig::default()
+        }),
+        ..MixedStyleConfig::default()
+    })
+    .expect("history-enabled MixedStyleStrategy must init");
+    let frame0_input = StrategyFrameInput::new(64, 64);
+    session
+        .execute_strategy_with_captures(&mut history_strategy, &frame0_input, &[])
+        .expect("execute frame 0 with history Hi-Z on Lavapipe");
+    assert!(
+        session.is_history_valid(),
+        "session history must become valid after executing a frame with a History canvas"
+    );
+    session.invalidate_history(HistoryResetReason::CAMERA_CUT);
+    assert!(
+        !session.is_history_valid(),
+        "CAMERA_CUT invalidation must clear session history validity"
+    );
 }
