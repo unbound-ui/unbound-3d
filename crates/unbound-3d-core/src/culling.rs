@@ -366,6 +366,182 @@ impl Frustum {
     }
 }
 
+/// 从右手 `[0, 1]` 深度视图投影矩阵提取的 6 平面归一化视锥体（带显式有效标志）。
+///
+/// 每个平面以 `(nx, ny, nz, d)` 存储且法线指向视锥内部，满足 `n.dot(p) + d >= 0.0` 时点位于内侧。
+/// 与 [`Frustum`] 共享同一 Gribb-Hartmann 提取契约，区别在于本类型在遇到非有限或退化输入时
+/// 将自身标记为无效并安全拒绝全部相交查询，适合合批与光源裁剪前置过滤。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewFrustumPlanes {
+    planes: [Vec4; 6],
+    valid: bool,
+}
+
+/// [`ViewFrustumPlanes`] 的公开别名，提供基于 Gribb-Hartmann 方法的视锥剔除能力。
+pub type FrustumPlanes = ViewFrustumPlanes;
+
+impl Default for ViewFrustumPlanes {
+    fn default() -> Self {
+        Self::invalid()
+    }
+}
+
+impl ViewFrustumPlanes {
+    /// 左裁剪面索引（`x >= -w`）。
+    pub const PLANE_LEFT: usize = FRUSTUM_PLANE_LEFT;
+    /// 右裁剪面索引（`x <= w`）。
+    pub const PLANE_RIGHT: usize = FRUSTUM_PLANE_RIGHT;
+    /// 下裁剪面索引（`y >= -w`）。
+    pub const PLANE_BOTTOM: usize = FRUSTUM_PLANE_BOTTOM;
+    /// 上裁剪面索引（`y <= w`）。
+    pub const PLANE_TOP: usize = FRUSTUM_PLANE_TOP;
+    /// 近裁剪面索引（`z >= 0`，右手 `[0, 1]` 深度）。
+    pub const PLANE_NEAR: usize = FRUSTUM_PLANE_NEAR;
+    /// 远裁剪面索引（`z <= w`，右手 `[0, 1]` 深度）。
+    pub const PLANE_FAR: usize = FRUSTUM_PLANE_FAR;
+
+    /// 构造无效视锥体，安全拒绝后续所有剔除查询。
+    #[inline]
+    #[must_use]
+    pub const fn invalid() -> Self {
+        Self {
+            planes: [Vec4::ZERO; 6],
+            valid: false,
+        }
+    }
+
+    /// 使用 Gribb-Hartmann 方法从右手 `[0, 1]` 深度 `view_proj` 提取 6 个归一化内向平面。
+    ///
+    /// 若 `view_proj` 含非有限元素或出现近零法线退化平面，则返回无效视锥体且全部相交查询返回 `false`。
+    #[must_use]
+    pub fn from_view_proj(view_proj: Mat4) -> Self {
+        if !view_proj.is_finite() {
+            return Self::invalid();
+        }
+
+        let row0 = view_proj.row(0);
+        let row1 = view_proj.row(1);
+        let row2 = view_proj.row(2);
+        let row3 = view_proj.row(3);
+
+        let raw_planes = [
+            row3 + row0,
+            row3 - row0,
+            row3 + row1,
+            row3 - row1,
+            row2,
+            row3 - row2,
+        ];
+
+        let mut normalized = [Vec4::ZERO; 6];
+        for (dst, raw) in normalized.iter_mut().zip(raw_planes.iter()) {
+            let Some(plane) = normalize_plane_vec4(*raw) else {
+                return Self::invalid();
+            };
+            *dst = plane;
+        }
+
+        Self {
+            planes: normalized,
+            valid: true,
+        }
+    }
+
+    /// 当 6 个视锥平面均有限且为单位法线时返回 `true`。
+    #[inline]
+    #[must_use]
+    pub const fn is_valid(&self) -> bool {
+        self.valid
+    }
+
+    /// 返回按 `[Left, Right, Bottom, Top, Near, Far]` 排列的 6 个归一化平面。
+    #[inline]
+    #[must_use]
+    pub const fn planes(&self) -> &[Vec4; 6] {
+        &self.planes
+    }
+
+    /// 若本视锥体有效则转换为通用 [`Frustum`]，无效时返回 `None`。
+    #[must_use]
+    pub fn to_frustum(&self) -> Option<Frustum> {
+        if !self.valid {
+            return None;
+        }
+        Some(Frustum {
+            planes: self.planes.map(Plane::from_vec4),
+        })
+    }
+
+    /// 判断点 `point` 是否位于视锥内部或边界上；无效视锥或非有限点返回 `false`。
+    #[inline]
+    #[must_use]
+    pub fn contains_point(&self, point: Vec3) -> bool {
+        self.intersects_sphere(point, 0.0)
+    }
+
+    /// 判断包围球 `(center, radius)` 是否与视锥相交或位于其内部。
+    #[must_use]
+    pub fn intersects_sphere(&self, center: Vec3, radius: f32) -> bool {
+        if !self.valid || !center.is_finite() || !radius.is_finite() || radius < 0.0 {
+            return false;
+        }
+
+        for plane in &self.planes {
+            let signed_dist =
+                plane.x * center.x + plane.y * center.y + plane.z * center.z + plane.w;
+            if signed_dist < -radius {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// 判断轴对齐包围盒 [`Aabb`] 是否与视锥相交或位于其内部（采用正顶点半空间测试）。
+    #[must_use]
+    pub fn intersects_aabb(&self, aabb: Aabb) -> bool {
+        if !self.valid {
+            return false;
+        }
+        if !aabb.min.iter().all(|v| v.is_finite()) || !aabb.max.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+
+        let min_x = aabb.min[0].min(aabb.max[0]);
+        let min_y = aabb.min[1].min(aabb.max[1]);
+        let min_z = aabb.min[2].min(aabb.max[2]);
+        let max_x = aabb.min[0].max(aabb.max[0]);
+        let max_y = aabb.min[1].max(aabb.max[1]);
+        let max_z = aabb.min[2].max(aabb.max[2]);
+
+        for plane in &self.planes {
+            let px = if plane.x >= 0.0 { max_x } else { min_x };
+            let py = if plane.y >= 0.0 { max_y } else { min_y };
+            let pz = if plane.z >= 0.0 { max_z } else { min_z };
+            if plane.x * px + plane.y * py + plane.z * pz + plane.w < 0.0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn normalize_plane_vec4(raw: Vec4) -> Option<Vec4> {
+    if !raw.is_finite() {
+        return None;
+    }
+    let normal_len_sq = raw.x * raw.x + raw.y * raw.y + raw.z * raw.z;
+    if !normal_len_sq.is_finite() || normal_len_sq <= 1e-12 {
+        return None;
+    }
+    let inv_len = normal_len_sq.sqrt().recip();
+    let normalized = raw * inv_len;
+    if normalized.is_finite() {
+        Some(normalized)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use glam::camera::rh::view::look_at_mat4;

@@ -165,8 +165,8 @@ pub fn compute_csm_cascades(
     let count = config.cascade_count as usize;
     let near = config.near_plane;
     let far = config.far_plane;
-    let ratio = far / near;
     let lambda = config.split_lambda;
+    let splits = crate::shadow_cascades::compute_practical_splits(near, far, count, lambda);
 
     let light_dir = Vec3::from_array(config.light_direction).normalize();
     let up = if light_dir.y.abs() > 0.95 {
@@ -178,17 +178,10 @@ pub fn compute_csm_cascades(
     let cam_forward = Vec3::from_array(camera.forward()).normalize_or(Vec3::NEG_Z);
 
     let mut cascades = Vec::with_capacity(count);
-    let mut prev_split = near;
 
     for i in 0..count {
-        let p = (i + 1) as f32 / count as f32;
-        let log_split = near * ratio.powf(p);
-        let uniform_split = near + (far - near) * p;
-        let split_far = if i + 1 == count {
-            far
-        } else {
-            lambda * log_split + (1.0 - lambda) * uniform_split
-        };
+        let prev_split = splits[i];
+        let split_far = splits[i + 1];
 
         // 计算本级联沿相机视线的中心点与覆盖半径，执行光空间 texel snapping 减少相机平移抖动。
         let mid_dist = 0.5 * (prev_split + split_far);
@@ -216,7 +209,6 @@ pub fn compute_csm_cascades(
             split_far,
             light_view_proj,
         });
-        prev_split = split_far;
     }
 
     Ok(CsmCascadePlan { cascades })

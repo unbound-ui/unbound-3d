@@ -292,6 +292,19 @@ impl PbrVertex {
     }
 }
 
+/// 将 `f32` 规范化为确定性比特表示：`-0.0` 归约为 `+0.0`，所有 `NaN` 归约为固定静默 NaN（`0x7fc0_0000`）。
+#[inline]
+#[must_use]
+pub fn canonical_f32_bits(value: f32) -> u32 {
+    if value.is_nan() {
+        0x7fc0_0000
+    } else if value == 0.0 {
+        0.0_f32.to_bits()
+    } else {
+        value.to_bits()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::f32::consts::FRAC_PI_2;
