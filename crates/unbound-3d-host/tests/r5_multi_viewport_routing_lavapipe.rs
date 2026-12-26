@@ -1,9 +1,6 @@
 use std::collections::BTreeMap;
-use std::ffi::{CStr, CString, c_void};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 
-use ash::ext::debug_utils;
 use ash::vk;
 use ash::vk::Handle;
 use unbound_3d_core::{CullMode, FrontFace};
@@ -13,334 +10,23 @@ use unbound_3d_host::{
     SharedWorldStatePool, StrategyExecutionRouting, StrategyFrameInput, StrategyFramePlan,
     Viewport3DHostController, ViewportRole,
 };
-use unbound_3d_render::vk_helpers::{ImageBarrierDesc, cmd_transition_image, submit_one_time};
+use unbound_3d_render::vk_helpers::{ImageBarrierDesc, cmd_transition_image};
+use unbound_3d_render::vvl_test_support::{VvlHarnessConfig, VvlLavapipeHarness};
 use unbound_3d_render::{
     BlendState, CanvasDesc, CanvasDimension, CanvasExtent, CanvasFormat, CanvasLifetime,
-    CanvasUsage, ColorAttachmentDesc, ComputePipelineDesc, DepthState, DeviceContext,
-    DispatchComputeCommand, DrawCommand, DrawPrimitive, GraphicsPipelineDesc, LoadOp,
-    PassCaptureTarget, PassCommand, PassDesc, PassKind, PassResourceAccess, PassResourceBinding,
-    PolygonMode, PrimitiveTopology, RenderResult, ShaderBindingDesc, ShaderBindingKind,
-    ShaderModuleDesc, ShaderPipelineDesc, ShaderReflectionDesc, ShaderStage,
-    SimpleDrawResourceTable, StencilState, StoreOp, VertexInputLayout,
-    load_spirv_module_from_files,
+    CanvasUsage, ColorAttachmentDesc, ComputePipelineDesc, DepthState, DispatchComputeCommand,
+    DrawCommand, DrawPrimitive, GraphicsPipelineDesc, LoadOp, PassCaptureTarget, PassCommand,
+    PassDesc, PassKind, PassResourceAccess, PassResourceBinding, PolygonMode, PrimitiveTopology,
+    RenderResult, ShaderBindingDesc, ShaderBindingKind, ShaderModuleDesc, ShaderPipelineDesc,
+    ShaderReflectionDesc, ShaderStage, SimpleDrawResourceTable, StencilState, StoreOp,
+    VertexInputLayout, load_spirv_module_from_files,
 };
 use unbound_gpu::ViewportId;
 
-fn should_run_gpu_tests() -> bool {
-    std::env::var("UNBOUND_TEST_GPU")
-        .map(|v| !v.trim().is_empty())
-        .unwrap_or(false)
-}
-
-fn vvl_is_strictly_required() -> bool {
-    let env_req = std::env::var("UNBOUND_REQUIRE_VVL")
-        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
-        .unwrap_or(false);
-    let layer_env = std::env::var("VK_INSTANCE_LAYERS")
-        .map(|v| v.contains("VK_LAYER_KHRONOS_validation"))
-        .unwrap_or(false);
-    env_req || layer_env
-}
-
-struct VvlHarness {
-    _entry: ash::Entry,
-    instance: ash::Instance,
-    debug_loader: Option<debug_utils::Instance>,
-    debug_messenger: Option<vk::DebugUtilsMessengerEXT>,
-    vvl_errors: Arc<Mutex<Vec<String>>>,
-    user_data_ptr: *mut Mutex<Vec<String>>,
-    ctx: DeviceContext,
-    command_pool: vk::CommandPool,
-}
-
-unsafe extern "system" fn vvl_debug_callback(
-    message_severity: vk::DebugUtilsMessageSeverityFlagsEXT,
-    _message_type: vk::DebugUtilsMessageTypeFlagsEXT,
-    p_callback_data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
-    p_user_data: *mut c_void,
-) -> vk::Bool32 {
-    if !message_severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) {
-        return vk::FALSE;
-    }
-    if p_callback_data.is_null() || p_user_data.is_null() {
-        return vk::FALSE;
-    }
-    // SAFETY: Vulkan guarantees valid callback data pointer and we pass a live Arc raw pointer.
-    let msg = unsafe {
-        let data = &*p_callback_data;
-        if data.p_message.is_null() {
-            "<null vvl message>".to_owned()
-        } else {
-            CStr::from_ptr(data.p_message)
-                .to_string_lossy()
-                .into_owned()
-        }
-    };
-    // SAFETY: p_user_data was created via Arc::into_raw and stays alive until VvlHarness::drop.
-    let errors = unsafe { &*(p_user_data as *const Mutex<Vec<String>>) };
-    if let Ok(mut guard) = errors.lock() {
-        guard.push(msg);
-    }
-    vk::FALSE
-}
-
-impl VvlHarness {
-    fn require_or_skip() -> Option<Self> {
-        if !should_run_gpu_tests() {
-            return None;
-        }
-        Some(Self::try_new().expect(
-            "UNBOUND_TEST_GPU is set but Vulkan/Lavapipe harness failed to initialize (no silent skip allowed)",
-        ))
-    }
-
-    fn try_new() -> Option<Self> {
-        if !should_run_gpu_tests() {
-            return None;
-        }
-        // SAFETY: Loading libvulkan dynamically via ash::Entry.
-        let entry = unsafe { ash::Entry::load().ok()? };
-        let app_name = CString::new("r5_multi_viewport_routing_lavapipe").ok()?;
-        let app_info = vk::ApplicationInfo::default()
-            .application_name(&app_name)
-            .api_version(vk::API_VERSION_1_3);
-
-        let validation_layer = c"VK_LAYER_KHRONOS_validation";
-        // SAFETY: Querying supported instance layers from valid entry.
-        let layer_props =
-            unsafe { entry.enumerate_instance_layer_properties() }.unwrap_or_default();
-        let has_vvl = layer_props.iter().any(|l| {
-            // SAFETY: Vulkan guarantees layer_name is a NUL-terminated C string.
-            let name = unsafe { CStr::from_ptr(l.layer_name.as_ptr()) };
-            name == validation_layer
-        });
-
-        // SAFETY: Querying supported instance extensions from valid entry.
-        let available_exts = unsafe { entry.enumerate_instance_extension_properties(None).ok()? };
-        let vvl_ext_props = if has_vvl {
-            // SAFETY: Querying layer-level instance extensions for VK_LAYER_KHRONOS_validation.
-            unsafe { entry.enumerate_instance_extension_properties(Some(validation_layer)) }
-                .expect("enumerate validation layer extensions")
-        } else {
-            Vec::new()
-        };
-        let has_debug_utils = available_exts
-            .iter()
-            .chain(vvl_ext_props.iter())
-            .any(|ext| {
-                // SAFETY: extension_name is a NUL-terminated Vulkan C string.
-                let name = unsafe { CStr::from_ptr(ext.extension_name.as_ptr()) };
-                name == debug_utils::NAME
-            });
-        let has_val_features = available_exts
-            .iter()
-            .chain(vvl_ext_props.iter())
-            .any(|ext| {
-                // SAFETY: extension_name is a NUL-terminated Vulkan C string.
-                let name = unsafe { CStr::from_ptr(ext.extension_name.as_ptr()) };
-                name == ash::ext::validation_features::NAME
-            });
-
-        let require_vvl = vvl_is_strictly_required();
-        if require_vvl {
-            assert!(
-                has_vvl,
-                "UNBOUND_REQUIRE_VVL is set but VK_LAYER_KHRONOS_validation is not installed"
-            );
-            assert!(
-                has_debug_utils,
-                "UNBOUND_REQUIRE_VVL is set but VK_EXT_debug_utils is not available"
-            );
-        }
-        if has_vvl {
-            assert!(
-                has_val_features,
-                "VK_EXT_validation_features must be available when VK_LAYER_KHRONOS_validation is present"
-            );
-        }
-
-        let mut layer_ptrs = Vec::new();
-        if has_vvl {
-            layer_ptrs.push(validation_layer.as_ptr());
-        }
-        let mut ext_ptrs = Vec::new();
-        if has_debug_utils {
-            ext_ptrs.push(debug_utils::NAME.as_ptr());
-        }
-        let sync_validation_enabled = has_vvl && has_val_features;
-        if sync_validation_enabled {
-            ext_ptrs.push(ash::ext::validation_features::NAME.as_ptr());
-        }
-        if require_vvl {
-            assert!(
-                sync_validation_enabled,
-                "UNBOUND_REQUIRE_VVL is set but SYNCHRONIZATION_VALIDATION could not be enabled"
-            );
-        }
-
-        let sync_features = [vk::ValidationFeatureEnableEXT::SYNCHRONIZATION_VALIDATION];
-        let mut val_features_ext =
-            vk::ValidationFeaturesEXT::default().enabled_validation_features(&sync_features);
-
-        let mut create_info = vk::InstanceCreateInfo::default()
-            .application_info(&app_info)
-            .enabled_layer_names(&layer_ptrs)
-            .enabled_extension_names(&ext_ptrs);
-        if sync_validation_enabled {
-            create_info = create_info.push_next(&mut val_features_ext);
-        }
-        // SAFETY: Valid InstanceCreateInfo with supported layers and extensions.
-        let instance = unsafe { entry.create_instance(&create_info, None).ok()? };
-
-        let vvl_errors = Arc::new(Mutex::new(Vec::new()));
-        let user_data_ptr = Arc::into_raw(Arc::clone(&vvl_errors)) as *mut Mutex<Vec<String>>;
-
-        let (debug_loader, debug_messenger) = if has_debug_utils {
-            let loader = debug_utils::Instance::new(&entry, &instance);
-            let messenger_info = vk::DebugUtilsMessengerCreateInfoEXT::default()
-                .message_severity(
-                    vk::DebugUtilsMessageSeverityFlagsEXT::ERROR
-                        | vk::DebugUtilsMessageSeverityFlagsEXT::WARNING,
-                )
-                .message_type(
-                    vk::DebugUtilsMessageTypeFlagsEXT::GENERAL
-                        | vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
-                        | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE,
-                )
-                .pfn_user_callback(Some(vvl_debug_callback))
-                .user_data(user_data_ptr.cast());
-            // SAFETY: Debug utils extension is enabled and user_data_ptr outlives messenger.
-            let messenger = unsafe {
-                loader
-                    .create_debug_utils_messenger(&messenger_info, None)
-                    .ok()
-            };
-            (Some(loader), messenger)
-        } else {
-            (None, None)
-        };
-        if require_vvl {
-            assert!(
-                debug_messenger.is_some(),
-                "UNBOUND_REQUIRE_VVL is set but VK_EXT_debug_utils messenger failed to initialize"
-            );
-        }
-
-        // SAFETY: Enumerating physical devices on a valid instance.
-        let physical_devices = unsafe { instance.enumerate_physical_devices().ok()? };
-        if physical_devices.is_empty() {
-            // SAFETY: Cleaning up instance resources on early exit.
-            unsafe {
-                if let (Some(loader), Some(messenger)) = (&debug_loader, debug_messenger) {
-                    loader.destroy_debug_utils_messenger(messenger, None);
-                }
-                let _ = Arc::from_raw(user_data_ptr);
-                instance.destroy_instance(None);
-            }
-            return None;
-        }
-
-        let prefer_cpu = std::env::var("UNBOUND_TEST_GPU")
-            .map(|v| v.eq_ignore_ascii_case("cpu"))
-            .unwrap_or(false);
-        let physical = physical_devices
-            .iter()
-            .copied()
-            .find(|&pd| {
-                // SAFETY: Valid physical device handle.
-                let props = unsafe { instance.get_physical_device_properties(pd) };
-                if prefer_cpu {
-                    props.device_type == vk::PhysicalDeviceType::CPU
-                } else {
-                    true
-                }
-            })
-            .unwrap_or(physical_devices[0]);
-
-        // SAFETY: Querying queue family properties on a valid physical device.
-        let queue_families =
-            unsafe { instance.get_physical_device_queue_family_properties(physical) };
-        let queue_family_index = queue_families
-            .iter()
-            .enumerate()
-            .find(|(_, props)| {
-                props
-                    .queue_flags
-                    .contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
-            })
-            .map(|(idx, _)| idx as u32)?;
-
-        let priorities = [1.0f32];
-        let queue_info = vk::DeviceQueueCreateInfo::default()
-            .queue_family_index(queue_family_index)
-            .queue_priorities(&priorities);
-
-        let mut features13 = vk::PhysicalDeviceVulkan13Features::default()
-            .dynamic_rendering(true)
-            .synchronization2(true);
-        let mut features12 = vk::PhysicalDeviceVulkan12Features::default()
-            .descriptor_indexing(true)
-            .runtime_descriptor_array(true);
-        let mut features11 =
-            vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(true);
-        let features = vk::PhysicalDeviceFeatures::default().image_cube_array(true);
-        let device_info = vk::DeviceCreateInfo::default()
-            .queue_create_infos(std::slice::from_ref(&queue_info))
-            .enabled_features(&features)
-            .push_next(&mut features11)
-            .push_next(&mut features12)
-            .push_next(&mut features13);
-
-        // SAFETY: Creating logical device with Vulkan 1.3 dynamic rendering + sync2 features.
-        let device = unsafe { instance.create_device(physical, &device_info, None).ok()? };
-        // SAFETY: Querying queue 0 from valid logical device and queue family.
-        let queue = unsafe { device.get_device_queue(queue_family_index, 0) };
-        let pool_info = vk::CommandPoolCreateInfo::default()
-            .queue_family_index(queue_family_index)
-            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
-        // SAFETY: Creating command pool on valid logical device.
-        let command_pool = unsafe { device.create_command_pool(&pool_info, None).ok()? };
-        // SAFETY: Wrapping valid Vulkan handles into DeviceContext.
-        let ctx = unsafe {
-            DeviceContext::from_vulkan(&instance, physical, device, queue, queue_family_index)
-        };
-
-        Some(Self {
-            _entry: entry,
-            instance,
-            debug_loader,
-            debug_messenger,
-            vvl_errors,
-            user_data_ptr,
-            ctx,
-            command_pool,
-        })
-    }
-
-    fn take_vvl_errors(&self) -> Vec<String> {
-        self.vvl_errors
-            .lock()
-            .map(|mut guard| core::mem::take(&mut *guard))
-            .unwrap_or_default()
-    }
-}
-
-impl Drop for VvlHarness {
-    fn drop(&mut self) {
-        // SAFETY: Waiting for device idle and destroying owned Vulkan handles in reverse order.
-        unsafe {
-            let _ = self.ctx.device.device_wait_idle();
-            self.ctx
-                .device
-                .destroy_command_pool(self.command_pool, None);
-            self.ctx.device.destroy_device(None);
-            if let (Some(loader), Some(messenger)) = (&self.debug_loader, self.debug_messenger) {
-                loader.destroy_debug_utils_messenger(messenger, None);
-            }
-            let _ = Arc::from_raw(self.user_data_ptr);
-            self.instance.destroy_instance(None);
-        }
-    }
+fn require_vvl_harness() -> Option<VvlLavapipeHarness> {
+    VvlLavapipeHarness::require_or_skip(
+        VvlHarnessConfig::new("r5_multi_viewport_routing_lavapipe").with_image_cube_array(true),
+    )
 }
 
 fn shader_spv_dir() -> PathBuf {
@@ -548,7 +234,7 @@ impl RenderStrategy for MultiViewportProbeStrategy {
 
 #[test]
 fn d3_and_cube_array_transient_canvas_allocation_zero_vvl() {
-    let Some(harness) = VvlHarness::require_or_skip() else {
+    let Some(harness) = require_vvl_harness() else {
         eprintln!(
             "skipping d3_and_cube_array_transient_canvas_allocation_zero_vvl (no UNBOUND_TEST_GPU / Vulkan ICD)"
         );
@@ -594,22 +280,19 @@ fn d3_and_cube_array_transient_canvas_allocation_zero_vvl() {
 
     let mut canvases = ViewportTransientCanvases::default();
     canvases
-        .sync_plan(&harness.ctx, &plan, (64, 64), 1.0, 1, 0)
+        .sync_plan(harness.device_context(), &plan, (64, 64), 1.0, 1, 0)
         .expect("D3 and CubeArray transient allocation must succeed");
     assert_eq!(canvases.len(), 2);
     assert!(canvases.vram_bytes() > 0);
-    canvases.destroy(&harness.ctx.device);
+    canvases.destroy(&harness.device_context().device);
 
-    let vvl_errors = harness.take_vvl_errors();
-    assert!(
-        vvl_errors.is_empty(),
-        "expected 0 VVL errors for D3 + CubeArray allocation, got: {vvl_errors:#?}"
-    );
+    harness.assert_zero_vvl_errors("D3 + CubeArray allocation");
+    let _ = harness.destroy_device_and_assert_clean();
 }
 
 #[test]
 fn primary_and_secondary_share_external_bindings_and_skip_recompute_pass_zero_vvl() {
-    let Some(harness) = VvlHarness::require_or_skip() else {
+    let Some(harness) = require_vvl_harness() else {
         eprintln!(
             "skipping primary_and_secondary_share_external_bindings_and_skip_recompute_pass_zero_vvl (no UNBOUND_TEST_GPU / Vulkan ICD)"
         );
@@ -620,7 +303,7 @@ fn primary_and_secondary_share_external_bindings_and_skip_recompute_pass_zero_vv
     let scene_domain_id = 77u64;
     let vp_primary = ViewportId::new(101);
     let vp_secondary = ViewportId::new(202);
-    let device_raw = harness.ctx.device.handle().as_raw();
+    let device_raw = harness.device_context().device.handle().as_raw();
 
     let world_state = SharedWorldStatePool::new();
     assert_eq!(
@@ -662,33 +345,34 @@ fn primary_and_secondary_share_external_bindings_and_skip_recompute_pass_zero_vv
     assert_eq!(secondary_plan.passes[0].name, "compose_secondary");
 
     let mut runner_primary =
-        CustomStrategyRunner::new(harness.ctx.clone()).expect("primary runner");
+        CustomStrategyRunner::new(harness.device_context().clone()).expect("primary runner");
     let mut runner_secondary =
-        CustomStrategyRunner::new(harness.ctx.clone()).expect("secondary runner");
+        CustomStrategyRunner::new(harness.device_context().clone()).expect("secondary runner");
     let resource_table = SimpleDrawResourceTable::default();
     let empty_overrides = BTreeMap::new();
 
     let mut primary_diag = None;
-    submit_one_time(&harness.ctx, harness.command_pool, |cmd| {
-        let (diag, _) = runner_primary.execute_plan(
-            cmd,
-            &primary_plan,
-            extent,
-            &resource_table,
-            &[],
-            &empty_overrides,
-            1,
-            0,
-            Some(StrategyExecutionRouting::primary(
-                vp_primary,
-                scene_domain_id,
-                Some(&world_state),
-            )),
-        )?;
-        primary_diag = Some(diag);
-        Ok(())
-    })
-    .expect("primary submit");
+    harness
+        .submit_one_time(|cmd| {
+            let (diag, _) = runner_primary.execute_plan(
+                cmd,
+                &primary_plan,
+                extent,
+                &resource_table,
+                &[],
+                &empty_overrides,
+                1,
+                0,
+                Some(StrategyExecutionRouting::primary(
+                    vp_primary,
+                    scene_domain_id,
+                    Some(&world_state),
+                )),
+            )?;
+            primary_diag = Some(diag);
+            Ok(())
+        })
+        .expect("primary submit");
     let primary_diag = primary_diag.expect("primary diagnostics");
 
     assert_eq!(primary_diag.passes.len(), 2);
@@ -705,42 +389,43 @@ fn primary_and_secondary_share_external_bindings_and_skip_recompute_pass_zero_vv
         PassCaptureTarget::pass_canvas("compose_secondary", "output_color"),
     )];
     let mut secondary_diag = None;
-    submit_one_time(&harness.ctx, harness.command_pool, |cmd| {
-        cmd_transition_image(
-            &harness.ctx.device,
-            cmd,
-            ImageBarrierDesc {
-                image: published_ddgi_image,
-                aspect: vk::ImageAspectFlags::COLOR,
-                old_layout: vk::ImageLayout::GENERAL,
-                new_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                src_access: vk::AccessFlags2::SHADER_STORAGE_READ,
-                dst_stage: vk::PipelineStageFlags2::ALL_COMMANDS,
-                dst_access: vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
-                mip_levels: 1,
-                array_layers: 1,
-            },
-        );
-        let (diag, _) = runner_secondary.execute_plan(
-            cmd,
-            &secondary_plan,
-            extent,
-            &resource_table,
-            &secondary_captures,
-            &empty_overrides,
-            1,
-            0,
-            Some(StrategyExecutionRouting::secondary(
-                vp_secondary,
-                scene_domain_id,
-                Some(&world_state),
-            )),
-        )?;
-        secondary_diag = Some(diag);
-        Ok(())
-    })
-    .expect("secondary submit");
+    harness
+        .submit_one_time(|cmd| {
+            cmd_transition_image(
+                &harness.device_context().device,
+                cmd,
+                ImageBarrierDesc {
+                    image: published_ddgi_image,
+                    aspect: vk::ImageAspectFlags::COLOR,
+                    old_layout: vk::ImageLayout::GENERAL,
+                    new_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    src_access: vk::AccessFlags2::SHADER_STORAGE_READ,
+                    dst_stage: vk::PipelineStageFlags2::ALL_COMMANDS,
+                    dst_access: vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                    mip_levels: 1,
+                    array_layers: 1,
+                },
+            );
+            let (diag, _) = runner_secondary.execute_plan(
+                cmd,
+                &secondary_plan,
+                extent,
+                &resource_table,
+                &secondary_captures,
+                &empty_overrides,
+                1,
+                0,
+                Some(StrategyExecutionRouting::secondary(
+                    vp_secondary,
+                    scene_domain_id,
+                    Some(&world_state),
+                )),
+            )?;
+            secondary_diag = Some(diag);
+            Ok(())
+        })
+        .expect("secondary submit");
     let secondary_diag = secondary_diag.expect("secondary diagnostics");
 
     assert_eq!(secondary_diag.passes.len(), 1);
@@ -772,11 +457,8 @@ fn primary_and_secondary_share_external_bindings_and_skip_recompute_pass_zero_vv
     runner_secondary.destroy();
     runner_primary.destroy();
 
-    let vvl_errors = harness.take_vvl_errors();
-    assert!(
-        vvl_errors.is_empty(),
-        "expected 0 VVL errors for multi-viewport routing, got: {vvl_errors:#?}"
-    );
+    harness.assert_zero_vvl_errors("multi-viewport routing");
+    let _ = harness.destroy_device_and_assert_clean();
 }
 
 #[test]
@@ -830,7 +512,7 @@ fn controller_and_pool_route_roles_domains_and_promotion() {
 
 #[test]
 fn three_roles_primary_secondary_preview_isolation_and_failover_zero_vvl() {
-    let Some(harness) = VvlHarness::require_or_skip() else {
+    let Some(harness) = require_vvl_harness() else {
         return;
     };
 
@@ -841,7 +523,7 @@ fn three_roles_primary_secondary_preview_isolation_and_failover_zero_vvl() {
     let vp_secondary_a = ViewportId::new(402);
     let vp_preview_a = ViewportId::new(403);
     let vp_primary_b = ViewportId::new(404);
-    let device_raw = harness.ctx.device.handle().as_raw();
+    let device_raw = harness.device_context().device.handle().as_raw();
 
     let world_state = SharedWorldStatePool::new();
     assert_eq!(
@@ -900,68 +582,73 @@ fn three_roles_primary_secondary_preview_isolation_and_failover_zero_vvl() {
         )
         .expect("primary_b plan");
 
-    let mut runner_primary_a = CustomStrategyRunner::new(harness.ctx.clone()).expect("runner pa");
-    let mut runner_secondary_a = CustomStrategyRunner::new(harness.ctx.clone()).expect("runner sa");
-    let mut runner_preview_a = CustomStrategyRunner::new(harness.ctx.clone()).expect("runner pra");
-    let mut runner_primary_b = CustomStrategyRunner::new(harness.ctx.clone()).expect("runner pb");
+    let mut runner_primary_a =
+        CustomStrategyRunner::new(harness.device_context().clone()).expect("runner pa");
+    let mut runner_secondary_a =
+        CustomStrategyRunner::new(harness.device_context().clone()).expect("runner sa");
+    let mut runner_preview_a =
+        CustomStrategyRunner::new(harness.device_context().clone()).expect("runner pra");
+    let mut runner_primary_b =
+        CustomStrategyRunner::new(harness.device_context().clone()).expect("runner pb");
     let resource_table = SimpleDrawResourceTable::default();
     let empty_overrides = BTreeMap::new();
 
-    submit_one_time(&harness.ctx, harness.command_pool, |cmd| {
-        let _ = runner_primary_a.execute_plan(
-            cmd,
-            &plan_primary_a,
-            extent,
-            &resource_table,
-            &[],
-            &empty_overrides,
-            1,
-            0,
-            Some(StrategyExecutionRouting::primary(
-                vp_primary_a,
-                domain_a,
-                Some(&world_state),
-            )),
-        )?;
-        let _ = runner_primary_b.execute_plan(
-            cmd,
-            &plan_primary_b,
-            extent,
-            &resource_table,
-            &[(
-                2u64,
-                PassCaptureTarget::pass_canvas("compose_output", "output_color"),
-            )],
-            &empty_overrides,
-            1,
-            0,
-            Some(StrategyExecutionRouting::primary(
-                vp_primary_b,
-                domain_b,
-                Some(&world_state),
-            )),
-        )?;
-        let _ = runner_preview_a.execute_plan(
-            cmd,
-            &plan_preview_a,
-            extent,
-            &resource_table,
-            &[(
-                3u64,
-                PassCaptureTarget::pass_canvas("compose_output", "output_color"),
-            )],
-            &empty_overrides,
-            1,
-            0,
-            Some(StrategyExecutionRouting::preview(
-                vp_preview_a,
-                domain_a,
-                Some(&world_state),
-            )),
-        )?;
-        Ok(())
-    })
-    .expect("initial multi-domain submit");
+    harness
+        .submit_one_time(|cmd| {
+            let _ = runner_primary_a.execute_plan(
+                cmd,
+                &plan_primary_a,
+                extent,
+                &resource_table,
+                &[],
+                &empty_overrides,
+                1,
+                0,
+                Some(StrategyExecutionRouting::primary(
+                    vp_primary_a,
+                    domain_a,
+                    Some(&world_state),
+                )),
+            )?;
+            let _ = runner_primary_b.execute_plan(
+                cmd,
+                &plan_primary_b,
+                extent,
+                &resource_table,
+                &[(
+                    2u64,
+                    PassCaptureTarget::pass_canvas("compose_output", "output_color"),
+                )],
+                &empty_overrides,
+                1,
+                0,
+                Some(StrategyExecutionRouting::primary(
+                    vp_primary_b,
+                    domain_b,
+                    Some(&world_state),
+                )),
+            )?;
+            let _ = runner_preview_a.execute_plan(
+                cmd,
+                &plan_preview_a,
+                extent,
+                &resource_table,
+                &[(
+                    3u64,
+                    PassCaptureTarget::pass_canvas("compose_output", "output_color"),
+                )],
+                &empty_overrides,
+                1,
+                0,
+                Some(StrategyExecutionRouting::preview(
+                    vp_preview_a,
+                    domain_a,
+                    Some(&world_state),
+                )),
+            )?;
+            Ok(())
+        })
+        .expect("initial multi-domain submit");
 
     let preview_cap = runner_preview_a
         .drain_all_captures_idle()
@@ -1024,25 +711,26 @@ fn three_roles_primary_secondary_preview_isolation_and_failover_zero_vvl() {
                 .with_scene_domain_id(domain_a),
         )
         .expect("promoted primary plan");
-    submit_one_time(&harness.ctx, harness.command_pool, |cmd| {
-        let _ = runner_secondary_a.execute_plan(
-            cmd,
-            &plan_promoted,
-            extent,
-            &resource_table,
-            &[],
-            &empty_overrides,
-            2,
-            1,
-            Some(StrategyExecutionRouting::primary(
-                vp_secondary_a,
-                domain_a,
-                Some(&world_state),
-            )),
-        )?;
-        Ok(())
-    })
-    .expect("promoted secondary-as-primary submit");
+    harness
+        .submit_one_time(|cmd| {
+            let _ = runner_secondary_a.execute_plan(
+                cmd,
+                &plan_promoted,
+                extent,
+                &resource_table,
+                &[],
+                &empty_overrides,
+                2,
+                1,
+                Some(StrategyExecutionRouting::primary(
+                    vp_secondary_a,
+                    domain_a,
+                    Some(&world_state),
+                )),
+            )?;
+            Ok(())
+        })
+        .expect("promoted secondary-as-primary submit");
 
     let republished = world_state.lookup_bindings(device_raw, domain_a);
     assert_eq!(republished.len(), 1);
@@ -1053,64 +741,63 @@ fn three_roles_primary_secondary_preview_isolation_and_failover_zero_vvl() {
     runner_preview_a.destroy();
     runner_primary_b.destroy();
 
-    let vvl_errors = harness.take_vvl_errors();
-    assert!(
-        vvl_errors.is_empty(),
-        "expected 0 VVL errors for three-role isolation and failover, got: {vvl_errors:#?}"
-    );
+    harness.assert_zero_vvl_errors("three-role isolation and failover");
+    let _ = harness.destroy_device_and_assert_clean();
 }
 
 #[test]
 fn viewport_resize_and_extent_boundary_protection_zero_vvl() {
-    let Some(harness) = VvlHarness::require_or_skip() else {
+    let Some(harness) = require_vvl_harness() else {
         return;
     };
 
     let mut strategy = MultiViewportProbeStrategy::new([0.30, 0.70, 0.50, 1.0]);
-    let mut runner = CustomStrategyRunner::new(harness.ctx.clone()).expect("runner");
+    let mut runner = CustomStrategyRunner::new(harness.device_context().clone()).expect("runner");
     let resource_table = SimpleDrawResourceTable::default();
     let empty_overrides = BTreeMap::new();
 
     let plan_32 = strategy
         .build_frame_plan(&StrategyFrameInput::new(32, 32))
         .expect("32x32 plan");
-    submit_one_time(&harness.ctx, harness.command_pool, |cmd| {
-        let _ = runner.execute_plan(
-            cmd,
-            &plan_32,
-            (32, 32),
-            &resource_table,
-            &[],
-            &empty_overrides,
-            1,
-            0,
-            None,
-        )?;
-        Ok(())
-    })
-    .expect("32x32 submit");
+    harness
+        .submit_one_time(|cmd| {
+            let _ = runner.execute_plan(
+                cmd,
+                &plan_32,
+                (32, 32),
+                &resource_table,
+                &[],
+                &empty_overrides,
+                1,
+                0,
+                None,
+            )?;
+            Ok(())
+        })
+        .expect("32x32 submit");
 
     let plan_64x48 = strategy
         .build_frame_plan(&StrategyFrameInput::new(64, 48))
         .expect("64x48 plan");
-    submit_one_time(&harness.ctx, harness.command_pool, |cmd| {
-        let _ = runner.execute_plan(
-            cmd,
-            &plan_64x48,
-            (64, 48),
-            &resource_table,
-            &[(
-                10u64,
-                PassCaptureTarget::pass_canvas("compose_output", "output_color"),
-            )],
-            &empty_overrides,
-            2,
-            1,
-            None,
-        )?;
-        Ok(())
-    })
-    .expect("64x48 resize submit");
+    harness
+        .submit_one_time(|cmd| {
+            let _ = runner.execute_plan(
+                cmd,
+                &plan_64x48,
+                (64, 48),
+                &resource_table,
+                &[(
+                    10u64,
+                    PassCaptureTarget::pass_canvas("compose_output", "output_color"),
+                )],
+                &empty_overrides,
+                2,
+                1,
+                None,
+            )?;
+            Ok(())
+        })
+        .expect("64x48 resize submit");
 
     let resized_cap = runner
         .drain_all_captures_idle()
@@ -1121,66 +808,67 @@ fn viewport_resize_and_extent_boundary_protection_zero_vvl() {
         .expect("resized readback");
     assert_eq!((resized_cap.width, resized_cap.height), (64, 48));
 
-    submit_one_time(&harness.ctx, harness.command_pool, |cmd| {
-        let zero_w = runner.execute_plan(
-            cmd,
-            &plan_64x48,
-            (0, 48),
-            &resource_table,
-            &[],
-            &empty_overrides,
-            3,
-            2,
-            None,
-        );
-        assert!(zero_w.is_err(), "zero width must be rejected");
+    harness
+        .submit_one_time(|cmd| {
+            let zero_w = runner.execute_plan(
+                cmd,
+                &plan_64x48,
+                (0, 48),
+                &resource_table,
+                &[],
+                &empty_overrides,
+                3,
+                2,
+                None,
+            );
+            assert!(zero_w.is_err(), "zero width must be rejected");
 
-        let zero_h = runner.execute_plan(
-            cmd,
-            &plan_64x48,
-            (64, 0),
-            &resource_table,
-            &[],
-            &empty_overrides,
-            3,
-            2,
-            None,
-        );
-        assert!(zero_h.is_err(), "zero height must be rejected");
+            let zero_h = runner.execute_plan(
+                cmd,
+                &plan_64x48,
+                (64, 0),
+                &resource_table,
+                &[],
+                &empty_overrides,
+                3,
+                2,
+                None,
+            );
+            assert!(zero_h.is_err(), "zero height must be rejected");
 
-        let oversized = runner.execute_plan(
-            cmd,
-            &plan_64x48,
-            (MAX_HOST_VIEWPORT_DIMENSION + 1, 48),
-            &resource_table,
-            &[],
-            &empty_overrides,
-            3,
-            2,
-            None,
-        );
-        assert!(oversized.is_err(), "oversized extent must be rejected");
+            let oversized = runner.execute_plan(
+                cmd,
+                &plan_64x48,
+                (MAX_HOST_VIEWPORT_DIMENSION + 1, 48),
+                &resource_table,
+                &[],
+                &empty_overrides,
+                3,
+                2,
+                None,
+            );
+            assert!(oversized.is_err(), "oversized extent must be rejected");
 
-        let plan_48x32 = strategy
-            .build_frame_plan(&StrategyFrameInput::new(48, 32))
-            .expect("48x32 recovery plan");
-        let _ = runner.execute_plan(
-            cmd,
-            &plan_48x32,
-            (48, 32),
-            &resource_table,
-            &[(
-                11u64,
-                PassCaptureTarget::pass_canvas("compose_output", "output_color"),
-            )],
-            &empty_overrides,
-            4,
-            2,
-            None,
-        )?;
-        Ok(())
-    })
-    .expect("boundary rejection and recovery submit");
+            let plan_48x32 = strategy
+                .build_frame_plan(&StrategyFrameInput::new(48, 32))
+                .expect("48x32 recovery plan");
+            let _ = runner.execute_plan(
+                cmd,
+                &plan_48x32,
+                (48, 32),
+                &resource_table,
+                &[(
+                    11u64,
+                    PassCaptureTarget::pass_canvas("compose_output", "output_color"),
+                )],
+                &empty_overrides,
+                4,
+                2,
+                None,
+            )?;
+            Ok(())
+        })
+        .expect("boundary rejection and recovery submit");
 
     let recovery_cap = runner
         .drain_all_captures_idle()
@@ -1194,13 +882,13 @@ fn viewport_resize_and_extent_boundary_protection_zero_vvl() {
     let mut transient = ViewportTransientCanvases::default();
     assert!(
         transient
-            .sync_plan(&harness.ctx, &plan_32, (0, 32), 1.0, 1, 0)
+            .sync_plan(harness.device_context(), &plan_32, (0, 32), 1.0, 1, 0)
             .is_err()
     );
     assert!(
         transient
             .sync_plan(
-                &harness.ctx,
+                harness.device_context(),
                 &plan_32,
                 (MAX_HOST_VIEWPORT_DIMENSION + 1, 32),
                 1.0,
@@ -1209,20 +897,17 @@ fn viewport_resize_and_extent_boundary_protection_zero_vvl() {
             )
             .is_err()
     );
-    transient.destroy(&harness.ctx.device);
+    transient.destroy(&harness.device_context().device);
 
     runner.destroy();
 
-    let vvl_errors = harness.take_vvl_errors();
-    assert!(
-        vvl_errors.is_empty(),
-        "expected 0 VVL errors for resize and boundary protection, got: {vvl_errors:#?}"
-    );
+    harness.assert_zero_vvl_errors("resize and boundary protection");
+    let _ = harness.destroy_device_and_assert_clean();
 }
 
 #[test]
 fn pipeline_hot_reload_failure_graceful_fallback_and_recovery_zero_vvl() {
-    let Some(harness) = VvlHarness::require_or_skip() else {
+    let Some(harness) = require_vvl_harness() else {
         return;
     };
 
@@ -1232,32 +917,33 @@ fn pipeline_hot_reload_failure_graceful_fallback_and_recovery_zero_vvl() {
         .build_frame_plan(&StrategyFrameInput::new(extent.0, extent.1))
         .expect("base plan");
 
-    let mut runner = CustomStrategyRunner::new(harness.ctx.clone()).expect("runner");
+    let mut runner = CustomStrategyRunner::new(harness.device_context().clone()).expect("runner");
     let resource_table = SimpleDrawResourceTable::default();
     let empty_overrides = BTreeMap::new();
 
-    submit_one_time(&harness.ctx, harness.command_pool, |cmd| {
-        let (_, warn) = runner.execute_plan(
-            cmd,
-            &plan,
-            extent,
-            &resource_table,
-            &[(
-                20u64,
-                PassCaptureTarget::pass_canvas("compose_output", "output_color"),
-            )],
-            &empty_overrides,
-            1,
-            0,
-            None,
-        )?;
-        assert!(
-            warn.is_none(),
-            "baseline frame must have no hot-swap warning"
-        );
-        Ok(())
-    })
-    .expect("baseline submit");
+    harness
+        .submit_one_time(|cmd| {
+            let (_, warn) = runner.execute_plan(
+                cmd,
+                &plan,
+                extent,
+                &resource_table,
+                &[(
+                    20u64,
+                    PassCaptureTarget::pass_canvas("compose_output", "output_color"),
+                )],
+                &empty_overrides,
+                1,
+                0,
+                None,
+            )?;
+            assert!(
+                warn.is_none(),
+                "baseline frame must have no hot-swap warning"
+            );
+            Ok(())
+        })
+        .expect("baseline submit");
     let baseline_cap = runner
         .drain_all_captures_idle()
         .into_iter()
@@ -1279,25 +965,26 @@ fn pipeline_hot_reload_failure_graceful_fallback_and_recovery_zero_vvl() {
     );
 
     let mut warn_broken_spirv = None;
-    submit_one_time(&harness.ctx, harness.command_pool, |cmd| {
-        let (_, warn) = runner.execute_plan(
-            cmd,
-            &plan,
-            extent,
-            &resource_table,
-            &[(
-                21u64,
-                PassCaptureTarget::pass_canvas("compose_output", "output_color"),
-            )],
-            &broken_spirv_overrides,
-            2,
-            1,
-            None,
-        )?;
-        warn_broken_spirv = warn;
-        Ok(())
-    })
-    .expect("broken spirv hot-reload must fall back cleanly");
+    harness
+        .submit_one_time(|cmd| {
+            let (_, warn) = runner.execute_plan(
+                cmd,
+                &plan,
+                extent,
+                &resource_table,
+                &[(
+                    21u64,
+                    PassCaptureTarget::pass_canvas("compose_output", "output_color"),
+                )],
+                &broken_spirv_overrides,
+                2,
+                1,
+                None,
+            )?;
+            warn_broken_spirv = warn;
+            Ok(())
+        })
+        .expect("broken spirv hot-reload must fall back cleanly");
     assert!(
         warn_broken_spirv.is_some(),
         "corrupted SPIR-V hot-reload must surface a hot-swap warning"
@@ -1337,25 +1024,26 @@ fn pipeline_hot_reload_failure_graceful_fallback_and_recovery_zero_vvl() {
     );
 
     let mut warn_bad_refl = None;
-    submit_one_time(&harness.ctx, harness.command_pool, |cmd| {
-        let (_, warn) = runner.execute_plan(
-            cmd,
-            &plan,
-            extent,
-            &resource_table,
-            &[(
-                22u64,
-                PassCaptureTarget::pass_canvas("compose_output", "output_color"),
-            )],
-            &bad_reflection_overrides,
-            3,
-            2,
-            None,
-        )?;
-        warn_bad_refl = warn;
-        Ok(())
-    })
-    .expect("invalid set reflection hot-reload must fall back cleanly");
+    harness
+        .submit_one_time(|cmd| {
+            let (_, warn) = runner.execute_plan(
+                cmd,
+                &plan,
+                extent,
+                &resource_table,
+                &[(
+                    22u64,
+                    PassCaptureTarget::pass_canvas("compose_output", "output_color"),
+                )],
+                &bad_reflection_overrides,
+                3,
+                2,
+                None,
+            )?;
+            warn_bad_refl = warn;
+            Ok(())
+        })
+        .expect("invalid set reflection hot-reload must fall back cleanly");
     assert!(
         warn_bad_refl.is_some(),
         "invalid reflection hot-reload must surface a warning"
@@ -1378,22 +1066,23 @@ fn pipeline_hot_reload_failure_graceful_fallback_and_recovery_zero_vvl() {
         load_prebuilt_shader("stylized_fullscreen.vert", ShaderStage::Vertex),
     );
     let mut warn_stage = None;
-    submit_one_time(&harness.ctx, harness.command_pool, |cmd| {
-        let (_, warn) = runner.execute_plan(
-            cmd,
-            &plan,
-            extent,
-            &resource_table,
-            &[],
-            &stage_mismatch_overrides,
-            4,
-            3,
-            None,
-        )?;
-        warn_stage = warn;
-        Ok(())
-    })
-    .expect("stage mismatch override must fall back cleanly");
+    harness
+        .submit_one_time(|cmd| {
+            let (_, warn) = runner.execute_plan(
+                cmd,
+                &plan,
+                extent,
+                &resource_table,
+                &[],
+                &stage_mismatch_overrides,
+                4,
+                3,
+                None,
+            )?;
+            warn_stage = warn;
+            Ok(())
+        })
+        .expect("stage mismatch override must fall back cleanly");
     assert!(
         warn_stage
             .as_deref()
@@ -1401,47 +1090,50 @@ fn pipeline_hot_reload_failure_graceful_fallback_and_recovery_zero_vvl() {
         "stage mismatch override must report stage mismatch warning, got {warn_stage:?}"
     );
 
-    submit_one_time(&harness.ctx, harness.command_pool, |cmd| {
-        let (_, warn) = runner.execute_plan(
-            cmd,
-            &plan,
-            extent,
-            &resource_table,
-            &[],
-            &empty_overrides,
-            5,
-            4,
-            None,
-        )?;
-        assert!(
-            warn.is_none(),
-            "recovery frame must clear hot-swap warnings"
-        );
-        Ok(())
-    })
-    .expect("recovery submit");
+    harness
+        .submit_one_time(|cmd| {
+            let (_, warn) = runner.execute_plan(
+                cmd,
+                &plan,
+                extent,
+                &resource_table,
+                &[],
+                &empty_overrides,
+                5,
+                4,
+                None,
+            )?;
+            assert!(
+                warn.is_none(),
+                "recovery frame must clear hot-swap warnings"
+            );
+            Ok(())
+        })
+        .expect("recovery submit");
 
-    let mut cold_runner = CustomStrategyRunner::new(harness.ctx.clone()).expect("cold runner");
+    let mut cold_runner =
+        CustomStrategyRunner::new(harness.device_context().clone()).expect("cold runner");
     let mut warn_cold = None;
-    submit_one_time(&harness.ctx, harness.command_pool, |cmd| {
-        let (_, warn) = cold_runner.execute_plan(
-            cmd,
-            &plan,
-            extent,
-            &resource_table,
-            &[(
-                23u64,
-                PassCaptureTarget::pass_canvas("compose_output", "output_color"),
-            )],
-            &broken_spirv_overrides,
-            1,
-            0,
-            None,
-        )?;
-        warn_cold = warn;
-        Ok(())
-    })
-    .expect("cold-start broken override must fall back to base PSO");
+    harness
+        .submit_one_time(|cmd| {
+            let (_, warn) = cold_runner.execute_plan(
+                cmd,
+                &plan,
+                extent,
+                &resource_table,
+                &[(
+                    23u64,
+                    PassCaptureTarget::pass_canvas("compose_output", "output_color"),
+                )],
+                &broken_spirv_overrides,
+                1,
+                0,
+                None,
+            )?;
+            warn_cold = warn;
+            Ok(())
+        })
+        .expect("cold-start broken override must fall back to base PSO");
     assert!(
         warn_cold.is_some(),
         "cold-start broken override must emit fallback warning"
@@ -1461,9 +1153,6 @@ fn pipeline_hot_reload_failure_graceful_fallback_and_recovery_zero_vvl() {
     cold_runner.destroy();
     runner.destroy();
 
-    let vvl_errors = harness.take_vvl_errors();
-    assert!(
-        vvl_errors.is_empty(),
-        "expected 0 VVL errors for hot-reload fallback and recovery, got: {vvl_errors:#?}"
-    );
+    harness.assert_zero_vvl_errors("hot-reload fallback and recovery");
+    let _ = harness.destroy_device_and_assert_clean();
 }

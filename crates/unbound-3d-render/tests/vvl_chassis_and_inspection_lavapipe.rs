@@ -1,6 +1,3 @@
-use std::ffi::{CStr, c_void};
-use std::sync::{Arc, Mutex};
-
 use ash::vk;
 use unbound_3d_core::{CullMode, FrontFace};
 use unbound_3d_render::contract::pass_desc::{
@@ -26,7 +23,9 @@ use unbound_3d_render::vk_helpers::{
     DeviceContext, GpuBuffer, GpuImage, ImageBarrierDesc, ImageDesc, cmd_transition_image,
     submit_one_time,
 };
-use unbound_3d_render::{required_bindless_vulkan12_features, validate_bindless_vulkan12_features};
+use unbound_3d_render::vvl_test_support::{
+    VvlHarnessConfig, VvlLavapipeHarness, gpu_test_is_explicitly_requested,
+};
 
 #[rustfmt::skip]
 const VERT_ONLY_BASE_INSTANCE_SPV: &[u32] = &[
@@ -64,12 +63,6 @@ const VERT_ONLY_BASE_INSTANCE_SPV: &[u32] = &[
     0x00000003, 0x0000002a, 0x000100fd, 0x00010038,
 ];
 
-fn gpu_test_is_explicitly_requested() -> bool {
-    std::env::var("UNBOUND_TEST_GPU")
-        .map(|v| !v.trim().is_empty())
-        .unwrap_or(false)
-}
-
 #[track_caller]
 fn try_headless_device() -> Option<HeadlessDevice> {
     match HeadlessDevice::new() {
@@ -83,296 +76,6 @@ fn try_headless_device() -> Option<HeadlessDevice> {
             None
         }
         Err(err) => panic!("HeadlessDevice::new failed: {err}"),
-    }
-}
-
-#[derive(Default)]
-struct VvlLog {
-    errors: Vec<String>,
-    warnings: Vec<String>,
-}
-
-unsafe extern "system" fn vvl_debug_callback(
-    severity: vk::DebugUtilsMessageSeverityFlagsEXT,
-    _ty: vk::DebugUtilsMessageTypeFlagsEXT,
-    callback_data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
-    user_data: *mut c_void,
-) -> vk::Bool32 {
-    if callback_data.is_null() || user_data.is_null() {
-        return vk::FALSE;
-    }
-    let msg = unsafe {
-        let data = &*callback_data;
-        if data.p_message.is_null() {
-            String::new()
-        } else {
-            CStr::from_ptr(data.p_message)
-                .to_string_lossy()
-                .into_owned()
-        }
-    };
-    let log = unsafe { &*(user_data as *const Mutex<VvlLog>) };
-    if let Ok(mut guard) = log.lock() {
-        if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) {
-            guard.errors.push(msg);
-        } else if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::WARNING) {
-            guard.warnings.push(msg);
-        }
-    }
-    vk::FALSE
-}
-
-struct ValidatedLavapipeDevice {
-    _entry: ash::Entry,
-    instance: ash::Instance,
-    debug_utils: Option<ash::ext::debug_utils::Instance>,
-    debug_messenger: vk::DebugUtilsMessengerEXT,
-    vvl_log: Arc<Mutex<VvlLog>>,
-    ctx: DeviceContext,
-    command_pool: vk::CommandPool,
-}
-
-impl ValidatedLavapipeDevice {
-    #[track_caller]
-    fn try_new() -> Option<Self> {
-        let explicit = gpu_test_is_explicitly_requested();
-        let entry = match unsafe { ash::Entry::load() } {
-            Ok(e) => e,
-            Err(err) if !explicit => {
-                eprintln!("skipping VVL Lavapipe test (Vulkan load failed): {err}");
-                return None;
-            }
-            Err(err) => panic!("load Vulkan entry: {err}"),
-        };
-
-        let validation_layer = c"VK_LAYER_KHRONOS_validation";
-        let layer_props =
-            unsafe { entry.enumerate_instance_layer_properties() }.unwrap_or_default();
-        let has_vvl = layer_props.iter().any(|l| {
-            let name = unsafe { CStr::from_ptr(l.layer_name.as_ptr()) };
-            name == validation_layer
-        });
-        let ext_props =
-            unsafe { entry.enumerate_instance_extension_properties(None) }.unwrap_or_default();
-        let vvl_ext_props = if has_vvl {
-            unsafe { entry.enumerate_instance_extension_properties(Some(validation_layer)) }
-                .expect("enumerate validation layer extensions")
-        } else {
-            Vec::new()
-        };
-        let has_debug_utils = ext_props.iter().chain(vvl_ext_props.iter()).any(|e| {
-            let name = unsafe { CStr::from_ptr(e.extension_name.as_ptr()) };
-            name == ash::ext::debug_utils::NAME
-        });
-        let has_val_features = ext_props.iter().chain(vvl_ext_props.iter()).any(|e| {
-            let name = unsafe { CStr::from_ptr(e.extension_name.as_ptr()) };
-            name == ash::ext::validation_features::NAME
-        });
-        if has_vvl {
-            assert!(
-                has_val_features,
-                "VK_EXT_validation_features must be available when VK_LAYER_KHRONOS_validation is present"
-            );
-        }
-
-        let app_info = vk::ApplicationInfo::default()
-            .application_name(c"unbound-3d-vvl-chassis")
-            .api_version(vk::API_VERSION_1_3);
-
-        let mut layers = Vec::new();
-        let mut extensions = Vec::new();
-        if has_vvl {
-            layers.push(c"VK_LAYER_KHRONOS_validation".as_ptr());
-        }
-        if has_vvl && has_debug_utils {
-            extensions.push(ash::ext::debug_utils::NAME.as_ptr());
-        }
-        if has_vvl && has_val_features {
-            extensions.push(ash::ext::validation_features::NAME.as_ptr());
-        }
-
-        let sync_only_features = [vk::ValidationFeatureEnableEXT::SYNCHRONIZATION_VALIDATION];
-        let mut val_features_ext =
-            vk::ValidationFeaturesEXT::default().enabled_validation_features(&sync_only_features);
-
-        let mut instance_info = vk::InstanceCreateInfo::default()
-            .application_info(&app_info)
-            .enabled_layer_names(&layers)
-            .enabled_extension_names(&extensions);
-        if has_vvl && has_val_features {
-            instance_info = instance_info.push_next(&mut val_features_ext);
-        }
-
-        let instance = match unsafe { entry.create_instance(&instance_info, None) } {
-            Ok(inst) => inst,
-            Err(vk::Result::ERROR_INCOMPATIBLE_DRIVER) if !explicit => {
-                eprintln!("skipping VVL Lavapipe test (ERROR_INCOMPATIBLE_DRIVER)");
-                return None;
-            }
-            Err(err) => panic!("create Vulkan instance: {err}"),
-        };
-
-        let vvl_log = Arc::new(Mutex::new(VvlLog::default()));
-        let (debug_utils, debug_messenger) = if has_vvl && has_debug_utils {
-            let loader = ash::ext::debug_utils::Instance::new(&entry, &instance);
-            let messenger_info = vk::DebugUtilsMessengerCreateInfoEXT::default()
-                .message_severity(
-                    vk::DebugUtilsMessageSeverityFlagsEXT::ERROR
-                        | vk::DebugUtilsMessageSeverityFlagsEXT::WARNING,
-                )
-                .message_type(
-                    vk::DebugUtilsMessageTypeFlagsEXT::GENERAL
-                        | vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
-                        | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE,
-                )
-                .pfn_user_callback(Some(vvl_debug_callback))
-                .user_data(Arc::as_ptr(&vvl_log) as *mut c_void);
-            let messenger = unsafe { loader.create_debug_utils_messenger(&messenger_info, None) }
-                .expect("create debug utils messenger");
-            (Some(loader), messenger)
-        } else {
-            (None, vk::DebugUtilsMessengerEXT::null())
-        };
-
-        let physical_devices = match unsafe { instance.enumerate_physical_devices() } {
-            Ok(devs) => devs,
-            Err(err) if !explicit => {
-                unsafe {
-                    if let Some(ref du) = debug_utils {
-                        du.destroy_debug_utils_messenger(debug_messenger, None);
-                    }
-                    instance.destroy_instance(None);
-                }
-                eprintln!("skipping VVL Lavapipe test (enumerate_physical_devices failed): {err}");
-                return None;
-            }
-            Err(err) => panic!("enumerate physical devices: {err}"),
-        };
-
-        let force_cpu = std::env::var("UNBOUND_TEST_GPU")
-            .map(|v| v.eq_ignore_ascii_case("cpu"))
-            .unwrap_or(true);
-        let mut chosen = None;
-        for pdev in physical_devices {
-            let props = unsafe { instance.get_physical_device_properties(pdev) };
-            if props.api_version < vk::API_VERSION_1_3 {
-                continue;
-            }
-            let mut vk11 = vk::PhysicalDeviceVulkan11Features::default();
-            let mut vk12 = vk::PhysicalDeviceVulkan12Features::default();
-            let mut vk13 = vk::PhysicalDeviceVulkan13Features::default();
-            let mut f2 = vk::PhysicalDeviceFeatures2::default()
-                .push_next(&mut vk11)
-                .push_next(&mut vk12)
-                .push_next(&mut vk13);
-            unsafe { instance.get_physical_device_features2(pdev, &mut f2) };
-            if vk11.shader_draw_parameters == vk::FALSE
-                || vk13.dynamic_rendering == vk::FALSE
-                || vk13.synchronization2 == vk::FALSE
-                || validate_bindless_vulkan12_features(&vk12).is_err()
-            {
-                continue;
-            }
-            let qfamilies = unsafe { instance.get_physical_device_queue_family_properties(pdev) };
-            let Some((q_idx, _)) = qfamilies.iter().enumerate().find(|(_, q)| {
-                q.queue_flags
-                    .contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
-            }) else {
-                continue;
-            };
-            let is_cpu = props.device_type == vk::PhysicalDeviceType::CPU;
-            if !force_cpu || is_cpu {
-                chosen = Some((pdev, q_idx as u32));
-                if is_cpu {
-                    break;
-                }
-            }
-        }
-        let Some((physical_device, queue_family)) = chosen else {
-            unsafe {
-                if let Some(ref du) = debug_utils {
-                    du.destroy_debug_utils_messenger(debug_messenger, None);
-                }
-                instance.destroy_instance(None);
-            }
-            if !explicit {
-                eprintln!("skipping VVL Lavapipe test (no suitable Vulkan 1.3 device)");
-                return None;
-            }
-            panic!("no suitable Vulkan 1.3 device found");
-        };
-
-        let priorities = [1.0_f32];
-        let queue_info = vk::DeviceQueueCreateInfo::default()
-            .queue_family_index(queue_family)
-            .queue_priorities(&priorities);
-        let mut vk11_features =
-            vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(true);
-        let mut vk12_features = required_bindless_vulkan12_features();
-        let mut vk13_features = vk::PhysicalDeviceVulkan13Features::default()
-            .dynamic_rendering(true)
-            .synchronization2(true);
-        let device_info = vk::DeviceCreateInfo::default()
-            .push_next(&mut vk11_features)
-            .push_next(&mut vk12_features)
-            .push_next(&mut vk13_features)
-            .queue_create_infos(std::slice::from_ref(&queue_info));
-        let device = unsafe { instance.create_device(physical_device, &device_info, None) }
-            .expect("create logical device");
-        let graphics_queue = unsafe { device.get_device_queue(queue_family, 0) };
-        let ctx = unsafe {
-            DeviceContext::from_vulkan(
-                &instance,
-                physical_device,
-                device,
-                graphics_queue,
-                queue_family,
-            )
-        };
-        let pool_info = vk::CommandPoolCreateInfo::default()
-            .queue_family_index(queue_family)
-            .flags(
-                vk::CommandPoolCreateFlags::TRANSIENT
-                    | vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER,
-            );
-        let command_pool = unsafe { ctx.device.create_command_pool(&pool_info, None) }
-            .expect("create command pool");
-
-        Some(Self {
-            _entry: entry,
-            instance,
-            debug_utils,
-            debug_messenger,
-            vvl_log,
-            ctx,
-            command_pool,
-        })
-    }
-
-    fn assert_zero_vvl_errors(&self, context: &str) {
-        let guard = self.vvl_log.lock().expect("lock vvl log");
-        assert!(
-            guard.errors.is_empty(),
-            "expected 0 VVL errors during {context}, got {}:\n{}",
-            guard.errors.len(),
-            guard.errors.join("\n---\n")
-        );
-    }
-}
-
-impl Drop for ValidatedLavapipeDevice {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = self.ctx.device.device_wait_idle();
-            self.ctx
-                .device
-                .destroy_command_pool(self.command_pool, None);
-            self.ctx.device.destroy_device(None);
-            if let Some(ref du) = self.debug_utils {
-                du.destroy_debug_utils_messenger(self.debug_messenger, None);
-            }
-            self.instance.destroy_instance(None);
-        }
     }
 }
 
@@ -616,9 +319,11 @@ fn default_push_constant_stages_and_inspection_contract() {
 
 #[test]
 fn vertex_only_pipeline_push_constants_and_draw_parameters_zero_vvl() {
-    let Some(dev) = ValidatedLavapipeDevice::try_new() else {
+    let Some(dev) = VvlLavapipeHarness::try_new(VvlHarnessConfig::new("unbound-3d-vvl-chassis"))
+    else {
         return;
     };
+    let ctx = dev.device_context();
 
     let vert_mod = make_shader_module(
         ShaderStage::Vertex,
@@ -635,16 +340,16 @@ fn vertex_only_pipeline_push_constants_and_draw_parameters_zero_vvl() {
     let stages = default_push_constant_stages(&desc);
     assert_eq!(stages, vk::ShaderStageFlags::VERTEX);
 
-    let layout = build_pipeline_layout(&dev.ctx.device, &[], 16, stages)
+    let layout = build_pipeline_layout(&ctx.device, &[], 16, stages)
         .expect("build vertex-only pipeline layout");
-    let mut cache = ShaderPipelineCache::new(&dev.ctx.device).expect("create pipeline cache");
+    let mut cache = ShaderPipelineCache::new(&ctx.device).expect("create pipeline cache");
     let compiled = cache
-        .get_or_create(&dev.ctx, &desc, layout)
+        .get_or_create(ctx, &desc, layout)
         .expect("compile vertex-only pipeline");
     assert_eq!(compiled.push_constant_stages, vk::ShaderStageFlags::VERTEX);
 
     let mut depth_img = GpuImage::new(
-        &dev.ctx,
+        ctx,
         ImageDesc {
             width: 16,
             height: 16,
@@ -661,9 +366,9 @@ fn vertex_only_pipeline_push_constants_and_draw_parameters_zero_vvl() {
     .expect("create depth image");
 
     let pc_data: [f32; 4] = [0.0, 0.0, 1.0, 0.0];
-    submit_one_time(&dev.ctx, dev.command_pool, |cmd| {
+    dev.submit_one_time(|cmd| {
         cmd_transition_image(
-            &dev.ctx.device,
+            &ctx.device,
             cmd,
             ImageBarrierDesc {
                 image: depth_img.image,
@@ -710,37 +415,33 @@ fn vertex_only_pipeline_push_constants_and_draw_parameters_zero_vvl() {
             max_depth: 1.0,
         };
         unsafe {
-            dev.ctx.device.cmd_begin_rendering(cmd, &rendering_info);
-            dev.ctx
-                .device
+            ctx.device.cmd_begin_rendering(cmd, &rendering_info);
+            ctx.device
                 .cmd_set_viewport(cmd, 0, std::slice::from_ref(&viewport));
-            dev.ctx
-                .device
+            ctx.device
                 .cmd_set_scissor(cmd, 0, std::slice::from_ref(&render_area));
-            dev.ctx.device.cmd_bind_pipeline(
-                cmd,
-                vk::PipelineBindPoint::GRAPHICS,
-                compiled.pipeline,
-            );
-            dev.ctx.device.cmd_push_constants(
+            ctx.device
+                .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, compiled.pipeline);
+            ctx.device.cmd_push_constants(
                 cmd,
                 layout,
                 compiled.push_constant_stages,
                 0,
                 bytemuck::bytes_of(&pc_data),
             );
-            dev.ctx.device.cmd_draw(cmd, 3, 1, 0, 2);
-            dev.ctx.device.cmd_end_rendering(cmd);
+            ctx.device.cmd_draw(cmd, 3, 1, 0, 2);
+            ctx.device.cmd_end_rendering(cmd);
         }
         Ok(())
     })
     .expect("execute vertex-only depth draw");
 
-    depth_img.destroy(&dev.ctx.device);
-    cache.destroy(&dev.ctx.device);
-    unsafe { dev.ctx.device.destroy_pipeline_layout(layout, None) };
+    depth_img.destroy(&ctx.device);
+    cache.destroy(&ctx.device);
+    unsafe { ctx.device.destroy_pipeline_layout(layout, None) };
 
     dev.assert_zero_vvl_errors("vertex-only push constants + DrawParameters");
+    let _ = dev.destroy_device_and_assert_clean();
 }
 
 #[test]
@@ -777,12 +478,15 @@ fn headless_device_enables_shader_draw_parameters() {
 
 #[test]
 fn multi_mip_r32float_inspection_mip0_and_mip2_zero_vvl() {
-    let Some(dev) = ValidatedLavapipeDevice::try_new() else {
+    let Some(dev) = VvlLavapipeHarness::try_new(VvlHarnessConfig::new("unbound-3d-vvl-chassis"))
+    else {
         return;
     };
+    let ctx = dev.device_context();
+    let command_pool = dev.command_pool();
 
     let mut ext_out = GpuImage::new(
-        &dev.ctx,
+        ctx,
         ImageDesc {
             width: 16,
             height: 16,
@@ -866,17 +570,17 @@ fn multi_mip_r32float_inspection_mip0_and_mip2_zero_vvl() {
         commands: Vec::new(),
     });
 
-    let mut executor = RenderGraphExecutor::new(dev.ctx.clone());
+    let mut executor = RenderGraphExecutor::new(ctx.clone());
     let ext_binding = [(out_id, as_resolved_rgba8(&ext_out))];
 
     let mut run_inspect = |target: PassInspectionTarget| -> [u8; 4] {
         executor
             .set_active_inspection(Some(target))
             .expect("set inspection target");
-        submit_one_time(&dev.ctx, dev.command_pool, |cmd| {
-            let _ = executor.execute_plan(cmd, &plan, 16, 16, &ext_binding, |ctx| {
-                if ctx.pass_name == "hiz_build_pass" {
-                    let hiz = ctx.canvas(hiz_id).expect("hiz canvas");
+        submit_one_time(ctx, command_pool, |cmd| {
+            let _ = executor.execute_plan(cmd, &plan, 16, 16, &ext_binding, |pass_ctx| {
+                if pass_ctx.pass_name == "hiz_build_pass" {
+                    let hiz = pass_ctx.canvas(hiz_id).expect("hiz canvas");
                     for (mip, val) in [(0_u32, 0.2_f32), (1, 0.4), (2, 0.8), (3, 1.0)] {
                         let range = vk::ImageSubresourceRange {
                             aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -889,8 +593,8 @@ fn multi_mip_r32float_inspection_mip0_and_mip2_zero_vvl() {
                             float32: [val, 0.0, 0.0, 1.0],
                         };
                         unsafe {
-                            dev.ctx.device.cmd_clear_color_image(
-                                ctx.cmd,
+                            ctx.device.cmd_clear_color_image(
+                                pass_ctx.cmd,
                                 hiz.image,
                                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                                 &clear,
@@ -905,7 +609,7 @@ fn multi_mip_r32float_inspection_mip0_and_mip2_zero_vvl() {
         })
         .expect("execute multi-mip inspection");
 
-        let pixels = readback_rgba8(&dev.ctx, dev.command_pool, &ext_out);
+        let pixels = readback_rgba8(ctx, command_pool, &ext_out);
         let idx = (8 * 16 + 8) * 4;
         [
             pixels[idx],
@@ -953,18 +657,22 @@ fn multi_mip_r32float_inspection_mip0_and_mip2_zero_vvl() {
     );
 
     executor.destroy();
-    ext_out.destroy(&dev.ctx.device);
+    ext_out.destroy(&ctx.device);
     dev.assert_zero_vvl_errors("multi-mip R32Float inspection");
+    let _ = dev.destroy_device_and_assert_clean();
 }
 
 #[test]
 fn octahedral_normal_mode7_decoding_accuracy_and_zero_vvl() {
-    let Some(dev) = ValidatedLavapipeDevice::try_new() else {
+    let Some(dev) = VvlLavapipeHarness::try_new(VvlHarnessConfig::new("unbound-3d-vvl-chassis"))
+    else {
         return;
     };
+    let ctx = dev.device_context();
+    let command_pool = dev.command_pool();
 
     let mut ext_out = GpuImage::new(
-        &dev.ctx,
+        ctx,
         ImageDesc {
             width: 16,
             height: 16,
@@ -1049,7 +757,7 @@ fn octahedral_normal_mode7_decoding_accuracy_and_zero_vvl() {
 
     let test_normals: [[f32; 3]; 3] = [[0.0, 1.0, 0.0], [0.6, 0.8, 0.0], [-0.4, 0.7, -0.591_608]];
 
-    let mut executor = RenderGraphExecutor::new(dev.ctx.clone());
+    let mut executor = RenderGraphExecutor::new(ctx.clone());
     let ext_binding = [(out_id, as_resolved_rgba8(&ext_out))];
 
     for &raw_n in &test_normals {
@@ -1068,14 +776,14 @@ fn octahedral_normal_mode7_decoding_accuracy_and_zero_vvl() {
             upload_data.extend_from_slice(bytemuck::bytes_of(&pixel_f16));
         }
         let mut staging = GpuBuffer::new(
-            &dev.ctx,
+            ctx,
             upload_data.len() as u64,
             vk::BufferUsageFlags::TRANSFER_SRC,
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
         )
         .expect("create oct staging buffer");
         staging
-            .write_bytes(&dev.ctx.device, &upload_data)
+            .write_bytes(&ctx.device, &upload_data)
             .expect("upload oct normal data");
 
         executor
@@ -1086,10 +794,10 @@ fn octahedral_normal_mode7_decoding_accuracy_and_zero_vvl() {
             )))
             .expect("set octahedral inspection");
 
-        submit_one_time(&dev.ctx, dev.command_pool, |cmd| {
-            let _ = executor.execute_plan(cmd, &plan, 16, 16, &ext_binding, |ctx| {
-                if ctx.pass_name == "prepass_oct" {
-                    let nrm = ctx.canvas(normal_id).expect("normal canvas");
+        dev.submit_one_time(|cmd| {
+            let _ = executor.execute_plan(cmd, &plan, 16, 16, &ext_binding, |pass_ctx| {
+                if pass_ctx.pass_name == "prepass_oct" {
+                    let nrm = pass_ctx.canvas(normal_id).expect("normal canvas");
                     let region = vk::BufferImageCopy {
                         buffer_offset: 0,
                         buffer_row_length: 0,
@@ -1108,8 +816,8 @@ fn octahedral_normal_mode7_decoding_accuracy_and_zero_vvl() {
                         },
                     };
                     unsafe {
-                        dev.ctx.device.cmd_copy_buffer_to_image(
-                            ctx.cmd,
+                        ctx.device.cmd_copy_buffer_to_image(
+                            pass_ctx.cmd,
                             staging.buffer,
                             nrm.image,
                             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
@@ -1123,9 +831,9 @@ fn octahedral_normal_mode7_decoding_accuracy_and_zero_vvl() {
         })
         .expect("execute octahedral inspection");
 
-        staging.destroy(&dev.ctx.device);
+        staging.destroy(&ctx.device);
 
-        let pixels = readback_rgba8(&dev.ctx, dev.command_pool, &ext_out);
+        let pixels = readback_rgba8(ctx, command_pool, &ext_out);
         let center = (8 * 16 + 8) * 4;
         let actual_rgb = [
             srgb_u8_to_linear(pixels[center]),
@@ -1150,6 +858,7 @@ fn octahedral_normal_mode7_decoding_accuracy_and_zero_vvl() {
     }
 
     executor.destroy();
-    ext_out.destroy(&dev.ctx.device);
+    ext_out.destroy(&ctx.device);
     dev.assert_zero_vvl_errors("OctahedralNormal mode 7 decoding");
+    let _ = dev.destroy_device_and_assert_clean();
 }
