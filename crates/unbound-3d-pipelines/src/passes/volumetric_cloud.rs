@@ -24,14 +24,23 @@ use unbound_3d_render::{
 };
 
 use crate::passes::shaders_spv::FULLSCREEN_UV_VERT_SPV;
-use crate::passes::sky_atmosphere::SkyAtmosphereConfig;
+use crate::passes::sky_atmosphere::{SkyAtmosphereConfig, SkyAtmosphereCouplingParams};
 use crate::passes::volumetric_cloud_spv::{
     VOLUMETRIC_CLOUD_COMPOSITE_FRAG_SPV, VOLUMETRIC_CLOUD_NOISE_COMP_SPV,
-    VOLUMETRIC_CLOUD_TRACE_COMP_SPV,
+    VOLUMETRIC_CLOUD_SHADOW_COMP_SPV, VOLUMETRIC_CLOUD_TRACE_COMP_SPV,
 };
 
 pub const VOLUMETRIC_CLOUD_NOISE_WORKGROUP_SIZE: [u32; 3] = [4, 4, 4];
 pub const VOLUMETRIC_CLOUD_TRACE_WORKGROUP_SIZE: [u32; 3] = [8, 8, 1];
+pub const VOLUMETRIC_CLOUD_SHADOW_WORKGROUP_SIZE: [u32; 3] = [8, 8, 1];
+
+pub const DEFAULT_CLOUD_SHADOW_RESOLUTION: u32 = 256;
+pub const DEFAULT_CLOUD_SHADOW_EXTENT_M: f32 = 40_000.0;
+pub const DEFAULT_CLOUD_SHADOW_EDGE_FADE: f32 = 0.15;
+pub const DEFAULT_CLOUD_SHADOW_STRENGTH: f32 = 1.0;
+pub const DEFAULT_CLOUD_SHADOW_MIN_TRANSMITTANCE: f32 = 0.15;
+pub const DEFAULT_CLOUD_SHADOW_MARCH_STEPS: u32 = 8;
+pub const MIN_CLOUD_SHADOW_SUN_ELEVATION: f32 = 0.08;
 
 pub const CLOUD_SHAPE_NOISE_DIM: u32 = 64;
 pub const CLOUD_DETAIL_NOISE_DIM: u32 = 32;
@@ -200,6 +209,36 @@ impl VolumetricCloudAtmosphereInput {
             zenith_tint: cfg.zenith_tint,
             horizon_tint: cfg.horizon_tint,
             sky_luminance_scale: cfg.sky_luminance_scale,
+        }
+    }
+
+    #[must_use]
+    pub fn from_sky_coupling(coupling: &SkyAtmosphereCouplingParams) -> Self {
+        let sun_dir = normalize3(coupling.sun_direction, [0.0, 1.0, 0.0]);
+        let direct_luma = (coupling.sun_direct_radiance[0]
+            + coupling.sun_direct_radiance[1]
+            + coupling.sun_direct_radiance[2])
+            / 3.0;
+        let transmittance_luma = ((coupling.sun_transmittance[0]
+            + coupling.sun_transmittance[1]
+            + coupling.sun_transmittance[2])
+            / 3.0)
+            .max(1e-4);
+        let scale = coupling.sky_luminance_scale.max(1e-4);
+        let inferred_sun_intensity = if coupling.sun_above_horizon > 1e-4 {
+            (direct_luma / (transmittance_luma * coupling.sun_above_horizon * scale)).max(0.0)
+        } else {
+            0.0
+        };
+        Self {
+            sun_direction: sun_dir,
+            sun_intensity: inferred_sun_intensity,
+            rayleigh_strength: 1.0,
+            mie_strength: 0.35,
+            mie_anisotropy: coupling.mie_anisotropy.clamp(-0.95, 0.95),
+            zenith_tint: [1.0, 1.0, 1.0],
+            horizon_tint: [1.0, 1.0, 1.0],
+            sky_luminance_scale: coupling.sky_luminance_scale.max(0.0),
         }
     }
 
@@ -579,6 +618,298 @@ pub struct VolumetricCloudInputs {
     pub scene_depth: CanvasId,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VolumetricCloudShadowConfig {
+    pub enabled: bool,
+    pub resolution: u32,
+    pub coverage_extent_m: f32,
+    pub edge_fade_fraction: f32,
+    pub shadow_strength: f32,
+    pub min_transmittance: f32,
+    pub march_steps: u32,
+    pub shadow_pass_name: String,
+    pub shadow_canvas_name: String,
+    pub side_effect: bool,
+    pub capture_output: bool,
+}
+
+impl Default for VolumetricCloudShadowConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            resolution: DEFAULT_CLOUD_SHADOW_RESOLUTION,
+            coverage_extent_m: DEFAULT_CLOUD_SHADOW_EXTENT_M,
+            edge_fade_fraction: DEFAULT_CLOUD_SHADOW_EDGE_FADE,
+            shadow_strength: DEFAULT_CLOUD_SHADOW_STRENGTH,
+            min_transmittance: DEFAULT_CLOUD_SHADOW_MIN_TRANSMITTANCE,
+            march_steps: DEFAULT_CLOUD_SHADOW_MARCH_STEPS,
+            shadow_pass_name: "volumetric_cloud_shadow".to_owned(),
+            shadow_canvas_name: "volumetric_cloud_shadow_map".to_owned(),
+            side_effect: false,
+            capture_output: true,
+        }
+    }
+}
+
+impl VolumetricCloudShadowConfig {
+    #[must_use]
+    pub fn lavapipe_ci() -> Self {
+        Self {
+            resolution: 128,
+            march_steps: 6,
+            ..Self::default()
+        }
+    }
+
+    pub fn validate(&self) -> RenderResult<()> {
+        if self.shadow_pass_name.is_empty() || self.shadow_canvas_name.is_empty() {
+            return Err(RenderError::InvalidInput(
+                "volumetric_cloud_shadow pass and canvas names must not be empty".to_owned(),
+            ));
+        }
+        if !(32..=2048).contains(&self.resolution) {
+            return Err(RenderError::InvalidInput(format!(
+                "volumetric_cloud_shadow resolution ({}) must be in 32..=2048",
+                self.resolution
+            )));
+        }
+        if !self.coverage_extent_m.is_finite() || self.coverage_extent_m <= 0.0 {
+            return Err(RenderError::InvalidInput(format!(
+                "volumetric_cloud_shadow coverage_extent_m ({}) must be finite and > 0.0",
+                self.coverage_extent_m
+            )));
+        }
+        if !self.edge_fade_fraction.is_finite()
+            || self.edge_fade_fraction <= 0.0
+            || self.edge_fade_fraction > 0.5
+        {
+            return Err(RenderError::InvalidInput(format!(
+                "volumetric_cloud_shadow edge_fade_fraction ({}) must be in (0.0, 0.5]",
+                self.edge_fade_fraction
+            )));
+        }
+        if !self.shadow_strength.is_finite() || self.shadow_strength < 0.0 {
+            return Err(RenderError::InvalidInput(format!(
+                "volumetric_cloud_shadow shadow_strength ({}) must be finite and >= 0.0",
+                self.shadow_strength
+            )));
+        }
+        if !self.min_transmittance.is_finite() || !(0.0..=1.0).contains(&self.min_transmittance) {
+            return Err(RenderError::InvalidInput(format!(
+                "volumetric_cloud_shadow min_transmittance ({}) must be in [0.0, 1.0]",
+                self.min_transmittance
+            )));
+        }
+        if !(2..=32).contains(&self.march_steps) {
+            return Err(RenderError::InvalidInput(format!(
+                "volumetric_cloud_shadow march_steps ({}) must be in 2..=32",
+                self.march_steps
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable, Serialize, Deserialize)]
+pub struct VolumetricCloudShadowProjection {
+    pub world_to_shadow_uv: [[f32; 4]; 4],
+    pub anchor_and_extent: [f32; 4],
+    pub basis_right_and_edge_fade: [f32; 4],
+    pub basis_up_and_strength: [f32; 4],
+    pub sun_dir_and_min_transmittance: [f32; 4],
+}
+
+const _: () = {
+    assert!(size_of::<VolumetricCloudShadowProjection>() == 128);
+    assert!(offset_of!(VolumetricCloudShadowProjection, world_to_shadow_uv) == 0);
+    assert!(offset_of!(VolumetricCloudShadowProjection, anchor_and_extent) == 64);
+    assert!(offset_of!(VolumetricCloudShadowProjection, basis_right_and_edge_fade) == 80);
+    assert!(offset_of!(VolumetricCloudShadowProjection, basis_up_and_strength) == 96);
+    assert!(
+        offset_of!(
+            VolumetricCloudShadowProjection,
+            sun_dir_and_min_transmittance
+        ) == 112
+    );
+};
+
+impl VolumetricCloudShadowProjection {
+    pub fn from_anchor_and_sun(
+        anchor_world: [f32; 3],
+        sun_direction: [f32; 3],
+        config: &VolumetricCloudShadowConfig,
+    ) -> RenderResult<Self> {
+        config.validate()?;
+        if !anchor_world.iter().all(|v| v.is_finite()) {
+            return Err(RenderError::InvalidInput(
+                "volumetric_cloud_shadow anchor_world must contain only finite values".to_owned(),
+            ));
+        }
+        if !sun_direction.iter().all(|v| v.is_finite()) {
+            return Err(RenderError::InvalidInput(
+                "volumetric_cloud_shadow sun_direction must contain only finite values".to_owned(),
+            ));
+        }
+        let len_sq = dot3(sun_direction, sun_direction);
+        if !len_sq.is_finite() || len_sq <= 1e-12 {
+            return Err(RenderError::InvalidInput(
+                "volumetric_cloud_shadow sun_direction must be non-zero".to_owned(),
+            ));
+        }
+
+        let raw_sun = normalize3(sun_direction, [0.0, 1.0, 0.0]);
+        let effective_sun = normalize3(
+            [
+                raw_sun[0],
+                raw_sun[1].max(MIN_CLOUD_SHADOW_SUN_ELEVATION),
+                raw_sun[2],
+            ],
+            [0.0, 1.0, 0.0],
+        );
+        let ref_up = if effective_sun[1].abs() > 0.98 {
+            [0.0, 0.0, -1.0]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        let basis_right = normalize3(cross3(ref_up, effective_sun), [1.0, 0.0, 0.0]);
+        let basis_up = normalize3(cross3(effective_sun, basis_right), [0.0, 0.0, 1.0]);
+
+        let inv_extent = 1.0 / config.coverage_extent_m;
+        let rx = basis_right[0] * inv_extent;
+        let ry = basis_right[1] * inv_extent;
+        let rz = basis_right[2] * inv_extent;
+        let ux = basis_up[0] * inv_extent;
+        let uy = basis_up[1] * inv_extent;
+        let uz = basis_up[2] * inv_extent;
+        let sx = effective_sun[0] * inv_extent;
+        let sy = effective_sun[1] * inv_extent;
+        let sz = effective_sun[2] * inv_extent;
+
+        let tx = 0.5 - (rx * anchor_world[0] + ry * anchor_world[1] + rz * anchor_world[2]);
+        let ty = 0.5 - (ux * anchor_world[0] + uy * anchor_world[1] + uz * anchor_world[2]);
+        let tz = 0.5 - (sx * anchor_world[0] + sy * anchor_world[1] + sz * anchor_world[2]);
+
+        let world_to_shadow_uv = [
+            [rx, ux, sx, 0.0],
+            [ry, uy, sy, 0.0],
+            [rz, uz, sz, 0.0],
+            [tx, ty, tz, 1.0],
+        ];
+
+        Ok(Self {
+            world_to_shadow_uv,
+            anchor_and_extent: [
+                anchor_world[0],
+                anchor_world[1],
+                anchor_world[2],
+                config.coverage_extent_m,
+            ],
+            basis_right_and_edge_fade: [
+                basis_right[0],
+                basis_right[1],
+                basis_right[2],
+                config.edge_fade_fraction,
+            ],
+            basis_up_and_strength: [
+                basis_up[0],
+                basis_up[1],
+                basis_up[2],
+                config.shadow_strength,
+            ],
+            sun_dir_and_min_transmittance: [
+                effective_sun[0],
+                effective_sun[1],
+                effective_sun[2],
+                config.min_transmittance,
+            ],
+        })
+    }
+
+    #[must_use]
+    pub fn project_world_to_uv(&self, world_pos: [f32; 3]) -> [f32; 2] {
+        let m = self.world_to_shadow_uv;
+        let u = m[0][0] * world_pos[0] + m[1][0] * world_pos[1] + m[2][0] * world_pos[2] + m[3][0];
+        let v = m[0][1] * world_pos[0] + m[1][1] * world_pos[1] + m[2][1] * world_pos[2] + m[3][1];
+        [u, v]
+    }
+
+    #[must_use]
+    pub fn evaluate_edge_fade(&self, uv: [f32; 2]) -> f32 {
+        let fade = self.basis_right_and_edge_fade[3].clamp(1e-4, 0.5);
+        let dist_u = uv[0].min(1.0 - uv[0]);
+        let dist_v = uv[1].min(1.0 - uv[1]);
+        let edge_dist = dist_u.min(dist_v);
+        smoothstep_f32(0.0, fade, edge_dist)
+    }
+
+    #[must_use]
+    pub fn evaluate_shadow_transmittance(&self, uv: [f32; 2], optical_depth: f32) -> f32 {
+        let edge_weight = self.evaluate_edge_fade(uv);
+        let tau = if optical_depth.is_finite() {
+            optical_depth.max(0.0)
+        } else {
+            0.0
+        };
+        let strength = self.basis_up_and_strength[3].max(0.0);
+        let min_t = self.sun_dir_and_min_transmittance[3].clamp(0.0, 1.0);
+        let raw_t = (-tau * strength).exp();
+        let clamped_t = raw_t.max(min_t);
+        (1.0 + (clamped_t - 1.0) * edge_weight).clamp(min_t, 1.0)
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct VolumetricCloudShadowUniform {
+    pub projection: VolumetricCloudShadowProjection,
+    pub shell_and_density: [f32; 4],
+    pub wind_and_time: [f32; 4],
+    pub shadow_params: [f32; 4],
+    pub flags: [u32; 4],
+}
+
+const _: () = {
+    assert!(size_of::<VolumetricCloudShadowUniform>() == 192);
+    assert!(offset_of!(VolumetricCloudShadowUniform, projection) == 0);
+    assert!(offset_of!(VolumetricCloudShadowUniform, shell_and_density) == 128);
+    assert!(offset_of!(VolumetricCloudShadowUniform, wind_and_time) == 144);
+    assert!(offset_of!(VolumetricCloudShadowUniform, shadow_params) == 160);
+    assert!(offset_of!(VolumetricCloudShadowUniform, flags) == 176);
+};
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
+pub struct VolumetricCloudShadowPushConstants {
+    pub uniform_buf_handle: u32,
+    pub shape_noise_handle: u32,
+    pub detail_noise_handle: u32,
+    pub weather_map_handle: u32,
+    pub out_shadow_rw_handle: u32,
+    pub repeat_sampler_handle: u32,
+    pub shadow_width: u32,
+    pub shadow_height: u32,
+}
+
+const _: () = assert!(size_of::<VolumetricCloudShadowPushConstants>() == 32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VolumetricCloudShadowBindlessHandles {
+    pub uniform_buffer: BindlessBufferHandle,
+    pub noise: VolumetricCloudNoiseHandles,
+    pub out_shadow_rw: BindlessStorageImage2dHandle,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VolumetricCloudShadowOutputs {
+    pub pass_name: String,
+    pub shadow_canvas: CanvasId,
+    pub shadow_pipeline: ShaderPipelineHandle,
+    pub shadow_extent: [u32; 2],
+    pub dispatch_groups: [u32; 3],
+    pub projection: VolumetricCloudShadowProjection,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VolumetricCloudOutputs {
     pub trace_pass_name: String,
@@ -934,6 +1265,11 @@ impl VolumetricCloudPart {
     }
 
     #[must_use]
+    pub const fn shadow_shader_spirv() -> &'static [u32] {
+        VOLUMETRIC_CLOUD_SHADOW_COMP_SPV
+    }
+
+    #[must_use]
     pub const fn composite_blend_state() -> BlendState {
         BlendState {
             enabled: true,
@@ -1265,6 +1601,190 @@ impl VolumetricCloudPart {
             dispatch_groups,
         }))
     }
+
+    pub fn build_shadow_uniform(
+        &self,
+        shadow_config: &VolumetricCloudShadowConfig,
+        anchor_world: [f32; 3],
+        sun_direction: [f32; 3],
+        elapsed_time_sec: f32,
+    ) -> RenderResult<VolumetricCloudShadowUniform> {
+        if !elapsed_time_sec.is_finite() {
+            return Err(RenderError::InvalidInput(format!(
+                "volumetric_cloud_shadow elapsed_time_sec ({elapsed_time_sec}) must be finite"
+            )));
+        }
+        let projection = VolumetricCloudShadowProjection::from_anchor_and_sun(
+            anchor_world,
+            sun_direction,
+            shadow_config,
+        )?;
+        Ok(VolumetricCloudShadowUniform {
+            projection,
+            shell_and_density: [
+                self.config.shell_min_altitude_m,
+                self.config.shell_max_altitude_m,
+                self.config.global_coverage,
+                self.config.global_density,
+            ],
+            wind_and_time: [
+                self.config.wind_velocity_mps[0],
+                self.config.wind_velocity_mps[1],
+                self.config.wind_velocity_mps[2],
+                elapsed_time_sec,
+            ],
+            shadow_params: [
+                self.config.planet_radius_m,
+                self.config.quality.detail_erosion_strength(),
+                0.0,
+                0.0,
+            ],
+            flags: [
+                shadow_config.march_steps,
+                shadow_config.resolution,
+                shadow_config.resolution,
+                0,
+            ],
+        })
+    }
+
+    pub fn attach_shadow_map(
+        &self,
+        plan: &mut StrategyFramePlan,
+        shadow_config: &VolumetricCloudShadowConfig,
+        anchor_world: [f32; 3],
+        sun_direction: [f32; 3],
+        bindless: VolumetricCloudShadowBindlessHandles,
+    ) -> RenderResult<Option<VolumetricCloudShadowOutputs>> {
+        if !self.config.enabled || !shadow_config.enabled {
+            return Ok(None);
+        }
+        let projection = VolumetricCloudShadowProjection::from_anchor_and_sun(
+            anchor_world,
+            sun_direction,
+            shadow_config,
+        )?;
+        let res = shadow_config.resolution;
+        let shadow_canvas = plan.add_canvas(CanvasDesc {
+            name: shadow_config.shadow_canvas_name.clone(),
+            format: CanvasFormat::Rgba16Float,
+            dimension: CanvasDimension::D2,
+            extent: CanvasExtent::Absolute {
+                width: res,
+                height: res,
+            },
+            msaa_samples: 1,
+            mip_levels: 1,
+            lifetime: CanvasLifetime::Transient,
+            usage: CanvasUsage::STORAGE | CanvasUsage::SAMPLED | CanvasUsage::TRANSFER_SRC,
+        });
+
+        let shadow_push_size = size_of::<VolumetricCloudShadowPushConstants>() as u32;
+        let shadow_pipeline = plan.add_pipeline(ShaderPipelineDesc::compute(ComputePipelineDesc {
+            compute_shader: ShaderModuleDesc {
+                stage: ShaderStage::Compute,
+                entry_point: "main".to_owned(),
+                spirv_words: VOLUMETRIC_CLOUD_SHADOW_COMP_SPV.to_vec(),
+                source_label: "volumetric_cloud_shadow.comp".to_owned(),
+                reflection: ShaderReflectionDesc {
+                    push_constant_size: shadow_push_size,
+                    workgroup_size: VOLUMETRIC_CLOUD_SHADOW_WORKGROUP_SIZE,
+                    bindings: vec![
+                        ShaderBindingDesc {
+                            set: 0,
+                            binding: 0,
+                            kind: ShaderBindingKind::SampledImage,
+                            count: 4096,
+                            stage_mask: 0b100,
+                        },
+                        ShaderBindingDesc {
+                            set: 0,
+                            binding: 1,
+                            kind: ShaderBindingKind::Sampler,
+                            count: 128,
+                            stage_mask: 0b100,
+                        },
+                        ShaderBindingDesc {
+                            set: 0,
+                            binding: 2,
+                            kind: ShaderBindingKind::StorageBuffer,
+                            count: 1024,
+                            stage_mask: 0b100,
+                        },
+                        ShaderBindingDesc {
+                            set: 0,
+                            binding: 5,
+                            kind: ShaderBindingKind::SampledImage,
+                            count: 256,
+                            stage_mask: 0b100,
+                        },
+                        ShaderBindingDesc {
+                            set: 0,
+                            binding: 6,
+                            kind: ShaderBindingKind::StorageImage,
+                            count: 256,
+                            stage_mask: 0b100,
+                        },
+                    ],
+                },
+            },
+            push_constant_size: shadow_push_size,
+            workgroup_size: VOLUMETRIC_CLOUD_SHADOW_WORKGROUP_SIZE,
+        }));
+
+        let shadow_pc = VolumetricCloudShadowPushConstants {
+            uniform_buf_handle: bindless.uniform_buffer.raw(),
+            shape_noise_handle: bindless.noise.shape_noise_3d.raw(),
+            detail_noise_handle: bindless.noise.detail_noise_3d.raw(),
+            weather_map_handle: bindless.noise.weather_map_2d.raw(),
+            out_shadow_rw_handle: bindless.out_shadow_rw.raw(),
+            repeat_sampler_handle: bindless.noise.repeat_sampler.raw(),
+            shadow_width: res,
+            shadow_height: res,
+        };
+
+        let dispatch_groups = [
+            res.div_ceil(VOLUMETRIC_CLOUD_SHADOW_WORKGROUP_SIZE[0]),
+            res.div_ceil(VOLUMETRIC_CLOUD_SHADOW_WORKGROUP_SIZE[1]),
+            1,
+        ];
+
+        let mut buffer_accesses = Vec::new();
+        if bindless.uniform_buffer.is_valid() {
+            buffer_accesses.push(PassBufferBinding::whole(
+                bindless.uniform_buffer,
+                PassBufferAccess::ShaderRead,
+            ));
+        }
+
+        plan.add_pass(PassDesc {
+            name: shadow_config.shadow_pass_name.clone(),
+            kind: PassKind::Compute,
+            accesses: vec![PassResourceBinding {
+                canvas: shadow_canvas,
+                access: PassResourceAccess::StorageWrite,
+            }],
+            buffer_accesses,
+            color_attachments: Vec::new(),
+            depth_stencil_attachment: None,
+            side_effect: shadow_config.side_effect,
+            capture_output: shadow_config.capture_output,
+            commands: vec![PassCommand::DispatchCompute(DispatchComputeCommand {
+                pipeline: shadow_pipeline,
+                push_constants: bytemuck::bytes_of(&shadow_pc).to_vec(),
+                group_count: dispatch_groups,
+            })],
+        });
+
+        Ok(Some(VolumetricCloudShadowOutputs {
+            pass_name: shadow_config.shadow_pass_name.clone(),
+            shadow_canvas,
+            shadow_pipeline,
+            shadow_extent: [res, res],
+            dispatch_groups,
+            projection,
+        }))
+    }
 }
 
 #[must_use]
@@ -1376,6 +1896,25 @@ pub const fn bayer_offset_cpu(bayer_dim: u32, frame_index: u32) -> [u32; 2] {
 #[must_use]
 pub const fn cloud_history_memory_bytes(width: u32, height: u32) -> usize {
     (width as usize) * (height as usize) * 8 * 2
+}
+
+#[inline]
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let denom = edge1 - edge0;
+    if denom.abs() <= 1e-12 {
+        return if x >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t = ((x - edge0) / denom).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 #[cfg(test)]
@@ -1573,5 +2112,110 @@ mod tests {
         let back = dual_lobe_phase_cpu(-0.99, 0.76);
         assert!(forward > side * 4.0);
         assert!(forward > back * 4.0);
+    }
+
+    #[test]
+    fn cloud_shadow_projection_is_invariant_along_sun_ray_and_fades_at_edges() {
+        let shadow_cfg = VolumetricCloudShadowConfig::lavapipe_ci();
+        assert!(shadow_cfg.validate().is_ok());
+
+        let anchor = [120.0, 0.0, -80.0];
+        let sun = [0.25, 0.85, -0.46];
+        let proj = VolumetricCloudShadowProjection::from_anchor_and_sun(anchor, sun, &shadow_cfg)
+            .expect("valid cloud shadow projection");
+
+        let center_uv = proj.project_world_to_uv(anchor);
+        assert!((center_uv[0] - 0.5).abs() < 1e-5);
+        assert!((center_uv[1] - 0.5).abs() < 1e-5);
+
+        let eff_sun = [
+            proj.sun_dir_and_min_transmittance[0],
+            proj.sun_dir_and_min_transmittance[1],
+            proj.sun_dir_and_min_transmittance[2],
+        ];
+        let p0 = [1_500.0, 10.0, -2_300.0];
+        let p1 = [
+            p0[0] + eff_sun[0] * 3_200.0,
+            p0[1] + eff_sun[1] * 3_200.0,
+            p0[2] + eff_sun[2] * 3_200.0,
+        ];
+        let uv0 = proj.project_world_to_uv(p0);
+        let uv1 = proj.project_world_to_uv(p1);
+        assert!((uv0[0] - uv1[0]).abs() < 1e-4, "uv0={uv0:?}, uv1={uv1:?}");
+        assert!((uv0[1] - uv1[1]).abs() < 1e-4, "uv0={uv0:?}, uv1={uv1:?}");
+
+        assert!((proj.evaluate_edge_fade([0.5, 0.5]) - 1.0).abs() < 1e-6);
+        assert!(proj.evaluate_edge_fade([0.0, 0.5]) <= 1e-6);
+        assert!(proj.evaluate_edge_fade([1.0, 0.5]) <= 1e-6);
+        assert!(proj.evaluate_edge_fade([0.5, 0.0]) <= 1e-6);
+        assert!(proj.evaluate_edge_fade([0.5, 1.0]) <= 1e-6);
+
+        let center_t = proj.evaluate_shadow_transmittance([0.5, 0.5], 2.0);
+        let border_t = proj.evaluate_shadow_transmittance([0.0, 0.5], 2.0);
+        assert!(center_t < 0.50 && center_t >= shadow_cfg.min_transmittance);
+        assert!((border_t - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cloud_shadow_attach_validates_plan_and_respects_disabled_flag() {
+        let part = VolumetricCloudPart::new(VolumetricCloudConfig::lavapipe_ci())
+            .expect("valid cloud part");
+        let shadow_cfg = VolumetricCloudShadowConfig::lavapipe_ci();
+        let mut plan = StrategyFramePlan::new(CanvasDesc {
+            name: "scene_hdr".to_owned(),
+            format: CanvasFormat::Rgba16Float,
+            dimension: CanvasDimension::D2,
+            extent: CanvasExtent::FULL_VIEWPORT,
+            msaa_samples: 1,
+            mip_levels: 1,
+            lifetime: CanvasLifetime::Transient,
+            usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::SAMPLED,
+        });
+        let bindless = VolumetricCloudShadowBindlessHandles {
+            uniform_buffer: BindlessBufferHandle::INVALID,
+            noise: VolumetricCloudNoiseHandles {
+                shape_noise_3d: BindlessTexture3dHandle::INVALID,
+                detail_noise_3d: BindlessTexture3dHandle::INVALID,
+                weather_map_2d: BindlessTextureHandle::INVALID,
+                repeat_sampler: BindlessSamplerHandle::INVALID,
+                clamp_sampler: BindlessSamplerHandle::INVALID,
+            },
+            out_shadow_rw: BindlessStorageImage2dHandle::INVALID,
+        };
+
+        let mut disabled_cfg = shadow_cfg.clone();
+        disabled_cfg.enabled = false;
+        let initial_canvases = plan.canvases.len();
+        let skipped = part
+            .attach_shadow_map(
+                &mut plan,
+                &disabled_cfg,
+                [0.0, 0.0, 0.0],
+                [0.15, 0.92, -0.36],
+                bindless,
+            )
+            .expect("disabled shadow attach succeeds");
+        assert!(skipped.is_none());
+        assert_eq!(plan.canvases.len(), initial_canvases);
+
+        let outputs = part
+            .attach_shadow_map(
+                &mut plan,
+                &shadow_cfg,
+                [0.0, 0.0, 0.0],
+                [0.15, 0.92, -0.36],
+                bindless,
+            )
+            .expect("enabled shadow attach succeeds")
+            .expect("enabled shadow outputs");
+        assert_eq!(outputs.pass_name, "volumetric_cloud_shadow");
+        assert_eq!(outputs.shadow_extent, [128, 128]);
+        assert_eq!(outputs.dispatch_groups, [16, 16, 1]);
+        assert!(!VolumetricCloudPart::shadow_shader_spirv().is_empty());
+        assert!(plan.validate().is_ok());
+
+        let coupling = SkyAtmosphereConfig::noon().to_coupling_params();
+        let adapted = VolumetricCloudAtmosphereInput::from_sky_coupling(&coupling);
+        assert!(adapted.validate().is_ok());
     }
 }
