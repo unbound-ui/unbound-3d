@@ -7,7 +7,10 @@ use core::cmp::Ordering;
 use core::f32::consts::{FRAC_PI_2, FRAC_PI_4};
 
 use unbound_3d_core::{
-    LightingConfig, Vec3, ViewFrustumPlanes, canonical_f32_bits, sanitize_linear_color,
+    GpuDirectionalLight, GpuLightBuffer, GpuPointLight, GpuSpotLight, LightingConfig,
+    MAX_GPU_DIRECTIONAL_LIGHTS, MAX_GPU_POINT_LIGHTS, MAX_GPU_SPOT_LIGHTS, MAX_LIGHT_INTENSITY,
+    MAX_LIGHT_RANGE, MIN_LIGHT_DIRECTION_LEN_SQ, MIN_SPOT_CONE_ANGLE_RAD, PointLightDesc,
+    SpotLightDesc, Vec3, ViewFrustumPlanes, canonical_f32_bits, sanitize_linear_color,
 };
 
 use crate::passes::CsmShadowConfig;
@@ -19,10 +22,8 @@ pub const DEFAULT_MAX_LOCAL_LIGHTS: usize = 64;
 /// 单帧默认保留的最大活跃光源总数。
 pub const DEFAULT_MAX_TOTAL_LIGHTS: usize = 68;
 
-const MIN_DIRECTION_LEN_SQ: f32 = 1e-10;
-const MIN_CONE_ANGLE_RAD: f32 = 1e-4;
-const MAX_LIGHT_INTENSITY: f32 = 1_000_000.0;
-const MAX_LIGHT_RANGE: f32 = 100_000.0;
+const MIN_DIRECTION_LEN_SQ: f32 = MIN_LIGHT_DIRECTION_LEN_SQ;
+const MIN_CONE_ANGLE_RAD: f32 = MIN_SPOT_CONE_ANGLE_RAD;
 const DEFAULT_MIN_EFFECTIVE_INTENSITY: f32 = 1e-4;
 const DEFAULT_MAX_CULL_DISTANCE: f32 = 500.0;
 
@@ -243,6 +244,42 @@ impl LightInput {
         self.enabled = enabled;
         self
     }
+
+    /// 由核心 [`PointLightDesc`] 构造裁剪管线候选点光源。
+    #[must_use]
+    pub const fn from_point_desc(light_id: u32, desc: PointLightDesc) -> Self {
+        Self {
+            light_id,
+            kind: LightKind::Point,
+            position: Vec3::from_array(desc.position),
+            direction: Vec3::NEG_Y,
+            color: desc.color,
+            intensity: desc.intensity,
+            range: desc.range,
+            inner_cone_angle_rad: 0.0,
+            outer_cone_angle_rad: 0.0,
+            cast_shadows: desc.cast_shadows,
+            enabled: desc.enabled,
+        }
+    }
+
+    /// 由核心 [`SpotLightDesc`] 构造裁剪管线候选聚光灯。
+    #[must_use]
+    pub const fn from_spot_desc(light_id: u32, desc: SpotLightDesc) -> Self {
+        Self {
+            light_id,
+            kind: LightKind::Spot,
+            position: Vec3::from_array(desc.position),
+            direction: Vec3::from_array(desc.direction),
+            color: desc.color,
+            intensity: desc.intensity,
+            range: desc.range,
+            inner_cone_angle_rad: desc.inner_cone_angle_rad,
+            outer_cone_angle_rad: desc.outer_cone_angle_rad,
+            cast_shadows: desc.cast_shadows,
+            enabled: desc.enabled,
+        }
+    }
 }
 
 /// 经清洗、裁剪、评分与排序后的活跃光源，可直接用于着色器槽位上传。
@@ -289,6 +326,109 @@ impl CulledLight {
         }
         base
     }
+
+    /// 将裁剪后的方向光转换为 std140/std430 对齐的 [`GpuDirectionalLight`]（方向取反为指向光源）。
+    #[must_use]
+    pub fn to_gpu_directional(&self) -> Option<GpuDirectionalLight> {
+        if self.kind != LightKind::Directional {
+            return None;
+        }
+        Some(GpuDirectionalLight::new(
+            (-self.direction).to_array(),
+            self.intensity,
+            self.color,
+            0.0,
+        ))
+    }
+
+    /// 将裁剪后的点光源转换为 std140/std430 对齐的 [`GpuPointLight`]。
+    #[must_use]
+    pub fn to_gpu_point(&self) -> Option<GpuPointLight> {
+        if self.kind != LightKind::Point {
+            return None;
+        }
+        Some(GpuPointLight::from_sanitized(
+            self.position.to_array(),
+            self.range,
+            self.color,
+            self.intensity,
+        ))
+    }
+
+    /// 将裁剪后的聚光灯转换为 std140/std430 对齐的 [`GpuSpotLight`]。
+    #[must_use]
+    pub fn to_gpu_spot(&self) -> Option<GpuSpotLight> {
+        if self.kind != LightKind::Spot {
+            return None;
+        }
+        Some(GpuSpotLight::from_sanitized(
+            self.position.to_array(),
+            self.direction.to_array(),
+            self.range,
+            self.color,
+            self.intensity,
+            self.inner_cone_angle_rad,
+            self.outer_cone_angle_rad,
+            self.cast_shadows,
+        ))
+    }
+}
+
+/// [`GpuLightBuffer`] 打包统计信息（用于观测固定容量截断情况）。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct GpuLightPackStats {
+    /// 写入 GPU 缓冲的方向光数量。
+    pub packed_directional_lights: usize,
+    /// 写入 GPU 缓冲的点光源数量。
+    pub packed_point_lights: usize,
+    /// 写入 GPU 缓冲的聚光灯数量。
+    pub packed_spot_lights: usize,
+    /// 因超出 GPU 固定缓冲容量被截断丢弃的光源总数。
+    pub dropped_by_gpu_capacity: usize,
+}
+
+/// 将裁剪排序后的活跃光源切片打包为与 `unbound/lighting.slang` 字节一致的 [`GpuLightBuffer`]。
+#[must_use]
+pub fn pack_gpu_light_buffer_from_culled(
+    lights: &[CulledLight],
+) -> (GpuLightBuffer, GpuLightPackStats) {
+    let mut buffer = GpuLightBuffer::empty();
+    let mut stats = GpuLightPackStats::default();
+    for light in lights {
+        match light.kind {
+            LightKind::Directional => {
+                if let Some(gpu) = light.to_gpu_directional() {
+                    if buffer.push_directional(gpu) {
+                        stats.packed_directional_lights += 1;
+                    } else {
+                        stats.dropped_by_gpu_capacity += 1;
+                    }
+                }
+            }
+            LightKind::Point => {
+                if let Some(gpu) = light.to_gpu_point() {
+                    if buffer.push_point(gpu) {
+                        stats.packed_point_lights += 1;
+                    } else {
+                        stats.dropped_by_gpu_capacity += 1;
+                    }
+                }
+            }
+            LightKind::Spot => {
+                if let Some(gpu) = light.to_gpu_spot() {
+                    if buffer.push_spot(gpu) {
+                        stats.packed_spot_lights += 1;
+                    } else {
+                        stats.dropped_by_gpu_capacity += 1;
+                    }
+                }
+            }
+        }
+    }
+    debug_assert!(stats.packed_directional_lights <= MAX_GPU_DIRECTIONAL_LIGHTS);
+    debug_assert!(stats.packed_point_lights <= MAX_GPU_POINT_LIGHTS);
+    debug_assert!(stats.packed_spot_lights <= MAX_GPU_SPOT_LIGHTS);
+    (buffer, stats)
 }
 
 /// [`LightCullingPipeline::cull_and_sort`] 产出的单帧诊断统计。
@@ -404,6 +544,18 @@ impl LightCullingPipeline {
         let caster = self.primary_shadow_caster()?;
         base.light_direction = caster.direction.to_array();
         Some(base)
+    }
+
+    /// 将当前帧裁剪排序后的活跃光源打包为 std140/std430 对齐的 [`GpuLightBuffer`]。
+    #[must_use]
+    pub fn pack_gpu_light_buffer(&self) -> GpuLightBuffer {
+        self.pack_gpu_light_buffer_with_stats().0
+    }
+
+    /// 将当前帧活跃光源打包为 [`GpuLightBuffer`] 并返回打包截断统计。
+    #[must_use]
+    pub fn pack_gpu_light_buffer_with_stats(&self) -> (GpuLightBuffer, GpuLightPackStats) {
+        pack_gpu_light_buffer_from_culled(&self.active_lights)
     }
 
     /// 返回最近一次 [`Self::cull_and_sort`] 的统计信息。
