@@ -14,11 +14,55 @@ use std::collections::BTreeMap;
 use ash::vk;
 use unbound_3d_core::{MaterialHandle, RenderLayerMask};
 
+use crate::batching::{DrawSortKey, RenderPassBucket};
 use crate::contract::bindless::BindlessBufferHandle;
-use crate::contract::pass_desc::{DispatchComputeCommand, DrawCommand, DrawPrimitive};
+use crate::contract::pass_desc::{
+    DispatchComputeCommand, DrawCommand, DrawPrimitive, DrawSortMode,
+};
 use crate::error::{RenderError, RenderResult};
 use crate::instancing::{MeshId, SceneInstance};
 use crate::shader_pipeline::CompiledPipelineInfo;
+
+/// 可渲染实例的附加三队列分桶与量化深度元数据（供 [`DrawPrimitive::FilteredSortedInstances`] 使用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SortedInstanceMetadata {
+    /// 实例所属三队列渲染排序桶（`Opaque` / `AlphaTest` / `Transparent`）。
+    pub pass_bucket: RenderPassBucket,
+    /// 相机视距量化深度（`[0, 65535]`，由 [`DrawSortKey::quantize_depth_u16`] 生成）。
+    pub quantized_depth: u16,
+}
+
+impl SortedInstanceMetadata {
+    /// 构造指定排序桶与量化深度的实例排序元数据。
+    #[inline]
+    #[must_use]
+    pub const fn new(pass_bucket: RenderPassBucket, quantized_depth: u16) -> Self {
+        Self {
+            pass_bucket,
+            quantized_depth,
+        }
+    }
+
+    /// 由 [`SceneInstance`] 的世界平移位置与相机位置确定性计算排序元数据。
+    #[must_use]
+    pub fn from_scene_instance(
+        instance: &SceneInstance,
+        camera_pos: [f32; 3],
+        max_distance: f32,
+    ) -> Self {
+        let tx = instance.model_matrix[3][0];
+        let ty = instance.model_matrix[3][1];
+        let tz = instance.model_matrix[3][2];
+        let dx = tx - camera_pos[0];
+        let dy = ty - camera_pos[1];
+        let dz = tz - camera_pos[2];
+        let distance = (dx * dx + dy * dy + dz * dz).sqrt();
+        Self {
+            pass_bucket: instance.pass_bucket,
+            quantized_depth: DrawSortKey::quantize_depth_u16(distance, max_distance),
+        }
+    }
+}
 
 /// 画风中立的可渲染实例元数据条目（用于 64 位 [`RenderLayerMask`] 筛选与材质覆盖）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +133,33 @@ pub fn filter_and_batch_by_layer(
     layer_mask: RenderLayerMask,
     material_override: Option<MaterialHandle>,
 ) -> FilteredInstancePlan {
+    filter_and_sort_instances(
+        entries,
+        None,
+        layer_mask,
+        material_override,
+        None,
+        DrawSortMode::BatchCoherent,
+    )
+}
+
+/// 纯 CPU 按 64 位 [`RenderLayerMask`]、可选 [`RenderPassBucket`] 队列桶与 [`DrawSortMode`] 确定性筛选、排序并合批。
+///
+/// 规则：
+/// - 仅保留 `entry.visible && entry.layer_mask.intersects(layer_mask)` 且满足 `pass_bucket`（若为 `Some`）的实例；
+/// - 若 `metadata` 为 `None` 或长度不足，缺失条目默认按 `Opaque` 桶、`quantized_depth = 0` 处理；
+/// - `BatchCoherent` 按状态/合批聚类优先；`FrontToBack` 按从近到远深度优先并用 [`DrawSortKey`] 决胜；
+///   `BackToFront` 通过 [`DrawSortKey::encode`] 的半透明编码执行严格从远到近排序；
+/// - 所有模式均采用严格全序决胜，对输入切片排列顺序比特级无关。
+#[must_use]
+pub fn filter_and_sort_instances(
+    entries: &[RenderableInstanceEntry],
+    metadata: Option<&[SortedInstanceMetadata]>,
+    layer_mask: RenderLayerMask,
+    material_override: Option<MaterialHandle>,
+    pass_bucket: Option<RenderPassBucket>,
+    sort_mode: DrawSortMode,
+) -> FilteredInstancePlan {
     if entries.is_empty() || layer_mask.is_empty() {
         return FilteredInstancePlan {
             matched_entries: Vec::new(),
@@ -97,30 +168,94 @@ pub fn filter_and_batch_by_layer(
         };
     }
 
-    let mut matched: Vec<(RenderableInstanceEntry, MaterialHandle)> = Vec::new();
+    let mut matched: Vec<(
+        RenderableInstanceEntry,
+        MaterialHandle,
+        SortedInstanceMetadata,
+    )> = Vec::new();
     let mut filtered_out = 0_u32;
 
-    for &entry in entries {
-        if !entry.visible || !entry.layer_mask.intersects(layer_mask) {
+    for (idx, &entry) in entries.iter().enumerate() {
+        let meta = metadata
+            .and_then(|slice| slice.get(idx).copied())
+            .unwrap_or_default();
+        if !entry.visible
+            || !entry.layer_mask.intersects(layer_mask)
+            || pass_bucket.is_some_and(|required| meta.pass_bucket != required)
+        {
             filtered_out = filtered_out.saturating_add(1);
             continue;
         }
         let effective_mat = material_override.unwrap_or(entry.material);
-        matched.push((entry, effective_mat));
+        matched.push((entry, effective_mat, meta));
     }
 
-    matched.sort_unstable_by(|(a, mat_a), (b, mat_b)| {
-        a.mesh_id
-            .cmp(&b.mesh_id)
-            .then_with(|| mat_a.cmp(mat_b))
-            .then_with(|| a.instance_id.cmp(&b.instance_id))
-            .then_with(|| a.buffer_slot.cmp(&b.buffer_slot))
+    matched.sort_unstable_by(|(a, mat_a, meta_a), (b, mat_b, meta_b)| {
+        let mat_a_u16 = (mat_a.raw() & 0xFFFF) as u16;
+        let mat_b_u16 = (mat_b.raw() & 0xFFFF) as u16;
+        match sort_mode {
+            DrawSortMode::BatchCoherent => meta_a
+                .pass_bucket
+                .cmp(&meta_b.pass_bucket)
+                .then_with(|| a.mesh_id.cmp(&b.mesh_id))
+                .then_with(|| mat_a.cmp(mat_b))
+                .then_with(|| a.instance_id.cmp(&b.instance_id))
+                .then_with(|| a.buffer_slot.cmp(&b.buffer_slot)),
+            DrawSortMode::FrontToBack => {
+                let key_a = DrawSortKey::encode(
+                    meta_a.pass_bucket,
+                    0,
+                    mat_a_u16,
+                    a.mesh_id,
+                    0,
+                    meta_a.quantized_depth,
+                );
+                let key_b = DrawSortKey::encode(
+                    meta_b.pass_bucket,
+                    0,
+                    mat_b_u16,
+                    b.mesh_id,
+                    0,
+                    meta_b.quantized_depth,
+                );
+                meta_a
+                    .pass_bucket
+                    .cmp(&meta_b.pass_bucket)
+                    .then_with(|| meta_a.quantized_depth.cmp(&meta_b.quantized_depth))
+                    .then_with(|| key_a.cmp(&key_b))
+                    .then_with(|| a.instance_id.cmp(&b.instance_id))
+                    .then_with(|| a.buffer_slot.cmp(&b.buffer_slot))
+            }
+            DrawSortMode::BackToFront => {
+                let key_a = DrawSortKey::encode(
+                    RenderPassBucket::Transparent,
+                    0,
+                    mat_a_u16,
+                    a.mesh_id,
+                    0,
+                    meta_a.quantized_depth,
+                );
+                let key_b = DrawSortKey::encode(
+                    RenderPassBucket::Transparent,
+                    0,
+                    mat_b_u16,
+                    b.mesh_id,
+                    0,
+                    meta_b.quantized_depth,
+                );
+                key_a
+                    .cmp(&key_b)
+                    .then_with(|| meta_a.pass_bucket.cmp(&meta_b.pass_bucket))
+                    .then_with(|| a.instance_id.cmp(&b.instance_id))
+                    .then_with(|| a.buffer_slot.cmp(&b.buffer_slot))
+            }
+        }
     });
 
     let mut batches: Vec<FilteredDrawBatch> = Vec::new();
     let mut matched_entries = Vec::with_capacity(matched.len());
 
-    for (idx, (entry, effective_mat)) in matched.into_iter().enumerate() {
+    for (idx, (entry, effective_mat, _meta)) in matched.into_iter().enumerate() {
         let slot = u32::try_from(idx).unwrap_or(u32::MAX);
         matched_entries.push(entry);
 
@@ -248,8 +383,13 @@ pub trait DrawResourceResolver {
     /// 解析 Bindless SSBO/Indirect/Instance 缓冲句柄对应的 `vk::Buffer`。
     fn resolve_buffer(&self, handle: BindlessBufferHandle) -> Option<vk::Buffer>;
 
-    /// 返回当前 Pass 可用的候选实例源（供 [`DrawPrimitive::FilteredInstances`] 筛选）。
+    /// 返回当前 Pass 可用的候选实例源（供 [`DrawPrimitive::FilteredInstances`] 与 [`DrawPrimitive::FilteredSortedInstances`] 筛选）。
     fn filtered_instances(&self) -> Option<FilteredInstanceSource<'_>> {
+        None
+    }
+
+    /// 返回与 [`Self::filtered_instances`] 索引一一对应的三队列与深度排序元数据（可选）。
+    fn filtered_instance_metadata(&self) -> Option<&[SortedInstanceMetadata]> {
         None
     }
 }
@@ -260,6 +400,7 @@ pub struct SimpleDrawResourceTable {
     meshes: BTreeMap<MeshId, MeshDrawBinding>,
     buffers: BTreeMap<BindlessBufferHandle, vk::Buffer>,
     instances: Vec<RenderableInstanceEntry>,
+    instance_metadata: Vec<SortedInstanceMetadata>,
     instance_buffer: Option<vk::Buffer>,
     instance_binding_index: u32,
 }
@@ -272,6 +413,7 @@ impl SimpleDrawResourceTable {
             meshes: BTreeMap::new(),
             buffers: BTreeMap::new(),
             instances: Vec::new(),
+            instance_metadata: Vec::new(),
             instance_buffer: None,
             instance_binding_index: 1,
         }
@@ -295,8 +437,51 @@ impl SimpleDrawResourceTable {
         instance_binding_index: u32,
     ) {
         self.instances = entries;
+        self.instance_metadata.clear();
         self.instance_buffer = instance_buffer;
         self.instance_binding_index = instance_binding_index;
+    }
+
+    /// 配置候选实例列表及对应的三队列/量化深度排序元数据。
+    pub fn set_filtered_instances_with_metadata(
+        &mut self,
+        entries: Vec<RenderableInstanceEntry>,
+        metadata: Vec<SortedInstanceMetadata>,
+        instance_buffer: Option<vk::Buffer>,
+        instance_binding_index: u32,
+    ) {
+        self.instances = entries;
+        self.instance_metadata = metadata;
+        self.instance_buffer = instance_buffer;
+        self.instance_binding_index = instance_binding_index;
+    }
+
+    /// 直接由 [`SceneInstance`] 切片与相机位置构建候选实例与三队列排序元数据。
+    pub fn set_scene_instances(
+        &mut self,
+        scene_instances: &[SceneInstance],
+        camera_pos: [f32; 3],
+        max_distance: f32,
+        instance_buffer: Option<vk::Buffer>,
+        instance_binding_index: u32,
+    ) {
+        let mut entries = Vec::with_capacity(scene_instances.len());
+        let mut metadata = Vec::with_capacity(scene_instances.len());
+        for (idx, inst) in scene_instances.iter().enumerate() {
+            let slot = u32::try_from(idx).unwrap_or(u32::MAX);
+            entries.push(RenderableInstanceEntry::from_scene_instance(inst, slot));
+            metadata.push(SortedInstanceMetadata::from_scene_instance(
+                inst,
+                camera_pos,
+                max_distance,
+            ));
+        }
+        self.set_filtered_instances_with_metadata(
+            entries,
+            metadata,
+            instance_buffer,
+            instance_binding_index,
+        );
     }
 }
 
@@ -315,6 +500,14 @@ impl DrawResourceResolver for SimpleDrawResourceTable {
             instance_buffer: self.instance_buffer,
             instance_binding_index: self.instance_binding_index,
         })
+    }
+
+    fn filtered_instance_metadata(&self) -> Option<&[SortedInstanceMetadata]> {
+        if self.instance_metadata.is_empty() {
+            None
+        } else {
+            Some(&self.instance_metadata)
+        }
     }
 }
 
@@ -571,78 +764,119 @@ pub fn record_draw_primitive(
         DrawPrimitive::FilteredInstances {
             layer_mask,
             material_override,
-        } => {
-            let source = resolver.filtered_instances().ok_or_else(|| {
-                RenderError::InvalidInput(
-                    "FilteredInstances draw requires a resource resolver with filtered_instances()"
-                        .to_owned(),
-                )
-            })?;
-            let plan = filter_and_batch_by_layer(source.entries, layer_mask, material_override);
-            if plan.matched_entries.is_empty() {
-                return Ok(DrawExecutionStats {
-                    draw_calls: 0,
-                    instances_drawn: 0,
-                    filtered_out_instances: plan.filtered_out_count,
-                });
-            }
+        } => record_filtered_instances_draw(
+            device,
+            cmd,
+            resolver,
+            layer_mask,
+            material_override,
+            None,
+            DrawSortMode::BatchCoherent,
+        ),
+        DrawPrimitive::FilteredSortedInstances {
+            layer_mask,
+            material_override,
+            pass_bucket,
+            sort_mode,
+        } => record_filtered_instances_draw(
+            device,
+            cmd,
+            resolver,
+            layer_mask,
+            material_override,
+            pass_bucket,
+            sort_mode,
+        ),
+    }
+}
 
-            let mut draw_calls = 0_u32;
-            let mut instances_drawn = 0_u32;
+/// 统一执行 [`DrawPrimitive::FilteredInstances`] 与 [`DrawPrimitive::FilteredSortedInstances`] 的合批绘制录制。
+#[allow(clippy::too_many_arguments)]
+fn record_filtered_instances_draw(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    resolver: &dyn DrawResourceResolver,
+    layer_mask: RenderLayerMask,
+    material_override: Option<MaterialHandle>,
+    pass_bucket: Option<RenderPassBucket>,
+    sort_mode: DrawSortMode,
+) -> RenderResult<DrawExecutionStats> {
+    let source = resolver.filtered_instances().ok_or_else(|| {
+        RenderError::InvalidInput(
+            "FilteredInstances draw requires a resource resolver with filtered_instances()"
+                .to_owned(),
+        )
+    })?;
+    let plan = filter_and_sort_instances(
+        source.entries,
+        resolver.filtered_instance_metadata(),
+        layer_mask,
+        material_override,
+        pass_bucket,
+        sort_mode,
+    );
+    if plan.matched_entries.is_empty() {
+        return Ok(DrawExecutionStats {
+            draw_calls: 0,
+            instances_drawn: 0,
+            filtered_out_instances: plan.filtered_out_count,
+        });
+    }
 
-            // 为保证原始实例缓冲的 `buffer_slot` 无需重排即可精确命中，将同一批次中 `buffer_slot` 连续的区间合批绘制，
-            // 非连续槽位自动切分为最小连续段，确保过滤后的每个实例严格对应其在实例缓冲中的真实槽位。
-            for batch in &plan.batches {
-                let mesh = resolver.resolve_mesh(batch.mesh_id).ok_or_else(|| {
-                    RenderError::InvalidInput(format!(
-                        "FilteredInstances mesh_id {} not found in resource resolver",
-                        batch.mesh_id.raw()
-                    ))
-                })?;
-                let inst_binding = source
-                    .instance_buffer
-                    .map(|buf| (buf, source.instance_binding_index));
-                bind_mesh_and_optional_instance_buffers(device, cmd, mesh, inst_binding);
+    let mut draw_calls = 0_u32;
+    let mut instances_drawn = 0_u32;
 
-                let start = batch.first_instance as usize;
-                let Some(end) = start.checked_add(batch.instance_count as usize) else {
-                    continue;
-                };
-                let Some(slice) = plan.matched_entries.get(start..end) else {
-                    continue;
-                };
-                let Some((first, rest)) = slice.split_first() else {
-                    continue;
-                };
+    // 为保证原始实例缓冲的 `buffer_slot` 无需重排即可精确命中，将同一批次中 `buffer_slot` 连续的区间合批绘制，
+    // 非连续槽位自动切分为最小连续段，确保过滤后的每个实例严格对应其在实例缓冲中的真实槽位。
+    for batch in &plan.batches {
+        let mesh = resolver.resolve_mesh(batch.mesh_id).ok_or_else(|| {
+            RenderError::InvalidInput(format!(
+                "FilteredInstances mesh_id {} not found in resource resolver",
+                batch.mesh_id.raw()
+            ))
+        })?;
+        let inst_binding = source
+            .instance_buffer
+            .map(|buf| (buf, source.instance_binding_index));
+        bind_mesh_and_optional_instance_buffers(device, cmd, mesh, inst_binding);
 
-                let mut run_start_slot = first.buffer_slot;
-                let mut run_len = 1_u32;
+        let start = batch.first_instance as usize;
+        let Some(end) = start.checked_add(batch.instance_count as usize) else {
+            continue;
+        };
+        let Some(slice) = plan.matched_entries.get(start..end) else {
+            continue;
+        };
+        let Some((first, rest)) = slice.split_first() else {
+            continue;
+        };
 
-                for entry in rest {
-                    if entry.buffer_slot == run_start_slot.saturating_add(run_len) {
-                        run_len = run_len.saturating_add(1);
-                    } else {
-                        if emit_mesh_draw(device, cmd, mesh, run_len, run_start_slot) {
-                            draw_calls = draw_calls.saturating_add(1);
-                            instances_drawn = instances_drawn.saturating_add(run_len);
-                        }
-                        run_start_slot = entry.buffer_slot;
-                        run_len = 1;
-                    }
-                }
+        let mut run_start_slot = first.buffer_slot;
+        let mut run_len = 1_u32;
+
+        for entry in rest {
+            if entry.buffer_slot == run_start_slot.saturating_add(run_len) {
+                run_len = run_len.saturating_add(1);
+            } else {
                 if emit_mesh_draw(device, cmd, mesh, run_len, run_start_slot) {
                     draw_calls = draw_calls.saturating_add(1);
                     instances_drawn = instances_drawn.saturating_add(run_len);
                 }
+                run_start_slot = entry.buffer_slot;
+                run_len = 1;
             }
-
-            Ok(DrawExecutionStats {
-                draw_calls,
-                instances_drawn,
-                filtered_out_instances: plan.filtered_out_count,
-            })
+        }
+        if emit_mesh_draw(device, cmd, mesh, run_len, run_start_slot) {
+            draw_calls = draw_calls.saturating_add(1);
+            instances_drawn = instances_drawn.saturating_add(run_len);
         }
     }
+
+    Ok(DrawExecutionStats {
+        draw_calls,
+        instances_drawn,
+        filtered_out_instances: plan.filtered_out_count,
+    })
 }
 
 /// 绑定网格的可选顶点缓冲、可选实例缓冲与可选索引缓冲。
@@ -851,5 +1085,132 @@ mod tests {
         assert!(validate_indirect_draw_params(0, 2, 16, true).is_err());
         assert!(validate_indirect_draw_params(0, 2, 16, false).is_ok());
         assert!(validate_indirect_draw_params(0, 2, 12, false).is_err());
+    }
+
+    #[test]
+    fn three_queue_bucket_filtering_and_sort_modes_are_deterministic() {
+        use super::{
+            DrawResourceResolver, SimpleDrawResourceTable, SortedInstanceMetadata,
+            filter_and_sort_instances,
+        };
+        use crate::batching::RenderPassBucket;
+        use crate::contract::pass_desc::{DrawPrimitive, DrawSortMode};
+        use unbound_3d_core::Vec3;
+
+        let instances = vec![
+            // Opaque 远处 (z = -20)
+            SceneInstance::new(
+                10,
+                MeshId::new(1),
+                Mat4::from_translation(Vec3::new(0.0, 0.0, -20.0)),
+            )
+            .with_pass_bucket(RenderPassBucket::Opaque),
+            // Opaque 近处 (z = -4)
+            SceneInstance::new(
+                11,
+                MeshId::new(2),
+                Mat4::from_translation(Vec3::new(0.0, 0.0, -4.0)),
+            )
+            .with_pass_bucket(RenderPassBucket::Opaque),
+            // AlphaTest 中距 (z = -10)
+            SceneInstance::new(
+                20,
+                MeshId::new(3),
+                Mat4::from_translation(Vec3::new(0.0, 0.0, -10.0)),
+            )
+            .with_pass_bucket(RenderPassBucket::AlphaTest),
+            // Transparent 近处 (z = -5)
+            SceneInstance::new(
+                30,
+                MeshId::new(4),
+                Mat4::from_translation(Vec3::new(0.0, 0.0, -5.0)),
+            )
+            .with_pass_bucket(RenderPassBucket::Transparent),
+            // Transparent 远处 (z = -25)
+            SceneInstance::new(
+                31,
+                MeshId::new(5),
+                Mat4::from_translation(Vec3::new(0.0, 0.0, -25.0)),
+            )
+            .with_pass_bucket(RenderPassBucket::Transparent),
+        ];
+
+        let mut table = SimpleDrawResourceTable::new();
+        table.set_scene_instances(&instances, [0.0, 0.0, 0.0], 100.0, None, 1);
+        let src = table.filtered_instances().expect("source");
+        let meta = table.filtered_instance_metadata().expect("metadata");
+
+        // 1) Opaque + FrontToBack：仅保留 Opaque 桶且近处 11 先于远处 10。
+        let opaque_ftb = filter_and_sort_instances(
+            src.entries,
+            Some(meta),
+            RenderLayerMask::ALL,
+            None,
+            Some(RenderPassBucket::Opaque),
+            DrawSortMode::FrontToBack,
+        );
+        let opaque_ids: Vec<u32> = opaque_ftb
+            .matched_entries
+            .iter()
+            .map(|e| e.instance_id)
+            .collect();
+        assert_eq!(opaque_ids, vec![11, 10]);
+        assert_eq!(opaque_ftb.filtered_out_count, 3);
+
+        // 2) AlphaTest 过滤：仅保留 20。
+        let alpha_plan = filter_and_sort_instances(
+            src.entries,
+            Some(meta),
+            RenderLayerMask::ALL,
+            None,
+            Some(RenderPassBucket::AlphaTest),
+            DrawSortMode::BatchCoherent,
+        );
+        let alpha_ids: Vec<u32> = alpha_plan
+            .matched_entries
+            .iter()
+            .map(|e| e.instance_id)
+            .collect();
+        assert_eq!(alpha_ids, vec![20]);
+
+        // 3) Transparent + BackToFront：仅保留 Transparent 桶且远处 31 严格先于近处 30。
+        let trans_btf = filter_and_sort_instances(
+            src.entries,
+            Some(meta),
+            RenderLayerMask::ALL,
+            None,
+            Some(RenderPassBucket::Transparent),
+            DrawSortMode::BackToFront,
+        );
+        let trans_ids: Vec<u32> = trans_btf
+            .matched_entries
+            .iter()
+            .map(|e| e.instance_id)
+            .collect();
+        assert_eq!(trans_ids, vec![31, 30]);
+
+        // 4) 输入反序后结果必须完全一致（输入顺序无关）。
+        let rev_entries: Vec<RenderableInstanceEntry> = src.entries.iter().copied().rev().collect();
+        let rev_meta: Vec<SortedInstanceMetadata> = meta.iter().copied().rev().collect();
+        let trans_btf_rev = filter_and_sort_instances(
+            &rev_entries,
+            Some(&rev_meta),
+            RenderLayerMask::ALL,
+            None,
+            Some(RenderPassBucket::Transparent),
+            DrawSortMode::BackToFront,
+        );
+        assert_eq!(trans_btf_rev, trans_btf);
+
+        // 5) DrawPrimitive::filtered_sorted_instances 序列化往返正常。
+        let prim = DrawPrimitive::filtered_sorted_instances(
+            RenderLayerMask::DEFAULT,
+            None,
+            Some(RenderPassBucket::Transparent),
+            DrawSortMode::BackToFront,
+        );
+        let json = serde_json::to_string(&prim).expect("serialize primitive");
+        let decoded: DrawPrimitive = serde_json::from_str(&json).expect("deserialize primitive");
+        assert_eq!(decoded, prim);
     }
 }

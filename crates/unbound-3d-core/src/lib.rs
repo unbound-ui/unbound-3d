@@ -21,8 +21,9 @@ pub use camera::{
     RAY_PLANE_PARALLEL_EPSILON, Ray3, UpAxis, ViewPreset,
 };
 pub use config::{
-    CameraProjection, CameraState, CullMode, DebugShadingMode, EnvironmentSource, FrontFace,
-    LightingConfig, RenderQualityTier, ShadowSettings,
+    AntiAliasingConfig, AntiAliasingMode, CameraProjection, CameraState, CullMode,
+    DebugShadingMode, EnvironmentSource, FrontFace, GtaoConfig, HeightFogConfig, LightingConfig,
+    RenderQualityTier, ShadowSettings,
 };
 pub use culling::{
     BoundingSphere, FRUSTUM_PLANE_BOTTOM, FRUSTUM_PLANE_FAR, FRUSTUM_PLANE_LEFT,

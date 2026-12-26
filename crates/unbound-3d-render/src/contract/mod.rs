@@ -22,7 +22,7 @@ pub use bindless::{
 pub use pass_desc::{
     CanvasDesc, CanvasDimension, CanvasExtent, CanvasFormat, CanvasId, CanvasLifetime, CanvasUsage,
     ColorAttachmentDesc, DepthStencilAttachmentDesc, DispatchComputeCommand, DrawCommand,
-    DrawPrimitive, LoadOp, PassCommand, PassDesc, PassKind, PassResourceAccess,
+    DrawPrimitive, DrawSortMode, LoadOp, PassCommand, PassDesc, PassKind, PassResourceAccess,
     PassResourceBinding, StoreOp,
 };
 pub use shader_pipeline::{

@@ -65,7 +65,7 @@ impl fmt::Display for MaterialHandle {
 }
 
 /// 纹理采样的色彩空间约定。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TextureColorSpace {
     /// sRGB 编码纹理（用于 `BaseColor` 与 `Emissive`）。
     Srgb,
@@ -74,7 +74,7 @@ pub enum TextureColorSpace {
 }
 
 /// 纹理单轴 UV 寻址模式（支持独立的 U/V 寻址，含 `MirroredRepeat`）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum WrapMode {
     /// 边缘钳制（`CLAMP_TO_EDGE`）。
     ClampToEdge,
@@ -86,7 +86,7 @@ pub enum WrapMode {
 }
 
 /// PBR 材质透明裁剪与混合模式。
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub enum AlphaMode {
     /// 完全不透明：写入深度并关闭颜色混合。
     #[default]
@@ -142,7 +142,7 @@ impl AlphaMode {
 }
 
 /// 单张 PBR 纹理绑定槽位描述，携带逻辑纹理 ID、色彩空间与独立 U/V 寻址模式。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TextureSlot {
     /// 渲染内核或外部纹理表中的纹理槽位标识。
     pub texture_id: u32,
@@ -191,7 +191,8 @@ impl TextureSlot {
 /// 贴图通道色彩空间约定：
 /// - `base_color_texture` 与 `emissive_texture` 为 [`TextureColorSpace::Srgb`]；
 /// - `normal_texture` 与 `orm_texture`（`R=AO, G=Roughness, B=Metallic`）为 [`TextureColorSpace::Linear`]。
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PbrMaterial {
     /// 基础反照率乘子（RGBA）。
     pub base_color: [f32; 4],
@@ -207,6 +208,12 @@ pub struct PbrMaterial {
     pub normal_scale: f32,
     /// 环境遮蔽（AO）影响强度（`[0.0, 1.0]`）。
     pub occlusion_strength: f32,
+    /// 透射/折射强度因子（`[0.0, 1.0]`，默认 `0.0` 表示非折射材质）。
+    pub transmission: f32,
+    /// 电介质折射率（Index of Refraction，合法范围 `[1.0, 3.0]`，默认 `1.5` 对应常规玻璃）。
+    pub ior: f32,
+    /// 折射介质等效厚度（世界单位，`>= 0.0`，默认 `0.0` 表示薄壁无偏移）。
+    pub thickness: f32,
     /// 透明模式（`Opaque` / `Mask` / `Blend`）。
     pub alpha_mode: AlphaMode,
     /// 是否关闭背面剔除进行双面渲染。
@@ -231,6 +238,9 @@ impl Default for PbrMaterial {
             emissive_strength: 1.0,
             normal_scale: 1.0,
             occlusion_strength: 1.0,
+            transmission: 0.0,
+            ior: 1.5,
+            thickness: 0.0,
             alpha_mode: AlphaMode::Opaque,
             double_sided: false,
             base_color_texture: None,
@@ -282,6 +292,27 @@ impl PbrMaterial {
     #[must_use]
     pub const fn with_occlusion_strength(mut self, occlusion_strength: f32) -> Self {
         self.occlusion_strength = occlusion_strength;
+        self
+    }
+
+    /// 设置透射/折射强度因子（`[0.0, 1.0]`）。
+    #[must_use]
+    pub const fn with_transmission(mut self, transmission: f32) -> Self {
+        self.transmission = transmission;
+        self
+    }
+
+    /// 设置电介质折射率（IOR，默认 `1.5`）。
+    #[must_use]
+    pub const fn with_ior(mut self, ior: f32) -> Self {
+        self.ior = ior;
+        self
+    }
+
+    /// 设置折射介质等效厚度（世界单位，`>= 0.0`）。
+    #[must_use]
+    pub const fn with_thickness(mut self, thickness: f32) -> Self {
+        self.thickness = thickness;
         self
     }
 
@@ -392,6 +423,28 @@ impl PbrMaterial {
         sanitize_unit(self.occlusion_strength, 1.0)
     }
 
+    /// 返回钳制至 `[0.0, 1.0]` 的透射/折射强度（非有限值回退 `0.0`）。
+    #[must_use]
+    pub fn clamped_transmission(&self) -> f32 {
+        sanitize_unit(self.transmission, 0.0)
+    }
+
+    /// 返回钳制至 `[1.0, 3.0]` 的电介质折射率（非有限值回退 `1.5`）。
+    #[must_use]
+    pub fn clamped_ior(&self) -> f32 {
+        if self.ior.is_finite() {
+            canonicalize_f32(self.ior.clamp(1.0, 3.0))
+        } else {
+            1.5
+        }
+    }
+
+    /// 返回消毒后的折射介质等效厚度（非负有限值，非有限值回退 `0.0`）。
+    #[must_use]
+    pub fn clamped_thickness(&self) -> f32 {
+        sanitize_non_negative(self.thickness, 0.0)
+    }
+
     /// 校验全部标量、颜色与透明模式参数是否有限且位于物理合法区间。
     #[must_use]
     pub fn is_valid(&self) -> bool {
@@ -413,6 +466,12 @@ impl PbrMaterial {
             && self.normal_scale.is_finite()
             && self.occlusion_strength.is_finite()
             && (0.0..=1.0).contains(&self.occlusion_strength)
+            && self.transmission.is_finite()
+            && (0.0..=1.0).contains(&self.transmission)
+            && self.ior.is_finite()
+            && (1.0..=3.0).contains(&self.ior)
+            && self.thickness.is_finite()
+            && self.thickness >= 0.0
             && self.alpha_mode.is_valid()
     }
 
@@ -427,6 +486,9 @@ impl PbrMaterial {
             emissive_strength: self.clamped_emissive_strength(),
             normal_scale: self.clamped_normal_scale(),
             occlusion_strength: self.clamped_occlusion_strength(),
+            transmission: self.clamped_transmission(),
+            ior: self.clamped_ior(),
+            thickness: self.clamped_thickness(),
             alpha_mode: self.alpha_mode.sanitized(),
             double_sided: self.double_sided,
             base_color_texture: self.base_color_texture.map(|mut slot| {
@@ -604,6 +666,9 @@ mod tests {
             emissive_strength: f32::NAN,
             normal_scale: f32::INFINITY,
             occlusion_strength: -0.25,
+            transmission: f32::NAN,
+            ior: 0.2,
+            thickness: -3.0,
             alpha_mode: AlphaMode::Mask { cutoff: f32::NAN },
             double_sided: true,
             base_color_texture: Some(TextureSlot::linear(1)),
@@ -626,6 +691,9 @@ mod tests {
         assert_eq!(a.emissive_strength, 1.0);
         assert_eq!(a.normal_scale, 1.0);
         assert_eq!(a.occlusion_strength, 0.0);
+        assert_eq!(a.transmission, 0.0);
+        assert_eq!(a.ior, 1.0);
+        assert_eq!(a.thickness.to_bits(), 0.0_f32.to_bits());
         assert_eq!(a.alpha_mode, AlphaMode::Mask { cutoff: 0.5 });
         assert_eq!(
             a.base_color_texture.expect("bc").color_space,
@@ -666,5 +734,42 @@ mod tests {
             AlphaMode::Mask { cutoff: 3.0 }.sanitized(),
             AlphaMode::Mask { cutoff: 1.0 }
         );
+    }
+
+    #[test]
+    fn pbr_material_refraction_fields_sanitize_and_deserialize_backward_compatibly() {
+        let def = PbrMaterial::default();
+        assert_eq!(def.transmission, 0.0);
+        assert_eq!(def.ior, 1.5);
+        assert_eq!(def.thickness, 0.0);
+        assert!(def.is_valid());
+
+        let glass = PbrMaterial::default()
+            .with_transmission(0.9)
+            .with_ior(1.52)
+            .with_thickness(0.25);
+        assert!(glass.is_valid());
+        assert_eq!(glass.clamped_transmission(), 0.9);
+        assert_eq!(glass.clamped_ior(), 1.52);
+        assert_eq!(glass.clamped_thickness(), 0.25);
+
+        let dirty = PbrMaterial::default()
+            .with_transmission(2.0)
+            .with_ior(f32::NAN)
+            .with_thickness(f32::INFINITY);
+        assert!(!dirty.is_valid());
+        assert_eq!(dirty.clamped_transmission(), 1.0);
+        assert_eq!(dirty.clamped_ior(), 1.5);
+        assert_eq!(dirty.clamped_thickness(), 0.0);
+
+        // 省略 R2 新增折射字段的旧版 JSON 必须无缝反序列化并回落默认值。
+        let legacy_json = r#"{"base_color":[0.2,0.4,0.6,1.0],"metallic":0.5,"roughness":0.3}"#;
+        let decoded: PbrMaterial = serde_json::from_str(legacy_json).expect("legacy json");
+        assert_eq!(decoded.base_color, [0.2, 0.4, 0.6, 1.0]);
+        assert_eq!(decoded.metallic, 0.5);
+        assert_eq!(decoded.roughness, 0.3);
+        assert_eq!(decoded.transmission, 0.0);
+        assert_eq!(decoded.ior, 1.5);
+        assert_eq!(decoded.thickness, 0.0);
     }
 }
