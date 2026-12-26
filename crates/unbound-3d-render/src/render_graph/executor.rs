@@ -79,6 +79,7 @@ pub struct RenderGraphExecutor {
     ctx: DeviceContext,
     canvas_pool: CanvasPool,
     last_diagnostics: RenderDiagnosticsSnapshot,
+    last_canvas_final_states: BTreeMap<CanvasId, ResourceState>,
     frame_count: u64,
     active_inspection: Option<PassInspectionTarget>,
     inspect_blit: Option<DebugInspectBlitRenderer>,
@@ -91,10 +92,21 @@ impl RenderGraphExecutor {
             ctx,
             canvas_pool: CanvasPool::new(),
             last_diagnostics: RenderDiagnosticsSnapshot::default(),
+            last_canvas_final_states: BTreeMap::new(),
             frame_count: 0,
             active_inspection: None,
             inspect_blit: None,
         }
+    }
+
+    #[must_use]
+    pub const fn last_canvas_final_states(&self) -> &BTreeMap<CanvasId, ResourceState> {
+        &self.last_canvas_final_states
+    }
+
+    #[must_use]
+    pub fn last_canvas_final_state(&self, canvas: CanvasId) -> Option<ResourceState> {
+        self.last_canvas_final_states.get(&canvas).copied()
     }
 
     pub fn set_active_inspection(
@@ -435,8 +447,56 @@ impl RenderGraphExecutor {
         self.canvas_pool
             .sync_viewport(viewport_width, viewport_height);
 
-        let external_map: BTreeMap<CanvasId, ResolvedCanvas> =
-            external_bindings.iter().copied().collect();
+        let mut external_map: BTreeMap<CanvasId, ResolvedCanvas> = BTreeMap::new();
+        for &(canvas_id, resolved) in external_bindings {
+            if (canvas_id.raw() as usize) >= plan.canvases.len() {
+                return Err(RenderError::InvalidInput(format!(
+                    "external binding references out-of-bounds canvas {} (plan has {} canvases)",
+                    canvas_id.raw(),
+                    plan.canvases.len()
+                )));
+            }
+            if resolved.image == vk::Image::null() {
+                let name = &plan.canvases[canvas_id.raw() as usize].name;
+                return Err(RenderError::InvalidInput(format!(
+                    "external binding for canvas {} ('{name}') has null vk::Image",
+                    canvas_id.raw()
+                )));
+            }
+            if external_map.insert(canvas_id, resolved).is_some() {
+                let name = &plan.canvases[canvas_id.raw() as usize].name;
+                return Err(RenderError::InvalidInput(format!(
+                    "duplicate external binding for canvas {} ('{name}')",
+                    canvas_id.raw()
+                )));
+            }
+        }
+        for (&canvas_id, &state) in external_initial_states {
+            let Some(desc) = plan.canvases.get(canvas_id.raw() as usize) else {
+                return Err(RenderGraphError::InvalidExternalInitialState {
+                    canvas: canvas_id,
+                    resource: None,
+                    state,
+                    reason: format!(
+                        "canvas id {} is out of bounds (plan has {} canvases)",
+                        canvas_id.raw(),
+                        plan.canvases.len()
+                    ),
+                }
+                .into());
+            };
+            if !external_map.contains_key(&canvas_id) {
+                return Err(RenderGraphError::InvalidExternalInitialState {
+                    canvas: canvas_id,
+                    resource: Some(desc.name.clone()),
+                    state,
+                    reason: "external_initial_states entry has no matching external_bindings image"
+                        .to_owned(),
+                }
+                .into());
+            }
+        }
+        let external_canvas_ids: BTreeSet<CanvasId> = external_map.keys().copied().collect();
 
         let mut history_resolved: BTreeMap<CanvasId, (ResolvedCanvas, ResolvedCanvas)> =
             BTreeMap::new();
@@ -476,11 +536,14 @@ impl RenderGraphExecutor {
         self.canvas_pool
             .retain_history_pairs(&self.ctx.device, &active_history_names);
 
-        let compiled = self.compile_plan_with_external_states(
+        let history_states = self.canvas_pool.history_prev_states();
+        let compiled = CompiledRenderGraph::from_strategy_plan_with_external_canvases(
             plan,
             viewport_width,
             viewport_height,
+            &history_states,
             external_initial_states,
+            &external_canvas_ids,
             inspected_canvas_id,
         )?;
         if let Some(ref insp) = planned_inspection
@@ -918,6 +981,17 @@ impl RenderGraphExecutor {
             CullingDiagnostics::default(),
             total_us,
         );
+        let mut final_states = BTreeMap::new();
+        for idx in 0..plan.canvases.len() {
+            let canvas_id = CanvasId::new(idx as u32);
+            if let Some(state) = compiled.final_state_of_canvas(canvas_id) {
+                final_states.insert(canvas_id, state);
+            }
+        }
+        if let Some((inspected_id, state)) = inspected_final_state_override {
+            final_states.insert(inspected_id, state);
+        }
+        self.last_canvas_final_states = final_states;
         self.last_diagnostics = snapshot.clone();
         self.frame_count = self.frame_count.saturating_add(1);
 
@@ -1460,7 +1534,7 @@ fn record_intermediate_capture(
             old_layout: src_layout,
             new_layout: write_layout,
             src_stage,
-            src_access,
+            src_access: vk::AccessFlags2::NONE,
             dst_stage: write_stage,
             dst_access: write_access,
             mip_levels: 1,
