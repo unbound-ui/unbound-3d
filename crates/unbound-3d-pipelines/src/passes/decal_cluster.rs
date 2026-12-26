@@ -4,10 +4,11 @@ use bytemuck::{Pod, Zeroable};
 use glam::Mat4;
 use serde::{Deserialize, Serialize};
 use unbound_3d_render::{
-    CompareOp, ComputePipelineDesc, DispatchComputeCommand, PassCommand, PassDesc, PassKind,
-    RenderError, RenderResult, ShaderBindingDesc, ShaderBindingKind, ShaderModuleDesc,
-    ShaderPipelineDesc, ShaderPipelineHandle, ShaderReflectionDesc, ShaderStage, StencilFaceState,
-    StencilOp, StencilState, StrategyFramePlan,
+    BindlessBufferHandle, CompareOp, ComputePipelineDesc, DispatchComputeCommand, PassBufferAccess,
+    PassBufferBinding, PassCommand, PassDesc, PassKind, RenderError, RenderResult,
+    ShaderBindingDesc, ShaderBindingKind, ShaderModuleDesc, ShaderPipelineDesc,
+    ShaderPipelineHandle, ShaderReflectionDesc, ShaderStage, StencilFaceState, StencilOp,
+    StencilState, StrategyFramePlan,
 };
 
 use crate::passes::decal_shaders_spv::DECAL_CLUSTER_CULL_COMP_SPV;
@@ -410,6 +411,19 @@ impl DecalClusterPart {
         ]
     }
 
+    #[must_use]
+    pub const fn fragment_read_buffer_accesses(
+        decal_buffer: BindlessBufferHandle,
+        cluster_header_buffer: BindlessBufferHandle,
+        cluster_index_buffer: BindlessBufferHandle,
+    ) -> [PassBufferBinding; 3] {
+        [
+            PassBufferBinding::whole(decal_buffer, PassBufferAccess::ShaderRead),
+            PassBufferBinding::whole(cluster_header_buffer, PassBufferAccess::ShaderRead),
+            PassBufferBinding::whole(cluster_index_buffer, PassBufferAccess::ShaderRead),
+        ]
+    }
+
     pub fn attach(
         &self,
         plan: &mut StrategyFramePlan,
@@ -417,6 +431,21 @@ impl DecalClusterPart {
     ) -> RenderResult<Option<DecalClusterOutputs>> {
         if !self.config.enabled {
             return Ok(None);
+        }
+
+        let decal_buffer = BindlessBufferHandle::new(push_constants.decal_buffer_handle);
+        let cluster_header_buffer =
+            BindlessBufferHandle::new(push_constants.cluster_header_buffer_handle);
+        let cluster_index_buffer =
+            BindlessBufferHandle::new(push_constants.cluster_index_buffer_handle);
+        if !decal_buffer.is_valid()
+            || !cluster_header_buffer.is_valid()
+            || !cluster_index_buffer.is_valid()
+        {
+            return Err(RenderError::InvalidInput(
+                "DecalClusterPart::attach requires valid bindless buffer handles for decal, cluster_header, and cluster_index SSBOs"
+                    .to_owned(),
+            ));
         }
 
         let push_size = size_of::<DecalClusterCullPushConstants>() as u32;
@@ -447,7 +476,11 @@ impl DecalClusterPart {
             name: self.config.pass_name.clone(),
             kind: PassKind::Compute,
             accesses: Vec::new(),
-            buffer_accesses: Vec::new(),
+            buffer_accesses: vec![
+                PassBufferBinding::whole(decal_buffer, PassBufferAccess::ShaderRead),
+                PassBufferBinding::whole(cluster_header_buffer, PassBufferAccess::ShaderWrite),
+                PassBufferBinding::whole(cluster_index_buffer, PassBufferAccess::ShaderWrite),
+            ],
             color_attachments: Vec::new(),
             depth_stencil_attachment: None,
             side_effect: self.config.side_effect,
@@ -466,5 +499,99 @@ impl DecalClusterPart {
             total_clusters: self.config.total_clusters(),
             dispatch_groups,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unbound_3d_render::{
+        CanvasDesc, CanvasDimension, CanvasExtent, CanvasFormat, CanvasLifetime, CanvasUsage,
+    };
+
+    fn dummy_plan() -> StrategyFramePlan {
+        StrategyFramePlan::new(CanvasDesc {
+            name: "output".to_owned(),
+            format: CanvasFormat::Rgba8Srgb,
+            dimension: CanvasDimension::D2,
+            extent: CanvasExtent::FULL_VIEWPORT,
+            msaa_samples: 1,
+            mip_levels: 1,
+            lifetime: CanvasLifetime::Transient,
+            usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::TRANSFER_SRC,
+        })
+    }
+
+    #[test]
+    fn attach_declares_exact_buffer_accesses_and_rejects_invalid_handles() {
+        let part = DecalClusterPart::new(DecalClusterConfig::standard()).expect("valid config");
+        let mut plan = dummy_plan();
+        let mut pc = DecalClusterCullPushConstants {
+            inv_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            decal_buffer_handle: 10,
+            cluster_header_buffer_handle: 11,
+            cluster_index_buffer_handle: 12,
+            decal_count: 4,
+            near_plane: 0.1,
+            far_plane: 100.0,
+            cluster_dim_x: CLUSTER_DIM[0],
+            cluster_dim_y: CLUSTER_DIM[1],
+            cluster_dim_z: CLUSTER_DIM[2],
+            max_decals_per_cluster: MAX_DECALS_PER_CLUSTER,
+            _pad0: 0,
+            _pad1: 0,
+        };
+
+        let out = part
+            .attach(&mut plan, pc)
+            .expect("attach succeeds")
+            .expect("pass enabled");
+        assert_eq!(out.pass_name, "decal_cluster_cull");
+        assert_eq!(
+            plan.passes[0].buffer_accesses,
+            vec![
+                PassBufferBinding::whole(
+                    BindlessBufferHandle::new(10),
+                    PassBufferAccess::ShaderRead,
+                ),
+                PassBufferBinding::whole(
+                    BindlessBufferHandle::new(11),
+                    PassBufferAccess::ShaderWrite,
+                ),
+                PassBufferBinding::whole(
+                    BindlessBufferHandle::new(12),
+                    PassBufferAccess::ShaderWrite,
+                ),
+            ]
+        );
+
+        let frag_reads = DecalClusterPart::fragment_read_buffer_accesses(
+            BindlessBufferHandle::new(10),
+            BindlessBufferHandle::new(11),
+            BindlessBufferHandle::new(12),
+        );
+        assert_eq!(
+            frag_reads,
+            [
+                PassBufferBinding::whole(
+                    BindlessBufferHandle::new(10),
+                    PassBufferAccess::ShaderRead,
+                ),
+                PassBufferBinding::whole(
+                    BindlessBufferHandle::new(11),
+                    PassBufferAccess::ShaderRead,
+                ),
+                PassBufferBinding::whole(
+                    BindlessBufferHandle::new(12),
+                    PassBufferAccess::ShaderRead,
+                ),
+            ]
+        );
+
+        pc.cluster_index_buffer_handle = BindlessBufferHandle::INVALID.raw();
+        let err = part
+            .attach(&mut plan, pc)
+            .expect_err("invalid handle fails");
+        assert!(matches!(err, RenderError::InvalidInput(_)));
     }
 }
