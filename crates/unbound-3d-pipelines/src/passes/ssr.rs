@@ -9,7 +9,7 @@ use unbound_3d_render::{
     RenderError, RenderResult, ShaderBindingDesc, ShaderBindingKind, ShaderModuleDesc,
     ShaderPipelineDesc, ShaderPipelineHandle, ShaderReflectionDesc, ShaderStage, StencilState,
     StoreOp, StrategyFramePlan, VertexInputLayout,
-    math::{camera_view_and_proj, viewport_aspect},
+    math::{camera_view_and_projection, viewport_aspect},
 };
 
 use crate::passes::shaders_spv::FULLSCREEN_UV_VERT_SPV;
@@ -162,7 +162,7 @@ impl SsrFrameParams {
         history_valid: bool,
     ) -> Self {
         let aspect = viewport_aspect(viewport_width as f32, viewport_height as f32);
-        let (view, proj) = camera_view_and_proj(camera, aspect);
+        let (view, proj) = camera_view_and_projection(camera, aspect);
         Self {
             view,
             proj,
@@ -627,7 +627,17 @@ impl SsrPart {
 
 #[cfg(test)]
 mod tests {
-    use super::{SsrConfig, SsrPart, composite_ssr_energy_conserving_cpu};
+    use unbound_3d_core::{CameraProjection, CameraState};
+    use unbound_3d_render::{
+        CanvasDesc, CanvasDimension, CanvasExtent, CanvasFormat, CanvasLifetime, CanvasUsage,
+        PassCommand, StrategyFramePlan,
+        math::{camera_projection, viewport_aspect},
+    };
+
+    use super::{
+        SsrConfig, SsrFrameParams, SsrInputs, SsrPart, SsrTracePushConstants,
+        composite_ssr_energy_conserving_cpu,
+    };
 
     #[test]
     fn ssr_energy_conserving_composite_never_double_counts_specular_ibl() {
@@ -661,5 +671,137 @@ mod tests {
         let mut bad_scale = SsrConfig::standard();
         bad_scale.resolution_scale = 0.0;
         assert!(SsrPart::new(bad_scale).is_err());
+    }
+
+    #[test]
+    fn ssr_proj_params_focal_lengths_are_invariant_to_camera_rotation() {
+        let part = SsrPart::new(SsrConfig::standard()).expect("valid standard ssr cfg");
+        let width = 1920_u32;
+        let height = 1080_u32;
+        let aspect = viewport_aspect(width as f32, height as f32);
+        let fov_y_rad = core::f32::consts::FRAC_PI_3;
+        let expected_f = (fov_y_rad * 0.5).tan().recip();
+        let expected_proj00 = expected_f / aspect;
+        let expected_proj11 = expected_f;
+        let expected_inv_proj00 = 1.0 / expected_proj00;
+        let expected_inv_proj11 = 1.0 / expected_proj11;
+
+        let pitch_30 = 30.0_f32.to_radians();
+        let cameras = [
+            CameraState {
+                position: [0.0, 0.0, 5.0],
+                target: [0.0, 0.0, 0.0],
+                up: [0.0, 1.0, 0.0],
+                projection: CameraProjection::Perspective { fov_y_rad },
+                near: 0.1,
+                far: 200.0,
+            },
+            CameraState {
+                position: [2.0, 1.0, -3.0],
+                target: [3.0, 1.0, -3.0],
+                up: [0.0, 1.0, 0.0],
+                projection: CameraProjection::Perspective { fov_y_rad },
+                near: 0.1,
+                far: 200.0,
+            },
+            CameraState {
+                position: [-4.0, 2.5, 1.0],
+                target: [-4.0 + pitch_30.cos(), 2.5 + pitch_30.sin(), 1.0],
+                up: [0.0, 1.0, 0.0],
+                projection: CameraProjection::Perspective { fov_y_rad },
+                near: 0.1,
+                far: 200.0,
+            },
+        ];
+
+        let mut baseline_proj_params: Option<[f32; 4]> = None;
+        for (idx, cam) in cameras.iter().enumerate() {
+            let params = SsrFrameParams::from_camera(cam, width, height, 6, true);
+            assert_eq!(
+                params.proj,
+                camera_projection(cam, aspect),
+                "camera {idx} SsrFrameParams::proj must be pure projection"
+            );
+            if idx == 1 {
+                assert!(
+                    params.view[0][0].abs() < 1e-5,
+                    "yaw 90 deg camera should have near-zero view[0][0], got {}",
+                    params.view[0][0]
+                );
+            }
+
+            let mut plan = StrategyFramePlan::new(CanvasDesc {
+                name: "output".to_owned(),
+                format: CanvasFormat::Rgba16Float,
+                dimension: CanvasDimension::D2,
+                extent: CanvasExtent::FULL_VIEWPORT,
+                msaa_samples: 1,
+                mip_levels: 1,
+                lifetime: CanvasLifetime::Transient,
+                usage: CanvasUsage::COLOR_ATTACHMENT,
+            });
+            let dummy_canvas = |plan: &mut StrategyFramePlan, name: &str| {
+                plan.add_canvas(CanvasDesc {
+                    name: name.to_owned(),
+                    format: CanvasFormat::Rgba16Float,
+                    dimension: CanvasDimension::D2,
+                    extent: CanvasExtent::FULL_VIEWPORT,
+                    msaa_samples: 1,
+                    mip_levels: 1,
+                    lifetime: CanvasLifetime::Transient,
+                    usage: CanvasUsage::SAMPLED,
+                })
+            };
+            let inputs = SsrInputs {
+                hiz_depth: dummy_canvas(&mut plan, "hiz_depth"),
+                prepass_normal: dummy_canvas(&mut plan, "prepass_normal"),
+                motion_vectors: dummy_canvas(&mut plan, "motion_vectors"),
+                prev_hdr: Some(dummy_canvas(&mut plan, "prev_hdr")),
+                prev_hdr_is_history: false,
+                scene_hdr: dummy_canvas(&mut plan, "scene_hdr"),
+                spec_ibl_after_probe: dummy_canvas(&mut plan, "spec_ibl_after_probe"),
+            };
+            part.attach(&mut plan, inputs, params, width, height)
+                .expect("attach ssr pass")
+                .expect("ssr enabled");
+
+            let trace_pass = plan
+                .passes
+                .iter()
+                .find(|p| p.name == "ssr_trace")
+                .expect("ssr_trace pass");
+            let PassCommand::DispatchCompute(dispatch) = &trace_pass.commands[0] else {
+                panic!("expected DispatchCompute in ssr_trace pass");
+            };
+            let pc: &SsrTracePushConstants = bytemuck::from_bytes(&dispatch.push_constants);
+            assert!(
+                (pc.proj_params[0] - expected_proj00).abs() < 1e-6,
+                "camera {idx} proj00 mismatch: got {}, expected {expected_proj00}",
+                pc.proj_params[0]
+            );
+            assert!(
+                (pc.proj_params[1] - expected_proj11).abs() < 1e-6,
+                "camera {idx} proj11 mismatch: got {}, expected {expected_proj11}",
+                pc.proj_params[1]
+            );
+            assert!(
+                (pc.proj_params[2] - expected_inv_proj00).abs() < 1e-6,
+                "camera {idx} inv_proj00 mismatch: got {}, expected {expected_inv_proj00}",
+                pc.proj_params[2]
+            );
+            assert!(
+                (pc.proj_params[3] - expected_inv_proj11).abs() < 1e-6,
+                "camera {idx} inv_proj11 mismatch: got {}, expected {expected_inv_proj11}",
+                pc.proj_params[3]
+            );
+            if let Some(base) = baseline_proj_params {
+                assert_eq!(
+                    pc.proj_params, base,
+                    "camera {idx} proj_params drifted with rotation"
+                );
+            } else {
+                baseline_proj_params = Some(pc.proj_params);
+            }
+        }
     }
 }
