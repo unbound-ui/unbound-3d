@@ -606,7 +606,9 @@ impl Drop for ValidatedLavapipeHarness {
         // SAFETY: All caller-owned GPU resources are dropped before the harness; wait idle then destroy in reverse order.
         unsafe {
             let _ = self.ctx.device.device_wait_idle();
-            self.ctx.device.destroy_command_pool(self.command_pool, None);
+            self.ctx
+                .device
+                .destroy_command_pool(self.command_pool, None);
             self.ctx.device.destroy_device(None);
             if let (Some(du), Some(messenger)) = (&self.debug_utils, self.debug_messenger) {
                 du.destroy_debug_utils_messenger(messenger, None);
@@ -711,7 +713,9 @@ fn init_showcase_harness() -> Option<OffscreenTestHarness<ShowcaseApp>> {
                     "UNBOUND_TEST_GPU is set but OffscreenTestHarness::try_new returned NoVulkanDevice: {reason}"
                 );
             }
-            eprintln!("[lookdev_r5_baseline_regression] skipping showcase L3 (no Vulkan): {reason}");
+            eprintln!(
+                "[lookdev_r5_baseline_regression] skipping showcase L3 (no Vulkan): {reason}"
+            );
             None
         }
         Err(err) => panic!("OffscreenTestHarness::try_new failed: {err}"),
@@ -775,7 +779,14 @@ fn lookdev_r5_full_feature_set_render_graph_and_presets_contract() {
         .expect("build CinematicUltra R5 strategy");
 
     let (_, graph_f1) = ultra_scene
-        .compile_frame_plan(&mut ultra_strategy, 160, 96, ViewportRole::Primary, 0, false)
+        .compile_frame_plan(
+            &mut ultra_strategy,
+            160,
+            96,
+            ViewportRole::Primary,
+            0,
+            false,
+        )
         .expect("compile frame 0");
     assert!(graph_f1.execution_order().len() >= 14);
 
@@ -819,7 +830,10 @@ fn lookdev_r5_full_feature_set_render_graph_and_presets_contract() {
             true,
         )
         .expect("compile secondary viewport plan");
-    assert!(!plan_contains_r5_feature(&secondary_plan, R5FeatureId::Ddgi));
+    assert!(!plan_contains_r5_feature(
+        &secondary_plan,
+        R5FeatureId::Ddgi
+    ));
     assert!(!plan_contains_r5_feature(
         &secondary_plan,
         R5FeatureId::VolumetricFog
@@ -953,8 +967,7 @@ fn lookdev_r5_lavapipe_vvl_offscreen_render_and_luminance_baseline() {
     }
 
     let ultra_scene = LookDevR5Scene::from_preset(R5InspectorPresetId::CinematicUltra);
-    let mut no_sky_settings =
-        R5InspectorSettings::from_preset(R5InspectorPresetId::CinematicUltra);
+    let mut no_sky_settings = R5InspectorSettings::from_preset(R5InspectorPresetId::CinematicUltra);
     no_sky_settings.set_feature_enabled(R5FeatureId::SkyAtmosphere, false);
     let no_sky_scene = build_lookdev_r5_scene(no_sky_settings);
 
@@ -1031,7 +1044,7 @@ fn lookdev_r5_lavapipe_vvl_offscreen_render_and_luminance_baseline() {
         for mode in [
             DebugShadingMode::SolidLit,
             DebugShadingMode::Normals,
-            DebugShadingMode::Roughness,
+            DebugShadingMode::Depth,
         ] {
             let mut input = RenderPassInput::new(128, 72);
             input.camera = ultra_scene.camera;
