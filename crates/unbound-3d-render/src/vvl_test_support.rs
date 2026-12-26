@@ -553,15 +553,14 @@ impl VvlLavapipeHarness {
             .enabled_features(&enabled_features);
 
         // SAFETY: Creating logical device with verified Vulkan 1.1/1.2/1.3 features.
-        let device = match unsafe {
-            instance.create_device(selected.physical_device, &device_info, None)
-        } {
-            Ok(dev) => dev,
-            Err(err) => {
-                cleanup_instance_and_messenger(&instance, debug_utils, user_data_ptr);
-                panic!("create logical Vulkan device failed: {err}");
-            }
-        };
+        let device =
+            match unsafe { instance.create_device(selected.physical_device, &device_info, None) } {
+                Ok(dev) => dev,
+                Err(err) => {
+                    cleanup_instance_and_messenger(&instance, debug_utils, user_data_ptr);
+                    panic!("create logical Vulkan device failed: {err}");
+                }
+            };
 
         // SAFETY: Retrieving queue 0 from valid queue family.
         let graphics_queue = unsafe { device.get_device_queue(selected.queue_family, 0) };
