@@ -8,6 +8,8 @@ mod decal_shaders_spv;
 pub mod depth_normal_prepass;
 pub mod gtao;
 pub mod height_fog;
+pub mod hiz_occlusion_cull;
+mod hiz_occlusion_cull_spv;
 pub mod hiz_pyramid;
 mod hiz_pyramid_spv;
 pub mod motion_vectors;
@@ -57,9 +59,10 @@ pub use decal_cluster::{
     decal_stencil_write_state, flatten_decal_cluster_coord_cpu,
 };
 pub use depth_normal_prepass::{
-    DepthNormalEncoding, DepthNormalPrepassConfig, DepthNormalPrepassOutputs,
-    DepthNormalPrepassPart, decode_octahedral_normal, encode_octahedral_normal,
-    pack_surface_shading_flags, unpack_surface_shading_flags,
+    DepthNormalEncoding, DepthNormalIndirectBucket, DepthNormalPrepassConfig,
+    DepthNormalPrepassOutputs, DepthNormalPrepassPart, DepthNormalPrepassTarget,
+    InstancedPrepassPushConstants, decode_octahedral_normal, encode_octahedral_normal,
+    instanced_prepass_vertex_layout, pack_surface_shading_flags, unpack_surface_shading_flags,
 };
 pub use gtao::{
     DEFAULT_GTAO_BILATERAL_DEPTH_SIGMA, DEFAULT_GTAO_BILATERAL_NORMAL_POWER,
@@ -70,6 +73,15 @@ pub use height_fog::{
     HEIGHT_FOG_SKY_DEPTH_THRESHOLD, HeightFogEvalCpu, HeightFogOutputs, HeightFogPart,
     HeightFogPassConfig, HeightFogUniform, apply_height_fog_cpu, eval_fog_inscattering_color_cpu,
     eval_height_fog_cpu, eval_sky_horizon_fog_cpu,
+};
+pub use hiz_occlusion_cull::{
+    CULL_FLAG_CAST_SHADOW, CULL_FLAG_DISABLE_OCCLUSION, CULL_FLAG_RECEIVE_DECALS, GpuCullInstance,
+    GpuHiZCullBucket, GpuMeshDrawTemplate, HIZ_CULL_MAX_CI_SMOKE_INSTANCES,
+    HIZ_CULL_WORKGROUP_SIZE, HiZCullBucketMeta, HiZCullBucketPlan, HiZCullBufferSet,
+    HiZCullCpuDecision, HiZCullInstanceInput, HiZCullParamsGpu, HiZCullPassOutputs,
+    HiZCullPushConstants, HiZOcclusionCullConfig, HiZOcclusionCullPart, HiZTwoPassPrepassOutputs,
+    INVALID_HIZ_CULL_HANDLE, build_hiz_cull_buckets, evaluate_frustum_visible_cpu,
+    evaluate_hiz_cull_cpu, hiz_cull_bitset_u32_words,
 };
 pub use hiz_pyramid::{
     HIZ_WORKGROUP_SIZE, HiZPyramidConfig, HiZPyramidOutputs, HiZPyramidPart,
