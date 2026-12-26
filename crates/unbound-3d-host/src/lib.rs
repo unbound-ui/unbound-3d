@@ -1328,6 +1328,9 @@ impl CustomViewportPass for Unbound3DViewportPass {
                 camera,
                 output_canvas_name: "output_color".to_owned(),
                 output_format: CanvasFormat::Rgba8Unorm,
+                prev_view_proj: None,
+                jitter_ndc: [0.0, 0.0],
+                prev_jitter_ndc: [0.0, 0.0],
             };
 
             let plan_res = state

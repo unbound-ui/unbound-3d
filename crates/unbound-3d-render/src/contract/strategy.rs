@@ -48,6 +48,15 @@ pub struct StrategyFrameInput {
     pub output_canvas_name: String,
     /// 宿主最终输出目标像素格式。
     pub output_format: CanvasFormat,
+    /// 上一帧未抖动（unjittered）视图投影矩阵（`None` 表示首帧或相机切镜，下游安全回退为零速度）。
+    #[serde(default)]
+    pub prev_view_proj: Option<[[f32; 4]; 4]>,
+    /// 当前帧亚像素相机抖动偏移（NDC 空间 `[x, y]`，未启用 TAA 时为 `[0.0, 0.0]`）。
+    #[serde(default)]
+    pub jitter_ndc: [f32; 2],
+    /// 上一帧亚像素相机抖动偏移（NDC 空间 `[x, y]`，默认 `[0.0, 0.0]`）。
+    #[serde(default)]
+    pub prev_jitter_ndc: [f32; 2],
 }
 
 impl StrategyFrameInput {
@@ -64,7 +73,37 @@ impl StrategyFrameInput {
             camera: CameraState::default(),
             output_canvas_name: "output_color".to_owned(),
             output_format: CanvasFormat::Rgba8Unorm,
+            prev_view_proj: None,
+            jitter_ndc: [0.0, 0.0],
+            prev_jitter_ndc: [0.0, 0.0],
         }
+    }
+
+    /// 设置上一帧未抖动视图投影矩阵（`None` 表示首帧或历史失效）。
+    #[must_use]
+    pub const fn with_prev_view_proj(mut self, prev_view_proj: Option<[[f32; 4]; 4]>) -> Self {
+        self.prev_view_proj = prev_view_proj;
+        self
+    }
+
+    /// 设置当前帧与上一帧的 NDC 亚像素抖动偏移。
+    #[must_use]
+    pub const fn with_jitter_ndc(
+        mut self,
+        jitter_ndc: [f32; 2],
+        prev_jitter_ndc: [f32; 2],
+    ) -> Self {
+        self.jitter_ndc = jitter_ndc;
+        self.prev_jitter_ndc = prev_jitter_ndc;
+        self
+    }
+
+    /// 返回当前帧是否携带有效有限的上一帧相机历史矩阵。
+    #[inline]
+    #[must_use]
+    pub fn has_valid_camera_history(&self) -> bool {
+        self.prev_view_proj
+            .is_some_and(|m| m.iter().flatten().all(|v| v.is_finite()))
     }
 }
 
@@ -571,5 +610,39 @@ mod tests {
             draw.push_constants = vec![1, 2, 3, 4];
         }
         assert!(bad_push.validate().is_err());
+    }
+
+    #[test]
+    fn strategy_frame_input_history_and_jitter_deserialize_backward_compatibly() {
+        let base = StrategyFrameInput::new(1280, 720);
+        assert_eq!(base.prev_view_proj, None);
+        assert_eq!(base.jitter_ndc, [0.0, 0.0]);
+        assert_eq!(base.prev_jitter_ndc, [0.0, 0.0]);
+        assert!(!base.has_valid_camera_history());
+
+        let identity = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let with_hist = base
+            .clone()
+            .with_prev_view_proj(Some(identity))
+            .with_jitter_ndc([0.001, -0.002], [-0.001, 0.002]);
+        assert!(with_hist.has_valid_camera_history());
+        assert_eq!(with_hist.jitter_ndc, [0.001, -0.002]);
+        assert_eq!(with_hist.prev_jitter_ndc, [-0.001, 0.002]);
+
+        let mut legacy_val = serde_json::to_value(&base).expect("serialize input");
+        let obj = legacy_val.as_object_mut().expect("object");
+        obj.remove("prev_view_proj");
+        obj.remove("jitter_ndc");
+        obj.remove("prev_jitter_ndc");
+        let decoded: StrategyFrameInput =
+            serde_json::from_value(legacy_val).expect("deserialize legacy input");
+        assert_eq!(decoded.prev_view_proj, None);
+        assert_eq!(decoded.jitter_ndc, [0.0, 0.0]);
+        assert_eq!(decoded.prev_jitter_ndc, [0.0, 0.0]);
     }
 }

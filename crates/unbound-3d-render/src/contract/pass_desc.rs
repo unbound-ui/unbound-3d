@@ -9,6 +9,7 @@ use core::ops::{BitAnd, BitOr};
 use serde::{Deserialize, Serialize};
 use unbound_3d_core::{MaterialHandle, RenderLayerMask};
 
+use crate::batching::RenderPassBucket;
 use crate::contract::bindless::BindlessBufferHandle;
 use crate::contract::shader_pipeline::ShaderPipelineHandle;
 use crate::error::{RenderError, RenderResult};
@@ -527,15 +528,40 @@ pub struct DrawCommand {
     pub primitive: DrawPrimitive,
 }
 
+/// 可筛选实例绘制原语的确定性排序模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum DrawSortMode {
+    /// 状态/合批优先（按 `mesh_id`、`effective_material`、队列键与 `instance_id` 聚类，最小化绑定切换）。
+    #[default]
+    BatchCoherent,
+    /// 从近到远深度优先（配合 [`crate::batching::DrawSortKey`] 提升不透明 / AlphaTest Early-Z 裁剪率）。
+    FrontToBack,
+    /// 从远到近深度优先（配合 [`crate::batching::DrawSortKey`] 严格保证半透明混合画家算法顺序）。
+    BackToFront,
+}
+
 /// 画风中立的灵活绘制原语枚举。
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DrawPrimitive {
-    /// 按 64 位 [`RenderLayerMask`] 筛选可渲染实例并批量绘制。
+    /// 按 64 位 [`RenderLayerMask`] 筛选可渲染实例并批量绘制（向后兼容默认状态优先合批）。
     FilteredInstances {
         /// Pass 过滤掩码（仅保留 `instance.mask & layer_mask != 0` 的实例）。
         layer_mask: RenderLayerMask,
         /// 可选通用材质覆盖句柄（`None` 表示沿用实例自身材质句柄）。
         material_override: Option<MaterialHandle>,
+    },
+    /// 按 64 位 [`RenderLayerMask`]、可选三队列 [`RenderPassBucket`] 与 [`DrawSortMode`] 确定性排序后批量绘制。
+    FilteredSortedInstances {
+        /// Pass 过滤掩码（仅保留 `instance.mask & layer_mask != 0` 的实例）。
+        layer_mask: RenderLayerMask,
+        /// 可选通用材质覆盖句柄（`None` 表示沿用实例自身材质句柄）。
+        material_override: Option<MaterialHandle>,
+        /// 可选三队列渲染桶过滤（`None` 表示保留全部桶，`Some(bucket)` 仅保留匹配桶）。
+        #[serde(default)]
+        pass_bucket: Option<RenderPassBucket>,
+        /// 确定性绘制排序模式（默认 [`DrawSortMode::BatchCoherent`]）。
+        #[serde(default)]
+        sort_mode: DrawSortMode,
     },
     /// 无顶点缓冲全屏三角形（由顶点着色器按 `VertexIndex` 生成，常用于后处理与合成）。
     FullscreenTriangle,
@@ -572,6 +598,25 @@ pub enum DrawPrimitive {
         /// 每次绘制指令的字节步长。
         stride_bytes: u32,
     },
+}
+
+impl DrawPrimitive {
+    /// 构造带三队列桶过滤与排序模式的 [`DrawPrimitive::FilteredSortedInstances`]。
+    #[inline]
+    #[must_use]
+    pub const fn filtered_sorted_instances(
+        layer_mask: RenderLayerMask,
+        material_override: Option<MaterialHandle>,
+        pass_bucket: Option<RenderPassBucket>,
+        sort_mode: DrawSortMode,
+    ) -> Self {
+        Self::FilteredSortedInstances {
+            layer_mask,
+            material_override,
+            pass_bucket,
+            sort_mode,
+        }
+    }
 }
 
 /// Compute 调度指令。

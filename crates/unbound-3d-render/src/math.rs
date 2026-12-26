@@ -261,7 +261,8 @@ pub fn look_at_rh(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> Mat4Array {
 
 /// 构建右手坐标系、标准深度范围 `[0, 1]`（`near -> 0.0, far -> 1.0`）的透视投影矩阵。
 ///
-/// 配合 Vulkan 负视口高度（`height = -h`）使用，使世界 `+Y` 映射至图像顶部且保持逆时针正面绕序。
+/// 底座固定采用正高度 Vulkan 视口（`x = 0, y = 0, width = +w, height = +h`），
+/// 屏幕 UV 与 NDC 平面坐标一一对应（`ndc_to_uv(ndc) = ndc * 0.5 + 0.5`，无额外 Y 翻转）。
 #[must_use]
 pub fn perspective_rh_zo(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Mat4Array {
     let safe_aspect = sanitize_aspect(aspect);
@@ -451,6 +452,145 @@ pub fn camera_view_and_proj_glam(camera: &CameraState, aspect: f32) -> (GlamMat4
 #[must_use]
 pub fn camera_view_proj_glam(camera: &CameraState, aspect: f32) -> GlamMat4 {
     camera_view_and_proj_glam(camera, aspect).1
+}
+
+/// 将列主序 4x4 矩阵与四维列向量相乘（`m * v`）。
+#[inline]
+#[must_use]
+fn mul_mat4_vec4(m: Mat4Array, v: [f32; 4]) -> [f32; 4] {
+    [
+        canonicalize_zero(m[0][0] * v[0] + m[1][0] * v[1] + m[2][0] * v[2] + m[3][0] * v[3]),
+        canonicalize_zero(m[0][1] * v[0] + m[1][1] * v[1] + m[2][1] * v[2] + m[3][1] * v[3]),
+        canonicalize_zero(m[0][2] * v[0] + m[1][2] * v[1] + m[2][2] * v[2] + m[3][2] * v[3]),
+        canonicalize_zero(m[0][3] * v[0] + m[1][3] * v[1] + m[2][3] * v[2] + m[3][3] * v[3]),
+    ]
+}
+
+/// 将 NDC 平面坐标（`[-1, 1]`）映射至屏幕 UV（`[0, 1]`）。
+///
+/// 与 `unbound.camera::ndc_to_uv` 严格同构：基于正高度 Vulkan 视口（`height = +h`），不执行 Y 翻转。
+#[inline]
+#[must_use]
+pub fn ndc_to_uv(ndc_xy: [f32; 2]) -> [f32; 2] {
+    [
+        canonicalize_zero(ndc_xy[0] * 0.5 + 0.5),
+        canonicalize_zero(ndc_xy[1] * 0.5 + 0.5),
+    ]
+}
+
+/// 将屏幕 UV（`[0, 1]`）反映射至 NDC 平面坐标（`[-1, 1]`）。
+///
+/// 与 `unbound.camera::uv_to_ndc` 严格同构：基于正高度 Vulkan 视口（`height = +h`），不执行 Y 翻转。
+#[inline]
+#[must_use]
+pub fn uv_to_ndc(uv: [f32; 2]) -> [f32; 2] {
+    [
+        canonicalize_zero(uv[0] * 2.0 - 1.0),
+        canonicalize_zero(uv[1] * 2.0 - 1.0),
+    ]
+}
+
+/// 根据屏幕 UV（`[0, 1]`）与 Reverse-Z NDC 深度（近平面 `1.0`、远平面 `0.0`）重建世界空间坐标。
+///
+/// 与 `unbound.camera::reconstruct_world_pos` 严格同构。
+#[must_use]
+pub fn reconstruct_world_pos(inv_view_proj: Mat4Array, uv: [f32; 2], ndc_depth: f32) -> [f32; 3] {
+    let ndc_xy = uv_to_ndc(uv);
+    let world = mul_mat4_vec4(inv_view_proj, [ndc_xy[0], ndc_xy[1], ndc_depth, 1.0]);
+    let sign_w = if world[3] < 0.0 { -1.0 } else { 1.0 };
+    let safe_w = world[3].abs().max(1e-6) * sign_w;
+    [
+        canonicalize_zero(world[0] / safe_w),
+        canonicalize_zero(world[1] / safe_w),
+        canonicalize_zero(world[2] / safe_w),
+    ]
+}
+
+/// 根据屏幕 UV（`[0, 1]`）与 Reverse-Z NDC 深度（近平面 `1.0`、远平面 `0.0`）重建观察空间坐标。
+///
+/// 与 `unbound.camera::reconstruct_view_pos` 严格同构。
+#[must_use]
+pub fn reconstruct_view_pos(
+    view: Mat4Array,
+    inv_view_proj: Mat4Array,
+    uv: [f32; 2],
+    ndc_depth: f32,
+) -> [f32; 3] {
+    let world_pos = reconstruct_world_pos(inv_view_proj, uv, ndc_depth);
+    let view_pos = mul_mat4_vec4(view, [world_pos[0], world_pos[1], world_pos[2], 1.0]);
+    [view_pos[0], view_pos[1], view_pos[2]]
+}
+
+/// 将世界空间法线变换至观察空间并安全归一化（`view` 为刚体正交视图矩阵）。
+///
+/// 与 `unbound.camera::world_to_view_normal` 严格同构。
+#[must_use]
+pub fn world_to_view_normal(view: Mat4Array, world_normal: [f32; 3]) -> [f32; 3] {
+    let vx =
+        view[0][0] * world_normal[0] + view[1][0] * world_normal[1] + view[2][0] * world_normal[2];
+    let vy =
+        view[0][1] * world_normal[0] + view[1][1] * world_normal[1] + view[2][1] * world_normal[2];
+    let vz =
+        view[0][2] * world_normal[0] + view[1][2] * world_normal[1] + view[2][2] * world_normal[2];
+    normalize3([vx, vy, vz], [0.0, 0.0, 1.0])
+}
+
+/// 由未抖动（unjittered）当前帧与上一帧裁剪空间坐标计算屏幕 UV 运动矢量。
+///
+/// 跨阶段统一符号契约：`mv = curr_uv - prev_uv`（即 `prev_uv = curr_uv - mv`），与 R4 TAA 100% 对齐；
+/// 与 `unbound.camera::compute_motion_vector_from_clip` 严格同构。
+#[must_use]
+pub fn compute_motion_vector_from_clip(
+    curr_unjittered_clip: [f32; 4],
+    prev_unjittered_clip: [f32; 4],
+) -> [f32; 2] {
+    if !curr_unjittered_clip[3].is_finite()
+        || !prev_unjittered_clip[3].is_finite()
+        || curr_unjittered_clip[3].abs() <= 1e-6
+        || prev_unjittered_clip[3].abs() <= 1e-6
+    {
+        return [0.0, 0.0];
+    }
+    let curr_uv = ndc_to_uv([
+        curr_unjittered_clip[0] / curr_unjittered_clip[3],
+        curr_unjittered_clip[1] / curr_unjittered_clip[3],
+    ]);
+    let prev_uv = ndc_to_uv([
+        prev_unjittered_clip[0] / prev_unjittered_clip[3],
+        prev_unjittered_clip[1] / prev_unjittered_clip[3],
+    ]);
+    let dx = curr_uv[0] - prev_uv[0];
+    let dy = curr_uv[1] - prev_uv[1];
+    if dx.is_finite() && dy.is_finite() {
+        [canonicalize_zero(dx), canonicalize_zero(dy)]
+    } else {
+        [0.0, 0.0]
+    }
+}
+
+/// 由未抖动当前/历史视图投影矩阵与世界空间位置计算屏幕 UV 运动矢量。
+///
+/// 跨阶段统一符号契约：`mv = curr_uv - prev_uv`（即 `prev_uv = curr_uv - mv`），
+/// 均基于未抖动 `unjittered_curr_vp` 与 `unjittered_prev_vp`。
+/// - 首帧或无相机历史（`unjittered_prev_vp == None`）安全回退为零速度 `[0.0, 0.0]`；
+/// - 静态物体无历史位置（`prev_world_pos == None`）自动复用 `curr_world_pos`。
+#[must_use]
+pub fn compute_motion_vector(
+    unjittered_curr_vp: Mat4Array,
+    unjittered_prev_vp: Option<Mat4Array>,
+    curr_world_pos: [f32; 3],
+    prev_world_pos: Option<[f32; 3]>,
+) -> [f32; 2] {
+    let Some(prev_vp) = unjittered_prev_vp else {
+        return [0.0, 0.0];
+    };
+    let prev_pos = prev_world_pos.unwrap_or(curr_world_pos);
+    let curr_clip = mul_mat4_vec4(
+        unjittered_curr_vp,
+        [curr_world_pos[0], curr_world_pos[1], curr_world_pos[2], 1.0],
+    );
+    let prev_clip = mul_mat4_vec4(prev_vp, [prev_pos[0], prev_pos[1], prev_pos[2], 1.0]);
+    compute_motion_vector_from_clip(curr_clip, prev_clip)
 }
 
 #[cfg(test)]
@@ -719,5 +859,151 @@ mod tests {
         assert_eq!(bytemuck::bytes_of(&p1), bytemuck::bytes_of(&p2));
         assert_eq!(bytemuck::bytes_of(&o1), bytemuck::bytes_of(&o2));
         assert_eq!(d1.to_bits(), d2.to_bits());
+    }
+
+    #[test]
+    fn positive_viewport_reverse_z_reconstruction_normals_and_motion_vector_contract() {
+        // 正高度 Vulkan 视口下 ndc_to_uv / uv_to_ndc 不做 Y 翻转且严格可逆。
+        for ndc in [
+            [-1.0_f32, -1.0],
+            [0.0, 0.0],
+            [1.0, 1.0],
+            [-0.4, 0.75],
+            [0.65, -0.25],
+        ] {
+            let uv = super::ndc_to_uv(ndc);
+            let recovered = super::uv_to_ndc(uv);
+            assert!((recovered[0] - ndc[0]).abs() < 1e-6);
+            assert!((recovered[1] - ndc[1]).abs() < 1e-6);
+        }
+        assert_eq!(super::ndc_to_uv([-1.0, -1.0]), [0.0, 0.0]);
+        assert_eq!(super::ndc_to_uv([1.0, 1.0]), [1.0, 1.0]);
+
+        // Reverse-Z 世界/观察空间重建往返（透视 + 正交）。
+        let eye = glam::Vec3::new(1.5, 2.5, 6.0);
+        let target = glam::Vec3::new(0.0, 0.5, 0.0);
+        let view_glam = super::look_at_rh_glam(eye, target, glam::Vec3::Y);
+        let proj_glam = super::perspective_rh_zo_reverse_z_glam(
+            core::f32::consts::FRAC_PI_3,
+            16.0 / 9.0,
+            0.1,
+            200.0,
+        );
+        let vp_glam = proj_glam * view_glam;
+        let inv_vp = vp_glam.inverse().to_cols_array_2d();
+        let view_arr = view_glam.to_cols_array_2d();
+        let vp_arr = vp_glam.to_cols_array_2d();
+
+        let sample_world = glam::Vec3::new(-0.8, 1.2, -1.5);
+        let clip = vp_glam * sample_world.extend(1.0);
+        let ndc = clip.truncate() / clip.w;
+        assert!(ndc.z > 0.0 && ndc.z < 1.0);
+        let uv = super::ndc_to_uv([ndc.x, ndc.y]);
+
+        let rec_world = super::reconstruct_world_pos(inv_vp, uv, ndc.z);
+        for (i, (&got, &expected)) in rec_world
+            .iter()
+            .zip(sample_world.to_array().iter())
+            .enumerate()
+        {
+            assert!(
+                (got - expected).abs() < 1e-4,
+                "world pos mismatch axis {i}: expected {expected}, got {got}"
+            );
+        }
+
+        let expected_view = (view_glam * sample_world.extend(1.0)).truncate();
+        let rec_view = super::reconstruct_view_pos(view_arr, inv_vp, uv, ndc.z);
+        for (i, (&got, &expected)) in rec_view
+            .iter()
+            .zip(expected_view.to_array().iter())
+            .enumerate()
+        {
+            assert!(
+                (got - expected).abs() < 1e-4,
+                "view pos mismatch axis {i}: expected {expected}, got {got}"
+            );
+        }
+
+        // 世界法线 -> 观察空间法线保持单位长度与正交变换一致性。
+        let world_n = super::normalize3([0.3, 0.8, -0.5], [0.0, 1.0, 0.0]);
+        let view_n = super::world_to_view_normal(view_arr, world_n);
+        let len = (super::dot3(view_n, view_n)).sqrt();
+        assert!((len - 1.0).abs() < 1e-5);
+        assert_eq!(
+            super::world_to_view_normal(view_arr, [0.0, 0.0, 0.0]),
+            [0.0, 0.0, 1.0]
+        );
+
+        // Motion Vector 符号契约：mv = curr_uv - prev_uv（即 prev_uv = curr_uv - mv）。
+        // 1) 首帧无历史矩阵 -> 零速度。
+        assert_eq!(
+            super::compute_motion_vector(vp_arr, None, sample_world.to_array(), None),
+            [0.0, 0.0]
+        );
+
+        // 2) 静态相机、物体沿世界 +X 移动 -> curr_uv.x > prev_uv.x => mv.x > 0 且 curr_uv - mv == prev_uv。
+        let prev_world = glam::Vec3::new(-0.5, 0.5, 0.0);
+        let curr_world = glam::Vec3::new(0.5, 0.5, 0.0);
+        let prev_clip = vp_glam * prev_world.extend(1.0);
+        let curr_clip = vp_glam * curr_world.extend(1.0);
+        let prev_uv = super::ndc_to_uv([prev_clip.x / prev_clip.w, prev_clip.y / prev_clip.w]);
+        let curr_uv = super::ndc_to_uv([curr_clip.x / curr_clip.w, curr_clip.y / curr_clip.w]);
+        let mv_obj = super::compute_motion_vector(
+            vp_arr,
+            Some(vp_arr),
+            curr_world.to_array(),
+            Some(prev_world.to_array()),
+        );
+        assert!(
+            mv_obj[0] > 0.0,
+            "expected mv.x > 0 for +X motion, got {mv_obj:?}"
+        );
+        assert!(((curr_uv[0] - mv_obj[0]) - prev_uv[0]).abs() < 1e-6);
+        assert!(((curr_uv[1] - mv_obj[1]) - prev_uv[1]).abs() < 1e-6);
+
+        // 3) 静态物体、相机向右平移（+X）-> 物体在屏幕上向左移动 => curr_uv.x < prev_uv.x => mv.x < 0。
+        let curr_view = super::look_at_rh_glam(
+            eye + glam::Vec3::new(1.0, 0.0, 0.0),
+            target + glam::Vec3::new(1.0, 0.0, 0.0),
+            glam::Vec3::Y,
+        );
+        let curr_vp_glam = proj_glam * curr_view;
+        let mv_cam = super::compute_motion_vector(
+            curr_vp_glam.to_cols_array_2d(),
+            Some(vp_arr),
+            sample_world.to_array(),
+            None,
+        );
+        assert!(
+            mv_cam[0] < 0.0,
+            "expected mv.x < 0 when camera pans right, got {mv_cam:?}"
+        );
+
+        // 4) 退化裁剪坐标 w == 0 安全回退零速度。
+        assert_eq!(
+            super::compute_motion_vector_from_clip([0.5, 0.5, 0.5, 0.0], [0.5, 0.5, 0.5, 1.0]),
+            [0.0, 0.0]
+        );
+    }
+
+    #[test]
+    fn camera_slang_module_exports_cpu_parity_symbols_and_motion_vector_sign_contract() {
+        let slang_src = include_str!("../shaders/modules/unbound/camera.slang");
+        for symbol in [
+            "public float2 ndc_to_uv(",
+            "public float2 uv_to_ndc(",
+            "public float3 reconstruct_world_pos(",
+            "public float3 reconstruct_view_pos(",
+            "public float3 world_to_view_normal(",
+            "public float2 compute_motion_vector_from_clip(",
+            "public float2 compute_motion_vector(",
+            "return curr_uv - prev_uv;",
+        ] {
+            assert!(
+                slang_src.contains(symbol),
+                "camera.slang missing required R2 contract symbol: {symbol}"
+            );
+        }
     }
 }

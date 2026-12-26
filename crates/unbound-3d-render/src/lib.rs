@@ -46,13 +46,14 @@ pub use contract::{
     BindlessTextureHandle, BlendFactor, BlendOp, BlendState, CanvasDesc, CanvasDimension,
     CanvasExtent, CanvasFormat, CanvasId, CanvasLifetime, CanvasUsage, ColorAttachmentDesc,
     ColorWriteMask, CompareOp, ComputePipelineDesc, DepthState, DepthStencilAttachmentDesc,
-    DispatchComputeCommand, DrawCommand, DrawPrimitive, FrameGeneration, GraphicsPipelineDesc,
-    LoadOp, MaterialHandle, OutputColorContract, PassCommand, PassDesc, PassKind,
-    PassResourceAccess, PassResourceBinding, PolygonMode, PrimitiveTopology, RenderLayerMask,
-    RenderStrategy, ShaderBindingDesc, ShaderBindingKind, ShaderModuleDesc, ShaderPipelineCacheKey,
-    ShaderPipelineDesc, ShaderPipelineHandle, ShaderReflectionDesc, ShaderStage, StencilFaceState,
-    StencilOp, StencilState, StoreOp, StrategyFrameInput, StrategyFramePlan, VertexAttributeDesc,
-    VertexAttributeFormat, VertexBindingDesc, VertexInputLayout,
+    DispatchComputeCommand, DrawCommand, DrawPrimitive, DrawSortMode, FrameGeneration,
+    GraphicsPipelineDesc, LoadOp, MaterialHandle, OutputColorContract, PassCommand, PassDesc,
+    PassKind, PassResourceAccess, PassResourceBinding, PolygonMode, PrimitiveTopology,
+    RenderLayerMask, RenderStrategy, ShaderBindingDesc, ShaderBindingKind, ShaderModuleDesc,
+    ShaderPipelineCacheKey, ShaderPipelineDesc, ShaderPipelineHandle, ShaderReflectionDesc,
+    ShaderStage, StencilFaceState, StencilOp, StencilState, StoreOp, StrategyFrameInput,
+    StrategyFramePlan, VertexAttributeDesc, VertexAttributeFormat, VertexBindingDesc,
+    VertexInputLayout,
 };
 pub use debug_draw::{DEFAULT_DEBUG_LAYER, DebugWireframeQueue};
 pub use diagnostics::{
@@ -62,9 +63,9 @@ pub use diagnostics::{
 pub use draw_primitives::{
     DrawExecutionStats, DrawResourceResolver, FilteredDrawBatch, FilteredInstancePlan,
     FilteredInstanceSource, MeshDrawBinding, RenderableInstanceEntry, SimpleDrawResourceTable,
-    filter_and_batch_by_layer, filter_scene_instances_by_layer, record_dispatch_compute,
-    record_draw_command, record_draw_primitive, validate_indirect_draw_params,
-    validate_push_constant_slice,
+    SortedInstanceMetadata, filter_and_batch_by_layer, filter_and_sort_instances,
+    filter_scene_instances_by_layer, record_dispatch_compute, record_draw_command,
+    record_draw_primitive, validate_indirect_draw_params, validate_push_constant_slice,
 };
 pub use error::{RenderError, RenderResult};
 pub use headless::HeadlessDevice;
@@ -75,9 +76,10 @@ pub use instancing::{
 };
 pub use math::{
     Mat4Array, camera_view_and_proj, camera_view_and_proj_glam, camera_view_proj_glam,
-    canonicalize_mat4, canonicalize_zero, look_at_rh_glam, orthographic_rh_zo_glam,
-    orthographic_rh_zo_reverse_z_glam, perspective_rh_zo_glam, perspective_rh_zo_reverse_z_glam,
-    viewport_aspect,
+    canonicalize_mat4, canonicalize_zero, compute_motion_vector, compute_motion_vector_from_clip,
+    look_at_rh_glam, ndc_to_uv, orthographic_rh_zo_glam, orthographic_rh_zo_reverse_z_glam,
+    perspective_rh_zo_glam, perspective_rh_zo_reverse_z_glam, reconstruct_view_pos,
+    reconstruct_world_pos, uv_to_ndc, viewport_aspect, world_to_view_normal,
 };
 pub use mesh_gpu::{DEFAULT_VBO_RING_LEN, GpuMesh, compute_submesh_draw_order};
 pub use offscreen_qa::{

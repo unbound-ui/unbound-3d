@@ -10,6 +10,7 @@ use unbound_3d_core::{
     resolve_instance_world_bounds,
 };
 
+use crate::batching::RenderPassBucket;
 use crate::math::{canonicalize_mat4, canonicalize_zero};
 
 /// 多网格资源池中的稳定网格逻辑标识。
@@ -61,6 +62,12 @@ pub struct SceneInstance {
     /// 可选通用材质句柄（默认 [`MaterialHandle::INVALID`]，供自定义策略与 Bindless 材质池索引）。
     #[serde(default)]
     pub material_handle: MaterialHandle,
+    /// 上一帧世界模型变换矩阵（`None` 表示首帧或静止回退，避免跳变伪影）。
+    #[serde(default)]
+    pub prev_model_matrix: Option<[[f32; 4]; 4]>,
+    /// 实例所属三队列渲染排序桶（默认 [`RenderPassBucket::Opaque`]）。
+    #[serde(default)]
+    pub pass_bucket: RenderPassBucket,
 }
 
 impl SceneInstance {
@@ -89,6 +96,8 @@ impl SceneInstance {
             bounds_mode: BoundsMode::ConservativeStatic { padding: 0.0 },
             layer_mask: RenderLayerMask::DEFAULT,
             material_handle: MaterialHandle::INVALID,
+            prev_model_matrix: None,
+            pass_bucket: RenderPassBucket::Opaque,
         }
     }
 
@@ -153,11 +162,54 @@ impl SceneInstance {
         self
     }
 
+    /// 设置上一帧世界模型变换矩阵（原始列主序数组，`None` 表示无历史回退）。
+    #[must_use]
+    pub const fn with_prev_model_matrix(
+        mut self,
+        prev_model_matrix: Option<[[f32; 4]; 4]>,
+    ) -> Self {
+        self.prev_model_matrix = prev_model_matrix;
+        self
+    }
+
+    /// 使用 `glam::Mat4` 设置上一帧世界模型变换矩阵。
+    #[must_use]
+    pub fn with_prev_model_mat4(mut self, prev_model_matrix: Mat4) -> Self {
+        self.prev_model_matrix = Some(prev_model_matrix.to_cols_array_2d());
+        self
+    }
+
+    /// 设置实例所属三队列渲染排序桶（[`RenderPassBucket`]）。
+    #[must_use]
+    pub const fn with_pass_bucket(mut self, pass_bucket: RenderPassBucket) -> Self {
+        self.pass_bucket = pass_bucket;
+        self
+    }
+
     /// 以 `glam::Mat4` 读取模型变换矩阵。
     #[inline]
     #[must_use]
     pub fn model_mat4(&self) -> Mat4 {
         Mat4::from_cols_array_2d(&self.model_matrix)
+    }
+
+    /// 以 `glam::Mat4` 读取上一帧模型变换矩阵（若未设置或含非有限值则返回 `None`）。
+    #[inline]
+    #[must_use]
+    pub fn prev_model_mat4(&self) -> Option<Mat4> {
+        let m = self.prev_model_matrix?;
+        if m.iter().flatten().all(|v| v.is_finite()) {
+            Some(Mat4::from_cols_array_2d(&canonicalize_mat4(m)))
+        } else {
+            None
+        }
+    }
+
+    /// 返回生效的上一帧模型变换矩阵；无历史或含非有限值时安全回退至当前帧 `model_mat4()`（零速度）。
+    #[inline]
+    #[must_use]
+    pub fn effective_prev_model_mat4(&self) -> Mat4 {
+        self.prev_model_mat4().unwrap_or_else(|| self.model_mat4())
     }
 
     /// 转换为严格 96 字节对齐的 GPU 实例缓冲记录（自动消毒非有限浮点值）。
@@ -815,5 +867,41 @@ mod tests {
         );
         // 阴影视口：id 1、id 2 可见（id 0 被剔除，id 3 关闭了阴影投射）。
         assert_eq!(shadow_vis, 2);
+    }
+
+    #[test]
+    fn scene_instance_history_and_pass_bucket_default_and_fallback_safely() {
+        use crate::batching::RenderPassBucket;
+
+        let curr = Mat4::from_translation(Vec3::new(3.0, 1.0, -2.0));
+        let prev = Mat4::from_translation(Vec3::new(2.0, 1.0, -2.0));
+        let inst = SceneInstance::new(42, MeshId(7), curr);
+        assert_eq!(inst.prev_model_matrix, None);
+        assert_eq!(inst.pass_bucket, RenderPassBucket::Opaque);
+        assert_eq!(inst.effective_prev_model_mat4(), curr);
+
+        let with_hist = inst
+            .with_prev_model_mat4(prev)
+            .with_pass_bucket(RenderPassBucket::Transparent);
+        assert_eq!(with_hist.prev_model_mat4(), Some(prev));
+        assert_eq!(with_hist.effective_prev_model_mat4(), prev);
+        assert_eq!(with_hist.pass_bucket, RenderPassBucket::Transparent);
+
+        // 非有限历史矩阵必须安全回退为当前帧矩阵。
+        let mut nan_prev = prev.to_cols_array_2d();
+        nan_prev[0][0] = f32::NAN;
+        let broken = inst.with_prev_model_matrix(Some(nan_prev));
+        assert_eq!(broken.prev_model_mat4(), None);
+        assert_eq!(broken.effective_prev_model_mat4(), curr);
+
+        // 缺少新字段的旧版 JSON 必须向后兼容反序列化。
+        let mut value = serde_json::to_value(inst).expect("serialize scene instance");
+        let obj = value.as_object_mut().expect("object");
+        obj.remove("prev_model_matrix");
+        obj.remove("pass_bucket");
+        let decoded: SceneInstance =
+            serde_json::from_value(value).expect("deserialize legacy scene instance");
+        assert_eq!(decoded.prev_model_matrix, None);
+        assert_eq!(decoded.pass_bucket, RenderPassBucket::Opaque);
     }
 }

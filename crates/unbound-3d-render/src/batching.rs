@@ -5,7 +5,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use unbound_3d_core::{Aabb, LodHysteresisSelector, RenderLayerMask, Vec3, ViewFrustumPlanes};
+use serde::{Deserialize, Serialize};
+use unbound_3d_core::{
+    Aabb, AlphaMode, LodHysteresisSelector, RenderLayerMask, Vec3, ViewFrustumPlanes,
+};
 
 use crate::instancing::MeshId;
 
@@ -13,7 +16,9 @@ use crate::instancing::MeshId;
 pub const MAX_LOD_LEVELS: usize = 4;
 
 /// 渲染通道排序桶，控制粗粒度绘制顺序与深度排序方向。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 #[repr(u8)]
 pub enum RenderPassBucket {
     /// 不透明几何体：优先按状态（管线/材质/网格）聚类，再按从近到远深度排序以利 Early-Z。
@@ -26,6 +31,17 @@ pub enum RenderPassBucket {
 }
 
 impl RenderPassBucket {
+    /// 由核心材质 [`AlphaMode`] 映射至对应的三队列渲染排序桶。
+    #[inline]
+    #[must_use]
+    pub const fn from_alpha_mode(mode: AlphaMode) -> Self {
+        match mode {
+            AlphaMode::Opaque => Self::Opaque,
+            AlphaMode::Mask { .. } => Self::AlphaTest,
+            AlphaMode::Blend => Self::Transparent,
+        }
+    }
+
     #[inline]
     const fn from_bits(bits: u8) -> Self {
         match bits {
