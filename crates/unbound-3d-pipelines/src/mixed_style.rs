@@ -25,6 +25,10 @@ use crate::mixed_style_spv::{
     MIXED_OUTLINE_FRAG_SPV, MIXED_OUTLINE_VERT_SPV, MIXED_PBR_FRAG_SPV, MIXED_PBR_VERT_SPV,
     MIXED_TOON_FRAG_SPV, MIXED_TOON_VERT_SPV,
 };
+use crate::passes::depth_normal_prepass::{
+    PrepassStencilWriteGroup, STENCIL_SHADING_MODEL_PBR, STENCIL_SHADING_MODEL_TAG,
+    STENCIL_SHADING_MODEL_TOON, stencil_outline_exclude_test_state, stencil_test_bits_equal,
+};
 use crate::passes::{
     BloomTonemapConfig, BloomTonemapPart, CsmShadowConfig, CsmShadowPart, DepthNormalPrepassConfig,
     DepthNormalPrepassPart, GtaoCameraParams, GtaoPart, GtaoPassConfig, HeightFogPart,
@@ -187,6 +191,10 @@ pub struct MixedStyleConfig {
     pub hiz_config: Option<HiZPyramidConfig>,
     #[serde(default)]
     pub ssr_config: Option<SsrConfig>,
+    #[serde(default)]
+    pub outline_exclude_mask: RenderLayerMask,
+    #[serde(default)]
+    pub decal_receiver_mask: Option<RenderLayerMask>,
 }
 
 impl Default for MixedStyleConfig {
@@ -244,6 +252,8 @@ impl Default for MixedStyleConfig {
             gi_probe_bindings: GiProbeBindings::disabled(),
             hiz_config: None,
             ssr_config: None,
+            outline_exclude_mask: RenderLayerMask::EMPTY,
+            decal_receiver_mask: None,
         }
     }
 }
@@ -402,9 +412,11 @@ impl MixedStyleStrategy {
         config.sky_config.load_existing_color = true;
         config.validate()?;
 
-        let mut prepass_cfg = DepthNormalPrepassConfig::standard(config.layers.prepass_mask);
+        let mut prepass_cfg =
+            DepthNormalPrepassConfig::standard_with_stencil(config.layers.prepass_mask);
         prepass_cfg.front_face = FrontFace::Clockwise;
         prepass_cfg.capture_output = config.capture_output;
+        prepass_cfg.stencil_write_groups = build_mixed_style_stencil_groups(&config);
         let prepass = DepthNormalPrepassPart::new(prepass_cfg)?;
         let csm = CsmShadowPart::new(config.csm_config.clone())?;
         let gtao = GtaoPart::new(config.gtao_config.clone())?;
@@ -587,6 +599,7 @@ impl RenderStrategy for MixedStyleStrategy {
                 size_of::<MixedPbrPushConstants>() as u32,
                 CullMode::Back,
                 true,
+                stencil_test_bits_equal(STENCIL_SHADING_MODEL_TAG, STENCIL_SHADING_MODEL_PBR),
             );
             let pbr_push = MixedPbrPushConstants {
                 view_proj,
@@ -668,6 +681,7 @@ impl RenderStrategy for MixedStyleStrategy {
                 size_of::<MixedToonPushConstants>() as u32,
                 CullMode::Back,
                 true,
+                stencil_test_bits_equal(STENCIL_SHADING_MODEL_TAG, STENCIL_SHADING_MODEL_TOON),
             );
             let mut toon_commands = Vec::new();
             if self.config.toon_layer_overrides.is_empty() {
@@ -749,6 +763,7 @@ impl RenderStrategy for MixedStyleStrategy {
                 size_of::<MixedOutlinePushConstants>() as u32,
                 CullMode::Front,
                 false,
+                stencil_outline_exclude_test_state(),
             );
             let mat = &self.config.default_toon_material;
             let effective_width = if mat
@@ -956,13 +971,60 @@ impl RenderStrategy for MixedStyleStrategy {
     }
 }
 
+fn build_mixed_style_stencil_groups(config: &MixedStyleConfig) -> Vec<PrepassStencilWriteGroup> {
+    let decal_receivers = config.decal_receiver_mask.unwrap_or(config.layers.pbr_mask);
+    let outline_excl = config.outline_exclude_mask;
+    let prepass = config.layers.prepass_mask;
+    let pbr = prepass.intersection(config.layers.pbr_mask);
+    let toon = prepass.intersection(config.layers.toon_mask);
+    let other = prepass.difference(pbr.union(toon));
+
+    let mut groups = Vec::with_capacity(6);
+    let push_partition =
+        |groups: &mut Vec<PrepassStencilWriteGroup>, subset: RenderLayerMask, model_bits: u8| {
+            if subset.is_empty() {
+                return;
+            }
+            let recv = subset.intersection(decal_receivers);
+            let norecv = subset.difference(decal_receivers);
+            for (mask_part, receives_decals) in [(recv, true), (norecv, false)] {
+                if mask_part.is_empty() {
+                    continue;
+                }
+                let excl = mask_part.intersection(outline_excl);
+                let incl = mask_part.difference(outline_excl);
+                if !incl.is_empty() {
+                    groups.push(PrepassStencilWriteGroup::for_surface(
+                        incl,
+                        model_bits,
+                        receives_decals,
+                        false,
+                    ));
+                }
+                if !excl.is_empty() {
+                    groups.push(PrepassStencilWriteGroup::for_surface(
+                        excl,
+                        model_bits,
+                        receives_decals,
+                        true,
+                    ));
+                }
+            }
+        };
+
+    push_partition(&mut groups, pbr, STENCIL_SHADING_MODEL_PBR);
+    push_partition(&mut groups, toon, STENCIL_SHADING_MODEL_TOON);
+    push_partition(&mut groups, other, STENCIL_SHADING_MODEL_PBR);
+    groups
+}
+
 const fn shared_readonly_depth_attachment(depth_canvas: CanvasId) -> DepthStencilAttachmentDesc {
     DepthStencilAttachmentDesc {
         canvas: depth_canvas,
         depth_load_op: LoadOp::Load,
         depth_store_op: StoreOp::Store,
-        stencil_load_op: LoadOp::DontCare,
-        stencil_store_op: StoreOp::DontCare,
+        stencil_load_op: LoadOp::Load,
+        stencil_store_op: StoreOp::Store,
         read_only: true,
     }
 }
@@ -1009,6 +1071,7 @@ fn full_pbr_vertex_layout() -> VertexInputLayout {
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 fn register_layered_shading_pipeline(
     plan: &mut StrategyFramePlan,
     label: &str,
@@ -1017,6 +1080,7 @@ fn register_layered_shading_pipeline(
     push_constant_size: u32,
     cull_mode: CullMode,
     bind_shadow_and_ao: bool,
+    stencil_state: StencilState,
 ) -> ShaderPipelineHandle {
     let frag_bindings = if bind_shadow_and_ao {
         vec![
@@ -1075,10 +1139,10 @@ fn register_layered_shading_pipeline(
         cull_mode,
         front_face: FrontFace::Clockwise,
         depth_state: DepthState::REVERSE_Z_READ_ONLY,
-        stencil_state: StencilState::default(),
+        stencil_state,
         color_formats: vec![CanvasFormat::Rgba16Float],
         blend_states: vec![BlendState::OPAQUE],
-        depth_stencil_format: Some(CanvasFormat::D32Float),
+        depth_stencil_format: Some(CanvasFormat::D32FloatS8Uint),
         msaa_samples: 1,
         push_constant_size,
     }))

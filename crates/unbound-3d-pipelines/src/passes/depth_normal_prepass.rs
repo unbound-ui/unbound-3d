@@ -11,16 +11,120 @@ use unbound_3d_render::{
     LoadOp, MeshId, PassBufferAccess, PassBufferBinding, PassCommand, PassDesc, PassKind,
     PassResourceAccess, PassResourceBinding, PolygonMode, PrimitiveTopology, RenderError,
     RenderResult, ShaderModuleDesc, ShaderPipelineDesc, ShaderPipelineHandle, ShaderReflectionDesc,
-    ShaderStage, StencilState, StoreOp, StrategyFramePlan, VertexAttributeDesc,
-    VertexAttributeFormat, VertexBindingDesc, VertexInputLayout,
+    ShaderStage, StencilFaceState, StencilOp, StencilState, StoreOp, StrategyFramePlan,
+    VertexAttributeDesc, VertexAttributeFormat, VertexBindingDesc, VertexInputLayout,
 };
 
+pub use crate::passes::decal_cluster::STENCIL_RECEIVE_DECALS;
 use crate::passes::decal_cluster::decal_stencil_write_state;
 use crate::passes::hiz_occlusion_cull_spv::{
     PREPASS_INSTANCED_FRAG_SPV, PREPASS_INSTANCED_VERT_SPV,
 };
 use crate::passes::shaders_spv::{PREPASS_DEPTH_NORMAL_FRAG_SPV, PREPASS_DEPTH_NORMAL_VERT_SPV};
 use crate::passes::standard_pbr_vertex_layout;
+
+pub const STENCIL_STYLIZED_OUTLINE_EXCLUDE: u8 = 0x02;
+pub const STENCIL_SHADING_MODEL_TAG: u8 = 0x0C;
+pub const STENCIL_SHADING_MODEL_PBR: u8 = 0x00;
+pub const STENCIL_SHADING_MODEL_TOON: u8 = 0x04;
+pub const STENCIL_BIT_TABLE_ALL_USED: u8 =
+    STENCIL_RECEIVE_DECALS | STENCIL_STYLIZED_OUTLINE_EXCLUDE | STENCIL_SHADING_MODEL_TAG;
+
+#[must_use]
+pub const fn stencil_write_bits(write_mask: u8, reference: u8) -> StencilState {
+    let face = StencilFaceState {
+        fail_op: StencilOp::Keep,
+        pass_op: StencilOp::Replace,
+        depth_fail_op: StencilOp::Keep,
+        compare_op: CompareOp::Always,
+        compare_mask: 0x00,
+        write_mask,
+        reference: reference & write_mask,
+    };
+    StencilState {
+        enabled: true,
+        front: face,
+        back: face,
+    }
+}
+
+#[must_use]
+pub const fn stencil_test_bits_equal(compare_mask: u8, reference: u8) -> StencilState {
+    let face = StencilFaceState {
+        fail_op: StencilOp::Keep,
+        pass_op: StencilOp::Keep,
+        depth_fail_op: StencilOp::Keep,
+        compare_op: CompareOp::Equal,
+        compare_mask,
+        write_mask: 0x00,
+        reference: reference & compare_mask,
+    };
+    StencilState {
+        enabled: true,
+        front: face,
+        back: face,
+    }
+}
+
+#[must_use]
+pub const fn stencil_outline_exclude_test_state() -> StencilState {
+    stencil_test_bits_equal(STENCIL_STYLIZED_OUTLINE_EXCLUDE, 0x00)
+}
+
+#[must_use]
+pub const fn stencil_shading_model_write_state(
+    shading_model_bits: u8,
+    receive_decals: bool,
+    exclude_outline: bool,
+) -> StencilState {
+    let mut reference = shading_model_bits & STENCIL_SHADING_MODEL_TAG;
+    if receive_decals {
+        reference |= STENCIL_RECEIVE_DECALS;
+    }
+    if exclude_outline {
+        reference |= STENCIL_STYLIZED_OUTLINE_EXCLUDE;
+    }
+    stencil_write_bits(STENCIL_BIT_TABLE_ALL_USED, reference)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PrepassStencilWriteGroup {
+    pub layer_mask: RenderLayerMask,
+    pub write_mask: u8,
+    pub reference: u8,
+}
+
+impl PrepassStencilWriteGroup {
+    #[must_use]
+    pub const fn new(layer_mask: RenderLayerMask, write_mask: u8, reference: u8) -> Self {
+        Self {
+            layer_mask,
+            write_mask,
+            reference: reference & write_mask,
+        }
+    }
+
+    #[must_use]
+    pub const fn for_surface(
+        layer_mask: RenderLayerMask,
+        shading_model_bits: u8,
+        receive_decals: bool,
+        exclude_outline: bool,
+    ) -> Self {
+        let mut reference = shading_model_bits & STENCIL_SHADING_MODEL_TAG;
+        if receive_decals {
+            reference |= STENCIL_RECEIVE_DECALS;
+        }
+        if exclude_outline {
+            reference |= STENCIL_STYLIZED_OUTLINE_EXCLUDE;
+        }
+        Self {
+            layer_mask,
+            write_mask: STENCIL_BIT_TABLE_ALL_USED,
+            reference,
+        }
+    }
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
@@ -253,6 +357,8 @@ pub struct DepthNormalPrepassConfig {
     pub default_surface_flags: SurfaceShadingFlags,
     #[serde(default)]
     pub decal_receiver_mask: Option<RenderLayerMask>,
+    #[serde(default)]
+    pub stencil_write_groups: Vec<PrepassStencilWriteGroup>,
 }
 
 impl DepthNormalPrepassConfig {
@@ -274,12 +380,26 @@ impl DepthNormalPrepassConfig {
             default_roughness: default_prepass_roughness(),
             default_surface_flags: default_prepass_surface_flags(),
             decal_receiver_mask: None,
+            stencil_write_groups: Vec::new(),
         }
+    }
+
+    #[must_use]
+    pub fn standard_with_stencil(layer_mask: RenderLayerMask) -> Self {
+        let mut cfg = Self::standard(layer_mask);
+        cfg.depth_format = CanvasFormat::D32FloatS8Uint;
+        cfg
     }
 
     #[must_use]
     pub const fn with_decal_receiver_mask(mut self, mask: Option<RenderLayerMask>) -> Self {
         self.decal_receiver_mask = mask;
+        self
+    }
+
+    #[must_use]
+    pub fn with_stencil_write_groups(mut self, groups: Vec<PrepassStencilWriteGroup>) -> Self {
+        self.stencil_write_groups = groups;
         self
     }
 
@@ -329,6 +449,20 @@ impl DepthNormalPrepassConfig {
                 "decal_receiver_mask requires a depth+stencil format (e.g. D32FloatS8Uint), got {:?}",
                 self.depth_format
             )));
+        }
+        if !self.stencil_write_groups.is_empty() && !self.depth_format.has_stencil() {
+            return Err(RenderError::InvalidInput(format!(
+                "stencil_write_groups requires a depth+stencil format (e.g. D32FloatS8Uint), got {:?}",
+                self.depth_format
+            )));
+        }
+        for (idx, group) in self.stencil_write_groups.iter().enumerate() {
+            if group.write_mask == 0 || group.write_mask == 0xFF {
+                return Err(RenderError::InvalidInput(format!(
+                    "stencil_write_groups[{idx}] write_mask must be a targeted non-zero bitmask (< 0xFF), got 0x{:02X}",
+                    group.write_mask
+                )));
+            }
         }
         Ok(())
     }
@@ -510,7 +644,32 @@ impl DepthNormalPrepassPart {
             })
         };
 
-        let (pipeline, commands) = if let Some(receiver_mask) = self.config.decal_receiver_mask {
+        let (pipeline, commands) = if !self.config.stencil_write_groups.is_empty() {
+            let mut draw_commands = Vec::with_capacity(self.config.stencil_write_groups.len());
+            let mut primary_pipeline = None;
+            for group in &self.config.stencil_write_groups {
+                let effective_layers = self.config.layer_mask.intersection(group.layer_mask);
+                if effective_layers.is_empty() {
+                    continue;
+                }
+                let group_pipe = plan.add_pipeline(make_pipeline_desc(stencil_write_bits(
+                    group.write_mask,
+                    group.reference,
+                )));
+                primary_pipeline.get_or_insert(group_pipe);
+                draw_commands.push(PassCommand::Draw(DrawCommand {
+                    pipeline: group_pipe,
+                    push_constants: push_bytes.clone(),
+                    primitive: DrawPrimitive::FilteredInstances {
+                        layer_mask: effective_layers,
+                        material_override: None,
+                    },
+                }));
+            }
+            let primary = primary_pipeline
+                .unwrap_or_else(|| plan.add_pipeline(make_pipeline_desc(StencilState::default())));
+            (primary, draw_commands)
+        } else if let Some(receiver_mask) = self.config.decal_receiver_mask {
             let receive_layers = self.config.layer_mask.intersection(receiver_mask);
             let exclude_layers = self.config.layer_mask.difference(receiver_mask);
             let mut draw_commands = Vec::with_capacity(2);

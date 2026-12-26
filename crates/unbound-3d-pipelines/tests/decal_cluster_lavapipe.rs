@@ -2249,7 +2249,7 @@ VsOut main(uint vid : SV_VertexID) {
 "#;
 
 const BUFFER_SYNC_VERIFY_FRAG_SLANG: &str = r#"
-import unbound_bindless;
+import unbound.decal_cluster;
 
 struct SyncVerifyPc {
     uint header_buffer_handle;
@@ -2261,12 +2261,17 @@ struct SyncVerifyPc {
 [[vk::push_constant]]
 ConstantBuffer<SyncVerifyPc> pc;
 
+[[vk::binding(2, 0)]]
+ByteAddressBuffer bindless_storage_buffers[];
+
 [shader("fragment")]
 float4 main([[vk::location(0)]] float2 uv : TEXCOORD0) : SV_Target0 {
-    uint header_word_base = pc.cluster_index * 2u;
-    uint offset = unbound_ssbo_load_u32(pc.header_buffer_handle, header_word_base);
-    uint count = unbound_ssbo_load_u32(pc.header_buffer_handle, header_word_base + 1u);
-    uint first_idx = count > 0u ? unbound_ssbo_load_u32(pc.index_buffer_handle, offset) : 0xFFFFu;
+    uint header_byte_base = pc.cluster_index * 8u;
+    uint offset = bindless_storage_buffers[NonUniformResourceIndex(pc.header_buffer_handle)].Load(header_byte_base);
+    uint count = bindless_storage_buffers[NonUniformResourceIndex(pc.header_buffer_handle)].Load(header_byte_base + 4u);
+    uint first_idx = count > 0u
+        ? bindless_storage_buffers[NonUniformResourceIndex(pc.index_buffer_handle)].Load(offset * 4u)
+        : 0xFFFFu;
     float has_hit = count > 0u ? 1.0 : 0.0;
     float is_decal_zero = (count > 0u && first_idx == 0u) ? 1.0 : 0.0;
     return float4(has_hit, is_decal_zero, 0.0, 1.0);
