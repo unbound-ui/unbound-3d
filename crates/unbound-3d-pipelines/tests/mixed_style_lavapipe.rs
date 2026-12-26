@@ -16,6 +16,25 @@ use unbound_3d_render::{
     SlangcCompileRequest, SlangcToolchain, StrategyFrameInput, builtin_slang_module_root,
 };
 
+fn slangc_is_required() -> bool {
+    std::env::var("UNBOUND_REQUIRE_SLANGC")
+        .map(|value| {
+            let trimmed = value.trim();
+            !trimmed.is_empty() && trimmed != "0"
+        })
+        .unwrap_or(false)
+}
+
+fn discover_slangc_or_skip() -> Option<SlangcToolchain> {
+    match SlangcToolchain::discover() {
+        Ok(toolchain) => Some(toolchain),
+        Err(err) if slangc_is_required() => {
+            panic!("UNBOUND_REQUIRE_SLANGC is set, but SlangcToolchain::discover() failed: {err}");
+        }
+        Err(_) => None,
+    }
+}
+
 fn build_quad(
     p0: [f32; 3],
     p1: [f32; 3],
@@ -369,7 +388,7 @@ fn mixed_style_lavapipe_zero_duplication_occlusion_and_toon_reception_weights() 
 
 #[test]
 fn toon_entry_shaders_compile_and_pass_spirv_val() {
-    let Ok(toolchain) = SlangcToolchain::discover() else {
+    let Some(toolchain) = discover_slangc_or_skip() else {
         return;
     };
 

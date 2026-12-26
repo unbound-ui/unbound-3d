@@ -18,6 +18,25 @@ use unbound_3d_render::{
     StrategyFramePlan, builtin_slang_module_root,
 };
 
+fn slangc_is_required() -> bool {
+    std::env::var("UNBOUND_REQUIRE_SLANGC")
+        .map(|value| {
+            let trimmed = value.trim();
+            !trimmed.is_empty() && trimmed != "0"
+        })
+        .unwrap_or(false)
+}
+
+fn discover_slangc_or_skip() -> Option<SlangcToolchain> {
+    match SlangcToolchain::discover() {
+        Ok(toolchain) => Some(toolchain),
+        Err(err) if slangc_is_required() => {
+            panic!("UNBOUND_REQUIRE_SLANGC is set, but SlangcToolchain::discover() failed: {err}");
+        }
+        Err(_) => None,
+    }
+}
+
 fn horizontal_quad(half_extent: f32, y_height: f32, z_center: f32) -> (Vec<PbrVertex>, Vec<u32>) {
     let normal = [0.0, 1.0, 0.0];
     let tangent = [1.0, 0.0, 0.0, 1.0];
@@ -416,7 +435,7 @@ fn csm_slang_module_and_shadow_shaders_are_style_neutral_and_compute_friendly() 
     assert!(shadow_skinned_src.contains("VsOutput main("));
     assert!(shadow_skinned_src.contains("VsOutput main_csm("));
 
-    let Ok(compiler) = SlangcToolchain::discover() else {
+    let Some(compiler) = discover_slangc_or_skip() else {
         return;
     };
 

@@ -70,6 +70,7 @@ apt_packages = [
 ]
 [partition.env]
 UNBOUND_TEST_GPU = "cpu"
+UNBOUND_REQUIRE_VVL = "1"
 
 [[partition]]
 name = "pipelines"
@@ -85,6 +86,7 @@ apt_packages = [
 ]
 [partition.env]
 UNBOUND_TEST_GPU = "cpu"
+UNBOUND_REQUIRE_VVL = "1"
 
 [[partition]]
 name = "host"
@@ -100,3 +102,4 @@ apt_packages = [
 ]
 [partition.env]
 UNBOUND_TEST_GPU = "cpu"
+UNBOUND_REQUIRE_VVL = "1"

@@ -21,6 +21,25 @@ const SURFACE_FLAG_RECEIVE_IBL: u32 = 1 << 3;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+fn slangc_is_required() -> bool {
+    std::env::var("UNBOUND_REQUIRE_SLANGC")
+        .map(|value| {
+            let trimmed = value.trim();
+            !trimmed.is_empty() && trimmed != "0"
+        })
+        .unwrap_or(false)
+}
+
+fn discover_slangc_or_skip() -> Option<SlangcToolchain> {
+    match SlangcToolchain::discover() {
+        Ok(toolchain) => Some(toolchain),
+        Err(err) if slangc_is_required() => {
+            panic!("UNBOUND_REQUIRE_SLANGC is set, but SlangcToolchain::discover() failed: {err}");
+        }
+        Err(_) => None,
+    }
+}
+
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 struct EvalParamsGpu {
@@ -245,9 +264,7 @@ impl HostBuffer {
 }
 
 fn compile_sh9_test_shader_spirv() -> Option<Vec<u32>> {
-    let Ok(toolchain) = SlangcToolchain::discover() else {
-        return None;
-    };
+    let toolchain = discover_slangc_or_skip()?;
     let unique = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let temp_dir = std::env::temp_dir().join(format!(
         "unbound_3d_sh9_test_{}_{}",
@@ -1044,7 +1061,7 @@ void main(uint3 gid : SV_DispatchThreadID) {
         dom_fallback: [f32; 4],
     }
 
-    let Ok(toolchain) = SlangcToolchain::discover() else {
+    let Some(toolchain) = discover_slangc_or_skip() else {
         return;
     };
     let unique = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);

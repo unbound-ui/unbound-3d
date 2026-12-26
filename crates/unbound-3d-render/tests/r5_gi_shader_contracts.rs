@@ -10,6 +10,25 @@ use unbound_3d_render::shader_toolchain::{
     SlangOptimizationLevel, SlangcCompileRequest, SlangcToolchain, builtin_slang_module_root,
 };
 
+fn slangc_is_required() -> bool {
+    std::env::var("UNBOUND_REQUIRE_SLANGC")
+        .map(|value| {
+            let trimmed = value.trim();
+            !trimmed.is_empty() && trimmed != "0"
+        })
+        .unwrap_or(false)
+}
+
+fn discover_slangc_or_skip() -> Option<SlangcToolchain> {
+    match SlangcToolchain::discover() {
+        Ok(toolchain) => Some(toolchain),
+        Err(err) if slangc_is_required() => {
+            panic!("UNBOUND_REQUIRE_SLANGC is set, but SlangcToolchain::discover() failed: {err}");
+        }
+        Err(_) => None,
+    }
+}
+
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, Default)]
 struct ContractGpuBvhNode {
@@ -284,7 +303,7 @@ fn r5_gi_slang_modules_are_binding_agnostic_and_export_frozen_symbols() {
 
 #[test]
 fn r5_gi_slang_contracts_compile_validate_spirv_and_match_reflection_layout() {
-    let Ok(toolchain) = SlangcToolchain::discover() else {
+    let Some(toolchain) = discover_slangc_or_skip() else {
         return;
     };
 
