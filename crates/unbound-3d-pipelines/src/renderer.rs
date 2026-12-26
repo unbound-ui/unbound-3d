@@ -13,8 +13,9 @@ use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use unbound_3d_core::{
     Aabb, AlphaMode, Bvh, CameraProjection, CameraState, CullMode, DebugShadingMode,
-    EnvironmentSource, FrameVertexUpdate, FrontFace, Frustum, LightingConfig, Mat3x4, MeshData,
-    PbrMaterial, RenderQualityTier,
+    EnvironmentSource, FrameVertexUpdate, FrontFace, Frustum, GpuLightBuffer, LightingConfig,
+    Mat3x4, MeshData, PbrMaterial, PointLightDesc, RenderLayerMask, RenderQualityTier,
+    SpotLightDesc,
 };
 
 use unbound_3d_render::diagnostics::{CullingDiagnostics, RenderDiagnosticsSnapshot};
@@ -39,8 +40,18 @@ use unbound_3d_render::texture::{TextureRgba8, TextureStore};
 use unbound_3d_render::vk_helpers::{
     DeviceContext, GpuBuffer, GpuImage, ImageDesc, create_shader_module, submit_one_time,
 };
+use unbound_3d_render::{
+    CanvasDesc, CanvasDimension, CanvasExtent, CanvasFormat, CanvasLifetime, CanvasUsage,
+    PassCommand, ShaderPipelineDesc, StrategyFramePlan,
+};
 
 use crate::ibl::ProceduralIblResources;
+use crate::passes::bloom_tonemap::{BloomTonemapConfig, BloomTonemapPart, MAX_BLOOM_MIP_LEVELS};
+use crate::passes::csm_shadow::{
+    CsmAtlasTile, CsmPcfKernel, CsmShadowConfig, CsmShadowUniform, compute_csm_atlas_tiles,
+    compute_csm_cascades_with_aspect,
+};
+use crate::passes::sky_atmosphere::{SkyAtmosphereConfig, SkyAtmospherePart};
 use crate::pipeline::{
     PbrPipelineSet, TonemapPipelineKey, build_shadow_pipeline, build_skinned_shadow_pipeline,
     build_tonemap_pipeline,
@@ -613,6 +624,240 @@ impl MaterialGpuTable {
     }
 }
 
+struct BloomTargets {
+    hdr_width: u32,
+    hdr_height: u32,
+    mip_levels: u32,
+    extents: Vec<(u32, u32)>,
+    down_mips: Vec<GpuImage>,
+    up_mips: Vec<GpuImage>,
+    pool: vk::DescriptorPool,
+    extract_set: vk::DescriptorSet,
+    down_sets: Vec<vk::DescriptorSet>,
+    up_sets: Vec<vk::DescriptorSet>,
+    composite_set: vk::DescriptorSet,
+}
+
+impl BloomTargets {
+    #[allow(clippy::too_many_arguments)]
+    fn create(
+        ctx: &DeviceContext,
+        hdr_width: u32,
+        hdr_height: u32,
+        requested_mip_levels: u32,
+        hdr_view: vk::ImageView,
+        hdr_sampler: vk::Sampler,
+        layout_1: vk::DescriptorSetLayout,
+        layout_2: vk::DescriptorSetLayout,
+    ) -> RenderResult<Self> {
+        let extents =
+            BloomTonemapPart::compute_mip_extents(hdr_width, hdr_height, requested_mip_levels);
+        let level_count = extents.len();
+        let mut down_mips = Vec::with_capacity(level_count);
+        for &(w, h) in &extents {
+            down_mips.push(GpuImage::new(
+                ctx,
+                ImageDesc {
+                    width: w,
+                    height: h,
+                    mip_levels: 1,
+                    array_layers: 1,
+                    format: vk::Format::R16G16B16A16_SFLOAT,
+                    samples: vk::SampleCountFlags::TYPE_1,
+                    usage: vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+                    view_type: vk::ImageViewType::TYPE_2D,
+                    flags: vk::ImageCreateFlags::empty(),
+                    aspect: vk::ImageAspectFlags::COLOR,
+                },
+            )?);
+        }
+
+        let up_count = level_count.saturating_sub(1);
+        let mut up_mips = Vec::with_capacity(up_count);
+        for &(w, h) in extents.iter().take(up_count) {
+            up_mips.push(GpuImage::new(
+                ctx,
+                ImageDesc {
+                    width: w,
+                    height: h,
+                    mip_levels: 1,
+                    array_layers: 1,
+                    format: vk::Format::R16G16B16A16_SFLOAT,
+                    samples: vk::SampleCountFlags::TYPE_1,
+                    usage: vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+                    view_type: vk::ImageViewType::TYPE_2D,
+                    flags: vk::ImageCreateFlags::empty(),
+                    aspect: vk::ImageAspectFlags::COLOR,
+                },
+            )?);
+        }
+
+        let single_sets_count = level_count; // 1 extract + (level_count - 1) downsample
+        let dual_sets_count = up_count + 1; // up_count upsample + 1 composite
+        let total_sets = (single_sets_count + dual_sets_count) as u32;
+        let total_sampled_images = (single_sets_count + dual_sets_count * 2) as u32;
+
+        let pool_sizes = [
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(total_sampled_images),
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::SAMPLER)
+                .descriptor_count(total_sets),
+        ];
+        let pool = unsafe {
+            ctx.device.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .max_sets(total_sets)
+                    .pool_sizes(&pool_sizes),
+                None,
+            )?
+        };
+
+        let mut layouts = Vec::with_capacity(total_sets as usize);
+        layouts.resize(single_sets_count, layout_1);
+        layouts.resize(total_sets as usize, layout_2);
+        let sets = unsafe {
+            ctx.device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(pool)
+                    .set_layouts(&layouts),
+            )?
+        };
+
+        let extract_set = sets[0];
+        let down_sets = sets[1..single_sets_count].to_vec();
+        let up_sets = sets[single_sets_count..single_sets_count + up_count].to_vec();
+        let composite_set = sets[single_sets_count + up_count];
+
+        let img_info = |view: vk::ImageView| {
+            vk::DescriptorImageInfo::default()
+                .image_view(view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        };
+        let sampler_info = vk::DescriptorImageInfo::default().sampler(hdr_sampler);
+
+        let extract_info = img_info(hdr_view);
+        let extract_writes = [
+            vk::WriteDescriptorSet::default()
+                .dst_set(extract_set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(std::slice::from_ref(&extract_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(extract_set)
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .image_info(std::slice::from_ref(&sampler_info)),
+        ];
+        unsafe { ctx.device.update_descriptor_sets(&extract_writes, &[]) };
+
+        for (i, &set) in down_sets.iter().enumerate() {
+            let src_info = img_info(down_mips[i].view);
+            let writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(std::slice::from_ref(&src_info)),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::SAMPLER)
+                    .image_info(std::slice::from_ref(&sampler_info)),
+            ];
+            unsafe { ctx.device.update_descriptor_sets(&writes, &[]) };
+        }
+
+        for i in (0..up_count).rev() {
+            let cur_info = img_info(down_mips[i].view);
+            let lower_view = if i + 1 == up_count {
+                down_mips[level_count - 1].view
+            } else {
+                up_mips[i + 1].view
+            };
+            let lower_info = img_info(lower_view);
+            let writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(up_sets[i])
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(std::slice::from_ref(&cur_info)),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(up_sets[i])
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(std::slice::from_ref(&lower_info)),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(up_sets[i])
+                    .dst_binding(2)
+                    .descriptor_type(vk::DescriptorType::SAMPLER)
+                    .image_info(std::slice::from_ref(&sampler_info)),
+            ];
+            unsafe { ctx.device.update_descriptor_sets(&writes, &[]) };
+        }
+
+        let blurred_view = if up_count > 0 {
+            up_mips[0].view
+        } else {
+            down_mips[0].view
+        };
+        let comp_hdr = img_info(hdr_view);
+        let comp_bloom = img_info(blurred_view);
+        let comp_writes = [
+            vk::WriteDescriptorSet::default()
+                .dst_set(composite_set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(std::slice::from_ref(&comp_hdr)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(composite_set)
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(std::slice::from_ref(&comp_bloom)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(composite_set)
+                .dst_binding(2)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .image_info(std::slice::from_ref(&sampler_info)),
+        ];
+        unsafe { ctx.device.update_descriptor_sets(&comp_writes, &[]) };
+
+        Ok(Self {
+            hdr_width,
+            hdr_height,
+            mip_levels: requested_mip_levels,
+            extents,
+            down_mips,
+            up_mips,
+            pool,
+            extract_set,
+            down_sets,
+            up_sets,
+            composite_set,
+        })
+    }
+
+    fn vram_bytes(&self) -> u64 {
+        let down: u64 = self.down_mips.iter().map(|img| img.size).sum();
+        let up: u64 = self.up_mips.iter().map(|img| img.size).sum();
+        down + up
+    }
+
+    fn destroy(&mut self, device: &ash::Device) {
+        if self.pool != vk::DescriptorPool::null() {
+            unsafe { device.destroy_descriptor_pool(self.pool, None) };
+            self.pool = vk::DescriptorPool::null();
+        }
+        for mut img in self.down_mips.drain(..) {
+            img.destroy(device);
+        }
+        for mut img in self.up_mips.drain(..) {
+            img.destroy(device);
+        }
+    }
+}
+
 enum RetiredGpuResource {
     Buffer(GpuBuffer),
     Image(GpuImage),
@@ -620,6 +865,7 @@ enum RetiredGpuResource {
     MaterialTable(MaterialGpuTable),
     HdrTargets(HdrTargets),
     ShadowTarget(ShadowTarget),
+    BloomTargets(BloomTargets),
 }
 
 impl RetiredGpuResource {
@@ -631,6 +877,7 @@ impl RetiredGpuResource {
             Self::MaterialTable(t) => t.destroy(device),
             Self::HdrTargets(h) => h.destroy(device),
             Self::ShadowTarget(s) => s.destroy(device),
+            Self::BloomTargets(bt) => bt.destroy(device),
         }
     }
 }
@@ -671,13 +918,45 @@ pub struct PbrRenderer {
     helper_lines_upload_count: u64,
 
     frame_ubo: GpuBuffer,
+    csm_ubo: GpuBuffer,
+    light_ubo: GpuBuffer,
+    csm_shadow_frame_ubo: GpuBuffer,
+    csm_shadow_frame_stride: usize,
     static_pool: vk::DescriptorPool,
     frame_set_layout: vk::DescriptorSetLayout,
     frame_set: vk::DescriptorSet,
+    csm_shadow_sets: [vk::DescriptorSet; 4],
     material_set_layout: vk::DescriptorSetLayout,
     tonemap_set_layout: vk::DescriptorSetLayout,
     tonemap_set: vk::DescriptorSet,
     bound_matcap_id: Option<u32>,
+
+    csm_config: CsmShadowConfig,
+    light_buffer: GpuLightBuffer,
+    csm_atlas_tiles_this_frame: Vec<CsmAtlasTile>,
+    sky_config: Option<SkyAtmosphereConfig>,
+    sky_pipeline_layout: vk::PipelineLayout,
+    sky_vert_module: vk::ShaderModule,
+    sky_frag_module: vk::ShaderModule,
+    sky_pipelines: Vec<(vk::SampleCountFlags, vk::Pipeline)>,
+
+    bloom_config: BloomTonemapConfig,
+    bloom_active_this_frame: bool,
+    bloom_sampler_layout_1: vk::DescriptorSetLayout,
+    bloom_sampler_layout_2: vk::DescriptorSetLayout,
+    bloom_single_pipeline_layout: vk::PipelineLayout,
+    bloom_dual_pipeline_layout: vk::PipelineLayout,
+    bloom_vert_module: vk::ShaderModule,
+    bloom_extract_frag_module: vk::ShaderModule,
+    bloom_downsample_frag_module: vk::ShaderModule,
+    bloom_upsample_frag_module: vk::ShaderModule,
+    bloom_composite_frag_module: vk::ShaderModule,
+    bloom_extract_pipeline: vk::Pipeline,
+    bloom_downsample_pipeline: vk::Pipeline,
+    bloom_upsample_pipeline: vk::Pipeline,
+    bloom_composite_pipeline: vk::Pipeline,
+    bloom_composite_pipelines: Vec<(TonemapPipelineKey, vk::Pipeline)>,
+    bloom_targets: Option<BloomTargets>,
 
     pbr_pipeline_layout: vk::PipelineLayout,
     pbr_vert_module: vk::ShaderModule,
@@ -778,6 +1057,33 @@ impl PbrRenderer {
             vk::BufferUsageFlags::UNIFORM_BUFFER,
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
         )?;
+        let csm_ubo = GpuBuffer::new(
+            &ctx,
+            core::mem::size_of::<CsmShadowUniform>() as vk::DeviceSize,
+            vk::BufferUsageFlags::UNIFORM_BUFFER,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )?;
+        csm_ubo.write_bytes(&ctx.device, bytemuck::bytes_of(&CsmShadowUniform::zeroed()))?;
+        let light_ubo = GpuBuffer::new(
+            &ctx,
+            core::mem::size_of::<GpuLightBuffer>() as vk::DeviceSize,
+            vk::BufferUsageFlags::UNIFORM_BUFFER,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )?;
+        light_ubo.write_bytes(&ctx.device, bytemuck::bytes_of(&GpuLightBuffer::default()))?;
+        let min_ubo_align = ctx
+            .device_properties
+            .limits
+            .min_uniform_buffer_offset_alignment
+            .max(16) as usize;
+        let csm_shadow_frame_stride =
+            core::mem::size_of::<FrameUniform>().div_ceil(min_ubo_align) * min_ubo_align;
+        let csm_shadow_frame_ubo = GpuBuffer::new(
+            &ctx,
+            (csm_shadow_frame_stride * 4) as vk::DeviceSize,
+            vk::BufferUsageFlags::UNIFORM_BUFFER,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )?;
 
         let identity_instance = GpuInstanceData::identity();
         let identity_instance_buffer = GpuBuffer::new(
@@ -842,6 +1148,16 @@ impl PbrRenderer {
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::VERTEX),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(6)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(7)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
         ];
         let frame_set_layout = unsafe {
             ctx.device.create_descriptor_set_layout(
@@ -899,24 +1215,31 @@ impl PbrRenderer {
         let pool_sizes = [
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::UNIFORM_BUFFER)
-                .descriptor_count(2),
+                .descriptor_count(16),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(6),
+                .descriptor_count(24),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(1),
+                .descriptor_count(6),
         ];
         let static_pool = unsafe {
             ctx.device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(2)
+                    .max_sets(6)
                     .pool_sizes(&pool_sizes),
                 None,
             )?
         };
 
-        let set_layouts = [frame_set_layout, tonemap_set_layout];
+        let set_layouts = [
+            frame_set_layout,
+            tonemap_set_layout,
+            frame_set_layout,
+            frame_set_layout,
+            frame_set_layout,
+            frame_set_layout,
+        ];
         let static_sets = unsafe {
             ctx.device.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
@@ -926,19 +1249,44 @@ impl PbrRenderer {
         };
         let frame_set = static_sets[0];
         let tonemap_set = static_sets[1];
+        let csm_shadow_sets = [
+            static_sets[2],
+            static_sets[3],
+            static_sets[4],
+            static_sets[5],
+        ];
 
         let (matcap_view, matcap_sampler) = textures.resolve_matcap(None);
         write_frame_descriptor_set(
             &ctx.device,
             frame_set,
             frame_ubo.buffer,
+            0,
             &ibl,
             shadow_target.depth.view,
             shadow_sampler,
             matcap_view,
             matcap_sampler,
             bound_skin_buffer,
+            csm_ubo.buffer,
+            light_ubo.buffer,
         );
+        for (i, &csm_set) in csm_shadow_sets.iter().enumerate() {
+            write_frame_descriptor_set(
+                &ctx.device,
+                csm_set,
+                csm_shadow_frame_ubo.buffer,
+                (i * csm_shadow_frame_stride) as vk::DeviceSize,
+                &ibl,
+                shadow_target.depth.view,
+                shadow_sampler,
+                matcap_view,
+                matcap_sampler,
+                bound_skin_buffer,
+                csm_ubo.buffer,
+                light_ubo.buffer,
+            );
+        }
 
         let pbr_push_range = vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
@@ -1008,6 +1356,150 @@ impl PbrRenderer {
             vk::SampleCountFlags::TYPE_1,
         )?;
 
+        // 从画风中立零件（SkyAtmospherePart / BloomTonemapPart）提取官方预编译 SPIR-V，零重复维护。
+        let (
+            sky_vert_words,
+            sky_frag_words,
+            bloom_vert_words,
+            bloom_extract_words,
+            bloom_down_words,
+            bloom_up_words,
+            bloom_comp_words,
+        ) = extract_r1_part_spirv_words()?;
+
+        let sky_push_range = vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
+            .offset(0)
+            .size(128);
+        let sky_pipeline_layout = unsafe {
+            ctx.device.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .push_constant_ranges(std::slice::from_ref(&sky_push_range)),
+                None,
+            )?
+        };
+        let sky_vert_module =
+            create_shader_module(&ctx.device, bytemuck::cast_slice(&sky_vert_words))?;
+        let sky_frag_module =
+            create_shader_module(&ctx.device, bytemuck::cast_slice(&sky_frag_words))?;
+
+        let bloom_b1 = [
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        ];
+        let bloom_sampler_layout_1 = unsafe {
+            ctx.device.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bloom_b1),
+                None,
+            )?
+        };
+        let bloom_b2 = [
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(2)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        ];
+        let bloom_sampler_layout_2 = unsafe {
+            ctx.device.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bloom_b2),
+                None,
+            )?
+        };
+        let bloom_push_range = vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+            .offset(0)
+            .size(16);
+        let bloom_single_pipeline_layout = unsafe {
+            ctx.device.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(std::slice::from_ref(&bloom_sampler_layout_1))
+                    .push_constant_ranges(std::slice::from_ref(&bloom_push_range)),
+                None,
+            )?
+        };
+        let bloom_dual_pipeline_layout = unsafe {
+            ctx.device.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(std::slice::from_ref(&bloom_sampler_layout_2))
+                    .push_constant_ranges(std::slice::from_ref(&bloom_push_range)),
+                None,
+            )?
+        };
+        let bloom_vert_module =
+            create_shader_module(&ctx.device, bytemuck::cast_slice(&bloom_vert_words))?;
+        let bloom_extract_frag_module =
+            create_shader_module(&ctx.device, bytemuck::cast_slice(&bloom_extract_words))?;
+        let bloom_downsample_frag_module =
+            create_shader_module(&ctx.device, bytemuck::cast_slice(&bloom_down_words))?;
+        let bloom_upsample_frag_module =
+            create_shader_module(&ctx.device, bytemuck::cast_slice(&bloom_up_words))?;
+        let bloom_composite_frag_module =
+            create_shader_module(&ctx.device, bytemuck::cast_slice(&bloom_comp_words))?;
+
+        let bloom_extract_pipeline = build_tonemap_pipeline(
+            &ctx.device,
+            pipeline_cache,
+            bloom_single_pipeline_layout,
+            bloom_vert_module,
+            bloom_extract_frag_module,
+            vk::Format::R16G16B16A16_SFLOAT,
+            vk::Format::UNDEFINED,
+            vk::SampleCountFlags::TYPE_1,
+        )?;
+        let bloom_downsample_pipeline = build_tonemap_pipeline(
+            &ctx.device,
+            pipeline_cache,
+            bloom_single_pipeline_layout,
+            bloom_vert_module,
+            bloom_downsample_frag_module,
+            vk::Format::R16G16B16A16_SFLOAT,
+            vk::Format::UNDEFINED,
+            vk::SampleCountFlags::TYPE_1,
+        )?;
+        let bloom_upsample_pipeline = build_tonemap_pipeline(
+            &ctx.device,
+            pipeline_cache,
+            bloom_dual_pipeline_layout,
+            bloom_vert_module,
+            bloom_upsample_frag_module,
+            vk::Format::R16G16B16A16_SFLOAT,
+            vk::Format::UNDEFINED,
+            vk::SampleCountFlags::TYPE_1,
+        )?;
+        let bloom_composite_pipeline = build_tonemap_pipeline(
+            &ctx.device,
+            pipeline_cache,
+            bloom_dual_pipeline_layout,
+            bloom_vert_module,
+            bloom_composite_frag_module,
+            output_format,
+            vk::Format::UNDEFINED,
+            vk::SampleCountFlags::TYPE_1,
+        )?;
+
+        let mut default_csm_config =
+            CsmShadowConfig::standard([-0.35, -0.82, -0.45], RenderLayerMask::ALL);
+        default_csm_config.atlas_layout = true;
+
         Ok(Self {
             ctx,
             upload_pool,
@@ -1032,13 +1524,43 @@ impl PbrRenderer {
             helper_line_vertex_count: 0,
             helper_lines_upload_count: 0,
             frame_ubo,
+            csm_ubo,
+            light_ubo,
+            csm_shadow_frame_ubo,
+            csm_shadow_frame_stride,
             static_pool,
             frame_set_layout,
             frame_set,
+            csm_shadow_sets,
             material_set_layout,
             tonemap_set_layout,
             tonemap_set,
             bound_matcap_id: None,
+            csm_config: default_csm_config,
+            light_buffer: GpuLightBuffer::default(),
+            csm_atlas_tiles_this_frame: Vec::new(),
+            sky_config: None,
+            sky_pipeline_layout,
+            sky_vert_module,
+            sky_frag_module,
+            sky_pipelines: Vec::new(),
+            bloom_config: BloomTonemapConfig::tonemap_only(1.0),
+            bloom_active_this_frame: false,
+            bloom_sampler_layout_1,
+            bloom_sampler_layout_2,
+            bloom_single_pipeline_layout,
+            bloom_dual_pipeline_layout,
+            bloom_vert_module,
+            bloom_extract_frag_module,
+            bloom_downsample_frag_module,
+            bloom_upsample_frag_module,
+            bloom_composite_frag_module,
+            bloom_extract_pipeline,
+            bloom_downsample_pipeline,
+            bloom_upsample_pipeline,
+            bloom_composite_pipeline,
+            bloom_composite_pipelines: Vec::new(),
+            bloom_targets: None,
             pbr_pipeline_layout,
             pbr_vert_module,
             pbr_skinned_vert_module,
@@ -1089,6 +1611,104 @@ impl PbrRenderer {
                 idx += 1;
             }
         }
+    }
+
+    /// 返回当前 CSM 级联阴影配置。
+    #[must_use]
+    pub const fn csm_config(&self) -> &CsmShadowConfig {
+        &self.csm_config
+    }
+
+    /// 更新 CSM 级联阴影配置（Fail-Fast 校验，强制启用 2D Atlas 布局以匹配单贴图多象限采样）。
+    pub fn set_csm_config(&mut self, mut config: CsmShadowConfig) -> RenderResult<()> {
+        config.validate()?;
+        config.atlas_layout = true;
+        self.csm_config = config;
+        Ok(())
+    }
+
+    /// 返回当前多光源 GPU 光源缓冲快照。
+    #[must_use]
+    pub const fn light_buffer(&self) -> &GpuLightBuffer {
+        &self.light_buffer
+    }
+
+    /// 直接设置完整多光源 [`GpuLightBuffer`]（零额外校验，适合上游已通过 `LightCullingPipeline` 打包的结果）。
+    pub fn set_light_buffer(&mut self, light_buffer: GpuLightBuffer) {
+        self.light_buffer = light_buffer;
+    }
+
+    /// 便捷上传场景局部点光源与聚光灯列表（Fail-Fast 校验并打包至 [`GpuLightBuffer`]）。
+    pub fn set_local_lights(
+        &mut self,
+        point_lights: &[PointLightDesc],
+        spot_lights: &[SpotLightDesc],
+    ) -> RenderResult<()> {
+        let mut buffer = GpuLightBuffer::default();
+        for light in point_lights {
+            light
+                .validate()
+                .map_err(|err| RenderError::InvalidInput(err.to_string()))?;
+            if let Some(gpu) = light.to_gpu()
+                && !buffer.push_point(gpu)
+            {
+                return Err(RenderError::InvalidInput(
+                    "point light count exceeds GPU light buffer capacity".to_owned(),
+                ));
+            }
+        }
+        for light in spot_lights {
+            light
+                .validate()
+                .map_err(|err| RenderError::InvalidInput(err.to_string()))?;
+            if let Some(gpu) = light.to_gpu()
+                && !buffer.push_spot(gpu)
+            {
+                return Err(RenderError::InvalidInput(
+                    "spot light count exceeds GPU light buffer capacity".to_owned(),
+                ));
+            }
+        }
+        self.light_buffer = buffer;
+        Ok(())
+    }
+
+    /// 清空全部局部点光与聚光灯。
+    pub fn clear_local_lights(&mut self) {
+        self.light_buffer = GpuLightBuffer::default();
+    }
+
+    /// 返回当前程序化大气天空盒配置（`None` 表示关闭天空盒，回退纯色清屏）。
+    #[must_use]
+    pub const fn sky_atmosphere(&self) -> Option<&SkyAtmosphereConfig> {
+        self.sky_config.as_ref()
+    }
+
+    /// 设置或关闭程序化大气天空盒，并在持有一键上传命令池时自动联动更新预滤波 IBL 环境光。
+    pub fn set_sky_atmosphere(&mut self, config: Option<SkyAtmosphereConfig>) -> RenderResult<()> {
+        if let Some(cfg) = &config {
+            cfg.validate()?;
+            if self.upload_pool != vk::CommandPool::null() {
+                let ibl_params = cfg.to_ibl_params();
+                self.ibl
+                    .update_prefilter_from_sky(&self.ctx, self.upload_pool, &ibl_params)?;
+            }
+        }
+        self.sky_config = config;
+        Ok(())
+    }
+
+    /// 返回当前 HDR Bloom + ACES Tonemap 后处理配置。
+    #[must_use]
+    pub const fn bloom_config(&self) -> &BloomTonemapConfig {
+        &self.bloom_config
+    }
+
+    /// 更新 HDR Bloom + ACES Tonemap 后处理配置（Fail-Fast 校验）。
+    pub fn set_bloom_config(&mut self, config: BloomTonemapConfig) -> RenderResult<()> {
+        config.validate()?;
+        self.bloom_config = config;
+        Ok(())
     }
 
     fn retire_or_destroy(&mut self, mut resource: RetiredGpuResource) {
@@ -1519,6 +2139,93 @@ impl PbrRenderer {
         self.frame_ubo
             .write_bytes(&self.ctx.device, bytemuck::bytes_of(&frame_ubo_data))?;
 
+        // 打包并上传 CSM 级联阴影 Uniform（binding 6）与每级联阴影 FrameUniform，以及多光源 UBO（binding 7）。
+        self.csm_atlas_tiles_this_frame.clear();
+        let csm_uniform = if shadow_active {
+            if matches!(
+                input.camera.projection,
+                CameraProjection::Perspective { .. }
+            ) {
+                let mut effective_csm = self.csm_config.clone();
+                let cascade_count = match input.quality_tier {
+                    RenderQualityTier::Ultra => 4,
+                    RenderQualityTier::Studio | RenderQualityTier::Preview => {
+                        self.csm_config.cascade_count.clamp(1, 3)
+                    }
+                };
+                effective_csm.cascade_count = cascade_count;
+                // 2x2 图集模式下 `effective_csm.resolution` 表示单级联 tile 边长，总图集尺寸不超过 `shadow_cfg.resolution`。
+                effective_csm.resolution = if cascade_count > 1 {
+                    (shadow_cfg.resolution / 2).max(1)
+                } else {
+                    shadow_cfg.resolution.max(1)
+                };
+                effective_csm.pcf_kernel = match input.quality_tier {
+                    RenderQualityTier::Ultra => CsmPcfKernel::Pcf5x5,
+                    RenderQualityTier::Studio | RenderQualityTier::Preview => {
+                        self.csm_config.pcf_kernel
+                    }
+                };
+                effective_csm.light_direction = [-light_dir[0], -light_dir[1], -light_dir[2]];
+                effective_csm.near_plane = input.camera.near.max(0.01);
+                effective_csm.far_plane = effective_csm
+                    .far_plane
+                    .max(effective_csm.near_plane + 1.0)
+                    .min(input.camera.far.max(effective_csm.near_plane + 1.0));
+                effective_csm.atlas_layout = true;
+                let cascade_plan =
+                    compute_csm_cascades_with_aspect(&effective_csm, &input.camera, aspect)?;
+                let uniform = cascade_plan.pack_uniform(&effective_csm);
+                let count = cascade_plan.cascades.len().clamp(1, 4);
+                let tiles = compute_csm_atlas_tiles(count as u32, effective_csm.resolution, true);
+                let mut staging = vec![0_u8; self.csm_shadow_frame_stride * 4];
+                for (i, cascade) in cascade_plan.cascades.iter().take(count).enumerate() {
+                    let mut cascade_frame = frame_ubo_data;
+                    cascade_frame.light_view_proj =
+                        sanitize_mat4_or_identity(cascade.light_view_proj);
+                    let dst_off = i * self.csm_shadow_frame_stride;
+                    let bytes = bytemuck::bytes_of(&cascade_frame);
+                    staging[dst_off..dst_off + bytes.len()].copy_from_slice(bytes);
+                }
+                self.csm_shadow_frame_ubo
+                    .write_bytes(&self.ctx.device, &staging)?;
+                self.csm_atlas_tiles_this_frame = tiles;
+                uniform
+            } else {
+                // 正交相机向后兼容单级联阴影。
+                let mut staging = vec![0_u8; self.csm_shadow_frame_stride * 4];
+                let bytes = bytemuck::bytes_of(&frame_ubo_data);
+                staging[..bytes.len()].copy_from_slice(bytes);
+                self.csm_shadow_frame_ubo
+                    .write_bytes(&self.ctx.device, &staging)?;
+                self.csm_atlas_tiles_this_frame =
+                    compute_csm_atlas_tiles(1, shadow_cfg.resolution, false);
+                CsmShadowUniform::zeroed()
+            }
+        } else {
+            CsmShadowUniform::zeroed()
+        };
+        self.csm_ubo
+            .write_bytes(&self.ctx.device, bytemuck::bytes_of(&csm_uniform))?;
+        self.light_ubo
+            .write_bytes(&self.ctx.device, bytemuck::bytes_of(&self.light_buffer))?;
+
+        if self.sky_config.is_some() && input.debug_mode == DebugShadingMode::SolidLit {
+            self.ensure_sky_pipeline(samples)?;
+        }
+
+        self.bloom_active_this_frame = self.bloom_config.bloom_enabled
+            && input.quality_tier != RenderQualityTier::Preview
+            && input.debug_mode == DebugShadingMode::SolidLit;
+        if self.bloom_active_this_frame {
+            let requested_mips = if input.quality_tier == RenderQualityTier::Ultra {
+                self.bloom_config.mip_levels.clamp(5, MAX_BLOOM_MIP_LEVELS)
+            } else {
+                self.bloom_config.mip_levels
+            };
+            self.ensure_bloom_targets(hdr_w, hdr_h, requested_mips)?;
+        }
+
         // 构建并编译单线程声明式 Render Graph（Shadow -> PBR -> Tonemap）。
         let need_shadow_pass = shadow_active || !self.shadow_target.initialized;
         let has_msaa = self
@@ -1665,8 +2372,11 @@ impl PbrRenderer {
                 ));
             } else if pass_id == tonemap_pass_id {
                 // 在 pre_render 结束前发射 Tonemap 读依赖 Barrier（hdr_color -> SHADER_READ_ONLY_OPTIMAL），
-                // 确保在宿主开启 Dynamic Rendering Pass 之前完成布局转换。
+                // 确保在宿主开启 Dynamic Rendering Pass 之前完成布局转换；若启用 Bloom 则紧接录制降升采样链。
                 compiled.emit_barriers_for_pass(&self.ctx.device, cmd, pass_id, &bindings)?;
+                if self.bloom_active_this_frame {
+                    self.record_bloom_passes(cmd);
+                }
             }
         }
         let pre_render_elapsed_us = frame_start.elapsed().as_micros() as u64;
@@ -1739,26 +2449,61 @@ impl PbrRenderer {
             };
             self.ctx.device.cmd_set_viewport(cmd, 0, &[viewport]);
             self.ctx.device.cmd_set_scissor(cmd, 0, &[render_area]);
-            self.ctx.device.cmd_bind_pipeline(
-                cmd,
-                vk::PipelineBindPoint::GRAPHICS,
-                self.tonemap_pipeline,
-            );
-            self.ctx.device.cmd_bind_descriptor_sets(
-                cmd,
-                vk::PipelineBindPoint::GRAPHICS,
-                self.tonemap_pipeline_layout,
-                0,
-                &[self.tonemap_set],
-                &[],
-            );
-            self.ctx.device.cmd_push_constants(
-                cmd,
-                self.tonemap_pipeline_layout,
-                vk::ShaderStageFlags::FRAGMENT,
-                0,
-                bytemuck::bytes_of(&safe_exposure),
-            );
+            if self.bloom_active_this_frame
+                && let Some(bt) = &self.bloom_targets
+            {
+                let pc = [
+                    safe_exposure,
+                    self.bloom_config.bloom_intensity,
+                    if self.bloom_config.apply_srgb_encoding {
+                        1.0_f32
+                    } else {
+                        0.0_f32
+                    },
+                    1.0_f32,
+                ];
+                self.ctx.device.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.bloom_composite_pipeline,
+                );
+                self.ctx.device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.bloom_dual_pipeline_layout,
+                    0,
+                    &[bt.composite_set],
+                    &[],
+                );
+                self.ctx.device.cmd_push_constants(
+                    cmd,
+                    self.bloom_dual_pipeline_layout,
+                    vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    bytemuck::bytes_of(&pc),
+                );
+            } else {
+                self.ctx.device.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.tonemap_pipeline,
+                );
+                self.ctx.device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.tonemap_pipeline_layout,
+                    0,
+                    &[self.tonemap_set],
+                    &[],
+                );
+                self.ctx.device.cmd_push_constants(
+                    cmd,
+                    self.tonemap_pipeline_layout,
+                    vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    bytemuck::bytes_of(&safe_exposure),
+                );
+            }
             self.ctx.device.cmd_draw(cmd, 3, 1, 0, 0);
             self.ctx.device.cmd_end_rendering(cmd);
         }
@@ -1795,7 +2540,12 @@ impl PbrRenderer {
             ));
         }
         let safe_exposure = sanitize_non_negative(exposure, 1.0);
-        let pipeline = self.ensure_host_tonemap_pipeline(color_format, depth_format, samples)?;
+        let use_bloom = self.bloom_active_this_frame && self.bloom_targets.is_some();
+        let pipeline = if use_bloom {
+            self.ensure_host_bloom_composite_pipeline(color_format, depth_format, samples)?
+        } else {
+            self.ensure_host_tonemap_pipeline(color_format, depth_format, samples)?
+        };
         let render_area = vk::Rect2D {
             offset: vk::Offset2D { x: 0, y: 0 },
             extent: target_extent,
@@ -1814,21 +2564,49 @@ impl PbrRenderer {
             self.ctx
                 .device
                 .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
-            self.ctx.device.cmd_bind_descriptor_sets(
-                cmd,
-                vk::PipelineBindPoint::GRAPHICS,
-                self.tonemap_pipeline_layout,
-                0,
-                &[self.tonemap_set],
-                &[],
-            );
-            self.ctx.device.cmd_push_constants(
-                cmd,
-                self.tonemap_pipeline_layout,
-                vk::ShaderStageFlags::FRAGMENT,
-                0,
-                bytemuck::bytes_of(&safe_exposure),
-            );
+            if use_bloom && let Some(bt) = &self.bloom_targets {
+                let pc = [
+                    safe_exposure,
+                    self.bloom_config.bloom_intensity,
+                    if self.bloom_config.apply_srgb_encoding {
+                        1.0_f32
+                    } else {
+                        0.0_f32
+                    },
+                    1.0_f32,
+                ];
+                self.ctx.device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.bloom_dual_pipeline_layout,
+                    0,
+                    &[bt.composite_set],
+                    &[],
+                );
+                self.ctx.device.cmd_push_constants(
+                    cmd,
+                    self.bloom_dual_pipeline_layout,
+                    vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    bytemuck::bytes_of(&pc),
+                );
+            } else {
+                self.ctx.device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.tonemap_pipeline_layout,
+                    0,
+                    &[self.tonemap_set],
+                    &[],
+                );
+                self.ctx.device.cmd_push_constants(
+                    cmd,
+                    self.tonemap_pipeline_layout,
+                    vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    bytemuck::bytes_of(&safe_exposure),
+                );
+            }
             self.ctx.device.cmd_draw(cmd, 3, 1, 0, 0);
         }
         self.finalize_tonemap_diagnostics(
@@ -1913,6 +2691,10 @@ impl PbrRenderer {
             + self.shadow_instance_buffer.as_ref().map_or(0, |b| b.size)
             + self.skin_palette_pool.vram_bytes();
         let hdr_bytes = self.hdr_targets.as_ref().map_or(0, HdrTargets::vram_bytes);
+        let bloom_bytes = self
+            .bloom_targets
+            .as_ref()
+            .map_or(0, BloomTargets::vram_bytes);
         let mat_bytes = self
             .material_table
             .as_ref()
@@ -1924,9 +2706,13 @@ impl PbrRenderer {
             + pool_bytes
             + inst_bytes
             + hdr_bytes
+            + bloom_bytes
             + self.shadow_target.depth.size
             + line_bytes
             + self.frame_ubo.size
+            + self.csm_ubo.size
+            + self.light_ubo.size
+            + self.csm_shadow_frame_ubo.size
             + mat_bytes
     }
 
@@ -1962,6 +2748,9 @@ impl PbrRenderer {
         if let Some(mut hdr) = self.hdr_targets.take() {
             hdr.destroy(device);
         }
+        if let Some(mut bloom) = self.bloom_targets.take() {
+            bloom.destroy(device);
+        }
         for mut pipes in self.pbr_pipelines.drain(..) {
             pipes.destroy(device);
         }
@@ -1976,8 +2765,33 @@ impl PbrRenderer {
         self.textures.destroy(device);
         self.ibl.destroy(device);
         self.frame_ubo.destroy(device);
+        self.csm_ubo.destroy(device);
+        self.light_ubo.destroy(device);
+        self.csm_shadow_frame_ubo.destroy(device);
 
         unsafe {
+            for (_, pipe) in self.sky_pipelines.drain(..) {
+                device.destroy_pipeline(pipe, None);
+            }
+            device.destroy_shader_module(self.sky_vert_module, None);
+            device.destroy_shader_module(self.sky_frag_module, None);
+            device.destroy_pipeline_layout(self.sky_pipeline_layout, None);
+            for (_, pipe) in self.bloom_composite_pipelines.drain(..) {
+                device.destroy_pipeline(pipe, None);
+            }
+            device.destroy_pipeline(self.bloom_extract_pipeline, None);
+            device.destroy_pipeline(self.bloom_downsample_pipeline, None);
+            device.destroy_pipeline(self.bloom_upsample_pipeline, None);
+            device.destroy_pipeline(self.bloom_composite_pipeline, None);
+            device.destroy_shader_module(self.bloom_vert_module, None);
+            device.destroy_shader_module(self.bloom_extract_frag_module, None);
+            device.destroy_shader_module(self.bloom_downsample_frag_module, None);
+            device.destroy_shader_module(self.bloom_upsample_frag_module, None);
+            device.destroy_shader_module(self.bloom_composite_frag_module, None);
+            device.destroy_pipeline_layout(self.bloom_single_pipeline_layout, None);
+            device.destroy_pipeline_layout(self.bloom_dual_pipeline_layout, None);
+            device.destroy_descriptor_set_layout(self.bloom_sampler_layout_1, None);
+            device.destroy_descriptor_set_layout(self.bloom_sampler_layout_2, None);
             for (_, pipe) in self.tonemap_pipelines.drain(..) {
                 device.destroy_pipeline(pipe, None);
             }
@@ -2055,148 +2869,179 @@ impl PbrRenderer {
                     || (!multi_instance_mode && single_shadow_visible && self.mesh.is_some()));
 
             if has_shadow_draws {
-                let viewport = vk::Viewport {
-                    x: 0.0,
-                    y: 0.0,
-                    width: res as f32,
-                    height: res as f32,
-                    min_depth: 0.0,
-                    max_depth: 1.0,
+                let fallback_tiles = [CsmAtlasTile {
+                    cascade_index: 0,
+                    pixel_viewport: [0, 0, res, res],
+                    uv_rect: [0.0, 0.0, 1.0, 1.0],
+                    ndc_transform: [1.0, 1.0, 0.0, 0.0],
+                }];
+                let tiles: &[CsmAtlasTile] = if self.csm_atlas_tiles_this_frame.is_empty() {
+                    &fallback_tiles
+                } else {
+                    &self.csm_atlas_tiles_this_frame
                 };
-                self.ctx.device.cmd_set_viewport(cmd, 0, &[viewport]);
-                self.ctx.device.cmd_set_scissor(cmd, 0, &[render_area]);
-                self.ctx.device.cmd_bind_descriptor_sets(
-                    cmd,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    self.shadow_pipeline_layout,
-                    0,
-                    &[self.frame_set],
-                    &[],
-                );
                 let mut bound_shadow_pipeline = vk::Pipeline::null();
 
-                if multi_instance_mode {
-                    if let Some(inst_buf) = &self.shadow_instance_buffer {
-                        for batch in shadow_batches {
-                            let Some(entry) = self.mesh_pool.get(&batch.mesh_id) else {
-                                continue;
-                            };
-                            let mesh = &entry.gpu_mesh;
-                            let vbo = mesh.active_vbo();
-                            let target_pipe = if let Some(skin_vbo) = mesh.skin_vbo() {
-                                self.ctx.device.cmd_bind_vertex_buffers(
-                                    cmd,
-                                    0,
-                                    &[vbo, skin_vbo, inst_buf.buffer],
-                                    &[0, 0, 0],
-                                );
-                                self.shadow_skinned_pipeline
-                            } else {
-                                self.ctx.device.cmd_bind_vertex_buffers(
-                                    cmd,
-                                    0,
-                                    &[vbo, inst_buf.buffer],
-                                    &[0, 0],
-                                );
-                                self.shadow_pipeline
-                            };
-                            if target_pipe != bound_shadow_pipeline {
-                                self.ctx.device.cmd_bind_pipeline(
-                                    cmd,
-                                    vk::PipelineBindPoint::GRAPHICS,
-                                    target_pipe,
-                                );
-                                bound_shadow_pipeline = target_pipe;
-                            }
-                            self.ctx.device.cmd_bind_index_buffer(
-                                cmd,
-                                mesh.ibo(),
-                                0,
-                                vk::IndexType::UINT32,
-                            );
-                            for sub in mesh.submeshes() {
-                                if sub.index_count == 0 {
-                                    continue;
-                                }
-                                let mat = mesh
-                                    .materials()
-                                    .get(sub.material_index)
-                                    .copied()
-                                    .unwrap_or_default();
-                                if matches!(mat.alpha_mode, AlphaMode::Blend) {
-                                    continue;
-                                }
-                                self.ctx.device.cmd_draw_indexed(
-                                    cmd,
-                                    sub.index_count,
-                                    batch.instance_count,
-                                    sub.index_offset,
-                                    0,
-                                    batch.first_instance,
-                                );
-                                draw_calls = draw_calls.saturating_add(1);
-                                triangles = triangles.saturating_add(
-                                    u64::from(sub.index_count / 3)
-                                        .saturating_mul(u64::from(batch.instance_count)),
-                                );
-                            }
-                        }
-                    }
-                } else if let Some(mesh) = &self.mesh {
-                    let vbo = mesh.active_vbo();
-                    let target_pipe = if let Some(skin_vbo) = mesh.skin_vbo() {
-                        self.ctx.device.cmd_bind_vertex_buffers(
-                            cmd,
-                            0,
-                            &[vbo, skin_vbo, self.identity_instance_buffer.buffer],
-                            &[0, 0, 0],
-                        );
-                        self.shadow_skinned_pipeline
-                    } else {
-                        self.ctx.device.cmd_bind_vertex_buffers(
-                            cmd,
-                            0,
-                            &[vbo, self.identity_instance_buffer.buffer],
-                            &[0, 0],
-                        );
-                        self.shadow_pipeline
+                for tile in tiles {
+                    let cascade_idx = (tile.cascade_index as usize).min(3);
+                    let [vx, vy, vw, vh] = tile.pixel_viewport;
+                    let clamped_x = vx.min(res.saturating_sub(1));
+                    let clamped_y = vy.min(res.saturating_sub(1));
+                    let clamped_w = vw.max(1).min(res.saturating_sub(clamped_x)).max(1);
+                    let clamped_h = vh.max(1).min(res.saturating_sub(clamped_y)).max(1);
+                    let viewport = vk::Viewport {
+                        x: clamped_x as f32,
+                        y: clamped_y as f32,
+                        width: clamped_w as f32,
+                        height: clamped_h as f32,
+                        min_depth: 0.0,
+                        max_depth: 1.0,
                     };
-                    if target_pipe != bound_shadow_pipeline {
-                        self.ctx.device.cmd_bind_pipeline(
-                            cmd,
-                            vk::PipelineBindPoint::GRAPHICS,
-                            target_pipe,
-                        );
-                    }
-                    self.ctx.device.cmd_bind_index_buffer(
+                    let scissor = vk::Rect2D {
+                        offset: vk::Offset2D {
+                            x: clamped_x as i32,
+                            y: clamped_y as i32,
+                        },
+                        extent: vk::Extent2D {
+                            width: clamped_w,
+                            height: clamped_h,
+                        },
+                    };
+                    self.ctx.device.cmd_set_viewport(cmd, 0, &[viewport]);
+                    self.ctx.device.cmd_set_scissor(cmd, 0, &[scissor]);
+                    self.ctx.device.cmd_bind_descriptor_sets(
                         cmd,
-                        mesh.ibo(),
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.shadow_pipeline_layout,
                         0,
-                        vk::IndexType::UINT32,
+                        &[self.csm_shadow_sets[cascade_idx]],
+                        &[],
                     );
 
-                    for sub in mesh.submeshes() {
-                        if sub.index_count == 0 {
-                            continue;
+                    if multi_instance_mode {
+                        if let Some(inst_buf) = &self.shadow_instance_buffer {
+                            for batch in shadow_batches {
+                                let Some(entry) = self.mesh_pool.get(&batch.mesh_id) else {
+                                    continue;
+                                };
+                                let mesh = &entry.gpu_mesh;
+                                let vbo = mesh.active_vbo();
+                                let target_pipe = if let Some(skin_vbo) = mesh.skin_vbo() {
+                                    self.ctx.device.cmd_bind_vertex_buffers(
+                                        cmd,
+                                        0,
+                                        &[vbo, skin_vbo, inst_buf.buffer],
+                                        &[0, 0, 0],
+                                    );
+                                    self.shadow_skinned_pipeline
+                                } else {
+                                    self.ctx.device.cmd_bind_vertex_buffers(
+                                        cmd,
+                                        0,
+                                        &[vbo, inst_buf.buffer],
+                                        &[0, 0],
+                                    );
+                                    self.shadow_pipeline
+                                };
+                                if target_pipe != bound_shadow_pipeline {
+                                    self.ctx.device.cmd_bind_pipeline(
+                                        cmd,
+                                        vk::PipelineBindPoint::GRAPHICS,
+                                        target_pipe,
+                                    );
+                                    bound_shadow_pipeline = target_pipe;
+                                }
+                                self.ctx.device.cmd_bind_index_buffer(
+                                    cmd,
+                                    mesh.ibo(),
+                                    0,
+                                    vk::IndexType::UINT32,
+                                );
+                                for sub in mesh.submeshes() {
+                                    if sub.index_count == 0 {
+                                        continue;
+                                    }
+                                    let mat = mesh
+                                        .materials()
+                                        .get(sub.material_index)
+                                        .copied()
+                                        .unwrap_or_default();
+                                    if matches!(mat.alpha_mode, AlphaMode::Blend) {
+                                        continue;
+                                    }
+                                    self.ctx.device.cmd_draw_indexed(
+                                        cmd,
+                                        sub.index_count,
+                                        batch.instance_count,
+                                        sub.index_offset,
+                                        0,
+                                        batch.first_instance,
+                                    );
+                                    draw_calls = draw_calls.saturating_add(1);
+                                    triangles = triangles.saturating_add(
+                                        u64::from(sub.index_count / 3)
+                                            .saturating_mul(u64::from(batch.instance_count)),
+                                    );
+                                }
+                            }
                         }
-                        let mat = mesh
-                            .materials()
-                            .get(sub.material_index)
-                            .copied()
-                            .unwrap_or_default();
-                        if matches!(mat.alpha_mode, AlphaMode::Blend) {
-                            continue;
+                    } else if let Some(mesh) = &self.mesh {
+                        let vbo = mesh.active_vbo();
+                        let target_pipe = if let Some(skin_vbo) = mesh.skin_vbo() {
+                            self.ctx.device.cmd_bind_vertex_buffers(
+                                cmd,
+                                0,
+                                &[vbo, skin_vbo, self.identity_instance_buffer.buffer],
+                                &[0, 0, 0],
+                            );
+                            self.shadow_skinned_pipeline
+                        } else {
+                            self.ctx.device.cmd_bind_vertex_buffers(
+                                cmd,
+                                0,
+                                &[vbo, self.identity_instance_buffer.buffer],
+                                &[0, 0],
+                            );
+                            self.shadow_pipeline
+                        };
+                        if target_pipe != bound_shadow_pipeline {
+                            self.ctx.device.cmd_bind_pipeline(
+                                cmd,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                target_pipe,
+                            );
+                            bound_shadow_pipeline = target_pipe;
                         }
-                        self.ctx.device.cmd_draw_indexed(
+                        self.ctx.device.cmd_bind_index_buffer(
                             cmd,
-                            sub.index_count,
-                            1,
-                            sub.index_offset,
+                            mesh.ibo(),
                             0,
-                            0,
+                            vk::IndexType::UINT32,
                         );
-                        draw_calls = draw_calls.saturating_add(1);
-                        triangles = triangles.saturating_add(u64::from(sub.index_count / 3));
+
+                        for sub in mesh.submeshes() {
+                            if sub.index_count == 0 {
+                                continue;
+                            }
+                            let mat = mesh
+                                .materials()
+                                .get(sub.material_index)
+                                .copied()
+                                .unwrap_or_default();
+                            if matches!(mat.alpha_mode, AlphaMode::Blend) {
+                                continue;
+                            }
+                            self.ctx.device.cmd_draw_indexed(
+                                cmd,
+                                sub.index_count,
+                                1,
+                                sub.index_offset,
+                                0,
+                                0,
+                            );
+                            draw_calls = draw_calls.saturating_add(1);
+                            triangles = triangles.saturating_add(u64::from(sub.index_count / 3));
+                        }
                     }
                 }
             }
@@ -2455,6 +3300,46 @@ impl PbrRenderer {
                 }
             }
 
+            // 程序化大气天空盒（Reverse-Z 远平面 GREATER_OR_EQUAL 只读深度测试，仅绘制背景像素）。
+            if input.debug_mode == DebugShadingMode::SolidLit
+                && let Some(sky_cfg) = &self.sky_config
+                && let Some((_, sky_pipe)) = self
+                    .sky_pipelines
+                    .iter()
+                    .find(|(s, _)| *s == targets.samples)
+                && let Ok(sky_pc_bytes) = build_sky_push_constants_bytes(
+                    sky_cfg,
+                    &input.camera,
+                    targets.width,
+                    targets.height,
+                )
+            {
+                let sky_viewport = vk::Viewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: targets.width as f32,
+                    height: targets.height as f32,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                };
+                self.ctx.device.cmd_set_viewport(cmd, 0, &[sky_viewport]);
+                self.ctx
+                    .device
+                    .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, *sky_pipe);
+                self.ctx.device.cmd_push_constants(
+                    cmd,
+                    self.sky_pipeline_layout,
+                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    &sky_pc_bytes,
+                );
+                self.ctx.device.cmd_draw(cmd, 3, 1, 0, 0);
+                draw_calls = draw_calls.saturating_add(1);
+                triangles = triangles.saturating_add(1);
+                // 恢复负高度视口供后续辅助线框绘制。
+                self.ctx.device.cmd_set_viewport(cmd, 0, &[viewport]);
+            }
+
             // 辅助线框叠加（世界地面网格 + 模型 AABB 包围盒），与主场景深度缓冲交互。
             if line_vertex_count > 0
                 && let Some(line_vbo) = &self.line_vbo
@@ -2610,6 +3495,249 @@ impl PbrRenderer {
         Ok(())
     }
 
+    fn ensure_sky_pipeline(&mut self, samples: vk::SampleCountFlags) -> RenderResult<vk::Pipeline> {
+        if let Some((_, pipe)) = self.sky_pipelines.iter().find(|(s, _)| *s == samples) {
+            return Ok(*pipe);
+        }
+        let pipe = build_sky_pipeline(
+            &self.ctx.device,
+            self.pipeline_cache,
+            self.sky_pipeline_layout,
+            self.sky_vert_module,
+            self.sky_frag_module,
+            samples,
+        )?;
+        self.sky_pipelines.push((samples, pipe));
+        Ok(pipe)
+    }
+
+    fn ensure_host_bloom_composite_pipeline(
+        &mut self,
+        color_format: vk::Format,
+        depth_format: vk::Format,
+        samples: vk::SampleCountFlags,
+    ) -> RenderResult<vk::Pipeline> {
+        let key = (color_format, depth_format, samples);
+        if let Some((_, pipe)) = self
+            .bloom_composite_pipelines
+            .iter()
+            .find(|(k, _)| *k == key)
+        {
+            return Ok(*pipe);
+        }
+        let pipe = build_tonemap_pipeline(
+            &self.ctx.device,
+            self.pipeline_cache,
+            self.bloom_dual_pipeline_layout,
+            self.bloom_vert_module,
+            self.bloom_composite_frag_module,
+            color_format,
+            depth_format,
+            samples,
+        )?;
+        self.bloom_composite_pipelines.push((key, pipe));
+        Ok(pipe)
+    }
+
+    fn ensure_bloom_targets(
+        &mut self,
+        hdr_w: u32,
+        hdr_h: u32,
+        mip_levels: u32,
+    ) -> RenderResult<()> {
+        let hdr_view = self
+            .hdr_targets
+            .as_ref()
+            .ok_or_else(|| {
+                RenderError::InvalidInput("HDR targets must exist before Bloom".to_owned())
+            })?
+            .resolved_color
+            .view;
+        let needs_rebuild = match &self.bloom_targets {
+            Some(bt) => {
+                bt.hdr_width != hdr_w || bt.hdr_height != hdr_h || bt.mip_levels != mip_levels
+            }
+            None => true,
+        };
+        if !needs_rebuild {
+            // 若仅重建了 HDR 贴图（如 MSAA 切换但尺寸未变），刷新绑定 hdr_view 的描述符。
+            if let Some(bt) = &self.bloom_targets {
+                let hdr_info = vk::DescriptorImageInfo::default()
+                    .image_view(hdr_view)
+                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+                let writes = [
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(bt.extract_set)
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(std::slice::from_ref(&hdr_info)),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(bt.composite_set)
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(std::slice::from_ref(&hdr_info)),
+                ];
+                unsafe { self.ctx.device.update_descriptor_sets(&writes, &[]) };
+            }
+            return Ok(());
+        }
+        let new_bt = BloomTargets::create(
+            &self.ctx,
+            hdr_w,
+            hdr_h,
+            mip_levels,
+            hdr_view,
+            self.hdr_sampler,
+            self.bloom_sampler_layout_1,
+            self.bloom_sampler_layout_2,
+        )?;
+        if let Some(old) = self.bloom_targets.replace(new_bt) {
+            self.retire_or_destroy(RetiredGpuResource::BloomTargets(old));
+        }
+        Ok(())
+    }
+
+    fn record_bloom_passes(&self, cmd: vk::CommandBuffer) {
+        let Some(bt) = &self.bloom_targets else {
+            return;
+        };
+        let level_count = bt.extents.len();
+        if level_count == 0 {
+            return;
+        }
+        let device = &self.ctx.device;
+
+        let run_fullscreen = |target_img: vk::Image,
+                              target_view: vk::ImageView,
+                              w: u32,
+                              h: u32,
+                              pipeline: vk::Pipeline,
+                              layout: vk::PipelineLayout,
+                              set: vk::DescriptorSet,
+                              pc: [f32; 4]| {
+            transition_color_image_layout(
+                device,
+                cmd,
+                target_img,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::PipelineStageFlags2::TOP_OF_PIPE,
+                vk::AccessFlags2::empty(),
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+            );
+            let color_att = vk::RenderingAttachmentInfo::default()
+                .image_view(target_view)
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::DONT_CARE)
+                .store_op(vk::AttachmentStoreOp::STORE);
+            let render_area = vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: vk::Extent2D {
+                    width: w,
+                    height: h,
+                },
+            };
+            let info = vk::RenderingInfo::default()
+                .render_area(render_area)
+                .layer_count(1)
+                .color_attachments(std::slice::from_ref(&color_att));
+            let viewport = vk::Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: w as f32,
+                height: h as f32,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            };
+            unsafe {
+                device.cmd_begin_rendering(cmd, &info);
+                device.cmd_set_viewport(cmd, 0, &[viewport]);
+                device.cmd_set_scissor(cmd, 0, &[render_area]);
+                device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+                device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    layout,
+                    0,
+                    &[set],
+                    &[],
+                );
+                device.cmd_push_constants(
+                    cmd,
+                    layout,
+                    vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    bytemuck::bytes_of(&pc),
+                );
+                device.cmd_draw(cmd, 3, 1, 0, 0);
+                device.cmd_end_rendering(cmd);
+            }
+            transition_color_image_layout(
+                device,
+                cmd,
+                target_img,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                vk::AccessFlags2::SHADER_SAMPLED_READ,
+            );
+        };
+
+        // 1. 软膝亮部提取（hdr_resolved -> down_mips[0]）。
+        let (w0, h0) = bt.extents[0];
+        run_fullscreen(
+            bt.down_mips[0].image,
+            bt.down_mips[0].view,
+            w0,
+            h0,
+            self.bloom_extract_pipeline,
+            self.bloom_single_pipeline_layout,
+            bt.extract_set,
+            [
+                self.bloom_config.bloom_threshold,
+                self.bloom_config.bloom_knee,
+                1.0 / (bt.hdr_width.max(1) as f32),
+                1.0 / (bt.hdr_height.max(1) as f32),
+            ],
+        );
+
+        // 2. 13-tap 降采样金字塔（down_mips[i-1] -> down_mips[i]）。
+        for i in 1..level_count {
+            let (pw, ph) = bt.extents[i - 1];
+            let (w, h) = bt.extents[i];
+            run_fullscreen(
+                bt.down_mips[i].image,
+                bt.down_mips[i].view,
+                w,
+                h,
+                self.bloom_downsample_pipeline,
+                self.bloom_single_pipeline_layout,
+                bt.down_sets[i - 1],
+                [1.0 / (pw.max(1) as f32), 1.0 / (ph.max(1) as f32), 0.0, 0.0],
+            );
+        }
+
+        // 3. 9-tap 3x3 Tent 升采样能量融合链（自底向上写入 up_mips[0]）。
+        let up_count = bt.up_mips.len();
+        for i in (0..up_count).rev() {
+            let (lw, lh) = bt.extents[i + 1];
+            let (w, h) = bt.extents[i];
+            run_fullscreen(
+                bt.up_mips[i].image,
+                bt.up_mips[i].view,
+                w,
+                h,
+                self.bloom_upsample_pipeline,
+                self.bloom_dual_pipeline_layout,
+                bt.up_sets[i],
+                [1.0 / (lw.max(1) as f32), 1.0 / (lh.max(1) as f32), 1.0, 0.5],
+            );
+        }
+    }
+
     fn ensure_pbr_pipelines(&mut self, samples: vk::SampleCountFlags) -> RenderResult<usize> {
         if let Some(idx) = self.pbr_pipelines.iter().position(|p| p.samples == samples) {
             return Ok(idx);
@@ -2659,12 +3787,24 @@ impl PbrRenderer {
                 .buffer(buf)
                 .offset(0)
                 .range(vk::WHOLE_SIZE);
-            let write = vk::WriteDescriptorSet::default()
-                .dst_set(self.frame_set)
-                .dst_binding(5)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(std::slice::from_ref(&ssbo_info));
-            unsafe { self.ctx.device.update_descriptor_sets(&[write], &[]) };
+            let mut writes = Vec::with_capacity(5);
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.frame_set)
+                    .dst_binding(5)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(std::slice::from_ref(&ssbo_info)),
+            );
+            for &csm_set in &self.csm_shadow_sets {
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(csm_set)
+                        .dst_binding(5)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(std::slice::from_ref(&ssbo_info)),
+                );
+            }
+            unsafe { self.ctx.device.update_descriptor_sets(&writes, &[]) };
         }
         self.skin_matrices_dirty = false;
         Ok(())
@@ -2913,21 +4053,32 @@ fn write_frame_descriptor_set(
     device: &ash::Device,
     frame_set: vk::DescriptorSet,
     frame_ubo: vk::Buffer,
+    frame_ubo_offset: vk::DeviceSize,
     ibl: &ProceduralIblResources,
     shadow_view: vk::ImageView,
     shadow_sampler: vk::Sampler,
     matcap_view: vk::ImageView,
     matcap_sampler: vk::Sampler,
     skin_ssbo: vk::Buffer,
+    csm_ubo: vk::Buffer,
+    light_ubo: vk::Buffer,
 ) {
     let frame_buf_info = vk::DescriptorBufferInfo::default()
         .buffer(frame_ubo)
-        .offset(0)
+        .offset(frame_ubo_offset)
         .range(core::mem::size_of::<FrameUniform>() as vk::DeviceSize);
     let skin_buf_info = vk::DescriptorBufferInfo::default()
         .buffer(skin_ssbo)
         .offset(0)
         .range(vk::WHOLE_SIZE);
+    let csm_buf_info = vk::DescriptorBufferInfo::default()
+        .buffer(csm_ubo)
+        .offset(0)
+        .range(core::mem::size_of::<CsmShadowUniform>() as vk::DeviceSize);
+    let light_buf_info = vk::DescriptorBufferInfo::default()
+        .buffer(light_ubo)
+        .offset(0)
+        .range(core::mem::size_of::<GpuLightBuffer>() as vk::DeviceSize);
     let brdf_img_info = vk::DescriptorImageInfo::default()
         .sampler(ibl.brdf_sampler)
         .image_view(ibl.brdf_lut.view)
@@ -2975,8 +4126,244 @@ fn write_frame_descriptor_set(
             .dst_binding(5)
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .buffer_info(std::slice::from_ref(&skin_buf_info)),
+        vk::WriteDescriptorSet::default()
+            .dst_set(frame_set)
+            .dst_binding(6)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+            .buffer_info(std::slice::from_ref(&csm_buf_info)),
+        vk::WriteDescriptorSet::default()
+            .dst_set(frame_set)
+            .dst_binding(7)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+            .buffer_info(std::slice::from_ref(&light_buf_info)),
     ];
     unsafe { device.update_descriptor_sets(&writes, &[]) };
+}
+
+type R1PartSpirvBundle = (
+    Vec<u32>,
+    Vec<u32>,
+    Vec<u32>,
+    Vec<u32>,
+    Vec<u32>,
+    Vec<u32>,
+    Vec<u32>,
+);
+
+/// 通过零侵入公开 `attach` 契约一次性提取 `SkyAtmospherePart` 与 `BloomTonemapPart` 的官方预编译 SPIR-V。
+fn extract_r1_part_spirv_words() -> RenderResult<R1PartSpirvBundle> {
+    let out_desc = CanvasDesc {
+        name: "scratch_out".to_owned(),
+        format: CanvasFormat::Rgba8Unorm,
+        dimension: CanvasDimension::D2,
+        extent: CanvasExtent::FULL_VIEWPORT,
+        msaa_samples: 1,
+        mip_levels: 1,
+        lifetime: CanvasLifetime::Transient,
+        usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::SAMPLED,
+    };
+    let mut plan = StrategyFramePlan::new(out_desc);
+    let out_id = plan.output_canvas;
+    let hdr_id = plan.add_canvas(CanvasDesc {
+        name: "scratch_hdr".to_owned(),
+        format: CanvasFormat::Rgba16Float,
+        dimension: CanvasDimension::D2,
+        extent: CanvasExtent::FULL_VIEWPORT,
+        msaa_samples: 1,
+        mip_levels: 1,
+        lifetime: CanvasLifetime::Transient,
+        usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::SAMPLED,
+    });
+    let sky_part = SkyAtmospherePart::new(SkyAtmosphereConfig::noon())?;
+    let sky_out = sky_part.attach(&mut plan, hdr_id, None, &CameraState::default(), 64, 64)?;
+    let bloom_part = BloomTonemapPart::new(BloomTonemapConfig::with_bloom(1.0, 0.25, 1.0))?;
+    let _bloom_out = bloom_part.attach(&mut plan, hdr_id, out_id, 64, 64)?;
+
+    let mut sky_vert = None;
+    let mut sky_frag = None;
+    let mut bloom_vert = None;
+    let mut bloom_extract = None;
+    let mut bloom_down = None;
+    let mut bloom_up = None;
+    let mut bloom_comp = None;
+
+    for (idx, pipe) in plan.pipelines.iter().enumerate() {
+        let ShaderPipelineDesc::Graphics(g) = pipe else {
+            continue;
+        };
+        if idx == sky_out.pipeline.raw() as usize {
+            sky_vert = Some(g.vertex_shader.spirv_words.clone());
+            if let Some(frag) = &g.fragment_shader {
+                sky_frag = Some(frag.spirv_words.clone());
+            }
+            continue;
+        }
+        if bloom_vert.is_none() {
+            bloom_vert = Some(g.vertex_shader.spirv_words.clone());
+        }
+        if let Some(frag) = &g.fragment_shader {
+            match frag.source_label.as_str() {
+                "pluggable_bloom_extract.frag" => bloom_extract = Some(frag.spirv_words.clone()),
+                "pluggable_bloom_downsample.frag" => bloom_down = Some(frag.spirv_words.clone()),
+                "pluggable_bloom_upsample.frag" => bloom_up = Some(frag.spirv_words.clone()),
+                "pluggable_tonemap_composite.frag" => bloom_comp = Some(frag.spirv_words.clone()),
+                _ => {}
+            }
+        }
+    }
+
+    Ok((
+        sky_vert
+            .ok_or_else(|| RenderError::InvalidInput("missing sky vertex SPIR-V".to_owned()))?,
+        sky_frag
+            .ok_or_else(|| RenderError::InvalidInput("missing sky fragment SPIR-V".to_owned()))?,
+        bloom_vert
+            .ok_or_else(|| RenderError::InvalidInput("missing bloom vertex SPIR-V".to_owned()))?,
+        bloom_extract
+            .ok_or_else(|| RenderError::InvalidInput("missing bloom extract SPIR-V".to_owned()))?,
+        bloom_down.ok_or_else(|| {
+            RenderError::InvalidInput("missing bloom downsample SPIR-V".to_owned())
+        })?,
+        bloom_up
+            .ok_or_else(|| RenderError::InvalidInput("missing bloom upsample SPIR-V".to_owned()))?,
+        bloom_comp.ok_or_else(|| {
+            RenderError::InvalidInput("missing bloom composite SPIR-V".to_owned())
+        })?,
+    ))
+}
+
+fn build_sky_push_constants_bytes(
+    config: &SkyAtmosphereConfig,
+    camera: &CameraState,
+    width: u32,
+    height: u32,
+) -> RenderResult<Vec<u8>> {
+    let out_desc = CanvasDesc {
+        name: "sky_pc_hdr".to_owned(),
+        format: CanvasFormat::Rgba16Float,
+        dimension: CanvasDimension::D2,
+        extent: CanvasExtent::FULL_VIEWPORT,
+        msaa_samples: 1,
+        mip_levels: 1,
+        lifetime: CanvasLifetime::Transient,
+        usage: CanvasUsage::COLOR_ATTACHMENT,
+    };
+    let mut plan = StrategyFramePlan::new(out_desc);
+    let hdr_id = plan.output_canvas;
+    let mut cfg = config.clone();
+    cfg.reverse_z = true;
+    cfg.load_existing_color = true;
+    let part = SkyAtmospherePart::new(cfg)?;
+    let _out = part.attach(&mut plan, hdr_id, None, camera, width.max(1), height.max(1))?;
+    if let Some(PassCommand::Draw(draw)) = plan.passes.first().and_then(|p| p.commands.first()) {
+        Ok(draw.push_constants.clone())
+    } else {
+        Err(RenderError::InvalidInput(
+            "sky atmosphere part produced no draw command".to_owned(),
+        ))
+    }
+}
+
+fn build_sky_pipeline(
+    device: &ash::Device,
+    pipeline_cache: vk::PipelineCache,
+    layout: vk::PipelineLayout,
+    vert_module: vk::ShaderModule,
+    frag_module: vk::ShaderModule,
+    samples: vk::SampleCountFlags,
+) -> RenderResult<vk::Pipeline> {
+    let entry = c"main";
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(vert_module)
+            .name(entry),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(frag_module)
+            .name(entry),
+    ];
+    let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+    let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+    let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::NONE)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+        .line_width(1.0);
+    let multisampling =
+        vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(samples);
+    let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(true)
+        .depth_write_enable(false)
+        .depth_compare_op(vk::CompareOp::GREATER_OR_EQUAL);
+    let color_blend_attachment = vk::PipelineColorBlendAttachmentState::default()
+        .blend_enable(false)
+        .color_write_mask(vk::ColorComponentFlags::RGBA);
+    let color_blending = vk::PipelineColorBlendStateCreateInfo::default()
+        .attachments(std::slice::from_ref(&color_blend_attachment));
+    let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    let dynamic_state =
+        vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+
+    let color_formats = [vk::Format::R16G16B16A16_SFLOAT];
+    let mut rendering_info = vk::PipelineRenderingCreateInfo::default()
+        .color_attachment_formats(&color_formats)
+        .depth_attachment_format(vk::Format::D32_SFLOAT);
+
+    let info = vk::GraphicsPipelineCreateInfo::default()
+        .push_next(&mut rendering_info)
+        .stages(&stages)
+        .vertex_input_state(&vertex_input)
+        .input_assembly_state(&input_assembly)
+        .viewport_state(&viewport_state)
+        .rasterization_state(&rasterizer)
+        .multisample_state(&multisampling)
+        .depth_stencil_state(&depth_stencil)
+        .color_blend_state(&color_blending)
+        .dynamic_state(&dynamic_state)
+        .layout(layout);
+
+    let pipelines = unsafe {
+        device
+            .create_graphics_pipelines(pipeline_cache, &[info], None)
+            .map_err(|(_, err)| RenderError::Vulkan(err))?
+    };
+    Ok(pipelines[0])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transition_color_image_layout(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    image: vk::Image,
+    old_layout: vk::ImageLayout,
+    new_layout: vk::ImageLayout,
+    src_stage: vk::PipelineStageFlags2,
+    src_access: vk::AccessFlags2,
+    dst_stage: vk::PipelineStageFlags2,
+    dst_access: vk::AccessFlags2,
+) {
+    let barrier = vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(src_stage)
+        .src_access_mask(src_access)
+        .dst_stage_mask(dst_stage)
+        .dst_access_mask(dst_access)
+        .old_layout(old_layout)
+        .new_layout(new_layout)
+        .image(image)
+        .subresource_range(vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        });
+    let dep = vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&barrier));
+    unsafe { device.cmd_pipeline_barrier2(cmd, &dep) };
 }
 
 #[inline]

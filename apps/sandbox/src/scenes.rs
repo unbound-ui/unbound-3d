@@ -8,10 +8,13 @@
 use std::f32::consts::PI;
 
 use unbound_3d_core::{
-    AlphaMode, MeshData, PbrMaterial, PbrVertex, Submesh, TextureSlot, WrapMode, generate_tangents,
+    AlphaMode, CameraProjection, CameraState, LightingConfig, MeshData, PbrMaterial, PbrVertex,
+    PointLightDesc, RenderLayerMask, SpotLightDesc, Submesh, TextureSlot, WrapMode,
+    generate_tangents,
 };
 use unbound_3d_host::Viewport3DHostController;
-use unbound_3d_render::TextureRgba8;
+use unbound_3d_pipelines::{BloomTonemapConfig, CsmShadowConfig, PbrRenderer, SkyAtmosphereConfig};
+use unbound_3d_render::{RenderResult, TextureRgba8};
 
 /// 程序化 `BaseColor` 纹理逻辑 ID（sRGB）。
 pub const TEX_BASE_COLOR: u32 = 1;
@@ -26,7 +29,7 @@ pub const TEX_MASK_ALBEDO: u32 = 5;
 /// 程序化单槽 `MatCap` 球面材质贴图逻辑 ID。
 pub const TEX_MATCAP: u32 = 6;
 
-/// 官方 3D Showcase 内置的 3 种程序化几何体预设。
+/// 官方 3D Showcase 内置的 4 种程序化几何体与展厅预设。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GeometryPreset {
     /// 缠绕环面结（高曲率法线/切线与高光检验）。
@@ -35,11 +38,18 @@ pub enum GeometryPreset {
     UvSphere,
     /// 倒角立方体（硬边高光过渡与阴影投射检验）。
     BeveledCube,
+    /// 独立 LookDev R1 视觉验收展厅（金属度/粗糙度球阵、柱廊阴影、多光源与高自发光灯带）。
+    LookDevR1,
 }
 
 impl GeometryPreset {
     /// 全部预设按展示顺序排列。
-    pub const ALL: [Self; 3] = [Self::TorusKnot, Self::UvSphere, Self::BeveledCube];
+    pub const ALL: [Self; 4] = [
+        Self::TorusKnot,
+        Self::UvSphere,
+        Self::BeveledCube,
+        Self::LookDevR1,
+    ];
 
     /// 返回预设英文显示标签。
     #[must_use]
@@ -48,6 +58,7 @@ impl GeometryPreset {
             Self::TorusKnot => "TorusKnot",
             Self::UvSphere => "UV Sphere",
             Self::BeveledCube => "BeveledCube",
+            Self::LookDevR1 => "LookDev Studio",
         }
     }
 
@@ -59,6 +70,7 @@ impl GeometryPreset {
             Self::TorusKnot => strings.preset_torus_knot,
             Self::UvSphere => strings.preset_uv_sphere,
             Self::BeveledCube => strings.preset_beveled_cube,
+            Self::LookDevR1 => strings.preset_lookdev_r1,
         }
     }
 
@@ -68,8 +80,435 @@ impl GeometryPreset {
         match self {
             Self::TorusKnot => Self::UvSphere,
             Self::UvSphere => Self::BeveledCube,
-            Self::BeveledCube => Self::TorusKnot,
+            Self::BeveledCube => Self::LookDevR1,
+            Self::LookDevR1 => Self::TorusKnot,
         }
+    }
+}
+
+/// LookDev R1 展厅的太阳高度角与大气色温预设（同时驱动天空盒、IBL 与方向光主光）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum LookDevSunPreset {
+    /// 正午高太阳角晴空（偏冷蓝天顶、高阴影倾角）。
+    #[default]
+    Noon,
+    /// 黄金时段中低太阳角（暖金色斜射长阴影）。
+    GoldenHour,
+    /// 日落低太阳角（暖橙红地平线与极长柱廊投影）。
+    Sunset,
+}
+
+impl LookDevSunPreset {
+    /// 全部太阳预设列表。
+    pub const ALL: [Self; 3] = [Self::Noon, Self::GoldenHour, Self::Sunset];
+
+    /// 返回指向太阳的归一化方向向量（供天空盒与主方向光共用）。
+    #[must_use]
+    pub fn sun_direction(self) -> [f32; 3] {
+        match self {
+            Self::Noon => normalize3([0.28, 0.88, -0.38]),
+            Self::GoldenHour => normalize3([0.55, 0.34, -0.76]),
+            Self::Sunset => normalize3([0.14, 0.09, -0.98]),
+        }
+    }
+
+    /// 构造与当前太阳角联动的程序化大气天空盒配置。
+    #[must_use]
+    pub fn sky_config(self) -> SkyAtmosphereConfig {
+        let mut cfg = match self {
+            Self::Noon => SkyAtmosphereConfig::noon(),
+            Self::GoldenHour => SkyAtmosphereConfig::from_sun_direction(self.sun_direction()),
+            Self::Sunset => SkyAtmosphereConfig::sunset(),
+        };
+        cfg.sun_direction = self.sun_direction();
+        cfg
+    }
+
+    /// 构造与当前太阳角联动的全局方向光与曝光配置。
+    #[must_use]
+    pub fn lighting_config(self) -> LightingConfig {
+        let (color, intensity) = match self {
+            Self::Noon => ([1.0, 0.98, 0.95], 3.2),
+            Self::GoldenHour => ([1.0, 0.78, 0.52], 2.9),
+            Self::Sunset => ([1.0, 0.52, 0.28], 2.4),
+        };
+        LightingConfig {
+            key_light_direction: self.sun_direction(),
+            key_light_color: color,
+            key_light_intensity: intensity,
+            exposure: 1.0,
+            ..LightingConfig::default()
+        }
+    }
+}
+
+/// 独立零 `unbound-engine` 依赖的 LookDev R1 视觉验收展厅完整场景包。
+///
+/// 包含：
+/// - 5×2 金属度（`0.0` / `1.0`）× 粗糙度（`0.1`..`0.9`）材质球阵列；
+/// - 4 根高耸柱廊（用于验证多级联 CSM 阴影投影与级联平滑过渡）；
+/// - 哑光中性灰地面（承接 CSM 阴影与多色点光/聚光光斑）；
+/// - 2 根高自发光 HDR 灯带（`emissive_strength = 10.0`，验证 HDR Bloom 光晕）；
+/// - 3 盏彩色点光源 + 1 盏聚光灯（验证多光源 GPU 缓冲与着色）；
+/// - 与太阳角联动的程序化天空盒、IBL 与 CSM / Bloom 配置。
+#[derive(Debug, Clone)]
+pub struct LookDevR1Scene {
+    /// 展厅完整多子网格 PBR 几何体与材质。
+    pub mesh: MeshData,
+    /// 展厅局部点光源列表（暖橙、冷青、洋红三色）。
+    pub point_lights: Vec<PointLightDesc>,
+    /// 展厅局部聚光灯列表（翠绿顶射聚光）。
+    pub spot_lights: Vec<SpotLightDesc>,
+    /// 当前太阳高度角预设。
+    pub sun_preset: LookDevSunPreset,
+    /// CSM 级联阴影零件配置。
+    pub csm_config: CsmShadowConfig,
+    /// HDR Bloom + ACES Tonemap 后处理配置。
+    pub bloom_config: BloomTonemapConfig,
+}
+
+impl LookDevR1Scene {
+    /// 将展厅几何体、多光源、CSM、天空盒（含 IBL 联动）与 Bloom 一次性装配到 [`PbrRenderer`]。
+    pub fn apply_to_renderer(&self, renderer: &mut PbrRenderer) -> RenderResult<()> {
+        renderer.upload_mesh(self.mesh.clone())?;
+        renderer.set_csm_config(self.csm_config.clone())?;
+        renderer.set_local_lights(&self.point_lights, &self.spot_lights)?;
+        renderer.set_sky_atmosphere(Some(self.sun_preset.sky_config()))?;
+        renderer.set_bloom_config(self.bloom_config.clone())?;
+        Ok(())
+    }
+
+    /// 返回与当前太阳预设联动的 [`LightingConfig`]。
+    #[must_use]
+    pub fn lighting_config(&self) -> LightingConfig {
+        self.sun_preset.lighting_config()
+    }
+
+    /// 全景主视角（完整涵盖 5×2 球阵、柱廊、地面、灯带与地平线天空）。
+    #[must_use]
+    pub fn hero_camera() -> CameraState {
+        CameraState {
+            position: [0.0, 2.8, 9.2],
+            target: [0.0, 0.3, -0.6],
+            up: [0.0, 1.0, 0.0],
+            near: 0.1,
+            far: 80.0,
+            projection: CameraProjection::Perspective { fov_y_rad: 0.78 },
+        }
+    }
+
+    /// 柱廊阴影俯视视角（聚焦哑光地面与柱廊级联阴影）。
+    #[must_use]
+    pub fn shadow_colonnade_camera() -> CameraState {
+        CameraState {
+            position: [-3.5, 4.4, 6.2],
+            target: [-0.8, -0.6, -2.2],
+            up: [0.0, 1.0, 0.0],
+            near: 0.1,
+            far: 80.0,
+            projection: CameraProjection::Perspective { fov_y_rad: 0.78 },
+        }
+    }
+
+    /// 天空地平线仰视视角（面向太阳方向与地平线，验证正午 vs 日落大气散射变化）。
+    #[must_use]
+    pub fn sky_horizon_camera() -> CameraState {
+        CameraState {
+            position: [0.0, 1.4, 5.5],
+            target: [0.6, 2.8, -8.0],
+            up: [0.0, 1.0, 0.0],
+            near: 0.1,
+            far: 80.0,
+            projection: CameraProjection::Perspective { fov_y_rad: 0.85 },
+        }
+    }
+
+    /// 强自发光灯带特写视角（聚焦高 HDR 自发光灯带与周边暗区，验证 Bloom 光晕）。
+    #[must_use]
+    pub fn emissive_bloom_camera() -> CameraState {
+        CameraState {
+            position: [-4.8, 1.0, 6.0],
+            target: [-4.8, 0.9, 1.8],
+            up: [0.0, 1.0, 0.0],
+            near: 0.1,
+            far: 80.0,
+            projection: CameraProjection::Perspective { fov_y_rad: 0.65 },
+        }
+    }
+
+    /// 多色局部光源地面特写视角（俯视点光与聚光覆盖的哑光地面区域）。
+    #[must_use]
+    pub fn multi_light_floor_camera() -> CameraState {
+        CameraState {
+            position: [0.0, 3.6, 6.2],
+            target: [0.0, -0.9, 2.0],
+            up: [0.0, 1.0, 0.0],
+            near: 0.1,
+            far: 80.0,
+            projection: CameraProjection::Perspective { fov_y_rad: 0.78 },
+        }
+    }
+}
+
+/// 构造独立 LookDev R1 视觉验收展厅场景。
+#[must_use]
+pub fn build_lookdev_r1_scene(sun_preset: LookDevSunPreset) -> LookDevR1Scene {
+    let mesh = build_lookdev_r1_mesh();
+    let point_lights = vec![
+        PointLightDesc::new([-3.2, 0.6, 2.2], [1.0, 0.35, 0.08], 18.0, 7.5),
+        PointLightDesc::new([3.2, 0.6, 2.2], [0.08, 0.65, 1.0], 18.0, 7.5),
+        PointLightDesc::new([0.0, 1.1, 2.8], [0.95, 0.15, 0.75], 12.0, 6.5),
+    ];
+    let spot_lights = vec![SpotLightDesc {
+        position: [0.0, 3.6, 1.4],
+        direction: [0.0, -1.0, 0.0],
+        color: [0.15, 1.0, 0.45],
+        intensity: 26.0,
+        range: 10.0,
+        inner_cone_angle_rad: 0.25,
+        outer_cone_angle_rad: 0.55,
+        cast_shadows: false,
+        enabled: true,
+    }];
+    let sun_dir = sun_preset.sun_direction();
+    let mut csm_config = CsmShadowConfig::standard(
+        [-sun_dir[0], -sun_dir[1], -sun_dir[2]],
+        RenderLayerMask::ALL,
+    );
+    csm_config.far_plane = 45.0;
+    csm_config.atlas_layout = true;
+
+    LookDevR1Scene {
+        mesh,
+        point_lights,
+        spot_lights,
+        sun_preset,
+        csm_config,
+        bloom_config: BloomTonemapConfig::with_bloom(1.0, 0.45, 1.0),
+    }
+}
+
+/// 构造 LookDev R1 展厅多子网格几何体（所有三角形严格遵守外向逆时针绕序）。
+#[must_use]
+pub fn build_lookdev_r1_mesh() -> MeshData {
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    let mut submeshes = Vec::new();
+    let mut materials = Vec::new();
+
+    // 子网格 0：哑光中性灰展厅地面（y = -1.0，覆盖 [-9, 9] × [-9, 9]）。
+    let floor_mat = PbrMaterial::default()
+        .with_base_color([0.48, 0.49, 0.52, 1.0])
+        .with_metallic(0.0)
+        .with_roughness(0.88);
+    materials.push(floor_mat);
+    let floor_offset = indices.len() as u32;
+    append_box_translated(
+        &mut vertices,
+        &mut indices,
+        [0.0, -1.15, 0.0],
+        [9.0, 0.15, 9.0],
+    );
+    submeshes.push(Submesh::new(
+        floor_offset,
+        (indices.len() as u32) - floor_offset,
+        0,
+    ));
+
+    // 子网格 1..=10：5×2 金属度（0.0 / 1.0）× 粗糙度（0.1, 0.3, 0.5, 0.7, 0.9）材质球阵列。
+    let roughness_steps = [0.10_f32, 0.30, 0.50, 0.70, 0.90];
+    let metallic_rows = [
+        (0.0_f32, -1.2_f32, [0.82, 0.24, 0.20, 1.0]),
+        (1.0_f32, 0.8_f32, [0.92, 0.76, 0.44, 1.0]),
+    ];
+    for (metallic, z_pos, base_color) in metallic_rows {
+        for (col_idx, &roughness) in roughness_steps.iter().enumerate() {
+            let x_pos = (col_idx as f32 - 2.0) * 1.75;
+            let mat_idx = materials.len();
+            materials.push(
+                PbrMaterial::default()
+                    .with_base_color(base_color)
+                    .with_metallic(metallic)
+                    .with_roughness(roughness),
+            );
+            let start = indices.len() as u32;
+            append_uv_sphere_translated(
+                &mut vertices,
+                &mut indices,
+                [x_pos, -0.45, z_pos],
+                0.55,
+                16,
+                24,
+            );
+            submeshes.push(Submesh::new(start, (indices.len() as u32) - start, mat_idx));
+        }
+    }
+
+    // 子网格 11：4 根高耸柱廊（共享暖石材材质，投射清晰 CSM 级联阴影）。
+    let pillar_mat_idx = materials.len();
+    materials.push(
+        PbrMaterial::default()
+            .with_base_color([0.74, 0.71, 0.66, 1.0])
+            .with_metallic(0.05)
+            .with_roughness(0.75),
+    );
+    let pillar_start = indices.len() as u32;
+    for x_pos in [-5.2_f32, -2.0, 2.0, 5.2] {
+        append_box_translated(
+            &mut vertices,
+            &mut indices,
+            [x_pos, 1.3, -3.6],
+            [0.32, 2.3, 0.32],
+        );
+    }
+    submeshes.push(Submesh::new(
+        pillar_start,
+        (indices.len() as u32) - pillar_start,
+        pillar_mat_idx,
+    ));
+
+    // 子网格 12 & 13：2 根强自发光 HDR 灯带（暖琥珀 + 电光青，驱动 HDR Bloom 光晕）。
+    let emissive_amber_idx = materials.len();
+    materials.push(
+        PbrMaterial::default()
+            .with_base_color([0.1, 0.08, 0.05, 1.0])
+            .with_metallic(0.0)
+            .with_roughness(0.3)
+            .with_emissive([1.0, 0.62, 0.18], 10.0),
+    );
+    let amber_start = indices.len() as u32;
+    append_box_translated(
+        &mut vertices,
+        &mut indices,
+        [-4.8, 0.9, 1.8],
+        [0.18, 1.35, 0.18],
+    );
+    submeshes.push(Submesh::new(
+        amber_start,
+        (indices.len() as u32) - amber_start,
+        emissive_amber_idx,
+    ));
+
+    let emissive_cyan_idx = materials.len();
+    materials.push(
+        PbrMaterial::default()
+            .with_base_color([0.05, 0.08, 0.1, 1.0])
+            .with_metallic(0.0)
+            .with_roughness(0.3)
+            .with_emissive([0.18, 0.82, 1.0], 10.0),
+    );
+    let cyan_start = indices.len() as u32;
+    append_box_translated(
+        &mut vertices,
+        &mut indices,
+        [4.8, 0.9, 1.8],
+        [0.18, 1.35, 0.18],
+    );
+    submeshes.push(Submesh::new(
+        cyan_start,
+        (indices.len() as u32) - cyan_start,
+        emissive_cyan_idx,
+    ));
+
+    generate_tangents(&mut vertices, &indices);
+    MeshData::new(vertices, indices, submeshes, materials)
+}
+
+fn append_uv_sphere_translated(
+    vertices: &mut Vec<PbrVertex>,
+    indices: &mut Vec<u32>,
+    center: [f32; 3],
+    radius: f32,
+    stacks: u32,
+    slices: u32,
+) {
+    let base_v = vertices.len();
+    append_uv_sphere(vertices, indices, radius, stacks, slices);
+    for v in &mut vertices[base_v..] {
+        v.position[0] += center[0];
+        v.position[1] += center[1];
+        v.position[2] += center[2];
+    }
+}
+
+fn append_box_translated(
+    vertices: &mut Vec<PbrVertex>,
+    indices: &mut Vec<u32>,
+    center: [f32; 3],
+    half_extents: [f32; 3],
+) {
+    let [cx, cy, cz] = center;
+    let [hx, hy, hz] = half_extents;
+    let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
+        (
+            [0.0, 0.0, 1.0],
+            [
+                [cx - hx, cy - hy, cz + hz],
+                [cx + hx, cy - hy, cz + hz],
+                [cx + hx, cy + hy, cz + hz],
+                [cx - hx, cy + hy, cz + hz],
+            ],
+        ),
+        (
+            [0.0, 0.0, -1.0],
+            [
+                [cx + hx, cy - hy, cz - hz],
+                [cx - hx, cy - hy, cz - hz],
+                [cx - hx, cy + hy, cz - hz],
+                [cx + hx, cy + hy, cz - hz],
+            ],
+        ),
+        (
+            [1.0, 0.0, 0.0],
+            [
+                [cx + hx, cy - hy, cz + hz],
+                [cx + hx, cy - hy, cz - hz],
+                [cx + hx, cy + hy, cz - hz],
+                [cx + hx, cy + hy, cz + hz],
+            ],
+        ),
+        (
+            [-1.0, 0.0, 0.0],
+            [
+                [cx - hx, cy - hy, cz - hz],
+                [cx - hx, cy - hy, cz + hz],
+                [cx - hx, cy + hy, cz + hz],
+                [cx - hx, cy + hy, cz - hz],
+            ],
+        ),
+        (
+            [0.0, 1.0, 0.0],
+            [
+                [cx - hx, cy + hy, cz + hz],
+                [cx + hx, cy + hy, cz + hz],
+                [cx + hx, cy + hy, cz - hz],
+                [cx - hx, cy + hy, cz - hz],
+            ],
+        ),
+        (
+            [0.0, -1.0, 0.0],
+            [
+                [cx - hx, cy - hy, cz - hz],
+                [cx + hx, cy - hy, cz - hz],
+                [cx + hx, cy - hy, cz + hz],
+                [cx - hx, cy - hy, cz + hz],
+            ],
+        ),
+    ];
+    let uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    for (normal, corners) in faces {
+        let base = vertices.len() as u32;
+        for (pos, uv0) in corners.into_iter().zip(uvs) {
+            vertices.push(PbrVertex {
+                position: pos,
+                normal,
+                tangent: [1.0, 0.0, 0.0, 1.0],
+                uv0,
+                color: [1.0, 1.0, 1.0],
+                pad: 0.0,
+            });
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
 }
 
@@ -93,9 +532,12 @@ pub fn upload_showcase_textures(host: &Viewport3DHostController) {
     }
 }
 
-/// 根据指定预设构造包含 `Opaque` + `Mask` + `Blend` 三子网格的完整 PBR 展示场景。
+/// 根据指定预设构造包含 `Opaque` + `Mask` + `Blend` 三子网格的完整 PBR 展示场景（或 LookDev R1 展厅）。
 #[must_use]
 pub fn build_preset_scene(preset: GeometryPreset) -> MeshData {
+    if preset == GeometryPreset::LookDevR1 {
+        return build_lookdev_r1_mesh();
+    }
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
     let mut submeshes = Vec::with_capacity(3);
@@ -106,6 +548,7 @@ pub fn build_preset_scene(preset: GeometryPreset) -> MeshData {
         GeometryPreset::TorusKnot => append_torus_knot(&mut vertices, &mut indices, 96, 18),
         GeometryPreset::UvSphere => append_uv_sphere(&mut vertices, &mut indices, 0.92, 24, 36),
         GeometryPreset::BeveledCube => append_beveled_cube(&mut vertices, &mut indices, 0.78, 0.14),
+        GeometryPreset::LookDevR1 => unreachable!(),
     }
     let hero_count = u32::try_from(indices.len())
         .unwrap_or(u32::MAX)
@@ -861,7 +1304,11 @@ mod nav_preset_tests {
     fn all_preset_geometries_have_outward_ccw_winding() {
         for preset in super::GeometryPreset::ALL {
             let mesh = super::build_preset_scene(preset);
-            assert_eq!(mesh.submeshes.len(), 3);
+            if preset == super::GeometryPreset::LookDevR1 {
+                assert_eq!(mesh.submeshes.len(), 14);
+            } else {
+                assert_eq!(mesh.submeshes.len(), 3);
+            }
             for (sub_idx, submesh) in mesh.submeshes.iter().enumerate() {
                 let start = submesh.index_offset as usize;
                 let end = start + submesh.index_count as usize;

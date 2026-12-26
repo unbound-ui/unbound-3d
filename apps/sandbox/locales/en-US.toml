@@ -10,6 +10,7 @@ diag_line_2 = "VRAM: {vram} KB | Frames: {frames} | Up: {up_axis}"
 preset_torus_knot = "TorusKnot"
 preset_uv_sphere = "UV Sphere"
 preset_beveled_cube = "BeveledCube"
+preset_lookdev_r1 = "LookDev Studio"
 
 btn_prev_mode = "Prev Mode"
 btn_next_mode = "Next: {mode}"

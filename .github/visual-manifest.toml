@@ -114,13 +114,14 @@ watch_paths = [
 id = "main-viewport"
 board = "showcase-stage"
 name = "3D 主视口与几何预设"
-description = "viewport_3d 主舞台渲染与 TorusKnot、UvSphere、BeveledCube 三类程序化几何预设"
+description = "viewport_3d 主舞台渲染与 TorusKnot、UvSphere、BeveledCube、LookDevR1 四类程序化几何预设"
 viewport = "1280x800"
 overlay = false
 states = [
   { id = "default-torus-knot", description = "默认启动视图（TorusKnot + SolidLit PBR 主光阴影）", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs --board-id showcase-stage" },
   { id = "preset-uv-sphere", description = "UvSphere 预设与材质反射高光", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs --board-id showcase-stage" },
   { id = "preset-beveled-cube", description = "BeveledCube 预设与硬边阴影投射", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs --board-id showcase-stage" },
+  { id = "preset-lookdev-r1", description = "LookDevR1 独立视觉验收展厅（CSM 级联阴影、多光源、程序化天空盒与 HDR Bloom）", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs --board-id showcase-stage" },
 ]
 flows = [
   { id = "orbit-interaction", description = "主视口轨道旋转与视角平滑过渡录屏", media = "mp4", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs --board-id showcase-stage --record-seconds 5" },

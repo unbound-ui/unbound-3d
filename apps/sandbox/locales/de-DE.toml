@@ -9,6 +9,7 @@ diag_line_2 = "VRAM: {vram} KB | Bilder: {frames} | Oben: {up_axis}"
 preset_torus_knot = "Torusknoten"
 preset_uv_sphere = "UV-Kugel"
 preset_beveled_cube = "Abgef. Würfel"
+preset_lookdev_r1 = "LookDev-Studio"
 
 btn_prev_mode = "Vorh. Modus"
 btn_next_mode = "Weiter: {mode}"

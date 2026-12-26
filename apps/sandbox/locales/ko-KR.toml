@@ -9,6 +9,7 @@ diag_line_2 = "VRAM: {vram} KB | 프레임: {frames} | 상단 축: {up_axis}"
 preset_torus_knot = "토러스 매듭"
 preset_uv_sphere = "UV 구체"
 preset_beveled_cube = "모깎기 큐브"
+preset_lookdev_r1 = "LookDev 스튜디오"
 
 btn_prev_mode = "이전 모드"
 btn_next_mode = "다음: {mode}"

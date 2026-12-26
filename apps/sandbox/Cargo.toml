@@ -22,6 +22,7 @@ path = "src/bin/unbound-3d-showcase-updater.rs"
 unbound-updater-core.workspace = true
 unbound-3d-core = { path = "../../crates/unbound-3d-core" }
 unbound-3d-host = { path = "../../crates/unbound-3d-host" }
+unbound-3d-pipelines = { path = "../../crates/unbound-3d-pipelines" }
 unbound-3d-render = { path = "../../crates/unbound-3d-render" }
 unbound-3d-ui = { path = "../../crates/unbound-3d-ui", features = ["host-bridge"] }
 unbound-app.workspace = true
@@ -40,4 +41,5 @@ unbound-widgets.workspace = true
 unbound-i18n-codegen.workspace = true
 
 [dev-dependencies]
+ash.workspace = true
 unbound-app = { workspace = true, features = ["offscreen"] }

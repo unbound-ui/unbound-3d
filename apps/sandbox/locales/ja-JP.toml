@@ -9,6 +9,7 @@ diag_line_2 = "VRAM: {vram} KB | フレーム: {frames} | 上軸: {up_axis}"
 preset_torus_knot = "トーラスノット"
 preset_uv_sphere = "UV 球"
 preset_beveled_cube = "面取り立方体"
+preset_lookdev_r1 = "LookDev スタジオ"
 
 btn_prev_mode = "前のモード"
 btn_next_mode = "次へ: {mode}"

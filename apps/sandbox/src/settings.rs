@@ -26,6 +26,31 @@ use unbound_ui::settings::{
 use unbound_widgets::FluentIcon;
 
 use crate::i18n::SandboxStrings;
+use crate::scenes::LookDevSunPreset;
+
+/// LookDev R1 展厅的可调光照与后处理设置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LookDevR1Settings {
+    /// 是否启用程序化大气天空盒与 IBL 太阳角联动。
+    pub sky_enabled: bool,
+    /// 当前太阳高度角预设（正午 / 黄金时段 / 日落）。
+    pub sun_preset: LookDevSunPreset,
+    /// 是否启用 HDR Bloom 降升采样链。
+    pub bloom_enabled: bool,
+    /// 是否启用展厅局部多色点光源与聚光灯。
+    pub local_lights_enabled: bool,
+}
+
+impl Default for LookDevR1Settings {
+    fn default() -> Self {
+        Self {
+            sky_enabled: true,
+            sun_preset: LookDevSunPreset::Noon,
+            bloom_enabled: true,
+            local_lights_enabled: true,
+        }
+    }
+}
 
 /// 3D 视口自定义设置模块唯一标识。
 pub const SETTINGS_MODULE_VIEWPORT_3D: &str = "viewport_3d";

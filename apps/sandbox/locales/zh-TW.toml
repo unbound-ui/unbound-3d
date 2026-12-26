@@ -9,6 +9,7 @@ diag_line_2 = "顯示記憶體：{vram} KB | 影格數：{frames} | 上軸：{up
 preset_torus_knot = "環面結"
 preset_uv_sphere = "UV 球體"
 preset_beveled_cube = "導角立方體"
+preset_lookdev_r1 = "LookDev 展廳"
 
 btn_prev_mode = "上一個模式"
 btn_next_mode = "下一個模式：{mode}"
