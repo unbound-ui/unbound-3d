@@ -31,7 +31,8 @@ jobs:
       submodules: false
       force: ${{ inputs.force || false }}
       windows_commands: |
-        cargo nextest run --workspace --profile ci -E 'not (package(unbound-3d-pipelines) & (binary(pbr_lavapipe_regression) | binary(shadows_debug_and_helpers) | binary(pbr_strategy_and_parity)))'
+        # windows-2025 托管机无 Vulkan / Mesa Lavapipe 驱动：跳过所有依赖无头 Vulkan 驱动的 Lavapipe 回归测试（由 Linux 分区全量覆盖），保留全部纯 CPU / 宿主 / UI 与 Windows 平台测试。
+        cargo nextest run --workspace --profile ci -E 'not (binary(/lavapipe/) | test(/lavapipe/) | (package(unbound-3d-pipelines) & (binary(shadows_debug_and_helpers) | binary(pbr_strategy_and_parity))) | (package(unbound-3d-render) & (binary(shader_pipeline_and_primitives) | (binary(render_graph_live_inspection) & test(transient_lifetime_extension_prevents_aliasing_overwrite_and_zero_drift_when_disabled)))))'
     secrets:
       SCCACHE_BUCKET: ${{ secrets.SCCACHE_BUCKET }}
       SCCACHE_ENDPOINT: ${{ secrets.SCCACHE_ENDPOINT }}
