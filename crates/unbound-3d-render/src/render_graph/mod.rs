@@ -942,6 +942,7 @@ impl CompiledRenderGraph {
             viewport_width,
             viewport_height,
             history_prev_states,
+            &BTreeMap::new(),
             None,
         )
     }
@@ -951,6 +952,7 @@ impl CompiledRenderGraph {
         viewport_width: u32,
         viewport_height: u32,
         history_prev_states: &BTreeMap<String, ResourceState>,
+        external_initial_states: &BTreeMap<CanvasId, ResourceState>,
         inspected_canvas: Option<CanvasId>,
     ) -> Result<Self, RenderGraphError> {
         plan.validate()
@@ -968,7 +970,11 @@ impl CompiledRenderGraph {
                 viewport_height,
                 false,
             );
-            let res_id = builder.declare_canvas(spec, ResourceState::Undefined);
+            let initial_state = external_initial_states
+                .get(&canvas_id)
+                .copied()
+                .unwrap_or(ResourceState::Undefined);
+            let res_id = builder.declare_canvas(spec, initial_state);
             canvas_res_ids.push(res_id);
         }
 
@@ -1001,9 +1007,10 @@ impl CompiledRenderGraph {
                             viewport_height,
                             true,
                         );
-                        let initial_state = history_prev_states
-                            .get(&desc.name)
+                        let initial_state = external_initial_states
+                            .get(&binding.canvas)
                             .copied()
+                            .or_else(|| history_prev_states.get(&desc.name).copied())
                             .unwrap_or(ResourceState::TransferDst);
                         builder.declare_canvas(prev_spec, initial_state)
                     });
@@ -1116,6 +1123,7 @@ impl CompiledRenderGraph {
             plan,
             viewport_width,
             viewport_height,
+            &BTreeMap::new(),
             &BTreeMap::new(),
             inspected_canvas,
         )
@@ -2757,6 +2765,83 @@ mod tests {
                 .iter()
                 .any(|b| b.resource == prev_res2),
             "second readonly frame should see updated FragmentShaderRead layout without stale barrier"
+        );
+    }
+
+    #[test]
+    fn external_canvas_initial_state_avoids_redundant_undefined_barrier() {
+        let mut plan = StrategyFramePlan::new(CanvasDesc {
+            name: "secondary_out".to_owned(),
+            format: CanvasFormat::Rgba8Unorm,
+            dimension: CanvasDimension::D2,
+            extent: CanvasExtent::FULL_VIEWPORT,
+            mip_levels: 1,
+            msaa_samples: 1,
+            lifetime: CanvasLifetime::Transient,
+            usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::TRANSFER_SRC,
+        });
+        let out_id = plan.output_canvas;
+        let shared_ddgi_id = plan.add_canvas(CanvasDesc {
+            name: "ddgi_irradiance".to_owned(),
+            format: CanvasFormat::Rgba16Float,
+            dimension: CanvasDimension::D2,
+            extent: CanvasExtent::Absolute {
+                width: 64,
+                height: 32,
+            },
+            mip_levels: 1,
+            msaa_samples: 1,
+            lifetime: CanvasLifetime::Transient,
+            usage: CanvasUsage::SAMPLED,
+        });
+        plan.add_pass(PassDesc {
+            name: "secondary_main_hdr".to_owned(),
+            kind: PassKind::Graphics,
+            accesses: vec![
+                PassResourceBinding {
+                    canvas: shared_ddgi_id,
+                    access: PassResourceAccess::SampledRead,
+                },
+                PassResourceBinding {
+                    canvas: out_id,
+                    access: PassResourceAccess::ColorAttachmentWrite,
+                },
+            ],
+            buffer_accesses: Vec::new(),
+            color_attachments: vec![ColorAttachmentDesc {
+                canvas: out_id,
+                load_op: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                store_op: StoreOp::Store,
+                resolve_target: None,
+            }],
+            depth_stencil_attachment: None,
+            side_effect: true,
+            capture_output: true,
+            commands: Vec::new(),
+        });
+
+        let mut external_initial_states = BTreeMap::new();
+        external_initial_states.insert(shared_ddgi_id, ResourceState::FragmentShaderRead);
+
+        let graph = CompiledRenderGraph::from_strategy_plan_with_inspection(
+            &plan,
+            64,
+            64,
+            &BTreeMap::new(),
+            &external_initial_states,
+            None,
+        )
+        .expect("secondary viewport plan with external DDGI initial state must compile");
+
+        let ddgi_res = graph
+            .canvas_resource_id(shared_ddgi_id)
+            .expect("shared ddgi resource");
+        assert!(
+            !graph
+                .barriers_for_pass(PassId(0))
+                .iter()
+                .any(|b| b.resource == ddgi_res),
+            "external read-only canvas already in FragmentShaderRead must not emit redundant Undefined transition"
         );
     }
 }

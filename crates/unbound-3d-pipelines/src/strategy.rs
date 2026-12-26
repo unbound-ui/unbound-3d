@@ -1,32 +1,55 @@
 use unbound_3d_core::{
     AntiAliasingConfig, AntiAliasingMode, DebugShadingMode, GpuLightBuffer, GtaoConfig,
-    HeightFogConfig, RenderLayerMask, RenderQualityTier,
+    HeightFogConfig, RenderLayerMask, RenderQualityTier, SurfaceShadingFlags,
 };
+use unbound_3d_render::contract::strategy::ViewportRole;
 use unbound_3d_render::math::camera_view_and_proj;
 use unbound_3d_render::{
-    CanvasDesc, CanvasDimension, CanvasExtent, CanvasFormat, CanvasLifetime, CanvasUsage,
-    ColorAttachmentDesc, DepthStencilAttachmentDesc, LoadOp, OutputColorContract, PassDesc,
-    PassKind, PassResourceAccess, PassResourceBinding, RenderResult, RenderStrategy, StoreOp,
-    StrategyFrameInput, StrategyFramePlan,
+    BindlessBufferHandle, CanvasDesc, CanvasDimension, CanvasExtent, CanvasFormat, CanvasLifetime,
+    CanvasUsage, ColorAttachmentDesc, DepthStencilAttachmentDesc, HistoryResetReason, LoadOp,
+    OutputColorContract, PassDesc, PassKind, PassResourceAccess, PassResourceBinding, RenderResult,
+    RenderStrategy, StoreOp, StrategyFrameInput, StrategyFramePlan,
 };
 
 use crate::ibl_bake::GiProbeBindings;
 use crate::passes::anti_aliasing::{AntiAliasingPart, AntiAliasingPassConfig};
 use crate::passes::bloom_tonemap::{BloomTonemapConfig, BloomTonemapPart, MAX_BLOOM_MIP_LEVELS};
 use crate::passes::csm_shadow::{CsmPcfKernel, CsmShadowConfig, CsmShadowPart};
-use crate::passes::depth_normal_prepass::{DepthNormalPrepassConfig, DepthNormalPrepassPart};
+use crate::passes::ddgi::{DdgiPart, DdgiPassConfig};
+use crate::passes::decal_cluster::{
+    DecalClusterConfig, DecalClusterCullPushConstants, DecalClusterPart,
+};
+use crate::passes::depth_normal_prepass::{
+    DepthNormalPrepassConfig, DepthNormalPrepassPart, PrepassStencilWriteGroup,
+};
+use crate::passes::gpu_particles::{
+    ComputeVfxBuffers, ComputeVfxConfig, ComputeVfxFrameParams, ComputeVfxPart,
+};
 use crate::passes::gtao::{GtaoCameraParams, GtaoPart, GtaoPassConfig};
 use crate::passes::height_fog::{HeightFogPart, HeightFogPassConfig};
+use crate::passes::hiz_occlusion_cull::{
+    HiZCullBucketMeta, HiZCullBufferSet, HiZOcclusionCullConfig, HiZOcclusionCullPart,
+};
 use crate::passes::hiz_pyramid::{HiZPyramidConfig, HiZPyramidPart};
 use crate::passes::motion_vectors::{
     DynamicMotionDraw, MotionVectorsConfig, MotionVectorsFrameParams, MotionVectorsPart,
 };
 use crate::passes::scene_snapshot::{SceneSnapshotConfig, SceneSnapshotPart};
 use crate::passes::sky_atmosphere::{SkyAtmosphereConfig, SkyAtmospherePart};
+use crate::passes::ssgi::{SsgiConfig, SsgiFrameParams, SsgiInputs, SsgiPart};
 use crate::passes::ssr::{SsrConfig, SsrFrameParams, SsrInputs, SsrPart};
 use crate::passes::transparent_refraction::{
     TransparentHeightFogHook, TransparentRefractionConfig, TransparentRefractionMaterialParams,
     TransparentRefractionPart,
+};
+use crate::passes::volumetric_cloud::{
+    VolumetricCloudBindlessHandles, VolumetricCloudConfig, VolumetricCloudFrameInput,
+    VolumetricCloudInputs, VolumetricCloudPart,
+};
+use crate::passes::volumetric_fog::{
+    FogMode, VolumetricFogCompositePushConstants, VolumetricFogConfig,
+    VolumetricFogInjectPushConstants, VolumetricFogInputs, VolumetricFogIntegratePushConstants,
+    VolumetricFogPart,
 };
 
 pub const DEFAULT_PBR_STRATEGY_NAME: &str = "default_pbr";
@@ -109,6 +132,65 @@ impl DefaultPbrConfig {
 }
 
 #[derive(Debug, Clone)]
+pub struct R5HiZCullRuntime {
+    pub buffers: HiZCullBufferSet,
+    pub instance_buffer: BindlessBufferHandle,
+    pub buckets: Vec<HiZCullBucketMeta>,
+    pub instance_count: u32,
+    pub roughness: f32,
+    pub surface_flags: SurfaceShadingFlags,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct R5DdgiRuntime {
+    pub cascade_idx: usize,
+    pub probe_meta_buf: BindlessBufferHandle,
+    pub ray_payload_buf: BindlessBufferHandle,
+    pub active_list_buf: BindlessBufferHandle,
+    pub trace_args_buf: BindlessBufferHandle,
+    pub update_args_buf: BindlessBufferHandle,
+    pub irradiance_atlas_extent: (u32, u32),
+    pub visibility_atlas_extent: (u32, u32),
+    pub shared_secondary_ddgi: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct R5VolumetricFogRuntime {
+    pub inject_push_constants: VolumetricFogInjectPushConstants,
+    pub integrate_push_constants: VolumetricFogIntegratePushConstants,
+    pub composite_push_constants: VolumetricFogCompositePushConstants,
+    pub history_reset: HistoryResetReason,
+    pub frame_index: u32,
+    pub dt: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct R5VolumetricCloudRuntime {
+    pub frame: VolumetricCloudFrameInput,
+    pub bindless: VolumetricCloudBindlessHandles,
+}
+
+#[derive(Debug, Clone)]
+pub struct R5ComputeVfxRuntime {
+    pub buffers: ComputeVfxBuffers,
+    pub params: ComputeVfxFrameParams,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct R5AssemblyConfig {
+    pub hiz_cull: Option<HiZOcclusionCullConfig>,
+    pub decal_cluster: Option<DecalClusterConfig>,
+    pub ddgi: Option<DdgiPassConfig>,
+    pub ssgi: Option<SsgiConfig>,
+    pub volumetric_fog: Option<VolumetricFogConfig>,
+    pub volumetric_cloud: Option<VolumetricCloudConfig>,
+    pub compute_vfx: Option<ComputeVfxConfig>,
+    pub stencil_bit_table_enabled: bool,
+    pub decal_receiver_mask: Option<RenderLayerMask>,
+    pub stencil_write_groups: Vec<PrepassStencilWriteGroup>,
+}
+
+#[derive(Debug, Clone)]
 pub struct DefaultPbrStrategy {
     config: DefaultPbrConfig,
     csm_config: CsmShadowConfig,
@@ -121,6 +203,13 @@ pub struct DefaultPbrStrategy {
     active_layers: RenderLayerMask,
     transparent_material: TransparentRefractionMaterialParams,
     dynamic_motion_draws: Vec<DynamicMotionDraw>,
+    r5: R5AssemblyConfig,
+    r5_hiz_cull_runtime: Option<R5HiZCullRuntime>,
+    r5_decal_cluster_pc: Option<DecalClusterCullPushConstants>,
+    r5_ddgi_runtime: Option<R5DdgiRuntime>,
+    r5_volumetric_fog_runtime: Option<R5VolumetricFogRuntime>,
+    r5_volumetric_cloud_runtime: Option<R5VolumetricCloudRuntime>,
+    r5_compute_vfx_runtime: Option<R5ComputeVfxRuntime>,
     last_extent: Option<(u32, u32)>,
     detach_count: u64,
 }
@@ -153,9 +242,196 @@ impl DefaultPbrStrategy {
             active_layers: RenderLayerMask::ALL,
             transparent_material: TransparentRefractionMaterialParams::default(),
             dynamic_motion_draws: Vec::new(),
+            r5: R5AssemblyConfig::default(),
+            r5_hiz_cull_runtime: None,
+            r5_decal_cluster_pc: None,
+            r5_ddgi_runtime: None,
+            r5_volumetric_fog_runtime: None,
+            r5_volumetric_cloud_runtime: None,
+            r5_compute_vfx_runtime: None,
             last_extent: None,
             detach_count: 0,
         }
+    }
+
+    #[must_use]
+    pub const fn r5_config(&self) -> &R5AssemblyConfig {
+        &self.r5
+    }
+
+    pub fn set_r5_hiz_cull(
+        &mut self,
+        config: Option<HiZOcclusionCullConfig>,
+        runtime: Option<R5HiZCullRuntime>,
+    ) -> RenderResult<()> {
+        if let Some(cfg) = &config {
+            cfg.validate()?;
+        }
+        self.r5.hiz_cull = config;
+        self.r5_hiz_cull_runtime = runtime;
+        Ok(())
+    }
+
+    pub fn set_r5_decal_cluster(
+        &mut self,
+        config: Option<DecalClusterConfig>,
+        push_constants: Option<DecalClusterCullPushConstants>,
+    ) -> RenderResult<()> {
+        if let Some(cfg) = &config {
+            cfg.validate()?;
+        }
+        self.r5.decal_cluster = config;
+        self.r5_decal_cluster_pc = push_constants;
+        Ok(())
+    }
+
+    pub fn set_r5_ddgi(
+        &mut self,
+        config: Option<DdgiPassConfig>,
+        runtime: Option<R5DdgiRuntime>,
+    ) -> RenderResult<()> {
+        self.r5.ddgi = config;
+        self.r5_ddgi_runtime = runtime;
+        Ok(())
+    }
+
+    pub fn set_r5_ssgi(&mut self, config: Option<SsgiConfig>) -> RenderResult<()> {
+        if let Some(cfg) = &config {
+            cfg.validate()?;
+        }
+        self.r5.ssgi = config;
+        Ok(())
+    }
+
+    pub fn set_r5_volumetric_fog(
+        &mut self,
+        config: Option<VolumetricFogConfig>,
+        runtime: Option<R5VolumetricFogRuntime>,
+    ) -> RenderResult<()> {
+        if let Some(cfg) = &config {
+            cfg.validate()?;
+        }
+        self.r5.volumetric_fog = config;
+        self.r5_volumetric_fog_runtime = runtime;
+        Ok(())
+    }
+
+    pub fn set_r5_volumetric_cloud(
+        &mut self,
+        config: Option<VolumetricCloudConfig>,
+        runtime: Option<R5VolumetricCloudRuntime>,
+    ) -> RenderResult<()> {
+        if let Some(cfg) = &config {
+            cfg.validate()?;
+        }
+        self.r5.volumetric_cloud = config;
+        self.r5_volumetric_cloud_runtime = runtime;
+        Ok(())
+    }
+
+    pub fn set_r5_compute_vfx(
+        &mut self,
+        config: Option<ComputeVfxConfig>,
+        runtime: Option<R5ComputeVfxRuntime>,
+    ) -> RenderResult<()> {
+        if let Some(cfg) = &config {
+            cfg.validate()?;
+        }
+        self.r5.compute_vfx = config;
+        self.r5_compute_vfx_runtime = runtime;
+        Ok(())
+    }
+
+    pub fn set_r5_stencil_bit_table(
+        &mut self,
+        enabled: bool,
+        decal_receiver_mask: Option<RenderLayerMask>,
+        stencil_write_groups: Vec<PrepassStencilWriteGroup>,
+    ) {
+        self.r5.stencil_bit_table_enabled = enabled;
+        self.r5.decal_receiver_mask = decal_receiver_mask;
+        self.r5.stencil_write_groups = stencil_write_groups;
+    }
+
+    #[must_use]
+    pub fn effective_hiz_cull_enabled_for_role(&self, role: ViewportRole) -> bool {
+        role.is_primary()
+            && self.config.debug_mode == DebugShadingMode::SolidLit
+            && self.r5.hiz_cull.as_ref().is_some_and(|c| c.enabled)
+            && self.r5_hiz_cull_runtime.is_some()
+    }
+
+    #[must_use]
+    pub fn effective_decal_cluster_enabled(&self) -> bool {
+        self.config.debug_mode == DebugShadingMode::SolidLit
+            && self.r5.decal_cluster.as_ref().is_some_and(|c| c.enabled)
+            && self.r5_decal_cluster_pc.is_some()
+    }
+
+    #[must_use]
+    pub fn effective_ddgi_update_enabled_for_role(&self, role: ViewportRole) -> bool {
+        role.is_primary()
+            && self.config.debug_mode == DebugShadingMode::SolidLit
+            && self.r5.ddgi.as_ref().is_some_and(|c| c.enabled)
+            && self.r5_ddgi_runtime.is_some()
+    }
+
+    #[must_use]
+    pub fn effective_ddgi_shared_read_for_role(&self, role: ViewportRole) -> bool {
+        role.is_secondary()
+            && self.config.debug_mode == DebugShadingMode::SolidLit
+            && self.r5.ddgi.as_ref().is_some_and(|c| c.enabled)
+            && self
+                .r5_ddgi_runtime
+                .as_ref()
+                .is_some_and(|r| r.shared_secondary_ddgi)
+    }
+
+    #[must_use]
+    pub fn effective_ssgi_enabled_for_role(&self, role: ViewportRole) -> bool {
+        !role.is_preview()
+            && self.config.debug_mode == DebugShadingMode::SolidLit
+            && self.r5.ssgi.as_ref().is_some_and(|c| c.enabled)
+    }
+
+    #[must_use]
+    pub fn effective_fog_mode_for_role(&self, role: ViewportRole) -> FogMode {
+        if role.is_primary()
+            && self.config.debug_mode == DebugShadingMode::SolidLit
+            && let Some(vf) = &self.r5.volumetric_fog
+            && vf.enabled
+        {
+            vf.fog_mode
+        } else {
+            FogMode::AnalyticOnly
+        }
+    }
+
+    #[must_use]
+    pub fn effective_volumetric_fog_enabled_for_role(&self, role: ViewportRole) -> bool {
+        role.is_primary()
+            && self.config.debug_mode == DebugShadingMode::SolidLit
+            && self
+                .r5
+                .volumetric_fog
+                .as_ref()
+                .is_some_and(|c| c.enabled && c.fog_mode.uses_volumetric())
+            && self.r5_volumetric_fog_runtime.is_some()
+    }
+
+    #[must_use]
+    pub fn effective_volumetric_cloud_enabled_for_role(&self, role: ViewportRole) -> bool {
+        role.is_primary()
+            && self.config.debug_mode == DebugShadingMode::SolidLit
+            && self.r5.volumetric_cloud.as_ref().is_some_and(|c| c.enabled)
+            && self.r5_volumetric_cloud_runtime.is_some()
+    }
+
+    #[must_use]
+    pub fn effective_compute_vfx_enabled(&self) -> bool {
+        self.config.debug_mode == DebugShadingMode::SolidLit
+            && self.r5.compute_vfx.as_ref().is_some_and(|c| c.enabled)
+            && self.r5_compute_vfx_runtime.is_some()
     }
 
     #[must_use]
@@ -463,14 +739,42 @@ impl RenderStrategy for DefaultPbrStrategy {
         let mut plan = StrategyFramePlan::new(output_desc);
         let output_id = plan.output_canvas;
 
+        let role = input.viewport_role;
         let gtao_enabled = self.effective_gtao_enabled();
         let sky_enabled = self.effective_sky_enabled();
         let ssr_enabled = self.effective_ssr_enabled();
-        let hiz_enabled = self.effective_hiz_enabled();
+        let hiz_cull_enabled = self.effective_hiz_cull_enabled_for_role(role);
+        let decal_cluster_enabled = self.effective_decal_cluster_enabled();
+        let ddgi_update_enabled = self.effective_ddgi_update_enabled_for_role(role);
+        let ddgi_shared_read = self.effective_ddgi_shared_read_for_role(role);
+        let ssgi_enabled = self.effective_ssgi_enabled_for_role(role);
+        let effective_fog_mode = self.effective_fog_mode_for_role(role);
+        let volumetric_fog_enabled = self.effective_volumetric_fog_enabled_for_role(role);
+        let volumetric_cloud_enabled = self.effective_volumetric_cloud_enabled_for_role(role);
+        let compute_vfx_enabled = self.effective_compute_vfx_enabled();
+        let stencil_enabled = self.r5.stencil_bit_table_enabled
+            || decal_cluster_enabled
+            || self.r5.decal_receiver_mask.is_some()
+            || !self.r5.stencil_write_groups.is_empty();
+        let hiz_enabled = (self.effective_hiz_enabled() || ssgi_enabled) && !hiz_cull_enabled;
         let camera_uniform = input.build_camera_uniform();
-        let motion_vectors_enabled = self.effective_motion_vectors_enabled() || ssr_enabled;
-        let prepass_enabled = gtao_enabled || motion_vectors_enabled || ssr_enabled;
-        let height_fog_enabled = self.effective_height_fog_enabled();
+        let motion_vectors_enabled =
+            self.effective_motion_vectors_enabled() || ssr_enabled || ssgi_enabled;
+        let prepass_enabled = gtao_enabled
+            || motion_vectors_enabled
+            || ssr_enabled
+            || hiz_cull_enabled
+            || decal_cluster_enabled
+            || ssgi_enabled
+            || stencil_enabled;
+        let effective_height_fog_cfg = effective_fog_mode
+            .effective_height_fog_config(&self.config.height_fog)
+            .filter(|cfg| {
+                cfg.enabled
+                    && self.config.debug_mode == DebugShadingMode::SolidLit
+                    && cfg.layer_mask.intersects(self.active_layers)
+            });
+        let height_fog_enabled = effective_height_fog_cfg.is_some();
         let transparent_refraction_enabled = self.effective_transparent_refraction_enabled();
         let effective_aa_mode = self.effective_anti_aliasing_mode();
 
@@ -483,7 +787,7 @@ impl RenderStrategy for DefaultPbrStrategy {
         } else {
             None
         };
-        let camera_view_proj = if ssr_enabled {
+        let camera_view_proj = if ssr_enabled || ssgi_enabled || hiz_cull_enabled {
             camera_view_and_proj(&input.camera, aspect).1
         } else {
             camera_params
@@ -492,19 +796,87 @@ impl RenderStrategy for DefaultPbrStrategy {
                 .unwrap_or(IDENTITY_MAT4)
         };
 
+        let shadow_res = self.config.effective_shadow_resolution();
+        let csm_shadow_canvases = if shadow_res > 0 {
+            let mut effective_csm = self.csm_config.clone();
+            effective_csm.resolution = shadow_res;
+            effective_csm.cascade_count = self.effective_csm_cascade_count().max(1);
+            effective_csm.pcf_kernel = match self.config.quality_tier {
+                RenderQualityTier::Ultra => CsmPcfKernel::Pcf5x5,
+                RenderQualityTier::Preview | RenderQualityTier::Studio => {
+                    self.csm_config.pcf_kernel
+                }
+            };
+            let csm_part = CsmShadowPart::new(effective_csm)?;
+            let csm_outputs =
+                csm_part.attach_with_aspect(&mut plan, &input.camera, aspect, IDENTITY_MAT4)?;
+            csm_outputs.shadow_canvases
+        } else {
+            Vec::new()
+        };
+
         let mut gtao_ao_canvas = None;
         let mut prepass_out = None;
         let mut motion_out = None;
+        let mut two_pass_hiz_out = None;
         if prepass_enabled {
-            let prepass_layers = if ssr_enabled {
+            let prepass_layers = if ssr_enabled || ssgi_enabled || hiz_cull_enabled {
                 RenderLayerMask::ALL
             } else {
                 self.active_layers
             };
-            let prepass_part =
-                DepthNormalPrepassPart::new(DepthNormalPrepassConfig::standard(prepass_layers))?;
-            let prepass_outputs =
-                prepass_part.attach(&mut plan, camera_view_proj, IDENTITY_MAT4)?;
+            let mut prepass_cfg = if stencil_enabled {
+                DepthNormalPrepassConfig::standard_with_stencil(prepass_layers)
+            } else {
+                DepthNormalPrepassConfig::standard(prepass_layers)
+            };
+            if stencil_enabled {
+                prepass_cfg.decal_receiver_mask = self.r5.decal_receiver_mask;
+                prepass_cfg.stencil_write_groups = self.r5.stencil_write_groups.clone();
+            }
+            let prepass_part = DepthNormalPrepassPart::new(prepass_cfg)?;
+
+            let prepass_outputs = if hiz_cull_enabled
+                && let Some(hiz_cull_cfg) = &self.r5.hiz_cull
+                && let Some(rt) = &self.r5_hiz_cull_runtime
+            {
+                let hiz_cull_part = HiZOcclusionCullPart::new(hiz_cull_cfg.clone())?;
+                let pass1_idx = plan.passes.len();
+                let loop_out = hiz_cull_part
+                    .attach_two_pass_prepass_loop(
+                        &mut plan,
+                        &prepass_part,
+                        &rt.buffers,
+                        rt.instance_buffer,
+                        &rt.buckets,
+                        rt.instance_count,
+                        camera_view_proj,
+                        viewport_width,
+                        viewport_height,
+                        None,
+                        rt.roughness,
+                        rt.surface_flags,
+                    )?
+                    .ok_or_else(|| {
+                        unbound_3d_render::RenderError::InvalidInput(
+                            "hiz_occlusion_cull unexpectedly returned None while enabled"
+                                .to_owned(),
+                        )
+                    })?;
+                if input.history_valid
+                    && let Some(pass1) = plan.passes.get_mut(pass1_idx)
+                {
+                    pass1.accesses.push(PassResourceBinding::new(
+                        loop_out.hiz_final.hiz_canvas,
+                        PassResourceAccess::HistoryPreviousRead,
+                    ));
+                }
+                let final_prepass = loop_out.prepass_pass2;
+                two_pass_hiz_out = Some(loop_out.hiz_final);
+                final_prepass
+            } else {
+                prepass_part.attach(&mut plan, camera_view_proj, IDENTITY_MAT4)?
+            };
 
             if gtao_enabled && let Some(cam) = &camera_params {
                 let gtao_part = GtaoPart::new(GtaoPassConfig::standard(self.config.gtao))?;
@@ -535,24 +907,115 @@ impl RenderStrategy for DefaultPbrStrategy {
             prepass_out = Some(prepass_outputs);
         }
 
-        let shadow_res = self.config.effective_shadow_resolution();
-        let csm_shadow_canvases = if shadow_res > 0 {
-            let mut effective_csm = self.csm_config.clone();
-            effective_csm.resolution = shadow_res;
-            effective_csm.cascade_count = self.effective_csm_cascade_count().max(1);
-            effective_csm.pcf_kernel = match self.config.quality_tier {
-                RenderQualityTier::Ultra => CsmPcfKernel::Pcf5x5,
-                RenderQualityTier::Preview | RenderQualityTier::Studio => {
-                    self.csm_config.pcf_kernel
-                }
-            };
-            let csm_part = CsmShadowPart::new(effective_csm)?;
-            let csm_outputs =
-                csm_part.attach_with_aspect(&mut plan, &input.camera, aspect, IDENTITY_MAT4)?;
-            csm_outputs.shadow_canvases
-        } else {
-            Vec::new()
-        };
+        let mut decal_fragment_buffer_accesses = Vec::new();
+        if decal_cluster_enabled
+            && let Some(decal_cfg) = &self.r5.decal_cluster
+            && let Some(decal_pc) = self.r5_decal_cluster_pc
+        {
+            let decal_part = DecalClusterPart::new(decal_cfg.clone())?;
+            if decal_part.attach(&mut plan, decal_pc)?.is_some() {
+                decal_fragment_buffer_accesses.extend_from_slice(
+                    &DecalClusterPart::fragment_read_buffer_accesses(
+                        BindlessBufferHandle::new(decal_pc.decal_buffer_handle),
+                        BindlessBufferHandle::new(decal_pc.cluster_header_buffer_handle),
+                        BindlessBufferHandle::new(decal_pc.cluster_index_buffer_handle),
+                    ),
+                );
+            }
+        }
+
+        let mut ddgi_irradiance_canvas = None;
+        if ddgi_update_enabled
+            && let Some(ddgi_cfg) = &self.r5.ddgi
+            && let Some(rt) = &self.r5_ddgi_runtime
+        {
+            let ddgi_part = DdgiPart::new(ddgi_cfg.clone());
+            let (irr_w, irr_h) = rt.irradiance_atlas_extent;
+            let (vis_w, vis_h) = rt.visibility_atlas_extent;
+            let irr_prev = plan.add_canvas(CanvasDesc {
+                name: "ddgi_irradiance_prev".to_owned(),
+                format: CanvasFormat::Rgba16Float,
+                dimension: CanvasDimension::D2,
+                extent: CanvasExtent::Absolute {
+                    width: irr_w.max(1),
+                    height: irr_h.max(1),
+                },
+                msaa_samples: 1,
+                mip_levels: 1,
+                lifetime: CanvasLifetime::Transient,
+                usage: CanvasUsage::SAMPLED | CanvasUsage::TRANSFER_DST,
+            });
+            let vis_prev = plan.add_canvas(CanvasDesc {
+                name: "ddgi_visibility_prev".to_owned(),
+                format: CanvasFormat::Rg16Float,
+                dimension: CanvasDimension::D2,
+                extent: CanvasExtent::Absolute {
+                    width: vis_w.max(1),
+                    height: vis_h.max(1),
+                },
+                msaa_samples: 1,
+                mip_levels: 1,
+                lifetime: CanvasLifetime::Transient,
+                usage: CanvasUsage::SAMPLED | CanvasUsage::TRANSFER_DST,
+            });
+            let irr_curr = plan.add_canvas(CanvasDesc {
+                name: "ddgi_irradiance".to_owned(),
+                format: CanvasFormat::Rgba16Float,
+                dimension: CanvasDimension::D2,
+                extent: CanvasExtent::Absolute {
+                    width: irr_w.max(1),
+                    height: irr_h.max(1),
+                },
+                msaa_samples: 1,
+                mip_levels: 1,
+                lifetime: CanvasLifetime::History,
+                usage: CanvasUsage::STORAGE | CanvasUsage::SAMPLED | CanvasUsage::TRANSFER_SRC,
+            });
+            let vis_curr = plan.add_canvas(CanvasDesc {
+                name: "ddgi_visibility".to_owned(),
+                format: CanvasFormat::Rg16Float,
+                dimension: CanvasDimension::D2,
+                extent: CanvasExtent::Absolute {
+                    width: vis_w.max(1),
+                    height: vis_h.max(1),
+                },
+                msaa_samples: 1,
+                mip_levels: 1,
+                lifetime: CanvasLifetime::History,
+                usage: CanvasUsage::STORAGE | CanvasUsage::SAMPLED | CanvasUsage::TRANSFER_SRC,
+            });
+            let _ddgi_out = ddgi_part.attach(
+                &mut plan,
+                rt.cascade_idx,
+                true,
+                irr_prev,
+                vis_prev,
+                irr_curr,
+                vis_curr,
+                rt.probe_meta_buf,
+                rt.ray_payload_buf,
+                rt.active_list_buf,
+                rt.trace_args_buf,
+                rt.update_args_buf,
+            )?;
+            ddgi_irradiance_canvas = Some(irr_curr);
+        } else if ddgi_shared_read && let Some(rt) = &self.r5_ddgi_runtime {
+            let (irr_w, irr_h) = rt.irradiance_atlas_extent;
+            let shared_irr = plan.add_canvas(CanvasDesc {
+                name: "ddgi_irradiance".to_owned(),
+                format: CanvasFormat::Rgba16Float,
+                dimension: CanvasDimension::D2,
+                extent: CanvasExtent::Absolute {
+                    width: irr_w.max(1),
+                    height: irr_h.max(1),
+                },
+                msaa_samples: 1,
+                mip_levels: 1,
+                lifetime: CanvasLifetime::Transient,
+                usage: CanvasUsage::SAMPLED,
+            });
+            ddgi_irradiance_canvas = Some(shared_irr);
+        }
 
         let hdr_color_id = plan.add_canvas(CanvasDesc {
             name: "hdr_color".to_owned(),
@@ -562,7 +1025,7 @@ impl RenderStrategy for DefaultPbrStrategy {
             msaa_samples: 1,
             mip_levels: 1,
             lifetime: CanvasLifetime::Transient,
-            usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::SAMPLED,
+            usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::SAMPLED | CanvasUsage::TRANSFER_SRC,
         });
         let spec_ibl_id = if ssr_enabled {
             Some(plan.add_canvas(CanvasDesc {
@@ -578,13 +1041,22 @@ impl RenderStrategy for DefaultPbrStrategy {
         } else {
             None
         };
-        let reuse_prepass_depth = ssr_enabled && prepass_out.is_some();
+        let reuse_prepass_depth = prepass_out.is_some()
+            && (ssr_enabled
+                || hiz_cull_enabled
+                || decal_cluster_enabled
+                || ssgi_enabled
+                || stencil_enabled);
         let hdr_depth_id = if reuse_prepass_depth && let Some(ref prepass) = prepass_out {
             prepass.depth_canvas
         } else {
             plan.add_canvas(CanvasDesc {
                 name: "hdr_depth".to_owned(),
-                format: CanvasFormat::D32Float,
+                format: if stencil_enabled {
+                    CanvasFormat::D32FloatS8Uint
+                } else {
+                    CanvasFormat::D32Float
+                },
                 dimension: CanvasDimension::D2,
                 extent: CanvasExtent::FULL_VIEWPORT,
                 msaa_samples: 1,
@@ -595,7 +1067,10 @@ impl RenderStrategy for DefaultPbrStrategy {
         };
 
         let mut main_accesses = Vec::with_capacity(
-            csm_shadow_canvases.len() + usize::from(gtao_ao_canvas.is_some()) + 3,
+            csm_shadow_canvases.len()
+                + usize::from(gtao_ao_canvas.is_some())
+                + usize::from(ddgi_irradiance_canvas.is_some())
+                + 3,
         );
         for &shadow_canvas in &csm_shadow_canvases {
             main_accesses.push(PassResourceBinding {
@@ -606,6 +1081,12 @@ impl RenderStrategy for DefaultPbrStrategy {
         if let Some(ao_canvas) = gtao_ao_canvas {
             main_accesses.push(PassResourceBinding {
                 canvas: ao_canvas,
+                access: PassResourceAccess::SampledRead,
+            });
+        }
+        if let Some(ddgi_irr) = ddgi_irradiance_canvas {
+            main_accesses.push(PassResourceBinding {
+                canvas: ddgi_irr,
                 access: PassResourceAccess::SampledRead,
             });
         }
@@ -621,7 +1102,7 @@ impl RenderStrategy for DefaultPbrStrategy {
         }
         main_accesses.push(PassResourceBinding {
             canvas: hdr_depth_id,
-            access: if prepass_out.is_some() {
+            access: if reuse_prepass_depth {
                 PassResourceAccess::DepthStencilRead
             } else {
                 PassResourceAccess::DepthStencilWrite
@@ -645,14 +1126,17 @@ impl RenderStrategy for DefaultPbrStrategy {
 
         let keep_hdr_depth = sky_enabled
             || height_fog_enabled
+            || volumetric_fog_enabled
+            || volumetric_cloud_enabled
             || transparent_refraction_enabled
+            || compute_vfx_enabled
             || hiz_enabled
             || reuse_prepass_depth;
         plan.add_pass(PassDesc {
             name: "main_hdr_pbr".to_owned(),
             kind: PassKind::Graphics,
             accesses: main_accesses,
-            buffer_accesses: Vec::new(),
+            buffer_accesses: decal_fragment_buffer_accesses,
             color_attachments: main_color_attachments,
             depth_stencil_attachment: Some(DepthStencilAttachmentDesc {
                 canvas: hdr_depth_id,
@@ -666,8 +1150,16 @@ impl RenderStrategy for DefaultPbrStrategy {
                 } else {
                     StoreOp::DontCare
                 },
-                stencil_load_op: LoadOp::DontCare,
-                stencil_store_op: StoreOp::DontCare,
+                stencil_load_op: if reuse_prepass_depth && stencil_enabled {
+                    LoadOp::Load
+                } else {
+                    LoadOp::DontCare
+                },
+                stencil_store_op: if keep_hdr_depth && stencil_enabled {
+                    StoreOp::Store
+                } else {
+                    StoreOp::DontCare
+                },
                 read_only: reuse_prepass_depth,
             }),
             side_effect: false,
@@ -675,7 +1167,9 @@ impl RenderStrategy for DefaultPbrStrategy {
             commands: Vec::new(),
         });
 
-        let hiz_out = if hiz_enabled {
+        let hiz_out = if let Some(hiz) = two_pass_hiz_out {
+            Some(hiz)
+        } else if hiz_enabled {
             let mut hiz_cfg = self
                 .hiz_config
                 .clone()
@@ -726,6 +1220,38 @@ impl RenderStrategy for DefaultPbrStrategy {
             hdr_color_id
         };
 
+        if ssgi_enabled
+            && let Some(ssgi_cfg) = &self.r5.ssgi
+            && let Some(ref prepass) = prepass_out
+            && let Some(ref mv) = motion_out
+            && let Some(ref hiz) = hiz_out
+        {
+            let ssgi_part = SsgiPart::new(ssgi_cfg.clone())?;
+            let ssgi_params = SsgiFrameParams::from_camera(
+                &input.camera,
+                viewport_width,
+                viewport_height,
+                hiz.mip_levels,
+                camera_uniform.is_history_valid(),
+                0,
+            );
+            let ssgi_inputs = SsgiInputs {
+                hiz_depth: hiz.hiz_canvas,
+                prepass_normal: prepass.normal_canvas,
+                motion_vectors: mv.motion_canvas,
+                prev_hdr: active_hdr_color_id,
+                prev_hdr_is_history: false,
+                base_diffuse_gi: ddgi_irradiance_canvas.unwrap_or(active_hdr_color_id),
+            };
+            let _ssgi_out = ssgi_part.attach(
+                &mut plan,
+                ssgi_inputs,
+                ssgi_params,
+                viewport_width,
+                viewport_height,
+            )?;
+        }
+
         if sky_enabled && let Some(sky_cfg) = &self.sky_atmosphere {
             let mut effective_sky = sky_cfg.clone();
             effective_sky.reverse_z = true;
@@ -742,12 +1268,52 @@ impl RenderStrategy for DefaultPbrStrategy {
         }
 
         let mut post_hdr_canvas = active_hdr_color_id;
-        if height_fog_enabled {
+        if volumetric_cloud_enabled
+            && let Some(cloud_cfg) = &self.r5.volumetric_cloud
+            && let Some(rt) = &self.r5_volumetric_cloud_runtime
+        {
+            let cloud_part = VolumetricCloudPart::new(cloud_cfg.clone())?;
+            let _cloud_out = cloud_part.attach(
+                &mut plan,
+                viewport_width,
+                viewport_height,
+                VolumetricCloudInputs {
+                    target_hdr: post_hdr_canvas,
+                    scene_depth: hdr_depth_id,
+                },
+                &rt.frame,
+                rt.bindless,
+            )?;
+        }
+
+        if volumetric_fog_enabled
+            && let Some(vf_cfg) = &self.r5.volumetric_fog
+            && let Some(rt) = &self.r5_volumetric_fog_runtime
+        {
+            let vf_part = VolumetricFogPart::new(vf_cfg.clone())?;
+            if let Some(vf_out) = vf_part.attach(
+                &mut plan,
+                VolumetricFogInputs {
+                    scene_hdr: post_hdr_canvas,
+                    scene_depth: hdr_depth_id,
+                    inject_push_constants: rt.inject_push_constants,
+                    integrate_push_constants: rt.integrate_push_constants,
+                    composite_push_constants: rt.composite_push_constants,
+                },
+                rt.history_reset,
+                rt.frame_index,
+                rt.dt,
+            )? {
+                post_hdr_canvas = vf_out.output_hdr_canvas;
+            }
+        }
+
+        if let Some(hf_cfg) = effective_height_fog_cfg {
             let sun_dir = self
                 .sky_atmosphere
                 .as_ref()
                 .map_or([0.28, 0.88, -0.38], |sky| sky.sun_direction);
-            let fog_part = HeightFogPart::from_fog(self.config.height_fog)?;
+            let fog_part = HeightFogPart::from_fog(hf_cfg)?;
             let fog_outputs = fog_part.attach_transient(
                 &mut plan,
                 post_hdr_canvas,
@@ -770,8 +1336,9 @@ impl RenderStrategy for DefaultPbrStrategy {
                 Some(hdr_depth_id),
                 true,
             )? {
-                let mut fog_hook =
-                    TransparentHeightFogHook::from_height_fog_config(&self.config.height_fog);
+                let mut fog_hook = TransparentHeightFogHook::from_height_fog_config(
+                    &effective_height_fog_cfg.unwrap_or(self.config.height_fog),
+                );
                 if !height_fog_enabled {
                     fog_hook.enabled = false;
                 }
@@ -791,6 +1358,21 @@ impl RenderStrategy for DefaultPbrStrategy {
                     true,
                 )?;
             }
+        }
+
+        if compute_vfx_enabled
+            && let Some(vfx_cfg) = &self.r5.compute_vfx
+            && let Some(rt) = &self.r5_compute_vfx_runtime
+        {
+            let vfx_part = ComputeVfxPart::new(vfx_cfg.clone())?;
+            let _vfx_out = vfx_part.attach(
+                &mut plan,
+                post_hdr_canvas,
+                hdr_depth_id,
+                None,
+                &rt.buffers,
+                &rt.params,
+            )?;
         }
         let mut effective_bloom = self.bloom_config.clone();
         effective_bloom.bloom_enabled = self.effective_bloom_enabled();

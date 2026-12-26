@@ -192,12 +192,30 @@ impl RenderGraphExecutor {
         viewport_height: u32,
         inspected_canvas: Option<CanvasId>,
     ) -> Result<CompiledRenderGraph, RenderGraphError> {
+        self.compile_plan_with_external_states(
+            plan,
+            viewport_width,
+            viewport_height,
+            &BTreeMap::new(),
+            inspected_canvas,
+        )
+    }
+
+    pub fn compile_plan_with_external_states(
+        &self,
+        plan: &StrategyFramePlan,
+        viewport_width: u32,
+        viewport_height: u32,
+        external_initial_states: &BTreeMap<CanvasId, ResourceState>,
+        inspected_canvas: Option<CanvasId>,
+    ) -> Result<CompiledRenderGraph, RenderGraphError> {
         let history_states = self.canvas_pool.history_prev_states();
         CompiledRenderGraph::from_strategy_plan_with_inspection(
             plan,
             viewport_width,
             viewport_height,
             &history_states,
+            external_initial_states,
             inspected_canvas,
         )
     }
@@ -362,6 +380,35 @@ impl RenderGraphExecutor {
         external_bindings: &[(CanvasId, ResolvedCanvas)],
         buffer_bindings: &[(BindlessBufferHandle, vk::Buffer)],
         captures: &[PassCaptureTarget],
+        record_pass: F,
+    ) -> RenderResult<(RenderDiagnosticsSnapshot, Vec<PendingCaptureReadback>)>
+    where
+        F: FnMut(&mut PassExecutionContext<'_>) -> RenderResult<PassExecutionStats>,
+    {
+        self.execute_plan_with_external_states(
+            cmd,
+            plan,
+            viewport_width,
+            viewport_height,
+            external_bindings,
+            &BTreeMap::new(),
+            buffer_bindings,
+            captures,
+            record_pass,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub fn execute_plan_with_external_states<F>(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        plan: &StrategyFramePlan,
+        viewport_width: u32,
+        viewport_height: u32,
+        external_bindings: &[(CanvasId, ResolvedCanvas)],
+        external_initial_states: &BTreeMap<CanvasId, ResourceState>,
+        buffer_bindings: &[(BindlessBufferHandle, vk::Buffer)],
+        captures: &[PassCaptureTarget],
         mut record_pass: F,
     ) -> RenderResult<(RenderDiagnosticsSnapshot, Vec<PendingCaptureReadback>)>
     where
@@ -429,10 +476,11 @@ impl RenderGraphExecutor {
         self.canvas_pool
             .retain_history_pairs(&self.ctx.device, &active_history_names);
 
-        let compiled = self.compile_plan_with_inspection(
+        let compiled = self.compile_plan_with_external_states(
             plan,
             viewport_width,
             viewport_height,
+            external_initial_states,
             inspected_canvas_id,
         )?;
         if let Some(ref insp) = planned_inspection
