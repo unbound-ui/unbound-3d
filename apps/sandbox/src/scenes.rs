@@ -1672,10 +1672,10 @@ mod nav_preset_tests {
     fn all_preset_geometries_have_outward_ccw_winding() {
         for preset in super::GeometryPreset::ALL {
             let mesh = super::build_preset_scene(preset);
-            if preset == super::GeometryPreset::LookDevR1 {
-                assert_eq!(mesh.submeshes.len(), 14);
-            } else {
-                assert_eq!(mesh.submeshes.len(), 3);
+            match preset {
+                super::GeometryPreset::LookDevR1 => assert_eq!(mesh.submeshes.len(), 14),
+                super::GeometryPreset::LookDevR2 => assert_eq!(mesh.submeshes.len(), 6),
+                _ => assert_eq!(mesh.submeshes.len(), 3),
             }
             for (sub_idx, submesh) in mesh.submeshes.iter().enumerate() {
                 let start = submesh.index_offset as usize;
