@@ -7,6 +7,7 @@ module gi;
 
 public static const float GI_PI = 3.14159265359;
 public static const float DEFAULT_MAX_PREFILTER_LOD = 5.0;
+public static const float SH9_DOMINANT_DIR_LEN_SQ_EPSILON = 1e-8;
 
 // 实球谐 L2 归一化基函数常数。
 static const float SH_C0 = 0.28209479177387814; // 1 / (2 * sqrt(pi))
@@ -80,8 +81,8 @@ public float3 eval_sh9_ambient_l0(GpuSh9Probe probe) {
     return max(e0 / GI_PI, float3(0.0));
 }
 
-/// 从 L1 球谐亮度梯度提取环境主导光照方向（指向最亮半球；全向均匀场回退至 `+Y`）。
-public float3 eval_sh9_dominant_direction(GpuSh9Probe probe) {
+/// 从 L1 球谐亮度梯度提取环境主导光照方向，低梯度时回退至归一化 `fallback_dir`（与 Rust 侧 `1e-8` 阈值对齐）。
+public float3 eval_sh9_dominant_direction_with_fallback(GpuSh9Probe probe, float3 fallback_dir) {
     float3 luma_w = float3(0.2126, 0.7152, 0.0722);
     // Y1 ~ y, Y2 ~ z, Y3 ~ x
     float dy = dot(float3(probe.r_l0_l1.y, probe.g_l0_l1.y, probe.b_l0_l1.y), luma_w);
@@ -89,10 +90,16 @@ public float3 eval_sh9_dominant_direction(GpuSh9Probe probe) {
     float dx = dot(float3(probe.r_l0_l1.w, probe.g_l0_l1.w, probe.b_l0_l1.w), luma_w);
     float3 dir = float3(dx, dy, dz);
     float len_sq = dot(dir, dir);
-    if (len_sq <= 1e-10) {
-        return float3(0.0, 1.0, 0.0);
+    if (len_sq < SH9_DOMINANT_DIR_LEN_SQ_EPSILON) {
+        float fb_sq = dot(fallback_dir, fallback_dir);
+        return (fb_sq > 1e-12) ? (fallback_dir * rsqrt(fb_sq)) : float3(0.0, 1.0, 0.0);
     }
     return dir * rsqrt(len_sq);
+}
+
+/// 从 L1 球谐亮度梯度提取环境主导光照方向（指向最亮半球；全向均匀场回退至 `+Y`）。
+public float3 eval_sh9_dominant_direction(GpuSh9Probe probe) {
+    return eval_sh9_dominant_direction_with_fallback(probe, float3(0.0, 1.0, 0.0));
 }
 
 /// Split diffuse and specular results of Fdez-Aguera (2019) multi-scattering IBL evaluation.
@@ -151,8 +158,9 @@ public static const uint INDIRECT_DIFFUSE_SOURCE_SH9_VOLUME = 1u;
 public static const uint INDIRECT_DIFFUSE_SOURCE_DDGI_ATLAS = 2u;
 
 static const uint GI_INVALID_HANDLE = 0xFFFFFFFFu;
-static const uint GI_SH9_VOLUME_FLAG_ENABLED = 1u << 0u;
+public static const uint GI_SH9_VOLUME_FLAG_ENABLED = 1u << 0u;
 
+/// 64-byte SH9 3D Uniform Grid probe volume descriptor (100% byte-aligned with Rust `GpuSh9VolumeDesc`).
 public struct GiSh9VolumeDesc {
     public float3 aabb_min;
     public float blend_distance;
@@ -165,13 +173,16 @@ public struct GiSh9VolumeDesc {
     public uint2 reserved;
 };
 
+public typealias GpuSh9VolumeDesc = GiSh9VolumeDesc;
+
 public struct IndirectDiffuseSample {
     public float3 irradiance;
     public float confidence;
     public uint source_kind;
 };
 
-static float gi_sh9_volume_edge_weight(GiSh9VolumeDesc desc, float3 world_pos) {
+/// Computes the smooth `[0.0, 1.0]` inclusion and edge-fade weight of `world_pos` inside a volume AABB.
+public float sh9_volume_edge_weight(GiSh9VolumeDesc desc, float3 world_pos) {
     if ((desc.flags & GI_SH9_VOLUME_FLAG_ENABLED) == 0u) {
         return 0.0;
     }
@@ -213,6 +224,10 @@ static float gi_sh9_volume_edge_weight(GiSh9VolumeDesc desc, float3 world_pos) {
     return saturate(min_dist / desc.blend_distance);
 }
 
+/// [DEPRECATED / METADATA-ONLY STUB] Bindless-free SH9 volume probe contract stub.
+/// Always returns `irradiance = float3(0.0)` and only populates `confidence` / `source_kind`.
+/// Retained for `r5_gi_shader_contracts` ABI compatibility; real shaders must call
+/// `unbound.gi_sh9_volume::sample_sh9_volume` with a bound `StructuredBuffer<GpuSh9Probe>`.
 public IndirectDiffuseSample eval_sh9_volume_indirect_diffuse(
     GiSh9VolumeDesc vol,
     uint probe_buf_handle,
@@ -235,7 +250,7 @@ public IndirectDiffuseSample eval_sh9_volume_indirect_diffuse(
         return out_sample;
     }
 
-    float edge_w = gi_sh9_volume_edge_weight(vol, world_pos);
+    float edge_w = sh9_volume_edge_weight(vol, world_pos);
     if (edge_w <= 1e-6) {
         return out_sample;
     }
@@ -245,6 +260,10 @@ public IndirectDiffuseSample eval_sh9_volume_indirect_diffuse(
     return out_sample;
 }
 
+/// [DEPRECATED / METADATA-ONLY STUB] Bindless-free DDGI contract stub.
+/// Always returns `irradiance = float3(0.0)` and only validates handle/grid bounds to tag `source_kind`.
+/// Retained for `r5_gi_shader_contracts` ABI compatibility; real shaders must call the Bindless
+/// `eval_ddgi_indirect_diffuse` or `eval_ddgi_indirect_diffuse_detailed` overloads below.
 public IndirectDiffuseSample eval_ddgi_indirect_diffuse(
     uint irradiance_tex_handle,
     uint distance_tex_handle,
@@ -392,33 +411,46 @@ static float ddgi_eval_chebyshev_weight(float2 moments, float dist) {
     return max(cheb * cheb * cheb, 0.0);
 }
 
-/// Evaluates DDGI indirect diffuse with Chebyshev visibility weighting, toroidal addressing,
-/// probe relocation offsets, and Toon dominant direction derivation (RWByteAddressBuffer[] overload).
-public DdgiIndirectDiffuseDetail eval_ddgi_indirect_diffuse_detailed(
-    Texture2D textures[],
-    SamplerState samplers[],
-    RWByteAddressBuffer storage_buffers[],
+struct DdgiGridSetup {
+    float3 normal;
+    float3 biased_pos;
+    uint3 base_coord;
+    float3 alpha;
+    float cascade_conf;
+    bool valid;
+};
+
+static DdgiIndirectDiffuseDetail ddgi_default_detail(float3 dominant_dir) {
+    DdgiIndirectDiffuseDetail out_detail;
+    out_detail.irradiance = float3(0.0);
+    out_detail.ambient_l0 = float3(0.0);
+    out_detail.dominant_dir = dominant_dir;
+    out_detail.dominant_color = float3(0.0);
+    out_detail.confidence = 0.0;
+    out_detail.source_kind = INDIRECT_DIFFUSE_SOURCE_CONSTANT;
+    return out_detail;
+}
+
+static DdgiGridSetup ddgi_setup_grid(
     uint irradiance_tex_handle,
     uint visibility_tex_handle,
     uint sampler_handle,
-    uint probe_meta_buf_handle,
     float3 world_pos,
     float3 world_normal,
     float3 view_dir,
     float3 grid_origin,
     float3 probe_spacing,
     uint3 probe_counts,
-    uint3 scroll_offset,
     float normal_bias,
     float view_bias
 ) {
-    DdgiIndirectDiffuseDetail out_detail;
-    out_detail.irradiance = float3(0.0);
-    out_detail.ambient_l0 = float3(0.0);
-    out_detail.dominant_dir = float3(0.0, 1.0, 0.0);
-    out_detail.dominant_color = float3(0.0);
-    out_detail.confidence = 0.0;
-    out_detail.source_kind = INDIRECT_DIFFUSE_SOURCE_CONSTANT;
+    DdgiGridSetup setup;
+    setup.normal = float3(0.0, 1.0, 0.0);
+    setup.biased_pos = world_pos;
+    setup.base_coord = uint3(0u, 0u, 0u);
+    setup.alpha = float3(0.0);
+    setup.cascade_conf = 0.0;
+    setup.valid = false;
 
     bool handles_valid = (irradiance_tex_handle != GI_INVALID_HANDLE)
         && (visibility_tex_handle != GI_INVALID_HANDLE)
@@ -430,33 +462,52 @@ public DdgiIndirectDiffuseDetail eval_ddgi_indirect_diffuse_detailed(
         && (probe_spacing.y > 1e-6)
         && (probe_spacing.z > 1e-6);
     if (!handles_valid || !grid_valid) {
-        return out_detail;
+        return setup;
     }
 
     float n_len_sq = dot(world_normal, world_normal);
     float3 n = (n_len_sq > 1e-12) ? (world_normal * rsqrt(n_len_sq)) : float3(0.0, 1.0, 0.0);
     float v_len_sq = dot(view_dir, view_dir);
     float3 v = (v_len_sq > 1e-12) ? (view_dir * rsqrt(v_len_sq)) : float3(0.0, 0.0, 1.0);
-    out_detail.dominant_dir = n;
+    setup.normal = n;
 
     float3 biased_pos = world_pos + n * max(normal_bias, 0.0) + v * max(view_bias, 0.0);
     float3 max_grid = float3(probe_counts - uint3(1u, 1u, 1u));
     float3 grid_pos = (biased_pos - grid_origin) / probe_spacing;
     if (any(grid_pos < float3(0.0)) || any(grid_pos > max_grid)) {
-        return out_detail;
+        return setup;
     }
 
     float3 edge_dist = min(grid_pos, max_grid - grid_pos);
     float min_edge_cells = min(edge_dist.x, min(edge_dist.y, edge_dist.z));
-    float cascade_conf = saturate(min_edge_cells / 0.5);
 
-    uint3 base_coord = uint3(min(floor(grid_pos), max_grid - float3(1.0)));
-    float3 alpha = clamp(grid_pos - float3(base_coord), float3(0.0), float3(1.0));
+    setup.biased_pos = biased_pos;
+    setup.cascade_conf = saturate(min_edge_cells / 0.5);
+    setup.base_coord = uint3(min(floor(grid_pos), max_grid - float3(1.0)));
+    setup.alpha = clamp(grid_pos - float3(setup.base_coord), float3(0.0), float3(1.0));
+    setup.valid = true;
+    return setup;
+}
+
+static DdgiIndirectDiffuseDetail ddgi_eval_detailed_core(
+    Texture2D textures[],
+    SamplerState samplers[],
+    uint irradiance_tex_handle,
+    uint visibility_tex_handle,
+    uint sampler_handle,
+    uint4 corner_meta[8],
+    DdgiGridSetup setup,
+    float3 world_pos,
+    float3 grid_origin,
+    float3 probe_spacing,
+    uint3 probe_counts,
+    uint3 scroll_offset
+) {
+    DdgiIndirectDiffuseDetail out_detail = ddgi_default_detail(setup.normal);
 
     Texture2D irr_tex = textures[NonUniformResourceIndex(irradiance_tex_handle)];
     Texture2D vis_tex = textures[NonUniformResourceIndex(visibility_tex_handle)];
     SamplerState lin_sampler = samplers[NonUniformResourceIndex(sampler_handle)];
-    bool has_meta = (probe_meta_buf_handle != GI_INVALID_HANDLE);
 
     float3 sum_irr = float3(0.0);
     float3 sum_dir = float3(0.0);
@@ -464,39 +515,35 @@ public DdgiIndirectDiffuseDetail eval_ddgi_indirect_diffuse_detailed(
     const float crush_threshold = 0.2;
 
     for (uint corner = 0u; corner < 8u; ++corner) {
-        uint3 offset = uint3(corner & 1u, (corner >> 1u) & 1u, (corner >> 2u) & 1u);
-        uint3 grid_coord = base_coord + offset;
-        uint3 phys_coord = ddgi_toroidal_phys_coord(grid_coord, scroll_offset, probe_counts);
-        uint probe_idx = ddgi_flatten_probe_index(phys_coord, probe_counts);
-
-        float3 probe_offset = float3(0.0);
-        uint state_flags = DDGI_PROBE_STATE_ACTIVE;
-        if (has_meta) {
-            uint4 meta = storage_buffers[NonUniformResourceIndex(probe_meta_buf_handle)].Load4(probe_idx * 16u);
-            probe_offset = asfloat(meta.xyz);
-            state_flags = meta.w;
-            if (!all(isfinite(probe_offset))) {
-                probe_offset = float3(0.0);
-            }
-        }
+        uint4 meta = corner_meta[corner];
+        uint state_flags = meta.w;
         if ((state_flags & DDGI_PROBE_STATE_SLEEPING) != 0u) {
             continue;
         }
 
+        float3 probe_offset = asfloat(meta.xyz);
+        if (!all(isfinite(probe_offset))) {
+            probe_offset = float3(0.0);
+        }
+
+        uint3 offset = uint3(corner & 1u, (corner >> 1u) & 1u, (corner >> 2u) & 1u);
+        uint3 grid_coord = setup.base_coord + offset;
+        uint3 phys_coord = ddgi_toroidal_phys_coord(grid_coord, scroll_offset, probe_counts);
+
         float3 probe_pos = grid_origin + float3(grid_coord) * probe_spacing + probe_offset;
         float3 to_probe = probe_pos - world_pos;
         float to_probe_len = length(to_probe);
-        float3 dir_to_probe = (to_probe_len > 1e-5) ? (to_probe / to_probe_len) : n;
+        float3 dir_to_probe = (to_probe_len > 1e-5) ? (to_probe / to_probe_len) : setup.normal;
 
-        float3 trilinear = lerp(1.0 - alpha, alpha, float3(offset));
+        float3 trilinear = lerp(1.0 - setup.alpha, setup.alpha, float3(offset));
         float w = max(trilinear.x * trilinear.y * trilinear.z, 1e-4);
 
         // Smooth backface weight.
-        float wrap_ndotl = (dot(dir_to_probe, n) + 1.0) * 0.5;
+        float wrap_ndotl = (dot(dir_to_probe, setup.normal) + 1.0) * 0.5;
         w *= (wrap_ndotl * wrap_ndotl) + 0.05;
 
         // Chebyshev visibility test from biased shading point to probe.
-        float3 bias_to_probe = probe_pos - biased_pos;
+        float3 bias_to_probe = probe_pos - setup.biased_pos;
         float bias_dist = length(bias_to_probe);
         if (bias_dist > 1e-4) {
             float3 probe_to_bias_dir = -bias_to_probe / bias_dist;
@@ -522,7 +569,7 @@ public DdgiIndirectDiffuseDetail eval_ddgi_indirect_diffuse_detailed(
         float2 irr_uv = ddgi_probe_oct_uv(
             phys_coord,
             probe_counts,
-            n,
+            setup.normal,
             DDGI_IRRADIANCE_INNER_SIZE,
             DDGI_IRRADIANCE_TILE_SIZE
         );
@@ -545,7 +592,9 @@ public DdgiIndirectDiffuseDetail eval_ddgi_indirect_diffuse_detailed(
     float3 irr = max(sum_irr / sum_w, float3(0.0));
     float3 ambient_l0 = irr * 0.35;
     float dir_len_sq = dot(sum_dir, sum_dir);
-    float3 dom_dir = (dir_len_sq > 1e-8 && isfinite(dir_len_sq)) ? (sum_dir * rsqrt(dir_len_sq)) : n;
+    float3 dom_dir = (dir_len_sq > 1e-8 && isfinite(dir_len_sq))
+        ? (sum_dir * rsqrt(dir_len_sq))
+        : setup.normal;
 
     out_detail.irradiance = irr;
     out_detail.ambient_l0 = ambient_l0;
@@ -553,9 +602,75 @@ public DdgiIndirectDiffuseDetail eval_ddgi_indirect_diffuse_detailed(
     out_detail.dominant_color = max(irr - ambient_l0, float3(0.0));
     // Keep indoor confidence governed by cascade coverage rather than raw Chebyshev sum_w
     // so occluded indoor corners never leak exterior Sky SH9.
-    out_detail.confidence = saturate(cascade_conf);
+    out_detail.confidence = saturate(setup.cascade_conf);
     out_detail.source_kind = INDIRECT_DIFFUSE_SOURCE_DDGI_ATLAS;
     return out_detail;
+}
+
+/// Evaluates DDGI indirect diffuse with Chebyshev visibility weighting, toroidal addressing,
+/// probe relocation offsets, and Toon dominant direction derivation (RWByteAddressBuffer[] overload).
+public DdgiIndirectDiffuseDetail eval_ddgi_indirect_diffuse_detailed(
+    Texture2D textures[],
+    SamplerState samplers[],
+    RWByteAddressBuffer storage_buffers[],
+    uint irradiance_tex_handle,
+    uint visibility_tex_handle,
+    uint sampler_handle,
+    uint probe_meta_buf_handle,
+    float3 world_pos,
+    float3 world_normal,
+    float3 view_dir,
+    float3 grid_origin,
+    float3 probe_spacing,
+    uint3 probe_counts,
+    uint3 scroll_offset,
+    float normal_bias,
+    float view_bias
+) {
+    DdgiGridSetup setup = ddgi_setup_grid(
+        irradiance_tex_handle,
+        visibility_tex_handle,
+        sampler_handle,
+        world_pos,
+        world_normal,
+        view_dir,
+        grid_origin,
+        probe_spacing,
+        probe_counts,
+        normal_bias,
+        view_bias
+    );
+    if (!setup.valid) {
+        return ddgi_default_detail(setup.normal);
+    }
+
+    uint4 corner_meta[8];
+    bool has_meta = (probe_meta_buf_handle != GI_INVALID_HANDLE);
+    for (uint corner = 0u; corner < 8u; ++corner) {
+        if (has_meta) {
+            uint3 offset = uint3(corner & 1u, (corner >> 1u) & 1u, (corner >> 2u) & 1u);
+            uint3 phys_coord = ddgi_toroidal_phys_coord(setup.base_coord + offset, scroll_offset, probe_counts);
+            uint probe_idx = ddgi_flatten_probe_index(phys_coord, probe_counts);
+            corner_meta[corner] = storage_buffers[NonUniformResourceIndex(probe_meta_buf_handle)].Load4(probe_idx * 16u);
+        } else {
+            corner_meta[corner] = uint4(0u, 0u, 0u, DDGI_PROBE_STATE_ACTIVE);
+        }
+    }
+
+    return ddgi_eval_detailed_core(
+        textures,
+        samplers,
+        irradiance_tex_handle,
+        visibility_tex_handle,
+        sampler_handle,
+        corner_meta,
+        setup,
+        world_pos,
+        grid_origin,
+        probe_spacing,
+        probe_counts,
+        scroll_offset
+    );
 }
 
 /// Evaluates DDGI indirect diffuse (read-only ByteAddressBuffer[] overload for fragment/lighting passes).
@@ -577,146 +692,50 @@ public DdgiIndirectDiffuseDetail eval_ddgi_indirect_diffuse_detailed(
     float normal_bias,
     float view_bias
 ) {
-    DdgiIndirectDiffuseDetail out_detail;
-    out_detail.irradiance = float3(0.0);
-    out_detail.ambient_l0 = float3(0.0);
-    out_detail.dominant_dir = float3(0.0, 1.0, 0.0);
-    out_detail.dominant_color = float3(0.0);
-    out_detail.confidence = 0.0;
-    out_detail.source_kind = INDIRECT_DIFFUSE_SOURCE_CONSTANT;
-
-    bool handles_valid = (irradiance_tex_handle != GI_INVALID_HANDLE)
-        && (visibility_tex_handle != GI_INVALID_HANDLE)
-        && (sampler_handle != GI_INVALID_HANDLE);
-    bool grid_valid = (probe_counts.x > 1u)
-        && (probe_counts.y > 1u)
-        && (probe_counts.z > 1u)
-        && (probe_spacing.x > 1e-6)
-        && (probe_spacing.y > 1e-6)
-        && (probe_spacing.z > 1e-6);
-    if (!handles_valid || !grid_valid) {
-        return out_detail;
+    DdgiGridSetup setup = ddgi_setup_grid(
+        irradiance_tex_handle,
+        visibility_tex_handle,
+        sampler_handle,
+        world_pos,
+        world_normal,
+        view_dir,
+        grid_origin,
+        probe_spacing,
+        probe_counts,
+        normal_bias,
+        view_bias
+    );
+    if (!setup.valid) {
+        return ddgi_default_detail(setup.normal);
     }
 
-    float n_len_sq = dot(world_normal, world_normal);
-    float3 n = (n_len_sq > 1e-12) ? (world_normal * rsqrt(n_len_sq)) : float3(0.0, 1.0, 0.0);
-    float v_len_sq = dot(view_dir, view_dir);
-    float3 v = (v_len_sq > 1e-12) ? (view_dir * rsqrt(v_len_sq)) : float3(0.0, 0.0, 1.0);
-    out_detail.dominant_dir = n;
-
-    float3 biased_pos = world_pos + n * max(normal_bias, 0.0) + v * max(view_bias, 0.0);
-    float3 max_grid = float3(probe_counts - uint3(1u, 1u, 1u));
-    float3 grid_pos = (biased_pos - grid_origin) / probe_spacing;
-    if (any(grid_pos < float3(0.0)) || any(grid_pos > max_grid)) {
-        return out_detail;
-    }
-
-    float3 edge_dist = min(grid_pos, max_grid - grid_pos);
-    float min_edge_cells = min(edge_dist.x, min(edge_dist.y, edge_dist.z));
-    float cascade_conf = saturate(min_edge_cells / 0.5);
-
-    uint3 base_coord = uint3(min(floor(grid_pos), max_grid - float3(1.0)));
-    float3 alpha = clamp(grid_pos - float3(base_coord), float3(0.0), float3(1.0));
-
-    Texture2D irr_tex = textures[NonUniformResourceIndex(irradiance_tex_handle)];
-    Texture2D vis_tex = textures[NonUniformResourceIndex(visibility_tex_handle)];
-    SamplerState lin_sampler = samplers[NonUniformResourceIndex(sampler_handle)];
+    uint4 corner_meta[8];
     bool has_meta = (probe_meta_buf_handle != GI_INVALID_HANDLE);
-
-    float3 sum_irr = float3(0.0);
-    float3 sum_dir = float3(0.0);
-    float sum_w = 0.0;
-    const float crush_threshold = 0.2;
-
     for (uint corner = 0u; corner < 8u; ++corner) {
-        uint3 offset = uint3(corner & 1u, (corner >> 1u) & 1u, (corner >> 2u) & 1u);
-        uint3 grid_coord = base_coord + offset;
-        uint3 phys_coord = ddgi_toroidal_phys_coord(grid_coord, scroll_offset, probe_counts);
-        uint probe_idx = ddgi_flatten_probe_index(phys_coord, probe_counts);
-
-        float3 probe_offset = float3(0.0);
-        uint state_flags = DDGI_PROBE_STATE_ACTIVE;
         if (has_meta) {
-            uint4 meta = storage_buffers[NonUniformResourceIndex(probe_meta_buf_handle)].Load4(probe_idx * 16u);
-            probe_offset = asfloat(meta.xyz);
-            state_flags = meta.w;
-            if (!all(isfinite(probe_offset))) {
-                probe_offset = float3(0.0);
-            }
+            uint3 offset = uint3(corner & 1u, (corner >> 1u) & 1u, (corner >> 2u) & 1u);
+            uint3 phys_coord = ddgi_toroidal_phys_coord(setup.base_coord + offset, scroll_offset, probe_counts);
+            uint probe_idx = ddgi_flatten_probe_index(phys_coord, probe_counts);
+            corner_meta[corner] = storage_buffers[NonUniformResourceIndex(probe_meta_buf_handle)].Load4(probe_idx * 16u);
+        } else {
+            corner_meta[corner] = uint4(0u, 0u, 0u, DDGI_PROBE_STATE_ACTIVE);
         }
-        if ((state_flags & DDGI_PROBE_STATE_SLEEPING) != 0u) {
-            continue;
-        }
-
-        float3 probe_pos = grid_origin + float3(grid_coord) * probe_spacing + probe_offset;
-        float3 to_probe = probe_pos - world_pos;
-        float to_probe_len = length(to_probe);
-        float3 dir_to_probe = (to_probe_len > 1e-5) ? (to_probe / to_probe_len) : n;
-
-        float3 trilinear = lerp(1.0 - alpha, alpha, float3(offset));
-        float w = max(trilinear.x * trilinear.y * trilinear.z, 1e-4);
-
-        float wrap_ndotl = (dot(dir_to_probe, n) + 1.0) * 0.5;
-        w *= (wrap_ndotl * wrap_ndotl) + 0.05;
-
-        float3 bias_to_probe = probe_pos - biased_pos;
-        float bias_dist = length(bias_to_probe);
-        if (bias_dist > 1e-4) {
-            float3 probe_to_bias_dir = -bias_to_probe / bias_dist;
-            float2 vis_uv = ddgi_probe_oct_uv(
-                phys_coord,
-                probe_counts,
-                probe_to_bias_dir,
-                DDGI_VISIBILITY_INNER_SIZE,
-                DDGI_VISIBILITY_TILE_SIZE
-            );
-            float2 moments = vis_tex.SampleLevel(lin_sampler, vis_uv, 0.0).rg;
-            if (all(isfinite(moments))) {
-                float cheb = ddgi_eval_chebyshev_weight(moments, bias_dist);
-                w *= max(cheb, 1e-5);
-            }
-        }
-
-        if (w < crush_threshold) {
-            float t = w / crush_threshold;
-            w *= t * t;
-        }
-
-        float2 irr_uv = ddgi_probe_oct_uv(
-            phys_coord,
-            probe_counts,
-            n,
-            DDGI_IRRADIANCE_INNER_SIZE,
-            DDGI_IRRADIANCE_TILE_SIZE
-        );
-        float3 probe_irr = irr_tex.SampleLevel(lin_sampler, irr_uv, 0.0).rgb;
-        if (!all(isfinite(probe_irr))) {
-            continue;
-        }
-        probe_irr = max(probe_irr, float3(0.0));
-
-        sum_irr += probe_irr * w;
-        float luma = dot(probe_irr, float3(0.2126, 0.7152, 0.0722));
-        sum_dir += dir_to_probe * (w * (luma + 1e-3));
-        sum_w += w;
     }
 
-    if (sum_w <= 1e-6 || !isfinite(sum_w)) {
-        return out_detail;
-    }
-
-    float3 irr = max(sum_irr / sum_w, float3(0.0));
-    float3 ambient_l0 = irr * 0.35;
-    float dir_len_sq = dot(sum_dir, sum_dir);
-    float3 dom_dir = (dir_len_sq > 1e-8 && isfinite(dir_len_sq)) ? (sum_dir * rsqrt(dir_len_sq)) : n;
-
-    out_detail.irradiance = irr;
-    out_detail.ambient_l0 = ambient_l0;
-    out_detail.dominant_dir = dom_dir;
-    out_detail.dominant_color = max(irr - ambient_l0, float3(0.0));
-    out_detail.confidence = saturate(cascade_conf);
-    out_detail.source_kind = INDIRECT_DIFFUSE_SOURCE_DDGI_ATLAS;
-    return out_detail;
+    return ddgi_eval_detailed_core(
+        textures,
+        samplers,
+        irradiance_tex_handle,
+        visibility_tex_handle,
+        sampler_handle,
+        corner_meta,
+        setup,
+        world_pos,
+        grid_origin,
+        probe_spacing,
+        probe_counts,
+        scroll_offset
+    );
 }
 
 /// Explicit Bindless array overload returning `IndirectDiffuseSample` (RWByteAddressBuffer[]).
