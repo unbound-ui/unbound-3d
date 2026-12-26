@@ -9,13 +9,17 @@
 //! - [`GtaoPart`]：复用 DepthNormal 的画风中立 GTAO Compute Pass 与双边降噪；
 //! - [`BloomTonemapPart`]：可选 Bloom（亮部提取 + 9-tap 高斯模糊）+ ACES Filmic 色调映射与 sRGB 编码后处理；
 //! - [`SkyAtmospherePart`]：物理近似 Rayleigh/Mie 程序化大气天空盒与太阳盘 HDR 背景通道；
-//! - [`HeightFogPart`]：HDR 距离/指数高度雾、太阳方向前向散射与天空地平线柔化后处理。
+//! - [`HeightFogPart`]：HDR 距离/指数高度雾、太阳方向前向散射与天空地平线柔化后处理；
+//! - [`AntiAliasingPart`]：LDR 后处理抗锯齿（`Off` / `Fxaa` / `Smaa`，严禁覆写出口 Alpha）；
+//! - [`MotionVectorsPart`]：R4 前置 `Rg16Float` 速度缓冲（全屏深度重投影 + 动态实例覆盖）。
 
+pub mod anti_aliasing;
 pub mod bloom_tonemap;
 pub mod csm_shadow;
 pub mod depth_normal_prepass;
 pub mod gtao;
 pub mod height_fog;
+pub mod motion_vectors;
 mod shaders_spv;
 pub mod sky_atmosphere;
 
@@ -26,6 +30,10 @@ use unbound_3d_render::{
     VertexAttributeDesc, VertexAttributeFormat, VertexBindingDesc, VertexInputLayout,
 };
 
+pub use anti_aliasing::{
+    AntiAliasingOutputs, AntiAliasingPart, AntiAliasingPassConfig, DEFAULT_FXAA_EDGE_THRESHOLD,
+    DEFAULT_SMAA_MAX_SEARCH_STEPS, MAX_SMAA_SEARCH_STEPS,
+};
 pub use bloom_tonemap::{BloomTonemapConfig, BloomTonemapOutputs, BloomTonemapPart};
 pub use csm_shadow::{
     CsmCascadeInfo, CsmCascadePlan, CsmShadowConfig, CsmShadowOutputs, CsmShadowPart,
@@ -43,6 +51,11 @@ pub use height_fog::{
     HEIGHT_FOG_SKY_DEPTH_THRESHOLD, HeightFogEvalCpu, HeightFogOutputs, HeightFogPart,
     HeightFogPassConfig, HeightFogUniform, apply_height_fog_cpu, eval_fog_inscattering_color_cpu,
     eval_height_fog_cpu, eval_sky_horizon_fog_cpu,
+};
+pub use motion_vectors::{
+    DynamicMotionDraw, MotionVectorDynamicInstanceGpu, MotionVectorsConfig,
+    MotionVectorsFrameParams, MotionVectorsOutputs, MotionVectorsPart, compute_motion_vector_cpu,
+    pack_dynamic_motion_instances,
 };
 pub use sky_atmosphere::{
     SkyAtmosphereConfig, SkyAtmosphereOutputs, SkyAtmospherePart, evaluate_sky_radiance,
