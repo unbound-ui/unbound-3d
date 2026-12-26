@@ -363,6 +363,20 @@ pub fn validate_compute_pipeline_runtime_invariants(
     Ok(())
 }
 
+#[must_use]
+pub fn default_push_constant_stages(desc: &ShaderPipelineDesc) -> vk::ShaderStageFlags {
+    match desc {
+        ShaderPipelineDesc::Graphics(g) => {
+            if g.fragment_shader.is_some() {
+                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT
+            } else {
+                vk::ShaderStageFlags::VERTEX
+            }
+        }
+        ShaderPipelineDesc::Compute(_) => vk::ShaderStageFlags::COMPUTE,
+    }
+}
+
 pub fn build_pipeline_layout(
     device: &ash::Device,
     set_layouts: &[vk::DescriptorSetLayout],
@@ -727,13 +741,24 @@ impl ShaderPipelineCache {
         }
 
         desc.validate()?;
+        let push_constant_stages = default_push_constant_stages(desc);
         let compiled = match desc {
-            ShaderPipelineDesc::Graphics(g) => {
-                build_graphics_shader_pipeline(ctx, self.vk_cache, layout, cache_key, g)?
-            }
-            ShaderPipelineDesc::Compute(c) => {
-                build_compute_shader_pipeline(ctx, self.vk_cache, layout, cache_key, c)?
-            }
+            ShaderPipelineDesc::Graphics(g) => build_graphics_shader_pipeline(
+                ctx,
+                self.vk_cache,
+                layout,
+                cache_key,
+                g,
+                push_constant_stages,
+            )?,
+            ShaderPipelineDesc::Compute(c) => build_compute_shader_pipeline(
+                ctx,
+                self.vk_cache,
+                layout,
+                cache_key,
+                c,
+                push_constant_stages,
+            )?,
         };
 
         self.misses = self.misses.saturating_add(1);
@@ -779,13 +804,24 @@ impl ShaderPipelineCache {
             .validate()
             .map_err(|source| PipelineHotSwapError::CompilationFailed { source })?;
         let new_cache_key = new_desc.cache_key();
+        let push_constant_stages = default_push_constant_stages(new_desc);
         let new_compiled = match new_desc {
-            ShaderPipelineDesc::Graphics(g) => {
-                build_graphics_shader_pipeline(ctx, self.vk_cache, layout, new_cache_key, g)
-            }
-            ShaderPipelineDesc::Compute(c) => {
-                build_compute_shader_pipeline(ctx, self.vk_cache, layout, new_cache_key, c)
-            }
+            ShaderPipelineDesc::Graphics(g) => build_graphics_shader_pipeline(
+                ctx,
+                self.vk_cache,
+                layout,
+                new_cache_key,
+                g,
+                push_constant_stages,
+            ),
+            ShaderPipelineDesc::Compute(c) => build_compute_shader_pipeline(
+                ctx,
+                self.vk_cache,
+                layout,
+                new_cache_key,
+                c,
+                push_constant_stages,
+            ),
         }
         .map_err(|source| PipelineHotSwapError::CompilationFailed { source })?;
 
@@ -919,6 +955,7 @@ fn build_graphics_shader_pipeline(
     layout: vk::PipelineLayout,
     cache_key: ShaderPipelineCacheKey,
     desc: &GraphicsPipelineDesc,
+    push_constant_stages: vk::ShaderStageFlags,
 ) -> RenderResult<CompiledPipelineInfo> {
     let fill_non_solid = ctx.device_features.fill_mode_non_solid == vk::TRUE;
     validate_graphics_pipeline_runtime_invariants(desc, fill_non_solid)?;
@@ -1047,11 +1084,6 @@ fn build_graphics_shader_pipeline(
     let pipeline = create_res?.into_iter().next().ok_or_else(|| {
         RenderError::InvalidInput("vulkan returned empty graphics pipeline list".to_owned())
     })?;
-    let push_constant_stages = if desc.fragment_shader.is_some() {
-        vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT
-    } else {
-        vk::ShaderStageFlags::VERTEX
-    };
 
     Ok(CompiledPipelineInfo {
         pipeline,
@@ -1069,6 +1101,7 @@ fn build_compute_shader_pipeline(
     layout: vk::PipelineLayout,
     cache_key: ShaderPipelineCacheKey,
     desc: &ComputePipelineDesc,
+    push_constant_stages: vk::ShaderStageFlags,
 ) -> RenderResult<CompiledPipelineInfo> {
     validate_compute_pipeline_runtime_invariants(desc)?;
 
@@ -1103,7 +1136,7 @@ fn build_compute_shader_pipeline(
         bind_point: vk::PipelineBindPoint::COMPUTE,
         cache_key,
         push_constant_size: desc.push_constant_size,
-        push_constant_stages: vk::ShaderStageFlags::COMPUTE,
+        push_constant_stages,
     })
 }
 

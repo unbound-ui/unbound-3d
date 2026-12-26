@@ -1067,10 +1067,8 @@ impl CustomStrategyRunner {
         let mut bindings = collect_custom_set0_bindings(desc)?;
         bindings.sort_by_key(|b| b.binding);
         let push_constant_size = desc.push_constant_size();
-        let push_constant_stages = match desc {
-            ShaderPipelineDesc::Graphics(_) => vk::ShaderStageFlags::ALL_GRAPHICS,
-            ShaderPipelineDesc::Compute(_) => vk::ShaderStageFlags::COMPUTE,
-        };
+        let push_constant_stages =
+            unbound_3d_render::shader_pipeline::default_push_constant_stages(desc);
         let key = CustomLayoutCacheKey {
             set0_bindings: bindings
                 .iter()

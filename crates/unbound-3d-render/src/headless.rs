@@ -46,11 +46,9 @@ impl HeadlessDevice {
             .queue_family_index(queue_family)
             .queue_priorities(&priorities);
 
-        let mut supported_vk11 = vk::PhysicalDeviceVulkan11Features::default();
         let mut supported_vk13 = vk::PhysicalDeviceVulkan13Features::default();
-        let mut supported_features2 = vk::PhysicalDeviceFeatures2::default()
-            .push_next(&mut supported_vk11)
-            .push_next(&mut supported_vk13);
+        let mut supported_features2 =
+            vk::PhysicalDeviceFeatures2::default().push_next(&mut supported_vk13);
         unsafe {
             instance.get_physical_device_features2(physical_device, &mut supported_features2);
         }
@@ -60,8 +58,8 @@ impl HeadlessDevice {
             .large_points(supported_features.large_points == vk::TRUE)
             .sampler_anisotropy(supported_features.sampler_anisotropy == vk::TRUE);
 
-        let mut vk11_features = vk::PhysicalDeviceVulkan11Features::default()
-            .shader_draw_parameters(supported_vk11.shader_draw_parameters == vk::TRUE);
+        let mut vk11_features =
+            vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(true);
         let mut vk12_features = required_bindless_vulkan12_features();
         let mut vk13_features = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
@@ -166,13 +164,16 @@ fn select_physical_device(
         if props.api_version < vk::API_VERSION_1_3 {
             continue;
         }
+        let mut vk11 = vk::PhysicalDeviceVulkan11Features::default();
         let mut vk12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut vk13 = vk::PhysicalDeviceVulkan13Features::default();
         let mut features2 = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut vk11)
             .push_next(&mut vk12)
             .push_next(&mut vk13);
         unsafe { instance.get_physical_device_features2(pd, &mut features2) };
-        if vk13.dynamic_rendering == vk::FALSE
+        if vk11.shader_draw_parameters == vk::FALSE
+            || vk13.dynamic_rendering == vk::FALSE
             || vk13.synchronization2 == vk::FALSE
             || validate_bindless_vulkan12_features(&vk12).is_err()
         {
