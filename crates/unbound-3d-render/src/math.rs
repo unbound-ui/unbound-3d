@@ -78,11 +78,6 @@ impl CameraUniform {
 
 pub type Mat4Array = [[f32; 4]; 4];
 
-#[deprecated(
-    note = "use `Mat4Array` for raw `[[f32; 4]; 4]` arrays or `unbound_3d_core::Mat4` (`glam::Mat4`) instead"
-)]
-pub type Mat4 = Mat4Array;
-
 pub const MIN_CLIP_SCALE: f32 = 1e-6;
 
 const MAX_CLIP_NEAR: f32 = 1.0e35;
@@ -404,7 +399,6 @@ pub fn linearize_reverse_z_depth(ndc_z: f32, near: f32, far: f32) -> f32 {
     canonicalize_zero(out)
 }
 
-/// Returns the pure reverse-Z projection matrix (`proj`) for `camera` without multiplying by the view matrix.
 #[must_use]
 pub fn camera_projection(camera: &CameraState, aspect: f32) -> Mat4Array {
     match camera.projection {
@@ -417,7 +411,6 @@ pub fn camera_projection(camera: &CameraState, aspect: f32) -> Mat4Array {
     }
 }
 
-/// Returns `(view, proj)` where `proj` is the pure reverse-Z projection matrix (not premultiplied by `view`).
 #[must_use]
 pub fn camera_view_and_projection(camera: &CameraState, aspect: f32) -> (Mat4Array, Mat4Array) {
     let view = look_at_rh(camera.position, camera.target, camera.up);
@@ -425,8 +418,6 @@ pub fn camera_view_and_projection(camera: &CameraState, aspect: f32) -> (Mat4Arr
     (view, proj)
 }
 
-/// Returns `(view, view_proj)` where `view_proj = mul_mat4(proj, view)`.
-/// Callers needing the pure projection matrix should use `camera_projection` or `camera_view_and_projection`.
 #[must_use]
 pub fn camera_view_and_proj(camera: &CameraState, aspect: f32) -> (Mat4Array, Mat4Array) {
     let (view, proj) = camera_view_and_projection(camera, aspect);
