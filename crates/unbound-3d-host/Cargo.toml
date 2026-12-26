@@ -16,6 +16,7 @@ unbound-ui.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+unbound-3d-render = { path = "../unbound-3d-render", features = ["vvl-test-support"] }
 unbound-app = { workspace = true, features = ["offscreen"] }
 unbound-ui = { workspace = true, features = ["offscreen"] }
 

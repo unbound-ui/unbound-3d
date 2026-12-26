@@ -19,6 +19,8 @@ pub mod shader_toolchain;
 pub mod skinning;
 pub mod texture;
 pub mod vk_helpers;
+#[cfg(any(test, feature = "vvl-test-support"))]
+pub mod vvl_test_support;
 
 pub use batching::{
     BatchPipelineStats, DrawSortKey, InstancedDrawBatch, MAX_LOD_LEVELS, RenderBatchPipeline,
