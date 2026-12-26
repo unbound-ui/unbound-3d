@@ -9,7 +9,9 @@ use std::path::PathBuf;
 
 use unbound_3d_sandbox::ShowcaseApp;
 use unbound_app::ctl::maybe_run_ctl_for;
-use unbound_app::prelude::{SurfaceAlpha, WindowBackdropMaterial, WindowConfig, run_windowed};
+use unbound_app::prelude::{
+    HostProfile, SurfaceAlpha, WindowBackdropMaterial, WindowConfig, run_windowed_with_host,
+};
 use unbound_ui::crash::{CrashPreset, CrashRuntime};
 
 /// 从环境变量解析非空绝对路径，防止空字符串或相对路径污染当前工作目录。
@@ -61,7 +63,7 @@ fn main() {
         surface_alpha: SurfaceAlpha::PreMultiplied,
         ..WindowConfig::default()
     };
-    if let Err(err) = run_windowed(app, config) {
+    if let Err(err) = run_windowed_with_host(HostProfile::DesktopApp, app, config) {
         eprintln!("unbound-3d-showcase exited with error: {err}");
     }
     // 窗口正常退出临界区：若存在已暂存待应用更新且开启退出应用，则拉起伴生外部更新器。
