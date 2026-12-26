@@ -20,8 +20,11 @@ pub mod depth_normal_prepass;
 pub mod gtao;
 pub mod height_fog;
 pub mod motion_vectors;
+pub mod scene_snapshot;
 mod shaders_spv;
 pub mod sky_atmosphere;
+pub mod transparent_refraction;
+mod transparent_shaders_spv;
 
 use core::mem::{offset_of, size_of};
 
@@ -57,8 +60,14 @@ pub use motion_vectors::{
     MotionVectorsFrameParams, MotionVectorsOutputs, MotionVectorsPart, compute_motion_vector_cpu,
     pack_dynamic_motion_instances,
 };
+pub use scene_snapshot::{SceneSnapshotConfig, SceneSnapshotOutputs, SceneSnapshotPart};
 pub use sky_atmosphere::{
     SkyAtmosphereConfig, SkyAtmosphereOutputs, SkyAtmospherePart, evaluate_sky_radiance,
+};
+pub use transparent_refraction::{
+    TransparentDrawInput, TransparentHeightFogHook, TransparentRefractionConfig,
+    TransparentRefractionMaterialParams, TransparentRefractionOutputs, TransparentRefractionPart,
+    TransparentRefractionPushConstants, transparent_pbr_vertex_layout,
 };
 
 /// 构造标准 [`PbrVertex`]（64 字节步长，`location 0 = position`，`location 1 = normal`）的顶点输入布局，
