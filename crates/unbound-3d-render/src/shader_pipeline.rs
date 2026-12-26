@@ -9,8 +9,9 @@
 //! - 所有非法配置（如启用 Stencil 但缺少含模板分量附件、SPIR-V 魔数异常、未启用非实心填充特性等）
 //!   均遵循 Fail-Fast 原则显式返回 [`RenderError::InvalidInput`]，绝不静默降级。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::CString;
+use std::fmt;
 
 use ash::vk;
 use ash::vk::Handle as _;
@@ -19,9 +20,10 @@ use unbound_3d_core::{CullMode, FrontFace};
 use crate::contract::pass_desc::CanvasFormat;
 use crate::contract::shader_pipeline::{
     BlendFactor, BlendOp, BlendState, ColorWriteMask, CompareOp, ComputePipelineDesc, DepthState,
-    GraphicsPipelineDesc, PolygonMode, PrimitiveTopology, ShaderBindingKind, ShaderModuleDesc,
-    ShaderPipelineCacheKey, ShaderPipelineDesc, ShaderStage, StencilFaceState, StencilOp,
-    StencilState, VertexAttributeFormat, VertexInputLayout,
+    GraphicsPipelineDesc, PolygonMode, PrimitiveTopology, ShaderBindingDesc, ShaderBindingKind,
+    ShaderModuleDesc, ShaderPipelineCacheKey, ShaderPipelineDesc, ShaderReflectionDesc,
+    ShaderStage, StencilFaceState, StencilOp, StencilState, VertexAttributeFormat,
+    VertexInputLayout,
 };
 use crate::error::{RenderError, RenderResult};
 use crate::vk_helpers::DeviceContext;
@@ -450,10 +452,260 @@ pub struct ShaderPipelineCacheStats {
     pub compute_count: usize,
 }
 
+/// [`ShaderPipelineCache::try_hot_swap_pipeline`] 失败时的结构化错误。
+#[derive(Debug)]
+pub enum PipelineHotSwapError {
+    /// 目标旧管线在缓存中不存在，无法执行热替换。
+    TargetPipelineNotFound {
+        /// 查询的旧管线缓存键。
+        cache_key: ShaderPipelineCacheKey,
+    },
+    /// 新旧管线类型不匹配（例如尝试用 Compute 替换 Graphics）。
+    PipelineKindMismatch {
+        /// 旧管线绑定点。
+        expected: vk::PipelineBindPoint,
+        /// 新管线绑定点。
+        actual: vk::PipelineBindPoint,
+    },
+    /// 新旧着色器反射布局不兼容（Descriptor 绑定变更、阶段扩展或 Push Constant 超限）。
+    IncompatibleReflectionLayout {
+        /// 详细的不兼容原因列表。
+        reasons: Vec<String>,
+    },
+    /// 新管线描述符校验或 Vulkan PSO 编译失败（旧管线已完好保留）。
+    CompilationFailed {
+        /// 底层渲染/Vulkan 错误。
+        source: RenderError,
+    },
+}
+
+impl fmt::Display for PipelineHotSwapError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TargetPipelineNotFound { cache_key } => {
+                write!(
+                    f,
+                    "hot-swap target pipeline not found in cache (cache_key={cache_key:?})"
+                )
+            }
+            Self::PipelineKindMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "hot-swap pipeline kind mismatch: expected {expected:?}, got {actual:?}"
+                )
+            }
+            Self::IncompatibleReflectionLayout { reasons } => {
+                write!(
+                    f,
+                    "hot-swap reflection layout incompatible: {}",
+                    reasons.join("; ")
+                )
+            }
+            Self::CompilationFailed { source } => {
+                write!(f, "hot-swap pipeline compilation failed: {source}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PipelineHotSwapError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::CompilationFailed { source } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+/// [`ShaderPipelineCache::try_hot_swap_pipeline`] 成功热替换后的结构化回执。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HotSwapPipelineResult {
+    /// 替换后当前生效的新管线句柄与元数据。
+    pub active: CompiledPipelineInfo,
+    /// 已移入 Fence 延迟释放队列的旧 `vk::Pipeline` 句柄。
+    pub retired_pipeline: vk::Pipeline,
+    /// 当前延迟释放队列中等待回收的旧管线总数。
+    pub pending_retired_count: usize,
+}
+
+/// 校验新旧 [`ShaderPipelineDesc`] 的反射布局兼容性（纯 CPU）。
+///
+/// 当新着色器引入现有 `vk::PipelineLayout` 未声明的新 `(set, binding)`、改变绑定类别或
+/// 描述符数组长度、扩展阶段掩码、改变 Push Constant 尺寸、或切换 Graphics/Compute 管线类型时，
+/// 显式返回 [`PipelineHotSwapError`]，确保旧管线不受影响且无 VVL 布局越界风险。
+pub fn validate_reflection_layout_compatibility(
+    old_desc: &ShaderPipelineDesc,
+    new_desc: &ShaderPipelineDesc,
+) -> Result<(), PipelineHotSwapError> {
+    match (old_desc, new_desc) {
+        (ShaderPipelineDesc::Graphics(old_g), ShaderPipelineDesc::Graphics(new_g)) => {
+            let mut reasons = Vec::new();
+            if old_g.fragment_shader.is_some() != new_g.fragment_shader.is_some() {
+                reasons.push(
+                    "graphics pipeline fragment stage presence changed across hot-swap".to_owned(),
+                );
+            }
+            if old_g.push_constant_size != new_g.push_constant_size {
+                reasons.push(format!(
+                    "graphics push_constant_size changed from {} to {}",
+                    old_g.push_constant_size, new_g.push_constant_size
+                ));
+            }
+            if new_g.vertex_shader.reflection.push_constant_size > old_g.push_constant_size {
+                reasons.push(format!(
+                    "vertex shader reflection push_constant_size ({}) exceeds pipeline layout size ({})",
+                    new_g.vertex_shader.reflection.push_constant_size, old_g.push_constant_size
+                ));
+            }
+            if let Some(frag) = &new_g.fragment_shader
+                && frag.reflection.push_constant_size > old_g.push_constant_size
+            {
+                reasons.push(format!(
+                    "fragment shader reflection push_constant_size ({}) exceeds pipeline layout size ({})",
+                    frag.reflection.push_constant_size, old_g.push_constant_size
+                ));
+            }
+
+            let old_bindings = collect_graphics_bindings(old_g, &mut reasons, "old");
+            let new_bindings = collect_graphics_bindings(new_g, &mut reasons, "new");
+            compare_binding_maps(&old_bindings, &new_bindings, &mut reasons);
+
+            if !reasons.is_empty() {
+                return Err(PipelineHotSwapError::IncompatibleReflectionLayout { reasons });
+            }
+            Ok(())
+        }
+        (ShaderPipelineDesc::Compute(old_c), ShaderPipelineDesc::Compute(new_c)) => {
+            let mut reasons = Vec::new();
+            if old_c.push_constant_size != new_c.push_constant_size {
+                reasons.push(format!(
+                    "compute push_constant_size changed from {} to {}",
+                    old_c.push_constant_size, new_c.push_constant_size
+                ));
+            }
+            if new_c.compute_shader.reflection.push_constant_size > old_c.push_constant_size {
+                reasons.push(format!(
+                    "compute shader reflection push_constant_size ({}) exceeds pipeline layout size ({})",
+                    new_c.compute_shader.reflection.push_constant_size, old_c.push_constant_size
+                ));
+            }
+
+            let old_bindings = collect_reflection_bindings(
+                &[&old_c.compute_shader.reflection],
+                &mut reasons,
+                "old",
+            );
+            let new_bindings = collect_reflection_bindings(
+                &[&new_c.compute_shader.reflection],
+                &mut reasons,
+                "new",
+            );
+            compare_binding_maps(&old_bindings, &new_bindings, &mut reasons);
+
+            if !reasons.is_empty() {
+                return Err(PipelineHotSwapError::IncompatibleReflectionLayout { reasons });
+            }
+            Ok(())
+        }
+        (ShaderPipelineDesc::Graphics(_), ShaderPipelineDesc::Compute(_)) => {
+            Err(PipelineHotSwapError::PipelineKindMismatch {
+                expected: vk::PipelineBindPoint::GRAPHICS,
+                actual: vk::PipelineBindPoint::COMPUTE,
+            })
+        }
+        (ShaderPipelineDesc::Compute(_), ShaderPipelineDesc::Graphics(_)) => {
+            Err(PipelineHotSwapError::PipelineKindMismatch {
+                expected: vk::PipelineBindPoint::COMPUTE,
+                actual: vk::PipelineBindPoint::GRAPHICS,
+            })
+        }
+    }
+}
+
+fn collect_graphics_bindings(
+    desc: &GraphicsPipelineDesc,
+    reasons: &mut Vec<String>,
+    label: &str,
+) -> BTreeMap<(u32, u32), ShaderBindingDesc> {
+    let mut reflections = vec![&desc.vertex_shader.reflection];
+    if let Some(frag) = &desc.fragment_shader {
+        reflections.push(&frag.reflection);
+    }
+    collect_reflection_bindings(&reflections, reasons, label)
+}
+
+fn collect_reflection_bindings(
+    reflections: &[&ShaderReflectionDesc],
+    reasons: &mut Vec<String>,
+    label: &str,
+) -> BTreeMap<(u32, u32), ShaderBindingDesc> {
+    let mut map: BTreeMap<(u32, u32), ShaderBindingDesc> = BTreeMap::new();
+    for refl in reflections {
+        for binding in &refl.bindings {
+            let key = (binding.set, binding.binding);
+            match map.get_mut(&key) {
+                Some(existing) => {
+                    if existing.kind != binding.kind || existing.count != binding.count {
+                        reasons.push(format!(
+                            "{label} pipeline has conflicting stage bindings at set={}, binding={}",
+                            binding.set, binding.binding
+                        ));
+                    }
+                    existing.stage_mask |= binding.stage_mask;
+                }
+                None => {
+                    map.insert(key, binding.clone());
+                }
+            }
+        }
+    }
+    map
+}
+
+fn compare_binding_maps(
+    old_map: &BTreeMap<(u32, u32), ShaderBindingDesc>,
+    new_map: &BTreeMap<(u32, u32), ShaderBindingDesc>,
+    reasons: &mut Vec<String>,
+) {
+    for (&(set, binding), new_b) in new_map {
+        let Some(old_b) = old_map.get(&(set, binding)) else {
+            reasons.push(format!(
+                "new shader introduces undeclared descriptor binding (set={set}, binding={binding}, kind={:?})",
+                new_b.kind
+            ));
+            continue;
+        };
+        if new_b.kind != old_b.kind {
+            reasons.push(format!(
+                "descriptor binding (set={set}, binding={binding}) kind changed from {:?} to {:?}",
+                old_b.kind, new_b.kind
+            ));
+        }
+        if new_b.count != old_b.count {
+            reasons.push(format!(
+                "descriptor binding (set={set}, binding={binding}) count changed from {} to {}",
+                old_b.count, new_b.count
+            ));
+        }
+        if (new_b.stage_mask & !old_b.stage_mask) != 0 {
+            reasons.push(format!(
+                "descriptor binding (set={set}, binding={binding}) expanded stage_mask from 0x{:x} to 0x{:x}",
+                old_b.stage_mask, new_b.stage_mask
+            ));
+        }
+    }
+}
+
 /// 缓存条目（同时保存原始描述符以防范极端哈希碰撞）。
 struct CacheEntry {
     desc: ShaderPipelineDesc,
     info: CompiledPipelineInfo,
+}
+
+/// 等待 GPU Fence 完成后再销毁的旧管线条目。
+struct RetiredPipeline {
+    pipeline: vk::Pipeline,
+    retire_fence: Option<vk::Fence>,
 }
 
 /// 组合缓存键：确定性描述符哈希 + `vk::PipelineLayout` 原始句柄。
@@ -463,10 +715,11 @@ type FullPipelineCacheKey = (ShaderPipelineCacheKey, u64);
 ///
 /// 内部持有共享 `vk::PipelineCache` 与确定性哈希表，确保相同 [`ShaderPipelineDesc`] 与
 /// `vk::PipelineLayout` 二次查询零重复编译，任意 Depth/Stencil/Blend/Cull/MRT/Shader 状态变动
-/// 均自动隔离为独立 PSO。
+/// 均自动隔离为独立 PSO；同时支持反射布局兼容性校验与 Fence 延迟销毁的安全 PSO 热替换。
 pub struct ShaderPipelineCache {
     vk_cache: vk::PipelineCache,
     entries: HashMap<FullPipelineCacheKey, Vec<CacheEntry>>,
+    retired_pipelines: VecDeque<RetiredPipeline>,
     hits: u64,
     misses: u64,
     graphics_count: usize,
@@ -481,6 +734,7 @@ impl ShaderPipelineCache {
         Ok(Self {
             vk_cache,
             entries: HashMap::new(),
+            retired_pipelines: VecDeque::new(),
             hits: 0,
             misses: 0,
             graphics_count: 0,
@@ -506,6 +760,27 @@ impl ShaderPipelineCache {
             graphics_count: self.graphics_count,
             compute_count: self.compute_count,
         }
+    }
+
+    /// 按确定性缓存键与 `vk::PipelineLayout` 只读查询当前缓存中的已编译管线（不触发编译）。
+    #[must_use]
+    pub fn lookup(
+        &self,
+        cache_key: ShaderPipelineCacheKey,
+        layout: vk::PipelineLayout,
+    ) -> Option<CompiledPipelineInfo> {
+        let full_key: FullPipelineCacheKey = (cache_key, layout.as_raw());
+        self.entries
+            .get(&full_key)
+            .and_then(|bucket| bucket.first())
+            .map(|entry| entry.info)
+    }
+
+    /// 返回当前在 Fence 延迟释放队列中等待回收的旧 `vk::Pipeline` 数量。
+    #[inline]
+    #[must_use]
+    pub fn pending_retired_pipeline_count(&self) -> usize {
+        self.retired_pipelines.len()
     }
 
     /// 按确定性缓存键查找或编译 Graphics / Compute `ShaderPipeline`。
@@ -557,7 +832,141 @@ impl ShaderPipelineCache {
         Ok(compiled)
     }
 
-    /// 销毁缓存中的所有已编译 `vk::Pipeline`（保留底层 `vk::PipelineCache` 以便重建复用）。
+    /// 安全热替换缓存中的已有 PSO，校验反射布局兼容性并将旧 `vk::Pipeline` 移入 Fence 延迟释放队列。
+    ///
+    /// 失败时（旧管线不存在、反射布局破坏性变更、或新 SPIR-V / Vulkan 编译失败）绝不破坏
+    /// 缓存中已有的有效 `vk::Pipeline`，调用方可继续使用旧管线渲染实现零黑屏回退。
+    pub fn try_hot_swap_pipeline(
+        &mut self,
+        ctx: &DeviceContext,
+        old_cache_key: ShaderPipelineCacheKey,
+        layout: vk::PipelineLayout,
+        new_desc: &ShaderPipelineDesc,
+        retire_fence: Option<vk::Fence>,
+    ) -> Result<HotSwapPipelineResult, PipelineHotSwapError> {
+        if layout == vk::PipelineLayout::null() {
+            return Err(PipelineHotSwapError::CompilationFailed {
+                source: RenderError::InvalidInput("pipeline layout must not be null".to_owned()),
+            });
+        }
+
+        let old_full_key: FullPipelineCacheKey = (old_cache_key, layout.as_raw());
+        let old_desc_snapshot = self
+            .entries
+            .get(&old_full_key)
+            .and_then(|bucket| bucket.first())
+            .map(|entry| entry.desc.clone())
+            .ok_or(PipelineHotSwapError::TargetPipelineNotFound {
+                cache_key: old_cache_key,
+            })?;
+
+        // 1. 先校验新旧反射布局与管线类型兼容性，破坏性布局变更直接拒绝并保留旧 PSO。
+        validate_reflection_layout_compatibility(&old_desc_snapshot, new_desc)?;
+
+        // 2. 在触碰缓存条目之前编译新 PSO；任何校验或 Vulkan 编译失败均不污染旧状态。
+        new_desc
+            .validate()
+            .map_err(|source| PipelineHotSwapError::CompilationFailed { source })?;
+        let new_cache_key = new_desc.cache_key();
+        let new_compiled = match new_desc {
+            ShaderPipelineDesc::Graphics(g) => {
+                build_graphics_shader_pipeline(ctx, self.vk_cache, layout, new_cache_key, g)
+            }
+            ShaderPipelineDesc::Compute(c) => {
+                build_compute_shader_pipeline(ctx, self.vk_cache, layout, new_cache_key, c)
+            }
+        }
+        .map_err(|source| PipelineHotSwapError::CompilationFailed { source })?;
+
+        // 3. 新 PSO 已创建成功：原子移除旧条目、将旧 `vk::Pipeline` 推入 Fence 延迟释放队列并写入新条目。
+        let old_entry = self
+            .entries
+            .get_mut(&old_full_key)
+            .and_then(|bucket| {
+                if bucket.is_empty() {
+                    None
+                } else {
+                    Some(bucket.remove(0))
+                }
+            })
+            .ok_or(PipelineHotSwapError::TargetPipelineNotFound {
+                cache_key: old_cache_key,
+            })?;
+        if self.entries.get(&old_full_key).is_some_and(Vec::is_empty) {
+            self.entries.remove(&old_full_key);
+        }
+
+        if old_entry.info.pipeline != vk::Pipeline::null() {
+            self.retired_pipelines.push_back(RetiredPipeline {
+                pipeline: old_entry.info.pipeline,
+                retire_fence,
+            });
+        }
+
+        let new_full_key: FullPipelineCacheKey = (new_cache_key, layout.as_raw());
+        let new_bucket = self.entries.entry(new_full_key).or_default();
+        if let Some(existing_same) = new_bucket.iter_mut().find(|e| e.desc == *new_desc) {
+            // 若新缓存键下已存在同描述符条目，也将其旧句柄安全移入延迟释放队列。
+            if existing_same.info.pipeline != vk::Pipeline::null() {
+                self.retired_pipelines.push_back(RetiredPipeline {
+                    pipeline: existing_same.info.pipeline,
+                    retire_fence,
+                });
+            }
+            existing_same.info = new_compiled;
+            match new_desc {
+                ShaderPipelineDesc::Graphics(_) => {
+                    self.graphics_count = self.graphics_count.saturating_sub(1);
+                }
+                ShaderPipelineDesc::Compute(_) => {
+                    self.compute_count = self.compute_count.saturating_sub(1);
+                }
+            }
+        } else {
+            new_bucket.push(CacheEntry {
+                desc: new_desc.clone(),
+                info: new_compiled,
+            });
+        }
+
+        Ok(HotSwapPipelineResult {
+            active: new_compiled,
+            retired_pipeline: old_entry.info.pipeline,
+            pending_retired_count: self.retired_pipelines.len(),
+        })
+    }
+
+    /// 轮询 Fence 延迟释放队列，安全销毁所有已完成 GPU 执行（或未绑定 Fence）的旧 `vk::Pipeline`。
+    ///
+    /// 尚未触发（`VK_NOT_READY`）的 Fence 对应管线将保留在队列中，等待下一帧再次检查，
+    /// 保证在飞 CommandBuffer 绝不访问已销毁管线。
+    pub fn reclaim_retired_pipelines(&mut self, device: &ash::Device) -> RenderResult<usize> {
+        let mut destroyed = 0usize;
+        let mut still_pending = VecDeque::with_capacity(self.retired_pipelines.len());
+
+        while let Some(item) = self.retired_pipelines.pop_front() {
+            let ready = match item.retire_fence {
+                None => true,
+                Some(fence) if fence == vk::Fence::null() => true,
+                Some(fence) => unsafe { device.get_fence_status(fence)? },
+            };
+            if ready {
+                if item.pipeline != vk::Pipeline::null() {
+                    unsafe {
+                        device.destroy_pipeline(item.pipeline, None);
+                    }
+                    destroyed += 1;
+                }
+            } else {
+                still_pending.push_back(item);
+            }
+        }
+
+        self.retired_pipelines = still_pending;
+        Ok(destroyed)
+    }
+
+    /// 销毁缓存中的所有已编译 `vk::Pipeline` 与延迟释放队列中的待销毁管线（保留底层 `vk::PipelineCache` 以便重建复用）。
     pub fn clear_pipelines(&mut self, device: &ash::Device) {
         for bucket in self.entries.values_mut() {
             for entry in bucket.drain(..) {
@@ -569,11 +978,18 @@ impl ShaderPipelineCache {
             }
         }
         self.entries.clear();
+        while let Some(retired) = self.retired_pipelines.pop_front() {
+            if retired.pipeline != vk::Pipeline::null() {
+                unsafe {
+                    device.destroy_pipeline(retired.pipeline, None);
+                }
+            }
+        }
         self.graphics_count = 0;
         self.compute_count = 0;
     }
 
-    /// 显式销毁所有已编译管线与底层 `vk::PipelineCache`。
+    /// 显式销毁所有已编译管线、延迟释放队列与底层 `vk::PipelineCache`。
     pub fn destroy(&mut self, device: &ash::Device) {
         self.clear_pipelines(device);
         if self.vk_cache != vk::PipelineCache::null() {
@@ -1088,5 +1504,111 @@ mod tests {
             push_constant_size: 6,
         };
         assert!(validate_compute_pipeline_runtime_invariants(&bad_compute).is_err());
+    }
+
+    #[test]
+    fn reflection_layout_compatibility_detects_breaking_changes() {
+        use super::{PipelineHotSwapError, validate_reflection_layout_compatibility};
+        use crate::contract::shader_pipeline::{ShaderBindingDesc, ShaderPipelineDesc};
+
+        let mut old_frag = dummy_module(ShaderStage::Fragment);
+        old_frag.reflection = ShaderReflectionDesc {
+            push_constant_size: 16,
+            workgroup_size: [0, 0, 0],
+            bindings: vec![ShaderBindingDesc {
+                set: 0,
+                binding: 0,
+                kind: ShaderBindingKind::UniformBuffer,
+                count: 1,
+                stage_mask: 1 << 1,
+            }],
+        };
+
+        let base_gfx = GraphicsPipelineDesc {
+            vertex_shader: dummy_module(ShaderStage::Vertex),
+            fragment_shader: Some(old_frag.clone()),
+            vertex_layout: VertexInputLayout::default(),
+            topology: PrimitiveTopology::TriangleList,
+            polygon_mode: PolygonMode::Fill,
+            cull_mode: CullMode::Back,
+            front_face: FrontFace::CounterClockwise,
+            depth_state: DepthState::DISABLED,
+            stencil_state: StencilState::default(),
+            blend_states: vec![BlendState::OPAQUE],
+            color_formats: vec![CanvasFormat::Rgba8Unorm],
+            depth_stencil_format: None,
+            msaa_samples: 1,
+            push_constant_size: 16,
+        };
+        let old_desc = ShaderPipelineDesc::graphics(base_gfx.clone());
+
+        // 同布局仅改动 SPIR-V 内容应完全兼容。
+        let mut compatible_gfx = base_gfx.clone();
+        if let Some(frag) = compatible_gfx.fragment_shader.as_mut() {
+            frag.spirv_words.push(0x0001_0038);
+        }
+        assert!(
+            validate_reflection_layout_compatibility(
+                &old_desc,
+                &ShaderPipelineDesc::graphics(compatible_gfx)
+            )
+            .is_ok()
+        );
+
+        // 新增未声明绑定必须被拒绝。
+        let mut added_binding_gfx = base_gfx.clone();
+        if let Some(frag) = added_binding_gfx.fragment_shader.as_mut() {
+            frag.reflection.bindings.push(ShaderBindingDesc {
+                set: 1,
+                binding: 0,
+                kind: ShaderBindingKind::SampledImage,
+                count: 1,
+                stage_mask: 1 << 1,
+            });
+        }
+        assert!(matches!(
+            validate_reflection_layout_compatibility(
+                &old_desc,
+                &ShaderPipelineDesc::graphics(added_binding_gfx)
+            ),
+            Err(PipelineHotSwapError::IncompatibleReflectionLayout { .. })
+        ));
+
+        // 绑定类别从 UniformBuffer 变为 StorageBuffer 必须被拒绝。
+        let mut changed_kind_gfx = base_gfx.clone();
+        if let Some(frag) = changed_kind_gfx.fragment_shader.as_mut() {
+            frag.reflection.bindings[0].kind = ShaderBindingKind::StorageBuffer;
+        }
+        assert!(matches!(
+            validate_reflection_layout_compatibility(
+                &old_desc,
+                &ShaderPipelineDesc::graphics(changed_kind_gfx)
+            ),
+            Err(PipelineHotSwapError::IncompatibleReflectionLayout { .. })
+        ));
+
+        // Push Constant 尺寸超出必须被拒绝。
+        let mut bigger_pc_gfx = base_gfx;
+        if let Some(frag) = bigger_pc_gfx.fragment_shader.as_mut() {
+            frag.reflection.push_constant_size = 32;
+        }
+        assert!(matches!(
+            validate_reflection_layout_compatibility(
+                &old_desc,
+                &ShaderPipelineDesc::graphics(bigger_pc_gfx)
+            ),
+            Err(PipelineHotSwapError::IncompatibleReflectionLayout { .. })
+        ));
+
+        // Graphics 与 Compute 互换必须返回 PipelineKindMismatch。
+        let compute_desc = ShaderPipelineDesc::Compute(ComputePipelineDesc {
+            compute_shader: dummy_module(ShaderStage::Compute),
+            workgroup_size: [8, 8, 1],
+            push_constant_size: 16,
+        });
+        assert!(matches!(
+            validate_reflection_layout_compatibility(&old_desc, &compute_desc),
+            Err(PipelineHotSwapError::PipelineKindMismatch { .. })
+        ));
     }
 }

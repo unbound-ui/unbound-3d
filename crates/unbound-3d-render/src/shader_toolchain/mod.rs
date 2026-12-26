@@ -19,7 +19,11 @@ pub use compiler::{
 pub use error::{
     DiagnosticSeverity, ShaderDiagnostic, ShaderToolchainError, parse_slangc_diagnostics,
 };
-pub use hot_reload::{ShaderHotReloader, ShaderReloadEvent, ShaderReloadPolicy, ShaderWatchSpec};
+pub use hot_reload::{
+    ShaderDependencyGraph, ShaderEntryReloadStatus, ShaderHotReloadStatus, ShaderHotReloader,
+    ShaderReloadErrorSummary, ShaderReloadEvent, ShaderReloadPolicy, ShaderWatchSpec,
+    resolve_transitive_dependencies,
+};
 pub use reflection::{
     load_reflection_desc_from_file, parse_slang_reflection_json, save_reflection_desc_to_file,
     stage_mask_for, stage_to_slang_name,
