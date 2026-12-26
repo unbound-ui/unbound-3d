@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
 use ash::vk;
+use ash::vk::Handle;
+use unbound_3d_render::contract::strategy::ViewportRole;
 use unbound_3d_render::render_graph::{InspectablePassEntry, PassInspectionTarget};
 use unbound_3d_render::vk_helpers::{GpuImage, ImageBarrierDesc, ImageDesc, cmd_transition_image};
 use unbound_3d_render::{
@@ -14,21 +16,77 @@ use unbound_3d_render::{
     ShaderPipelineDesc, ShaderPipelineHandle, SimpleDrawResourceTable, StrategyFramePlan,
     build_pipeline_layout, record_dispatch_compute, record_draw_command, shader_binding_kind_to_vk,
 };
+use unbound_gpu::ViewportId;
 
 pub use unbound_3d_pipelines::{DEFAULT_PBR_STRATEGY_NAME, DefaultPbrStrategy};
 
 use crate::sanitize_render_scale;
+use crate::shared_world_state::{ExternalCanvasBinding, SharedWorldStatePool};
+
+#[derive(Debug, Clone, Copy)]
+pub struct StrategyExecutionRouting<'a> {
+    pub viewport_id: ViewportId,
+    pub viewport_role: ViewportRole,
+    pub scene_domain_id: u64,
+    pub world_state_pool: Option<&'a SharedWorldStatePool>,
+}
+
+impl<'a> StrategyExecutionRouting<'a> {
+    #[must_use]
+    pub const fn primary(
+        viewport_id: ViewportId,
+        scene_domain_id: u64,
+        world_state_pool: Option<&'a SharedWorldStatePool>,
+    ) -> Self {
+        Self {
+            viewport_id,
+            viewport_role: ViewportRole::Primary,
+            scene_domain_id,
+            world_state_pool,
+        }
+    }
+
+    #[must_use]
+    pub const fn secondary(
+        viewport_id: ViewportId,
+        scene_domain_id: u64,
+        world_state_pool: Option<&'a SharedWorldStatePool>,
+    ) -> Self {
+        Self {
+            viewport_id,
+            viewport_role: ViewportRole::Secondary,
+            scene_domain_id,
+            world_state_pool,
+        }
+    }
+
+    #[must_use]
+    pub const fn preview(
+        viewport_id: ViewportId,
+        scene_domain_id: u64,
+        world_state_pool: Option<&'a SharedWorldStatePool>,
+    ) -> Self {
+        Self {
+            viewport_id,
+            viewport_role: ViewportRole::Preview,
+            scene_domain_id,
+            world_state_pool,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CanvasAllocKey {
     format: CanvasFormat,
     width: u32,
     height: u32,
+    depth: u32,
     array_layers: u32,
     samples: u32,
     usage_bits: u32,
     lifetime: CanvasLifetime,
     is_cube: bool,
+    is_3d: bool,
 }
 
 struct AllocatedViewportCanvas {
@@ -37,13 +95,13 @@ struct AllocatedViewportCanvas {
 }
 
 #[derive(Default)]
-pub(crate) struct ViewportTransientCanvases {
+pub struct ViewportTransientCanvases {
     canvases: BTreeMap<String, AllocatedViewportCanvas>,
     retired_images: Vec<(u64, GpuImage)>,
 }
 
 impl ViewportTransientCanvases {
-    pub(crate) fn reclaim_retired(&mut self, device: &ash::Device, completed_generation: u64) {
+    pub fn reclaim_retired(&mut self, device: &ash::Device, completed_generation: u64) {
         let mut idx = 0;
         while idx < self.retired_images.len() {
             if self.retired_images[idx].0 <= completed_generation {
@@ -55,13 +113,13 @@ impl ViewportTransientCanvases {
         }
     }
 
-    pub(crate) fn retire_all(&mut self, frame_index: u64) {
+    pub fn retire_all(&mut self, frame_index: u64) {
         for (_, entry) in core::mem::take(&mut self.canvases) {
             self.retired_images.push((frame_index, entry.image));
         }
     }
 
-    pub(crate) fn sync_plan(
+    pub fn sync_plan(
         &mut self,
         ctx: &DeviceContext,
         plan: &StrategyFramePlan,
@@ -83,32 +141,27 @@ impl ViewportTransientCanvases {
                 continue;
             }
             let (width, height) = desc.extent.resolve(scaled_w, scaled_h);
-            let (array_layers, is_cube) = match desc.dimension {
-                CanvasDimension::D2 => (1, false),
-                CanvasDimension::D2Array { layers } => (layers.max(1), false),
-                CanvasDimension::D3 { .. } => {
-                    return Err(RenderError::InvalidInput(format!(
-                        "transient 3D canvas '{}' is not yet supported by ViewportTransientCanvases",
-                        desc.name
-                    )));
-                }
-                CanvasDimension::Cube => (6, true),
-                CanvasDimension::CubeArray { .. } => {
-                    return Err(RenderError::InvalidInput(format!(
-                        "transient CubeArray canvas '{}' is not yet supported by ViewportTransientCanvases",
-                        desc.name
-                    )));
+            let (depth, array_layers, is_cube, is_3d) = match desc.dimension {
+                CanvasDimension::D2 => (1, 1, false, false),
+                CanvasDimension::D2Array { layers } => (1, layers.max(1), false, false),
+                CanvasDimension::D3 { depth } => (depth.max(1), 1, false, true),
+                CanvasDimension::Cube => (1, 6, true, false),
+                CanvasDimension::CubeArray { layers } => {
+                    let cube_faces = layers.max(1).saturating_mul(6);
+                    (1, cube_faces, true, false)
                 }
             };
             let key = CanvasAllocKey {
                 format: desc.format,
                 width,
                 height,
+                depth,
                 array_layers,
                 samples: u32::from(desc.msaa_samples.max(1)),
                 usage_bits: desc.usage.0,
                 lifetime: desc.lifetime,
                 is_cube,
+                is_3d,
             };
             desired_names.insert(desc.name.clone(), key);
         }
@@ -144,15 +197,22 @@ impl ViewportTransientCanvases {
         Ok(())
     }
 
-    pub(crate) fn vram_bytes(&self) -> u64 {
+    #[must_use]
+    pub fn vram_bytes(&self) -> u64 {
         self.canvases.values().map(|c| c.image.size).sum()
     }
 
-    pub(crate) fn len(&self) -> usize {
+    #[must_use]
+    pub fn len(&self) -> usize {
         self.canvases.len()
     }
 
-    pub(crate) fn destroy(&mut self, device: &ash::Device) {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.canvases.is_empty()
+    }
+
+    pub fn destroy(&mut self, device: &ash::Device) {
         for (_, mut entry) in core::mem::take(&mut self.canvases) {
             entry.image.destroy(device);
         }
@@ -164,18 +224,28 @@ impl ViewportTransientCanvases {
 
 fn allocate_canvas_image(ctx: &DeviceContext, key: &CanvasAllocKey) -> RenderResult<GpuImage> {
     let vk_format = canvas_format_to_vk(key.format);
-    let samples = ctx.resolve_msaa_samples(key.samples);
     let usage = canvas_usage_to_vk(CanvasUsage(key.usage_bits), key.format);
+    if key.is_3d {
+        return GpuImage::new_3d(ctx, key.width, key.height, key.depth, 1, vk_format, usage);
+    }
+    let samples = ctx.resolve_msaa_samples(key.samples);
     let aspect = if key.format.is_depth_stencil() {
         vk::ImageAspectFlags::DEPTH
     } else {
         vk::ImageAspectFlags::COLOR
     };
     let (view_type, flags) = if key.is_cube {
-        (
-            vk::ImageViewType::CUBE,
-            vk::ImageCreateFlags::CUBE_COMPATIBLE,
-        )
+        if key.array_layers > 6 {
+            (
+                vk::ImageViewType::CUBE_ARRAY,
+                vk::ImageCreateFlags::CUBE_COMPATIBLE,
+            )
+        } else {
+            (
+                vk::ImageViewType::CUBE,
+                vk::ImageCreateFlags::CUBE_COMPATIBLE,
+            )
+        }
     } else if key.array_layers > 1 {
         (
             vk::ImageViewType::TYPE_2D_ARRAY,
@@ -516,7 +586,7 @@ struct PendingHostCapture {
     pending: PendingCaptureReadback,
 }
 
-pub(crate) struct CustomStrategyRunner {
+pub struct CustomStrategyRunner {
     ctx: DeviceContext,
     executor: RenderGraphExecutor,
     pipeline_cache: ShaderPipelineCache,
@@ -532,7 +602,7 @@ pub(crate) struct CustomStrategyRunner {
 }
 
 impl CustomStrategyRunner {
-    pub(crate) fn new(ctx: DeviceContext) -> RenderResult<Self> {
+    pub fn new(ctx: DeviceContext) -> RenderResult<Self> {
         let executor = RenderGraphExecutor::new(ctx.clone());
         let pipeline_cache = ShaderPipelineCache::new(&ctx.device)?;
 
@@ -648,9 +718,7 @@ impl CustomStrategyRunner {
         completed
     }
 
-    pub(crate) fn drain_all_captures_idle(
-        &mut self,
-    ) -> Vec<(u64, u64, RenderResult<CapturedCanvas>)> {
+    pub fn drain_all_captures_idle(&mut self) -> Vec<(u64, u64, RenderResult<CapturedCanvas>)> {
         let drained = core::mem::take(&mut self.pending_captures);
         drained
             .into_iter()
@@ -662,7 +730,7 @@ impl CustomStrategyRunner {
     }
 
     #[must_use]
-    pub(crate) fn vram_bytes(&self) -> u64 {
+    pub fn vram_bytes(&self) -> u64 {
         self.executor.vram_bytes()
     }
 
@@ -676,7 +744,7 @@ impl CustomStrategyRunner {
     }
 
     #[expect(clippy::too_many_arguments)]
-    pub(crate) fn execute_plan(
+    pub fn execute_plan(
         &mut self,
         cmd: vk::CommandBuffer,
         plan: &StrategyFramePlan,
@@ -686,6 +754,7 @@ impl CustomStrategyRunner {
         shader_overrides: &BTreeMap<String, ShaderModuleDesc>,
         frame_index: u64,
         completed_generation: u64,
+        routing: Option<StrategyExecutionRouting<'_>>,
     ) -> RenderResult<(RenderDiagnosticsSnapshot, Option<String>)> {
         self.reclaim_retired(completed_generation);
         self.last_output_view = None;
@@ -757,6 +826,27 @@ impl CustomStrategyRunner {
         let present_sampler = self.present_sampler;
         let layouts_ref = &self.layouts;
         let output_id = plan.output_canvas;
+        let device_raw = self.ctx.device.handle().as_raw();
+        let external_binding_tuples: Vec<(String, vk::Image, vk::ImageView, vk::ImageView)> =
+            routing
+                .and_then(|r| {
+                    r.world_state_pool.map(|pool| {
+                        pool.resolve_plan_external_bindings(
+                            device_raw,
+                            r.scene_domain_id,
+                            r.viewport_role,
+                            plan,
+                        )
+                        .into_iter()
+                        .map(|b| b.into_executor_tuple())
+                        .collect()
+                    })
+                })
+                .unwrap_or_default();
+        let should_publish_world_state =
+            routing.is_some_and(|r| r.viewport_role.is_primary() && r.world_state_pool.is_some());
+        let publisher_viewport_id = routing.map(|r| r.viewport_id);
+        let mut published_bindings: BTreeMap<String, ExternalCanvasBinding> = BTreeMap::new();
         let mut frame_pools: Vec<vk::DescriptorPool> = Vec::new();
         let mut output_image: Option<(vk::Image, vk::ImageView, PassResourceAccess)> = None;
         let capture_targets: Vec<PassCaptureTarget> =
@@ -768,7 +858,7 @@ impl CustomStrategyRunner {
             plan,
             extent.0,
             extent.1,
-            &[],
+            &external_binding_tuples,
             &capture_targets,
             |pass_ctx| {
                 let Some(pass_desc) = pass_ctx.pass_desc else {
@@ -791,6 +881,27 @@ impl CustomStrategyRunner {
                     {
                         output_image =
                             Some((resolved.image, resolved.sampled_view, binding.access));
+                    } else if should_publish_world_state
+                        && binding.canvas != output_id
+                        && binding.access.is_write()
+                        && let Some(desc) = plan.canvases.get(binding.canvas.raw() as usize)
+                        && let Some(resolved) = pass_ctx.canvas(binding.canvas)
+                    {
+                        published_bindings.insert(
+                            desc.name.clone(),
+                            ExternalCanvasBinding {
+                                canvas_name: desc.name.clone(),
+                                image: resolved.image,
+                                sampled_view: resolved.sampled_view,
+                                storage_view: resolved.storage_view,
+                                format: resolved.format,
+                                width: resolved.width,
+                                height: resolved.height,
+                                layers: resolved.layers,
+                                published_frame_index: frame_index,
+                                publisher_viewport_id,
+                            },
+                        );
                     }
                 }
                 Ok(stats)
@@ -802,6 +913,17 @@ impl CustomStrategyRunner {
         }
 
         let (snap, pending_readbacks) = snap_res?;
+        if should_publish_world_state
+            && !published_bindings.is_empty()
+            && let Some(r) = routing
+            && let Some(pool) = r.world_state_pool
+        {
+            pool.publish_canvases(
+                device_raw,
+                r.scene_domain_id,
+                published_bindings.into_values(),
+            );
+        }
         for ((request_id, _), pending) in captures.iter().zip(pending_readbacks) {
             self.pending_captures.push(PendingHostCapture {
                 request_id: *request_id,

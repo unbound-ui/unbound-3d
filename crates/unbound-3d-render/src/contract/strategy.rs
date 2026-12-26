@@ -19,6 +19,34 @@ pub enum OutputColorContract {
     SrgbEncodedUnorm8,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ViewportRole {
+    #[default]
+    Primary,
+    Secondary,
+    Preview,
+}
+
+impl ViewportRole {
+    #[inline]
+    #[must_use]
+    pub const fn is_primary(self) -> bool {
+        matches!(self, Self::Primary)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_secondary(self) -> bool {
+        matches!(self, Self::Secondary)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_preview(self) -> bool {
+        matches!(self, Self::Preview)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StrategyFrameInput {
     pub viewport_width: u32,
@@ -38,6 +66,10 @@ pub struct StrategyFrameInput {
     pub prev_jitter_ndc: [f32; 2],
     #[serde(default)]
     pub history_valid: bool,
+    #[serde(default)]
+    pub viewport_role: ViewportRole,
+    #[serde(default)]
+    pub scene_domain_id: u64,
 }
 
 impl StrategyFrameInput {
@@ -57,6 +89,8 @@ impl StrategyFrameInput {
             jitter_ndc: [0.0, 0.0],
             prev_jitter_ndc: [0.0, 0.0],
             history_valid: false,
+            viewport_role: ViewportRole::Primary,
+            scene_domain_id: 0,
         }
     }
 
@@ -80,6 +114,18 @@ impl StrategyFrameInput {
     #[must_use]
     pub const fn with_history_valid(mut self, history_valid: bool) -> Self {
         self.history_valid = history_valid;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_viewport_role(mut self, viewport_role: ViewportRole) -> Self {
+        self.viewport_role = viewport_role;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_scene_domain_id(mut self, scene_domain_id: u64) -> Self {
+        self.scene_domain_id = scene_domain_id;
         self
     }
 
@@ -697,10 +743,20 @@ mod tests {
         obj.remove("prev_view_proj");
         obj.remove("jitter_ndc");
         obj.remove("prev_jitter_ndc");
+        obj.remove("viewport_role");
+        obj.remove("scene_domain_id");
         let decoded: StrategyFrameInput =
             serde_json::from_value(legacy_val).expect("deserialize legacy input");
         assert_eq!(decoded.prev_view_proj, None);
         assert_eq!(decoded.jitter_ndc, [0.0, 0.0]);
         assert_eq!(decoded.prev_jitter_ndc, [0.0, 0.0]);
+        assert_eq!(decoded.viewport_role, super::ViewportRole::Primary);
+        assert_eq!(decoded.scene_domain_id, 0);
+
+        let routed = base
+            .with_viewport_role(super::ViewportRole::Secondary)
+            .with_scene_domain_id(42);
+        assert!(routed.viewport_role.is_secondary());
+        assert_eq!(routed.scene_domain_id, 42);
     }
 }
