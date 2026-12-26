@@ -1014,8 +1014,8 @@ void main(uint3 gid : SV_DispatchThreadID) {
         return;
     }
 
-    GiSh9VolumeDesc aliased_desc = params.volume;
-    float edge_w = sh9_volume_edge_weight(aliased_desc, float3(0.0, 0.0, 0.0));
+    GpuSh9VolumeDesc volume_desc = params.volume;
+    float edge_w = sh9_volume_edge_weight(volume_desc, float3(0.0, 0.0, 0.0));
     GpuSh9Probe probe = g_probes[idx];
     float3 d0 = eval_sh9_dominant_direction(probe);
     float3 d1 = eval_sh9_dominant_direction_with_fallback(probe, float3(0.0, 1.0, 0.0));
