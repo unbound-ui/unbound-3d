@@ -4,6 +4,8 @@ pub mod csm_shadow;
 pub mod ddgi;
 pub mod ddgi_bvh;
 mod ddgi_bvh_spv;
+pub mod ddgi_ray_query;
+mod ddgi_ray_query_spv;
 mod ddgi_spv;
 pub mod decal_cluster;
 mod decal_shaders_spv;
@@ -21,6 +23,8 @@ pub mod reflection_probe;
 pub mod scene_snapshot;
 mod shaders_spv;
 pub mod sky_atmosphere;
+pub mod ssgi;
+mod ssgi_spv;
 pub mod ssr;
 mod ssr_spv;
 pub mod taa;
@@ -72,6 +76,12 @@ pub use ddgi_bvh::{
     DDGI_BVH_TRACE_WORKGROUP_SIZE, DdgiBvhFrameHandles, DdgiBvhInstanceInput,
     DdgiBvhTracePushConstants, DdgiGpuBvh, GpuBlasDesc, GpuBvhInstance, GpuBvhNode,
     SwBvhGpuHitResult, SwBvhRay, ddgi_bvh_trace_test_spv, trace_ray_cpu_reference, transform_aabb,
+};
+pub use ddgi_ray_query::{
+    DDGI_RAY_QUERY_INVALID_HANDLE, DDGI_RAY_QUERY_WORKGROUP_SIZE,
+    DdgiRayQueryAccelerationResources, DdgiRayQueryConfig, DdgiRayQueryPipeline,
+    DdgiRayQueryPushConstants, GpuRayQueryInstanceMeta, align_as_scratch_offset,
+    ddgi_trace_ray_query_comp_spv,
 };
 pub use decal_cluster::{
     CLUSTER_DIM, DECAL_BLEND_ALPHA, DECAL_BLEND_EMISSIVE, DECAL_BLEND_MULTIPLY,
@@ -131,6 +141,16 @@ pub use motion_vectors::{
 pub use scene_snapshot::{SceneSnapshotConfig, SceneSnapshotOutputs, SceneSnapshotPart};
 pub use sky_atmosphere::{
     SkyAtmosphereConfig, SkyAtmosphereOutputs, SkyAtmospherePart, evaluate_sky_radiance,
+};
+pub use ssgi::{
+    DEFAULT_SSGI_BILATERAL_DEPTH_SIGMA, DEFAULT_SSGI_BILATERAL_NORMAL_POWER,
+    DEFAULT_SSGI_EDGE_FADE, DEFAULT_SSGI_MAX_LUMA_CLAMP, DEFAULT_SSGI_MAX_STEPS,
+    DEFAULT_SSGI_NEAR_RADIUS_M, DEFAULT_SSGI_RAY_COUNT, DEFAULT_SSGI_THICKNESS_M, GiBaseSource,
+    SSGI_FLAG_HISTORY_VALID, SSGI_FLAG_LINEAR_FALLBACK, SSGI_VRAM_BUDGET_MAX_BYTES_1080P,
+    SSGI_WORKGROUP_SIZE, SsgiBilateralPushConstants, SsgiCompositePushConstants, SsgiConfig,
+    SsgiFrameParams, SsgiInputs, SsgiOutputs, SsgiPart, SsgiTraceMode, SsgiTracePushConstants,
+    blend_ssgi_energy_conserving_cpu, is_ssgi_toon_suppressed, ssgi_bilateral_blur_comp_spv,
+    ssgi_composite_comp_spv, ssgi_trace_comp_spv,
 };
 pub use ssr::{
     DEFAULT_SSR_EDGE_FADE, DEFAULT_SSR_MAX_DISTANCE, DEFAULT_SSR_ROUGHNESS_FADE_END,
