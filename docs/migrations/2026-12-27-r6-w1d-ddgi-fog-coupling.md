@@ -1,8 +1,13 @@
 ---
-date: 2026-12-27
-owner: r6-w1d-ddgi-volumetric-fog-coupling
-scope: unbound-3d-pipelines/ddgi, unbound-3d-pipelines/volumetric_fog
-status: merged
+id: 2026-12-27-r6-w1d-ddgi-fog-coupling
+kind: new-system
+crates:
+  - unbound-3d-pipelines
+summary: 为 unbound-3d-pipelines 的 DDGI 与 Volumetric Fog 补齐规范化探针重定位/状态校验、Irradiance 体积绑定描述及可选体积雾间接光多散射注入耦合。
+verification:
+  - cargo fmt --all -- --check
+  - cargo clippy -p unbound-3d-pipelines --all-targets -- -D warnings
+  - UNBOUND_TEST_GPU=cpu cargo nextest run -p unbound-3d-pipelines --test r6_ddgi_fog_coupling_lavapipe --test volumetric_fog_lavapipe --test ddgi_cornell_lavapipe
 ---
 
 # R6 Wave-1 W1-D：DDGI 探针状态/重定位元数据与体积雾间接光多散射耦合
