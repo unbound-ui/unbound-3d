@@ -1087,7 +1087,6 @@ mod tests {
             projection: unbound_3d_core::CameraProjection::Perspective { fov_y_rad: fov_y },
             near: 0.1,
             far: 200.0,
-            ..unbound_3d_core::CameraState::default()
         };
 
         let pure_proj = super::camera_projection(&cam_yaw_90_pitch_30, aspect);

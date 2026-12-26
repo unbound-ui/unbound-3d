@@ -930,7 +930,6 @@ mod tests {
                 projection: unbound_3d_core::CameraProjection::Perspective { fov_y_rad },
                 near: 0.1,
                 far: 200.0,
-                ..CameraState::default()
             },
             CameraState {
                 position: [2.0, 1.0, -3.0],
@@ -939,7 +938,6 @@ mod tests {
                 projection: unbound_3d_core::CameraProjection::Perspective { fov_y_rad },
                 near: 0.1,
                 far: 200.0,
-                ..CameraState::default()
             },
             CameraState {
                 position: [-4.0, 2.5, 1.0],
@@ -948,7 +946,6 @@ mod tests {
                 projection: unbound_3d_core::CameraProjection::Perspective { fov_y_rad },
                 near: 0.1,
                 far: 200.0,
-                ..CameraState::default()
             },
         ];
 
