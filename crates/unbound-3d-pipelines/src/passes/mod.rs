@@ -6,6 +6,8 @@ mod ddgi_bvh_spv;
 pub mod decal_cluster;
 mod decal_shaders_spv;
 pub mod depth_normal_prepass;
+pub mod gpu_particles;
+mod gpu_particles_spv;
 pub mod gtao;
 pub mod height_fog;
 pub mod hiz_pyramid;
@@ -60,6 +62,17 @@ pub use depth_normal_prepass::{
     DepthNormalEncoding, DepthNormalPrepassConfig, DepthNormalPrepassOutputs,
     DepthNormalPrepassPart, decode_octahedral_normal, encode_octahedral_normal,
     pack_surface_shading_flags, unpack_surface_shading_flags,
+};
+pub use gpu_particles::{
+    ComputeVfxBuffers, ComputeVfxConfig, ComputeVfxFrameParams, ComputeVfxOutputs, ComputeVfxPart,
+    DEFAULT_MAX_VFX_PARTICLES, GpuParticle, INVALID_VFX_BINDLESS_HANDLE,
+    MAX_VFX_PARTICLES_HARD_CAP, ParticleBlendMode, ParticleBucketCounters, ParticleCounters,
+    ParticleDrawIndexedIndirectCommand, SimDispatchIndirectArgs, VFX_ADDITIVE_BLEND_STATE,
+    VFX_BILLBOARD_INDEX_COUNT, VFX_BLEND_ADDITIVE, VFX_BLEND_ALPHA, VFX_DRAW_INDIRECT_STRIDE_BYTES,
+    VFX_RENDER_FLAG_SOFT_PARTICLES, VFX_WORKGROUP_SIZE, VfxEmitPushConstants,
+    VfxPrepDrawArgsPushConstants, VfxPrepSimArgsPushConstants, VfxRenderPushConstants,
+    VfxSimulatePushConstants, composite_vfx_particle_cpu, compute_soft_particle_fade_cpu,
+    pack_particle_atlas_and_blend, unpack_particle_blend_mode, vfx_billboard_quad_mesh_data,
 };
 pub use gtao::{
     DEFAULT_GTAO_BILATERAL_DEPTH_SIGMA, DEFAULT_GTAO_BILATERAL_NORMAL_POWER,
