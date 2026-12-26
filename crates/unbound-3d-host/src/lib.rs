@@ -1,4 +1,5 @@
 pub mod shared_assets;
+pub mod shared_world_state;
 pub mod strategy;
 
 use std::collections::BTreeMap;
@@ -8,18 +9,22 @@ use std::time::Instant;
 
 use ash::vk;
 pub use shared_assets::{SharedAssetDiagnostics, SharedHostAssetPool};
+pub use shared_world_state::{
+    ExternalCanvasBinding, SharedWorldDomainDiagnostics, SharedWorldStatePool,
+};
 use strategy::{
     CustomStrategyRunner, ViewportTransientCanvases, build_strategy_diagnostics,
     enumerate_plan_inspectable_passes, extract_output_clear_color_srgb,
     validate_strategy_output_contract,
 };
-pub use strategy::{DEFAULT_PBR_STRATEGY_NAME, DefaultPbrStrategy};
+pub use strategy::{DEFAULT_PBR_STRATEGY_NAME, DefaultPbrStrategy, StrategyExecutionRouting};
 pub use unbound_3d_core::{BoundsMode, Mat3x4, SkinVertex};
 use unbound_3d_core::{
     CameraProjection, CameraState, CullMode, DebugShadingMode, EnvironmentSource,
     FrameVertexUpdate, FrontFace, LightingConfig, MeshData, OrbitCamera, RenderQualityTier, UpAxis,
 };
 use unbound_3d_pipelines::{PbrRenderer, RenderPassInput};
+pub use unbound_3d_render::contract::strategy::ViewportRole;
 pub use unbound_3d_render::render_graph::{
     InspectablePassEntry, PassChannelRemap, PassInspectionTarget,
 };
@@ -408,6 +413,8 @@ struct HostSceneState {
     is_default_pbr_strategy: bool,
     strategy_revision: u64,
     last_strategy_plan: Option<StrategyFramePlan>,
+    viewport_role: ViewportRole,
+    scene_domain_id: u64,
     diagnostics: HostDiagnosticsSnapshot,
     last_render_diagnostics: RenderDiagnosticsSnapshot,
     last_error: Option<String>,
@@ -488,6 +495,8 @@ impl Default for HostSceneState {
             is_default_pbr_strategy: true,
             strategy_revision: 0,
             last_strategy_plan: None,
+            viewport_role: ViewportRole::Primary,
+            scene_domain_id: 0,
             diagnostics: HostDiagnosticsSnapshot::default(),
             last_render_diagnostics: RenderDiagnosticsSnapshot::default(),
             last_error: None,
@@ -500,6 +509,7 @@ pub struct Viewport3DHostController {
     viewport_id: ViewportId,
     debug_label: Arc<String>,
     asset_pool: SharedHostAssetPool,
+    world_state_pool: SharedWorldStatePool,
     owns_private_asset_pool: bool,
     state: Arc<Mutex<HostSceneState>>,
 }
@@ -522,6 +532,7 @@ impl Viewport3DHostController {
             viewport_id,
             debug_label: Arc::new(label),
             asset_pool: SharedHostAssetPool::new(),
+            world_state_pool: SharedWorldStatePool::new(),
             owns_private_asset_pool: true,
             state: Arc::new(Mutex::new(HostSceneState::default())),
         }
@@ -534,6 +545,24 @@ impl Viewport3DHostController {
             viewport_id,
             debug_label: Arc::new(label),
             asset_pool,
+            world_state_pool: SharedWorldStatePool::new(),
+            owns_private_asset_pool: false,
+            state: Arc::new(Mutex::new(HostSceneState::default())),
+        }
+    }
+
+    #[must_use]
+    pub fn with_shared_pools(
+        viewport_id: ViewportId,
+        asset_pool: SharedHostAssetPool,
+        world_state_pool: SharedWorldStatePool,
+    ) -> Self {
+        let label = format!("unbound-3d-viewport-{}", viewport_id.raw());
+        Self {
+            viewport_id,
+            debug_label: Arc::new(label),
+            asset_pool,
+            world_state_pool,
             owns_private_asset_pool: false,
             state: Arc::new(Mutex::new(HostSceneState::default())),
         }
@@ -542,6 +571,29 @@ impl Viewport3DHostController {
     #[must_use]
     pub const fn shared_assets(&self) -> &SharedHostAssetPool {
         &self.asset_pool
+    }
+
+    #[must_use]
+    pub const fn shared_world_state(&self) -> &SharedWorldStatePool {
+        &self.world_state_pool
+    }
+
+    pub fn set_viewport_role(&self, role: ViewportRole) {
+        lock_state(&self.state).viewport_role = role;
+    }
+
+    #[must_use]
+    pub fn viewport_role(&self) -> ViewportRole {
+        lock_state(&self.state).viewport_role
+    }
+
+    pub fn set_scene_domain_id(&self, scene_domain_id: u64) {
+        lock_state(&self.state).scene_domain_id = scene_domain_id;
+    }
+
+    #[must_use]
+    pub fn scene_domain_id(&self) -> u64 {
+        lock_state(&self.state).scene_domain_id
     }
 
     #[must_use]
@@ -610,6 +662,8 @@ impl Viewport3DHostController {
             jitter_ndc: [0.0, 0.0],
             prev_jitter_ndc: [0.0, 0.0],
             history_valid: false,
+            viewport_role: state.viewport_role,
+            scene_domain_id: state.scene_domain_id,
         };
         let Ok(plan) = state.strategy.build_frame_plan(&input) else {
             return Vec::new();
@@ -1008,6 +1062,7 @@ impl Viewport3DHostController {
             viewport_id: self.viewport_id,
             debug_label: Arc::clone(&self.debug_label),
             asset_pool: self.asset_pool.clone(),
+            world_state_pool: self.world_state_pool.clone(),
             state: Arc::clone(&self.state),
             attached_device_raw: None,
             device_ctx: None,
@@ -1136,6 +1191,7 @@ pub struct Unbound3DViewportPass {
     viewport_id: ViewportId,
     debug_label: Arc<String>,
     asset_pool: SharedHostAssetPool,
+    world_state_pool: SharedWorldStatePool,
     state: Arc<Mutex<HostSceneState>>,
     attached_device_raw: Option<u64>,
     device_ctx: Option<DeviceContext>,
@@ -1201,6 +1257,9 @@ impl CustomViewportPass for Unbound3DViewportPass {
         }
         self.device_ctx = None;
         if let Some(old_device_raw) = self.attached_device_raw.take() {
+            let _ = self
+                .world_state_pool
+                .unregister_viewport(old_device_raw, self.viewport_id);
             let _ = self
                 .asset_pool
                 .detach_viewport(self.viewport_id, old_device_raw);
@@ -1372,6 +1431,13 @@ impl CustomViewportPass for Unbound3DViewportPass {
         self.last_frame_used_custom_runner = false;
 
         let mut state = lock_state(&self.state);
+        let registered_role = self.world_state_pool.register_viewport(
+            device_raw,
+            state.scene_domain_id,
+            self.viewport_id,
+            state.viewport_role,
+        );
+        state.viewport_role = registered_role;
         state.diagnostics.attach_count = state.diagnostics.attach_count.saturating_add(1);
         state.diagnostics.last_vram_bytes = vram;
         state.diagnostics.shared_vram_bytes = shared_vram;
@@ -1393,6 +1459,9 @@ impl CustomViewportPass for Unbound3DViewportPass {
         }
         self.device_ctx = None;
         let remaining_shared_vram = if let Some(device_raw) = self.attached_device_raw.take() {
+            let _ = self
+                .world_state_pool
+                .unregister_viewport(device_raw, self.viewport_id);
             self.asset_pool
                 .detach_viewport(self.viewport_id, device_raw)
         } else {
@@ -1502,9 +1571,20 @@ impl CustomViewportPass for Unbound3DViewportPass {
             pending_instances,
             debug_layer_mask,
             active_inspection,
+            effective_viewport_role,
+            active_scene_domain_id,
         ) = {
             let mut state = lock_state(&self.state);
             state.last_viewport_extent = Some(ctx.extent);
+            let scene_domain_id = state.scene_domain_id;
+            let requested_role = state.viewport_role;
+            let effective_role = self.world_state_pool.register_viewport(
+                device_raw,
+                scene_domain_id,
+                self.viewport_id,
+                requested_role,
+            );
+            state.viewport_role = effective_role;
             let camera = state.camera_override.unwrap_or_default();
             let render_scale =
                 sanitize_render_scale_override(state.render_scale_override).unwrap_or(1.0);
@@ -1538,6 +1618,8 @@ impl CustomViewportPass for Unbound3DViewportPass {
                 jitter_ndc: [0.0, 0.0],
                 prev_jitter_ndc: [0.0, 0.0],
                 history_valid,
+                viewport_role: effective_role,
+                scene_domain_id,
             };
 
             let plan_res = state
@@ -1603,6 +1685,8 @@ impl CustomViewportPass for Unbound3DViewportPass {
                 instances_change,
                 state.debug_layer_visibility_mask,
                 state.active_pass_inspection.clone(),
+                effective_role,
+                scene_domain_id,
             )
         };
 
@@ -1658,6 +1742,12 @@ impl CustomViewportPass for Unbound3DViewportPass {
                     if let Err(err) = runner.set_active_inspection(active_inspection) {
                         frame_error = Some(format!("pass inspection setup failed: {err}"));
                     }
+                    let routing = StrategyExecutionRouting {
+                        viewport_id: self.viewport_id,
+                        viewport_role: effective_viewport_role,
+                        scene_domain_id: active_scene_domain_id,
+                        world_state_pool: Some(&self.world_state_pool),
+                    };
                     match runner.execute_plan(
                         ctx.cmd,
                         &plan,
@@ -1667,6 +1757,7 @@ impl CustomViewportPass for Unbound3DViewportPass {
                         &shader_overrides,
                         ctx.frame.frame_index,
                         ctx.frame.completed_generation,
+                        Some(routing),
                     ) {
                         Ok((render_diag, hot_swap_warning)) => {
                             if let Some(warn) = hot_swap_warning {
