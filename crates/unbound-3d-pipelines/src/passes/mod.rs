@@ -1,6 +1,8 @@
 pub mod anti_aliasing;
 pub mod bloom_tonemap;
 pub mod csm_shadow;
+pub mod ddgi_bvh;
+mod ddgi_bvh_spv;
 pub mod decal_cluster;
 mod decal_shaders_spv;
 pub mod depth_normal_prepass;
@@ -35,6 +37,14 @@ pub use bloom_tonemap::{BloomTonemapConfig, BloomTonemapOutputs, BloomTonemapPar
 pub use csm_shadow::{
     CsmCascadeInfo, CsmCascadePlan, CsmShadowConfig, CsmShadowOutputs, CsmShadowPart,
     compute_csm_cascades,
+};
+pub use ddgi_bvh::{
+    CpuBlasPool, CpuBvhMeshRef, DDGI_BVH_FRAME_RING_LEN, DDGI_BVH_HIT_FLAG_BACKFACE,
+    DDGI_BVH_HIT_FLAG_HIT, DDGI_BVH_INSTANCE_FLAG_NEGATIVE_SCALE, DDGI_BVH_INSTANCE_FLAG_OPAQUE,
+    DDGI_BVH_INSTANCE_FLAG_TWO_SIDED, DDGI_BVH_INVALID_INDEX, DDGI_BVH_MAX_LEAF_PRIMS,
+    DDGI_BVH_TRACE_WORKGROUP_SIZE, DdgiBvhFrameHandles, DdgiBvhInstanceInput,
+    DdgiBvhTracePushConstants, DdgiGpuBvh, GpuBlasDesc, GpuBvhInstance, GpuBvhNode,
+    SwBvhGpuHitResult, SwBvhRay, ddgi_bvh_trace_test_spv, trace_ray_cpu_reference, transform_aabb,
 };
 pub use decal_cluster::{
     CLUSTER_DIM, DECAL_BLEND_ALPHA, DECAL_BLEND_EMISSIVE, DECAL_BLEND_MULTIPLY,

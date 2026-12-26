@@ -32,6 +32,21 @@ struct ContractGpuBvhTri {
 
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, Default)]
+struct ContractGpuBvhInstance {
+    world_to_local: [[f32; 4]; 4],
+    local_to_world: [[f32; 4]; 4],
+    blas_root_node: u32,
+    vbo_ssbo_handle: u32,
+    ibo_ssbo_handle: u32,
+    index_offset: u32,
+    material_slot: u32,
+    flags: u32,
+    vertex_offset: u32,
+    prim_count: u32,
+}
+
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, Default)]
 struct ContractDdgiShadeParams {
     sun_dir: [f32; 3],
     sun_intensity: f32,
@@ -150,6 +165,19 @@ fn frozen_gpu_struct_layouts_match_rust_abi_contracts() {
     assert_eq!(offset_of!(ContractGpuBvhTri, e2), 0x20);
     assert_eq!(offset_of!(ContractGpuBvhTri, _pad), 0x2C);
 
+    assert_eq!(size_of::<ContractGpuBvhInstance>(), 160);
+    assert_eq!(align_of::<ContractGpuBvhInstance>(), 16);
+    assert_eq!(offset_of!(ContractGpuBvhInstance, world_to_local), 0x00);
+    assert_eq!(offset_of!(ContractGpuBvhInstance, local_to_world), 0x40);
+    assert_eq!(offset_of!(ContractGpuBvhInstance, blas_root_node), 0x80);
+    assert_eq!(offset_of!(ContractGpuBvhInstance, vbo_ssbo_handle), 0x84);
+    assert_eq!(offset_of!(ContractGpuBvhInstance, ibo_ssbo_handle), 0x88);
+    assert_eq!(offset_of!(ContractGpuBvhInstance, index_offset), 0x8C);
+    assert_eq!(offset_of!(ContractGpuBvhInstance, material_slot), 0x90);
+    assert_eq!(offset_of!(ContractGpuBvhInstance, flags), 0x94);
+    assert_eq!(offset_of!(ContractGpuBvhInstance, vertex_offset), 0x98);
+    assert_eq!(offset_of!(ContractGpuBvhInstance, prim_count), 0x9C);
+
     assert_eq!(size_of::<ContractDdgiShadeParams>(), 64);
     assert_eq!(align_of::<ContractDdgiShadeParams>(), 16);
     assert_eq!(offset_of!(ContractDdgiShadeParams, sun_dir), 0x00);
@@ -179,8 +207,10 @@ fn r5_gi_slang_modules_are_binding_agnostic_and_export_frozen_symbols() {
             &[
                 "public struct GpuBvhNode",
                 "public struct GpuBvhTri",
+                "public struct GpuBvhInstance",
                 "public struct SwBvhHit",
                 "public SwBvhHit sw_bvh_trace_ray(",
+                "public bool trace_sw_bvh(",
             ],
         ),
         (
@@ -437,7 +467,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     );
     assert_buffer_struct_layout(
         find_parameter(&refl, "g_env"),
-        48,
+        64,
         16,
         &[
             ("env_id_a", 0),
@@ -450,8 +480,12 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
             ("flags", 28),
             ("env_blend", 32),
             ("max_prefilter_lod", 36),
-            ("_pad0", 40),
-            ("_pad1", 44),
+            ("probe_buffer_handle", 40),
+            ("probe_count", 44),
+            ("sh9_volume_buffer_handle", 48),
+            ("sh9_volume_count", 52),
+            ("_pad0", 56),
+            ("_pad1", 60),
         ],
     );
 

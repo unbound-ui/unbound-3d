@@ -12,6 +12,14 @@ pub struct BvhItem {
     pub bounds: Aabb,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BvhFlatNode {
+    pub aabb_min: [f32; 3],
+    pub aabb_max: [f32; 3],
+    pub right_or_item_id: u32,
+    pub prim_count: u32,
+}
+
 impl BvhItem {
     #[inline]
     #[must_use]
@@ -324,6 +332,49 @@ impl Bvh {
                 BvhNodeKind::Free => {}
             }
         }
+    }
+
+    #[must_use]
+    pub fn flatten_preorder(&self) -> Vec<BvhFlatNode> {
+        let Some(root_idx) = self.root else {
+            return Vec::new();
+        };
+        let mut out: Vec<BvhFlatNode> = Vec::with_capacity(self.node_count());
+        let mut stack: Vec<(u32, Option<usize>)> = Vec::with_capacity(64);
+        stack.push((root_idx, None));
+
+        while let Some((node_idx, patch_parent)) = stack.pop() {
+            let node = &self.nodes[node_idx as usize];
+            if matches!(node.kind, BvhNodeKind::Free) {
+                continue;
+            }
+            let flat_idx = out.len();
+            if let Some(parent_flat_idx) = patch_parent {
+                out[parent_flat_idx].right_or_item_id = flat_idx as u32;
+            }
+            match node.kind {
+                BvhNodeKind::Leaf { id } => {
+                    out.push(BvhFlatNode {
+                        aabb_min: node.bounds.min,
+                        aabb_max: node.bounds.max,
+                        right_or_item_id: id,
+                        prim_count: 1,
+                    });
+                }
+                BvhNodeKind::Internal { left, right } => {
+                    out.push(BvhFlatNode {
+                        aabb_min: node.bounds.min,
+                        aabb_max: node.bounds.max,
+                        right_or_item_id: INVALID_NODE,
+                        prim_count: 0,
+                    });
+                    stack.push((right, Some(flat_idx)));
+                    stack.push((left, None));
+                }
+                BvhNodeKind::Free => {}
+            }
+        }
+        out
     }
 
     fn alloc_node(&mut self, node: BvhNode) -> u32 {
@@ -880,5 +931,87 @@ mod tests {
             "10k BVH traversal order must be deterministic"
         );
         assert_eq!(sorted_a, sorted_b);
+    }
+
+    #[test]
+    fn bvh_flatten_preorder_handles_empty_single_and_dynamic_refit_trees() {
+        let empty = Bvh::new();
+        assert!(empty.flatten_preorder().is_empty());
+
+        let single = Bvh::build(&[BvhItem::new(
+            42,
+            Aabb::new([-1.0, -2.0, -3.0], [4.0, 5.0, 6.0]),
+        )]);
+        let flat_single = single.flatten_preorder();
+        assert_eq!(flat_single.len(), 1);
+        assert_eq!(flat_single[0].prim_count, 1);
+        assert_eq!(flat_single[0].right_or_item_id, 42);
+        assert_eq!(flat_single[0].aabb_min, [-1.0, -2.0, -3.0]);
+        assert_eq!(flat_single[0].aabb_max, [4.0, 5.0, 6.0]);
+
+        let mut rng = TestRng(0xCAFE_BABE_1020_3040);
+        let mut items: Vec<BvhItem> = (0..64_u32)
+            .map(|id| {
+                let cx = rng.range_f32(-20.0, 20.0);
+                let cy = rng.range_f32(-10.0, 10.0);
+                let cz = rng.range_f32(-20.0, 20.0);
+                BvhItem::new(
+                    id,
+                    Aabb::new(
+                        [cx - 1.0, cy - 1.0, cz - 1.0],
+                        [cx + 1.0, cy + 1.0, cz + 1.0],
+                    ),
+                )
+            })
+            .collect();
+        let mut bvh = Bvh::build(&items);
+        for id in 10..26_u32 {
+            assert!(bvh.remove(id));
+        }
+        items.retain(|it| !(10..26).contains(&it.id));
+        for item in items.iter_mut().take(12) {
+            item.bounds = Aabb::new(
+                [
+                    item.bounds.min[0] + 5.0,
+                    item.bounds.min[1] - 2.0,
+                    item.bounds.min[2] + 3.0,
+                ],
+                [
+                    item.bounds.max[0] + 5.0,
+                    item.bounds.max[1] - 2.0,
+                    item.bounds.max[2] + 3.0,
+                ],
+            );
+            assert!(bvh.update(item.id, item.bounds));
+        }
+        bvh.refit();
+
+        let flat_a = bvh.flatten_preorder();
+        let flat_b = bvh.flatten_preorder();
+        assert_eq!(flat_a, flat_b);
+        assert_eq!(flat_a.len(), bvh.node_count());
+
+        let mut leaf_ids = Vec::new();
+        for (idx, node) in flat_a.iter().enumerate() {
+            if node.prim_count == 0 {
+                let left = idx + 1;
+                let right = node.right_or_item_id as usize;
+                assert!(left < flat_a.len());
+                assert!(right > left && right < flat_a.len());
+                for axis in 0..3 {
+                    assert!(node.aabb_min[axis] <= flat_a[left].aabb_min[axis]);
+                    assert!(node.aabb_min[axis] <= flat_a[right].aabb_min[axis]);
+                    assert!(node.aabb_max[axis] >= flat_a[left].aabb_max[axis]);
+                    assert!(node.aabb_max[axis] >= flat_a[right].aabb_max[axis]);
+                }
+            } else {
+                assert_eq!(node.prim_count, 1);
+                leaf_ids.push(node.right_or_item_id);
+            }
+        }
+        leaf_ids.sort_unstable();
+        let mut expected_ids: Vec<u32> = items.iter().map(|it| it.id).collect();
+        expected_ids.sort_unstable();
+        assert_eq!(leaf_ids, expected_ids);
     }
 }
