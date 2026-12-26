@@ -6,6 +6,8 @@ use unbound_3d_render::contract::strategy::ViewportRole;
 use unbound_3d_render::{CanvasId, ResolvedCanvas, StrategyFramePlan};
 use unbound_gpu::ViewportId;
 
+use crate::strategy::canvas_format_to_vk;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalCanvasBinding {
     pub canvas_name: String,
@@ -57,6 +59,18 @@ impl ExternalCanvasBinding {
             aspect: self.aspect,
         }
     }
+
+    #[must_use]
+    pub fn is_valid_handle_set(&self) -> bool {
+        self.image != vk::Image::null()
+            && self.view != vk::ImageView::null()
+            && self.sampled_view != vk::ImageView::null()
+            && self.extent.0 > 0
+            && self.extent.1 > 0
+            && self.extent.2 > 0
+            && self.mip_levels > 0
+            && self.array_layers > 0
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -86,6 +100,21 @@ struct DomainEntry {
 }
 
 impl DomainEntry {
+    fn invalidate_canvases(&mut self) {
+        if !self.canvases.is_empty() {
+            self.canvases.clear();
+        }
+        self.invalidation_count = self.invalidation_count.saturating_add(1);
+    }
+
+    fn demote_other_primaries(&mut self, active_primary: u64) {
+        for (&vp_id, role) in &mut self.viewports {
+            if vp_id != active_primary && role.is_primary() {
+                *role = ViewportRole::Secondary;
+            }
+        }
+    }
+
     fn recompute_primary(&mut self) {
         if let Some(current) = self.primary_viewport
             && self
@@ -93,6 +122,7 @@ impl DomainEntry {
                 .get(&current)
                 .is_some_and(|role| role.is_primary())
         {
+            self.demote_other_primaries(current);
             return;
         }
         let explicit_primary = self
@@ -102,6 +132,7 @@ impl DomainEntry {
             .map(|(id, _)| *id);
         if let Some(id) = explicit_primary {
             self.primary_viewport = Some(id);
+            self.demote_other_primaries(id);
             return;
         }
         let promoted = self
@@ -172,8 +203,7 @@ impl SharedWorldStatePool {
                 prev_entry.viewports.remove(&vp_raw);
                 if prev_entry.primary_viewport == Some(vp_raw) {
                     prev_entry.primary_viewport = None;
-                    prev_entry.canvases.clear();
-                    prev_entry.invalidation_count = prev_entry.invalidation_count.saturating_add(1);
+                    prev_entry.invalidate_canvases();
                 }
                 prev_entry.recompute_primary();
                 if prev_entry.viewports.is_empty() && prev_entry.canvases.is_empty() {
@@ -187,10 +217,24 @@ impl SharedWorldStatePool {
             scene_domain_id,
         };
         let entry = inner.domains.entry(key).or_default();
+        let prev_primary = entry.primary_viewport;
         if requested_role.is_primary() {
+            if let Some(old_primary) = prev_primary
+                && old_primary != vp_raw
+            {
+                entry.invalidate_canvases();
+            }
             entry.primary_viewport = Some(vp_raw);
+            entry.viewports.insert(vp_raw, ViewportRole::Primary);
+            entry.demote_other_primaries(vp_raw);
+        } else {
+            let was_primary = prev_primary == Some(vp_raw);
+            entry.viewports.insert(vp_raw, requested_role);
+            if was_primary {
+                entry.primary_viewport = None;
+                entry.invalidate_canvases();
+            }
         }
-        entry.viewports.insert(vp_raw, requested_role);
         entry.recompute_primary();
         entry
             .viewports
@@ -217,8 +261,7 @@ impl SharedWorldStatePool {
             let was_primary = entry.primary_viewport == Some(vp_raw);
             if was_primary {
                 entry.primary_viewport = None;
-                entry.canvases.clear();
-                entry.invalidation_count = entry.invalidation_count.saturating_add(1);
+                entry.invalidate_canvases();
             }
             entry.recompute_primary();
             if was_primary {
@@ -263,6 +306,9 @@ impl SharedWorldStatePool {
         scene_domain_id: u64,
         binding: ExternalCanvasBinding,
     ) {
+        if !binding.is_valid_handle_set() {
+            return;
+        }
         let mut inner = self.lock();
         let key = DomainKey {
             device_raw,
@@ -286,9 +332,62 @@ impl SharedWorldStatePool {
         };
         let entry = inner.domains.entry(key).or_default();
         for binding in bindings {
+            if !binding.is_valid_handle_set() {
+                continue;
+            }
             entry.last_publish_frame = entry.last_publish_frame.max(binding.published_frame_index);
             entry.canvases.insert(binding.canvas_name.clone(), binding);
         }
+    }
+
+    pub fn replace_publisher_canvases(
+        &self,
+        device_raw: u64,
+        scene_domain_id: u64,
+        publisher_viewport_id: ViewportId,
+        bindings: impl IntoIterator<Item = ExternalCanvasBinding>,
+    ) {
+        let mut inner = self.lock();
+        let key = DomainKey {
+            device_raw,
+            scene_domain_id,
+        };
+        let entry = inner.domains.entry(key).or_default();
+        entry
+            .canvases
+            .retain(|_, existing| existing.publisher_viewport_id != Some(publisher_viewport_id));
+        for binding in bindings {
+            if !binding.is_valid_handle_set() {
+                continue;
+            }
+            entry.last_publish_frame = entry.last_publish_frame.max(binding.published_frame_index);
+            entry.canvases.insert(binding.canvas_name.clone(), binding);
+        }
+    }
+
+    pub fn invalidate_publisher(
+        &self,
+        device_raw: u64,
+        scene_domain_id: u64,
+        publisher_viewport_id: ViewportId,
+    ) -> bool {
+        let mut inner = self.lock();
+        let key = DomainKey {
+            device_raw,
+            scene_domain_id,
+        };
+        let Some(entry) = inner.domains.get_mut(&key) else {
+            return false;
+        };
+        let before = entry.canvases.len();
+        entry
+            .canvases
+            .retain(|_, existing| existing.publisher_viewport_id != Some(publisher_viewport_id));
+        let removed = entry.canvases.len() != before;
+        if removed {
+            entry.invalidation_count = entry.invalidation_count.saturating_add(1);
+        }
+        removed
     }
 
     #[must_use]
@@ -356,7 +455,11 @@ impl SharedWorldStatePool {
             if canvas_id == plan.output_canvas || written_canvases.contains(&canvas_id) {
                 continue;
             }
-            if let Some(binding) = entry.canvases.get(&desc.name) {
+            let expected_vk_format = canvas_format_to_vk(desc.format);
+            if let Some(binding) = entry.canvases.get(&desc.name)
+                && binding.is_valid_handle_set()
+                && binding.format == expected_vk_format
+            {
                 resolved.push((canvas_id, binding.clone()));
             }
         }
@@ -370,8 +473,7 @@ impl SharedWorldStatePool {
             scene_domain_id,
         };
         if let Some(entry) = inner.domains.get_mut(&key) {
-            entry.canvases.clear();
-            entry.invalidation_count = entry.invalidation_count.saturating_add(1);
+            entry.invalidate_canvases();
         }
     }
 
@@ -549,5 +651,125 @@ mod tests {
         let other_domain =
             pool.resolve_plan_external_bindings(1, 99, ViewportRole::Secondary, &plan);
         assert!(other_domain.is_empty());
+    }
+
+    #[test]
+    fn duplicate_primary_registration_demotes_previous_primary_and_invalidates() {
+        let pool = SharedWorldStatePool::new();
+        let vp1 = ViewportId::new(100);
+        let vp2 = ViewportId::new(200);
+
+        assert_eq!(
+            pool.register_viewport(1, 4, vp1, ViewportRole::Primary),
+            ViewportRole::Primary
+        );
+        pool.publish_canvas(1, 4, fake_binding("ddgi_irradiance", 1));
+        assert_eq!(pool.lookup_bindings(1, 4).len(), 1);
+
+        assert_eq!(
+            pool.register_viewport(1, 4, vp2, ViewportRole::Primary),
+            ViewportRole::Primary
+        );
+        assert_eq!(
+            pool.effective_role(1, 4, vp1, ViewportRole::Primary),
+            ViewportRole::Secondary
+        );
+        assert_eq!(
+            pool.effective_role(1, 4, vp2, ViewportRole::Secondary),
+            ViewportRole::Primary
+        );
+        assert_eq!(pool.domain_diagnostics(1, 4).primary_viewport_id, Some(200));
+        assert!(pool.lookup_bindings(1, 4).is_empty());
+        assert_eq!(pool.domain_diagnostics(1, 4).invalidation_count, 1);
+    }
+
+    #[test]
+    fn primary_role_downgrade_invalidates_canvases_and_promotes_secondary_not_preview() {
+        let pool = SharedWorldStatePool::new();
+        let vp_primary = ViewportId::new(1);
+        let vp_preview = ViewportId::new(2);
+        let vp_secondary = ViewportId::new(3);
+
+        pool.register_viewport(1, 11, vp_primary, ViewportRole::Primary);
+        pool.register_viewport(1, 11, vp_preview, ViewportRole::Preview);
+        pool.register_viewport(1, 11, vp_secondary, ViewportRole::Secondary);
+        pool.publish_canvas(1, 11, fake_binding("ddgi_irradiance", 2));
+
+        assert_eq!(
+            pool.register_viewport(1, 11, vp_primary, ViewportRole::Preview),
+            ViewportRole::Preview
+        );
+        assert!(pool.lookup_bindings(1, 11).is_empty());
+        assert_eq!(pool.domain_diagnostics(1, 11).invalidation_count, 1);
+        assert_eq!(pool.domain_diagnostics(1, 11).primary_viewport_id, Some(3));
+        assert_eq!(
+            pool.effective_role(1, 11, vp_secondary, ViewportRole::Secondary),
+            ViewportRole::Primary
+        );
+        assert_eq!(
+            pool.effective_role(1, 11, vp_preview, ViewportRole::Preview),
+            ViewportRole::Preview
+        );
+    }
+
+    #[test]
+    fn replace_publisher_canvases_and_format_guard_reject_mismatched_or_null_bindings() {
+        let pool = SharedWorldStatePool::new();
+        let publisher = ViewportId::new(1);
+
+        let mut null_binding = fake_binding("null_canvas", 1);
+        null_binding.image = vk::Image::null();
+        pool.publish_canvas(1, 5, null_binding);
+        assert!(pool.lookup_bindings(1, 5).is_empty());
+
+        pool.replace_publisher_canvases(
+            1,
+            5,
+            publisher,
+            [
+                fake_binding("ddgi_irradiance", 1),
+                fake_binding("stale_probe", 1),
+            ],
+        );
+        assert_eq!(pool.lookup_bindings(1, 5).len(), 2);
+
+        pool.replace_publisher_canvases(1, 5, publisher, [fake_binding("ddgi_irradiance", 2)]);
+        let remaining = pool.lookup_bindings(1, 5);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].canvas_name, "ddgi_irradiance");
+
+        let mut mismatched_plan = StrategyFramePlan::new(test_canvas_2d(
+            "output_color",
+            CanvasFormat::Rgba8Unorm,
+            CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::SAMPLED,
+        ));
+        let ddgi_wrong_fmt = mismatched_plan.add_canvas(test_canvas_2d(
+            "ddgi_irradiance",
+            CanvasFormat::Rgba8Unorm,
+            CanvasUsage::SAMPLED,
+        ));
+        mismatched_plan.add_pass(PassDesc {
+            name: "read_mismatched".to_owned(),
+            kind: PassKind::Compute,
+            accesses: vec![PassResourceBinding {
+                canvas: ddgi_wrong_fmt,
+                access: PassResourceAccess::SampledRead,
+            }],
+            buffer_accesses: Vec::new(),
+            color_attachments: Vec::new(),
+            depth_stencil_attachment: None,
+            side_effect: false,
+            capture_output: false,
+            commands: Vec::new(),
+        });
+
+        let resolved =
+            pool.resolve_plan_external_bindings(1, 5, ViewportRole::Secondary, &mismatched_plan);
+        assert!(resolved.is_empty());
+
+        assert!(pool.invalidate_publisher(1, 5, publisher));
+        assert!(!pool.invalidate_publisher(1, 5, publisher));
+        assert!(pool.lookup_bindings(1, 5).is_empty());
+        assert_eq!(pool.domain_diagnostics(1, 5).invalidation_count, 1);
     }
 }
