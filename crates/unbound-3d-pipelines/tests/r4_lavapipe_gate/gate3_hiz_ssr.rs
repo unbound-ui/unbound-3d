@@ -108,13 +108,11 @@ impl RenderStrategy for HiZReadbackStrategy {
         });
 
         let aspect = viewport_aspect(input.viewport_width as f32, input.viewport_height as f32);
-        let (view, proj) = camera_view_and_proj(&input.camera, aspect);
-        let vp =
-            (Mat4::from_cols_array_2d(&proj) * Mat4::from_cols_array_2d(&view)).to_cols_array_2d();
+        let (_view, view_proj) = camera_view_and_proj(&input.camera, aspect);
 
         let pre = self
             .prepass
-            .attach(&mut plan, vp, Mat4::IDENTITY.to_cols_array_2d())?;
+            .attach(&mut plan, view_proj, Mat4::IDENTITY.to_cols_array_2d())?;
         let hiz_out = self
             .hiz
             .attach(
@@ -238,9 +236,7 @@ impl RenderStrategy for SsrMirrorSceneStrategy {
         });
 
         let aspect = viewport_aspect(input.viewport_width as f32, input.viewport_height as f32);
-        let (view, proj) = camera_view_and_proj(&input.camera, aspect);
-        let vp =
-            (Mat4::from_cols_array_2d(&proj) * Mat4::from_cols_array_2d(&view)).to_cols_array_2d();
+        let (_view, view_proj) = camera_view_and_proj(&input.camera, aspect);
 
         let mut pre_cfg = DepthNormalPrepassConfig::octahedral(
             LAYER_FLOOR | LAYER_BLOCK,
@@ -250,7 +246,7 @@ impl RenderStrategy for SsrMirrorSceneStrategy {
         pre_cfg.cull_mode = CullMode::None;
         let pre = DepthNormalPrepassPart::new(pre_cfg)?.attach(
             &mut plan,
-            vp,
+            view_proj,
             Mat4::IDENTITY.to_cols_array_2d(),
         )?;
 
@@ -345,11 +341,11 @@ impl RenderStrategy for SsrMirrorSceneStrategy {
         }));
 
         let floor_scene_push = SolidPush {
-            mvp: vp,
+            mvp: view_proj,
             color: [0.30, 0.40, 0.60, 1.0],
         };
         let block_scene_push = SolidPush {
-            mvp: vp,
+            mvp: view_proj,
             color: [8.0, 1.2, 0.4, 1.0],
         };
         plan.add_pass(PassDesc {
@@ -403,11 +399,11 @@ impl RenderStrategy for SsrMirrorSceneStrategy {
         });
 
         let floor_spec_push = SolidPush {
-            mvp: vp,
+            mvp: view_proj,
             color: [0.10, 0.20, 0.40, 1.0],
         };
         let block_spec_push = SolidPush {
-            mvp: vp,
+            mvp: view_proj,
             color: [0.0, 0.0, 0.0, 1.0],
         };
         plan.add_pass(PassDesc {

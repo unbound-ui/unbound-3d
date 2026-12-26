@@ -558,13 +558,11 @@ fn build_camera_uniform(
     history_valid: bool,
 ) -> CameraUniform {
     let aspect = viewport_aspect(width as f32, height as f32);
-    let (view_arr, proj_arr) = camera_view_and_proj(camera, aspect);
-    let view = Mat4::from_cols_array_2d(&view_arr);
-    let proj = Mat4::from_cols_array_2d(&proj_arr);
-    let view_proj = proj * view;
+    let (view_arr, view_proj_arr) = camera_view_and_proj(camera, aspect);
+    let view_proj = Mat4::from_cols_array_2d(&view_proj_arr);
     let inv_view_proj = view_proj.inverse();
     CameraUniform {
-        view_proj: view_proj.to_cols_array_2d(),
+        view_proj: view_proj_arr,
         view: view_arr,
         inv_view_proj: inv_view_proj.to_cols_array_2d(),
         camera_pos_exposure: [
@@ -579,8 +577,8 @@ fn build_camera_uniform(
             width as f32,
             height as f32,
         ],
-        unjittered_view_proj: view_proj.to_cols_array_2d(),
-        prev_view_proj: view_proj.to_cols_array_2d(),
+        unjittered_view_proj: view_proj_arr,
+        prev_view_proj: view_proj_arr,
         jitter_offset: [0.0, 0.0],
         prev_jitter_offset: [0.0, 0.0],
         frame_index,
