@@ -10,8 +10,9 @@
 //! - [`BloomTonemapPart`]：可选 Bloom（亮部提取 + 9-tap 高斯模糊）+ ACES Filmic 色调映射与 sRGB 编码后处理；
 //! - [`SkyAtmospherePart`]：物理近似 Rayleigh/Mie 程序化大气天空盒与太阳盘 HDR 背景通道；
 //! - [`HeightFogPart`]：HDR 距离/指数高度雾、太阳方向前向散射与天空地平线柔化后处理；
-//! - [`AntiAliasingPart`]：LDR 后处理抗锯齿（`Off` / `Fxaa` / `Smaa`，严禁覆写出口 Alpha）；
-//! - [`MotionVectorsPart`]：R4 前置 `Rg16Float` 速度缓冲（全屏深度重投影 + 动态实例覆盖）。
+//! - [`AntiAliasingPart`]：LDR 后处理抗锯齿（`Off` / `Fxaa` / `Smaa` / `Taa` 互斥跳过，严禁覆写出口 Alpha）；
+//! - [`MotionVectorsPart`]：R4 前置 `Rg16Float` 速度缓冲（全屏深度重投影 + 动态实例覆盖）；
+//! - [`TaaPart`]：R4 线性 HDR 空间 TAA 时序抗锯齿、Halton(2,3) 抖动与 5–6 级 `HistoryColorMipGen`。
 
 pub mod anti_aliasing;
 pub mod bloom_tonemap;
@@ -23,6 +24,8 @@ pub mod motion_vectors;
 pub mod scene_snapshot;
 mod shaders_spv;
 pub mod sky_atmosphere;
+pub mod taa;
+mod taa_shaders_spv;
 pub mod transparent_refraction;
 mod transparent_shaders_spv;
 
@@ -63,6 +66,13 @@ pub use motion_vectors::{
 pub use scene_snapshot::{SceneSnapshotConfig, SceneSnapshotOutputs, SceneSnapshotPart};
 pub use sky_atmosphere::{
     SkyAtmosphereConfig, SkyAtmosphereOutputs, SkyAtmospherePart, evaluate_sky_radiance,
+};
+pub use taa::{
+    DEFAULT_TAA_CLAMP_MAX_LUMA, DEFAULT_TAA_HISTORY_BLEND_MAX, DEFAULT_TAA_HISTORY_MIP_LEVELS,
+    DEFAULT_TAA_VARIANCE_CLIP_GAMMA, MAX_TAA_HISTORY_MIP_LEVELS, MAX_TAA_VARIANCE_CLIP_GAMMA,
+    MIN_TAA_VARIANCE_CLIP_GAMMA, TaaCameraMatrices, TaaFrameParams, TaaJitterPeriod, TaaOutputs,
+    TaaPart, TaaPassConfig, TaaTemporalState, apply_ndc_jitter, compute_history_mip_extents,
+    halton_jitter_ndc, halton_jitter_pixels, halton_radical_inverse,
 };
 pub use transparent_refraction::{
     TransparentDrawInput, TransparentHeightFogHook, TransparentRefractionConfig,

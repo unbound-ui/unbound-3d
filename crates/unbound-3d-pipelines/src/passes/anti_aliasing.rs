@@ -141,6 +141,15 @@ impl AntiAliasingPassConfig {
         })
     }
 
+    /// 构造 TAA 模式配置（后置 LDR 抗锯齿自动互斥跳过 FXAA/SMAA，仅零开销直通）。
+    #[must_use]
+    pub fn taa() -> Self {
+        Self::from_aa_config(AntiAliasingConfig {
+            mode: AntiAliasingMode::Taa,
+            ..AntiAliasingConfig::default()
+        })
+    }
+
     /// Fail-Fast 校验全部参数与命名约束。
     pub fn validate(&self) -> RenderResult<()> {
         if !self.aa.is_valid() {
@@ -295,11 +304,13 @@ impl AntiAliasingPart {
         ];
 
         match self.config.aa.mode {
-            AntiAliasingMode::Off => {
-                // `Off` 模式严格零中间画布分配；若输入即输出则零 Pass 直通。
+            AntiAliasingMode::Off | AntiAliasingMode::Taa => {
+                // `Off` 与 `Taa` 模式下后置 LDR 抗锯齿严格零中间画布分配（与 FXAA/SMAA 互斥跳过）；
+                // 若输入即输出则零 Pass 直通。
+                let active_mode = self.config.aa.mode;
                 if ldr_input_canvas == output_canvas {
                     return Ok(AntiAliasingOutputs {
-                        mode: AntiAliasingMode::Off,
+                        mode: active_mode,
                         pass_names: Vec::new(),
                         smaa_edges_canvas: None,
                         smaa_weights_canvas: None,
@@ -345,7 +356,7 @@ impl AntiAliasingPart {
                 });
 
                 Ok(AntiAliasingOutputs {
-                    mode: AntiAliasingMode::Off,
+                    mode: active_mode,
                     pass_names: vec![self.config.passthrough_pass_name.clone()],
                     smaa_edges_canvas: None,
                     smaa_weights_canvas: None,
@@ -1886,5 +1897,22 @@ mod tests {
         })
         .expect("switch to smaa");
         assert_eq!(part.aa_config().mode, AntiAliasingMode::Smaa);
+
+        part.set_aa_config(AntiAliasingConfig {
+            mode: AntiAliasingMode::Taa,
+            ..AntiAliasingConfig::default()
+        })
+        .expect("switch to taa");
+        assert_eq!(part.aa_config().mode, AntiAliasingMode::Taa);
+
+        let (mut plan, _ldr_in, out) = make_ldr_plan();
+        let skipped = part
+            .attach(&mut plan, out, out, 64, 64)
+            .expect("taa mode skips ldr post-aa in-place");
+        assert_eq!(skipped.mode, AntiAliasingMode::Taa);
+        assert!(skipped.pass_names.is_empty());
+        assert!(skipped.smaa_edges_canvas.is_none());
+        assert!(skipped.smaa_weights_canvas.is_none());
+        assert!(skipped.pipelines.is_empty());
     }
 }

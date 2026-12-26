@@ -476,16 +476,40 @@ impl HeightFogConfig {
     }
 }
 
-/// R2 后处理抗锯齿模式枚举。
+/// 抗锯齿模式枚举（涵盖后处理 LDR FXAA/SMAA 与线性 HDR 空间 TAA，二者严格互斥）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum AntiAliasingMode {
-    /// 关闭后处理抗锯齿（零开销直通，不分配额外瞬态画布）。
+    /// 关闭抗锯齿（零开销直通，不分配额外瞬态画布）。
     #[default]
+    #[serde(alias = "None")]
     Off,
     /// 单 Pass LDR FXAA 抗锯齿（严禁覆写出口 Alpha）。
     Fxaa,
     /// 三 Pass LDR SMAA 形态学抗锯齿（内置解析/静态 LUT，零外部纹理文件依赖）。
     Smaa,
+    /// 线性 HDR 空间 TAA 时序抗锯齿（启用时自动跳过后置 FXAA/SMAA）。
+    Taa,
+}
+
+impl AntiAliasingMode {
+    /// 语义别名：等同于 [`Self::Off`]（关闭抗锯齿）。
+    pub const NONE: Self = Self::Off;
+
+    /// 判断当前模式是否为线性 HDR 空间时序抗锯齿（[`Self::Taa`]）。
+    #[inline]
+    #[must_use]
+    pub const fn is_taa(self) -> bool {
+        matches!(self, Self::Taa)
+    }
+
+    /// 判断当前模式是否需要在 Tonemap 之后执行后置 LDR 抗锯齿（`Fxaa` / `Smaa`）。
+    ///
+    /// 当模式为 [`Self::Off`] 或 [`Self::Taa`] 时返回 `false`，确保 TAA 与 FXAA/SMAA 严格互斥。
+    #[inline]
+    #[must_use]
+    pub const fn uses_ldr_post_aa(self) -> bool {
+        matches!(self, Self::Fxaa | Self::Smaa)
+    }
 }
 
 /// R2 后处理抗锯齿画风中立配置。
@@ -516,6 +540,20 @@ impl AntiAliasingConfig {
     #[must_use]
     pub const fn is_enabled(&self) -> bool {
         !matches!(self.mode, AntiAliasingMode::Off)
+    }
+
+    /// 判断当前是否启用了线性 HDR 空间 TAA 时序抗锯齿。
+    #[inline]
+    #[must_use]
+    pub const fn uses_taa(&self) -> bool {
+        self.mode.is_taa()
+    }
+
+    /// 判断当前是否需要在 Tonemap 之后执行后置 LDR 抗锯齿（`Fxaa` / `Smaa`）。
+    #[inline]
+    #[must_use]
+    pub const fn uses_ldr_post_aa(&self) -> bool {
+        self.mode.uses_ldr_post_aa()
     }
 
     /// 校验全部抗锯齿标量参数是否有限且位于合法区间。
@@ -702,9 +740,23 @@ mod tests {
         let partial: AntiAliasingConfig =
             serde_json::from_str(r#"{"mode":"Fxaa"}"#).expect("partial aa json");
         assert_eq!(partial.mode, AntiAliasingMode::Fxaa);
+        assert!(partial.uses_ldr_post_aa());
+        assert!(!partial.uses_taa());
         assert_eq!(
             partial.fxaa_subpixel_quality,
             default_cfg.fxaa_subpixel_quality
         );
+
+        let taa_cfg: AntiAliasingConfig =
+            serde_json::from_str(r#"{"mode":"Taa"}"#).expect("taa aa json");
+        assert_eq!(taa_cfg.mode, AntiAliasingMode::Taa);
+        assert!(taa_cfg.is_enabled());
+        assert!(taa_cfg.uses_taa());
+        assert!(!taa_cfg.uses_ldr_post_aa());
+
+        let none_alias: AntiAliasingConfig =
+            serde_json::from_str(r#"{"mode":"None"}"#).expect("none alias aa json");
+        assert_eq!(none_alias.mode, AntiAliasingMode::Off);
+        assert_eq!(AntiAliasingMode::NONE, AntiAliasingMode::Off);
     }
 }
