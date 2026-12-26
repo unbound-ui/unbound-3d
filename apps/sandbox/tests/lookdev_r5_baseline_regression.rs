@@ -584,7 +584,7 @@ impl ValidatedLavapipeHarness {
         hdr_readback.destroy(&self.ctx.device);
 
         let mut hdr_pixels = Vec::with_capacity((hdr_w as usize) * (hdr_h as usize));
-        for chunk in hdr_raw.chunks_exact(8) {
+        for chunk in hdr_raw.as_chunks::<8>().0 {
             let r = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
             let g = f16_to_f32(u16::from_le_bytes([chunk[2], chunk[3]]));
             let b = f16_to_f32(u16::from_le_bytes([chunk[4], chunk[5]]));
@@ -924,7 +924,7 @@ fn lookdev_r5_ui_diagnostic_snapshot_and_debug_panel_roundtrip() {
     let serialized = atmo_settings.to_preset_text();
     let parsed = R5InspectorSettings::from_preset_text(&serialized)
         .expect("R5 preset text roundtrip must succeed");
-    assert_eq!(parsed.ddgi.enabled, false);
+    assert!(!parsed.ddgi.enabled);
     assert_eq!(
         parsed.active_diagnostic_view,
         Some(R5DiagnosticViewId::VolumetricFogScatter)
