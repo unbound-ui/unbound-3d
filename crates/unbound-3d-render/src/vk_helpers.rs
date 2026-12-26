@@ -1,7 +1,219 @@
+use std::ffi::CStr;
+
 use ash::vk;
 
 use crate::bindless::{BindlessDeviceCapabilities, probe_bindless_capabilities};
 use crate::error::{RenderError, RenderResult};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RayQueryCapabilities {
+    pub is_cpu_device: bool,
+    pub has_ray_query_ext: bool,
+    pub has_acceleration_structure_ext: bool,
+    pub has_deferred_host_operations_ext: bool,
+    pub ray_query_feature: bool,
+    pub acceleration_structure_feature: bool,
+    pub buffer_device_address_feature: bool,
+    pub min_as_scratch_offset_alignment: u32,
+    pub max_geometry_count: u64,
+    pub max_instance_count: u64,
+}
+
+impl RayQueryCapabilities {
+    #[must_use]
+    pub const fn is_usable(&self) -> bool {
+        !self.is_cpu_device
+            && self.has_ray_query_ext
+            && self.has_acceleration_structure_ext
+            && self.has_deferred_host_operations_ext
+            && self.ray_query_feature
+            && self.acceleration_structure_feature
+            && self.buffer_device_address_feature
+    }
+
+    #[must_use]
+    pub const fn has_required_extensions(&self) -> bool {
+        self.has_ray_query_ext
+            && self.has_acceleration_structure_ext
+            && self.has_deferred_host_operations_ext
+    }
+
+    #[must_use]
+    pub const fn has_required_features(&self) -> bool {
+        self.ray_query_feature
+            && self.acceleration_structure_feature
+            && self.buffer_device_address_feature
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum DdgiTraceBackend {
+    #[default]
+    Auto,
+    ComputeBvh,
+    HardwareRayQuery,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DdgiFallbackReason {
+    CpuDeviceForcedFallback,
+    MissingExtension,
+    MissingFeature,
+    DeviceRayQueryDisabled,
+    AsBuildDisabled,
+    RequestedComputeBvh,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DdgiBackendDiagnostics {
+    pub requested: DdgiTraceBackend,
+    pub active: DdgiTraceBackend,
+    pub fallback_reason: Option<DdgiFallbackReason>,
+    pub capabilities: RayQueryCapabilities,
+    pub as_allocated: bool,
+}
+
+#[must_use]
+pub const fn resolve_ddgi_trace_backend_from_caps(
+    caps: RayQueryCapabilities,
+    ray_query_enabled: bool,
+    requested: DdgiTraceBackend,
+    as_build_enabled: bool,
+) -> DdgiBackendDiagnostics {
+    if matches!(requested, DdgiTraceBackend::ComputeBvh) {
+        return DdgiBackendDiagnostics {
+            requested,
+            active: DdgiTraceBackend::ComputeBvh,
+            fallback_reason: Some(DdgiFallbackReason::RequestedComputeBvh),
+            capabilities: caps,
+            as_allocated: false,
+        };
+    }
+    if caps.is_cpu_device {
+        return DdgiBackendDiagnostics {
+            requested,
+            active: DdgiTraceBackend::ComputeBvh,
+            fallback_reason: Some(DdgiFallbackReason::CpuDeviceForcedFallback),
+            capabilities: caps,
+            as_allocated: false,
+        };
+    }
+    if !caps.has_required_extensions() {
+        return DdgiBackendDiagnostics {
+            requested,
+            active: DdgiTraceBackend::ComputeBvh,
+            fallback_reason: Some(DdgiFallbackReason::MissingExtension),
+            capabilities: caps,
+            as_allocated: false,
+        };
+    }
+    if !caps.has_required_features() {
+        return DdgiBackendDiagnostics {
+            requested,
+            active: DdgiTraceBackend::ComputeBvh,
+            fallback_reason: Some(DdgiFallbackReason::MissingFeature),
+            capabilities: caps,
+            as_allocated: false,
+        };
+    }
+    if !ray_query_enabled {
+        return DdgiBackendDiagnostics {
+            requested,
+            active: DdgiTraceBackend::ComputeBvh,
+            fallback_reason: Some(DdgiFallbackReason::DeviceRayQueryDisabled),
+            capabilities: caps,
+            as_allocated: false,
+        };
+    }
+    if !as_build_enabled {
+        return DdgiBackendDiagnostics {
+            requested,
+            active: DdgiTraceBackend::ComputeBvh,
+            fallback_reason: Some(DdgiFallbackReason::AsBuildDisabled),
+            capabilities: caps,
+            as_allocated: false,
+        };
+    }
+    DdgiBackendDiagnostics {
+        requested,
+        active: DdgiTraceBackend::HardwareRayQuery,
+        fallback_reason: None,
+        capabilities: caps,
+        as_allocated: true,
+    }
+}
+
+#[must_use]
+pub unsafe fn probe_ray_query_capabilities(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+) -> RayQueryCapabilities {
+    // SAFETY: Caller guarantees instance and physical_device are valid Vulkan handles.
+    let props = unsafe { instance.get_physical_device_properties(physical_device) };
+    let is_cpu_device = props.device_type == vk::PhysicalDeviceType::CPU;
+
+    // SAFETY: Caller guarantees instance and physical_device are valid Vulkan handles.
+    let ext_props = unsafe { instance.enumerate_device_extension_properties(physical_device) }
+        .unwrap_or_default();
+    let has_ext = |target: &CStr| {
+        ext_props.iter().any(|ext| {
+            // SAFETY: Vulkan guarantees extension_name is NUL-terminated.
+            let name = unsafe { CStr::from_ptr(ext.extension_name.as_ptr()) };
+            name == target
+        })
+    };
+
+    let has_ray_query_ext = has_ext(ash::khr::ray_query::NAME);
+    let has_acceleration_structure_ext = has_ext(ash::khr::acceleration_structure::NAME);
+    let has_deferred_host_operations_ext = has_ext(ash::khr::deferred_host_operations::NAME);
+
+    let mut vk12_features = vk::PhysicalDeviceVulkan12Features::default();
+    let mut rq_features = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
+    let mut as_features = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
+
+    let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut vk12_features);
+    if has_ray_query_ext {
+        features2 = features2.push_next(&mut rq_features);
+    }
+    if has_acceleration_structure_ext {
+        features2 = features2.push_next(&mut as_features);
+    }
+    // SAFETY: All pNext feature structs remain alive across the Vulkan query call.
+    unsafe {
+        instance.get_physical_device_features2(physical_device, &mut features2);
+    }
+
+    let mut min_as_scratch_offset_alignment = 128_u32;
+    let mut max_geometry_count = 0_u64;
+    let mut max_instance_count = 0_u64;
+    if has_acceleration_structure_ext {
+        let mut as_props = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
+        let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut as_props);
+        // SAFETY: as_props remains alive across the Vulkan property query call.
+        unsafe {
+            instance.get_physical_device_properties2(physical_device, &mut props2);
+        }
+        min_as_scratch_offset_alignment = as_props
+            .min_acceleration_structure_scratch_offset_alignment
+            .max(1);
+        max_geometry_count = as_props.max_geometry_count;
+        max_instance_count = as_props.max_instance_count;
+    }
+
+    RayQueryCapabilities {
+        is_cpu_device,
+        has_ray_query_ext,
+        has_acceleration_structure_ext,
+        has_deferred_host_operations_ext,
+        ray_query_feature: has_ray_query_ext && rq_features.ray_query == vk::TRUE,
+        acceleration_structure_feature: has_acceleration_structure_ext
+            && as_features.acceleration_structure == vk::TRUE,
+        buffer_device_address_feature: vk12_features.buffer_device_address == vk::TRUE,
+        min_as_scratch_offset_alignment,
+        max_geometry_count,
+        max_instance_count,
+    }
+}
 
 #[must_use]
 pub fn resolve_msaa_sample_count(
@@ -28,6 +240,8 @@ pub struct DeviceContext {
     pub device_features: vk::PhysicalDeviceFeatures,
     pub sampler_anisotropy_enabled: bool,
     pub bindless_caps: BindlessDeviceCapabilities,
+    pub ray_query_caps: RayQueryCapabilities,
+    pub ray_query_enabled: bool,
     pub graphics_queue: vk::Queue,
     pub graphics_queue_family: u32,
 }
@@ -46,6 +260,7 @@ impl DeviceContext {
         let device_properties = unsafe { instance.get_physical_device_properties(physical_device) };
         let device_features = unsafe { instance.get_physical_device_features(physical_device) };
         let bindless_caps = unsafe { probe_bindless_capabilities(instance, physical_device) };
+        let ray_query_caps = unsafe { probe_ray_query_capabilities(instance, physical_device) };
         Self {
             device,
             memory_properties,
@@ -53,6 +268,8 @@ impl DeviceContext {
             device_features,
             sampler_anisotropy_enabled: false,
             bindless_caps,
+            ray_query_caps,
+            ray_query_enabled: false,
             graphics_queue,
             graphics_queue_family,
         }
@@ -63,6 +280,26 @@ impl DeviceContext {
         self.sampler_anisotropy_enabled =
             enabled && self.device_features.sampler_anisotropy == vk::TRUE;
         self
+    }
+
+    #[must_use]
+    pub const fn with_ray_query_enabled(mut self, enabled: bool) -> Self {
+        self.ray_query_enabled = enabled && self.ray_query_caps.is_usable();
+        self
+    }
+
+    #[must_use]
+    pub const fn resolve_ddgi_trace_backend(
+        &self,
+        requested: DdgiTraceBackend,
+        as_build_enabled: bool,
+    ) -> DdgiBackendDiagnostics {
+        resolve_ddgi_trace_backend_from_caps(
+            self.ray_query_caps,
+            self.ray_query_enabled,
+            requested,
+            as_build_enabled,
+        )
     }
 
     #[must_use]
@@ -800,4 +1037,117 @@ where
     }
     wait_res?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn full_hw_caps() -> RayQueryCapabilities {
+        RayQueryCapabilities {
+            is_cpu_device: false,
+            has_ray_query_ext: true,
+            has_acceleration_structure_ext: true,
+            has_deferred_host_operations_ext: true,
+            ray_query_feature: true,
+            acceleration_structure_feature: true,
+            buffer_device_address_feature: true,
+            min_as_scratch_offset_alignment: 256,
+            max_geometry_count: 1 << 20,
+            max_instance_count: 1 << 20,
+        }
+    }
+
+    #[test]
+    fn cpu_device_forces_compute_bvh_fallback_even_with_extensions() {
+        let mut caps = full_hw_caps();
+        caps.is_cpu_device = true;
+        assert!(!caps.is_usable());
+
+        let auto_diag =
+            resolve_ddgi_trace_backend_from_caps(caps, true, DdgiTraceBackend::Auto, true);
+        assert_eq!(auto_diag.active, DdgiTraceBackend::ComputeBvh);
+        assert_eq!(
+            auto_diag.fallback_reason,
+            Some(DdgiFallbackReason::CpuDeviceForcedFallback)
+        );
+        assert!(!auto_diag.as_allocated);
+
+        let hw_diag = resolve_ddgi_trace_backend_from_caps(
+            caps,
+            true,
+            DdgiTraceBackend::HardwareRayQuery,
+            true,
+        );
+        assert_eq!(hw_diag.active, DdgiTraceBackend::ComputeBvh);
+        assert_eq!(
+            hw_diag.fallback_reason,
+            Some(DdgiFallbackReason::CpuDeviceForcedFallback)
+        );
+        assert!(!hw_diag.as_allocated);
+    }
+
+    #[test]
+    fn hardware_ray_query_resolves_only_when_all_gates_pass() {
+        let caps = full_hw_caps();
+        assert!(caps.is_usable());
+
+        let hw_ok = resolve_ddgi_trace_backend_from_caps(caps, true, DdgiTraceBackend::Auto, true);
+        assert_eq!(hw_ok.active, DdgiTraceBackend::HardwareRayQuery);
+        assert_eq!(hw_ok.fallback_reason, None);
+        assert!(hw_ok.as_allocated);
+
+        let disabled_dev =
+            resolve_ddgi_trace_backend_from_caps(caps, false, DdgiTraceBackend::Auto, true);
+        assert_eq!(disabled_dev.active, DdgiTraceBackend::ComputeBvh);
+        assert_eq!(
+            disabled_dev.fallback_reason,
+            Some(DdgiFallbackReason::DeviceRayQueryDisabled)
+        );
+        assert!(!disabled_dev.as_allocated);
+
+        let disabled_as =
+            resolve_ddgi_trace_backend_from_caps(caps, true, DdgiTraceBackend::Auto, false);
+        assert_eq!(disabled_as.active, DdgiTraceBackend::ComputeBvh);
+        assert_eq!(
+            disabled_as.fallback_reason,
+            Some(DdgiFallbackReason::AsBuildDisabled)
+        );
+        assert!(!disabled_as.as_allocated);
+
+        let mut missing_ext = caps;
+        missing_ext.has_deferred_host_operations_ext = false;
+        let ext_diag = resolve_ddgi_trace_backend_from_caps(
+            missing_ext,
+            true,
+            DdgiTraceBackend::HardwareRayQuery,
+            true,
+        );
+        assert_eq!(
+            ext_diag.fallback_reason,
+            Some(DdgiFallbackReason::MissingExtension)
+        );
+
+        let mut missing_feat = caps;
+        missing_feat.buffer_device_address_feature = false;
+        let feat_diag = resolve_ddgi_trace_backend_from_caps(
+            missing_feat,
+            true,
+            DdgiTraceBackend::HardwareRayQuery,
+            true,
+        );
+        assert_eq!(
+            feat_diag.fallback_reason,
+            Some(DdgiFallbackReason::MissingFeature)
+        );
+
+        let explicit_sw =
+            resolve_ddgi_trace_backend_from_caps(caps, true, DdgiTraceBackend::ComputeBvh, true);
+        assert_eq!(explicit_sw.active, DdgiTraceBackend::ComputeBvh);
+        assert_eq!(
+            explicit_sw.fallback_reason,
+            Some(DdgiFallbackReason::RequestedComputeBvh)
+        );
+        assert!(!explicit_sw.as_allocated);
+    }
 }

@@ -118,6 +118,8 @@ pub use shader_toolchain::{
 pub use skinning::{DEFAULT_SKIN_RING_LEN, SkinningPalettePool, skin_vertex_input_descriptions};
 pub use texture::{TextureRgba8, TextureStore};
 pub use vk_helpers::{
-    BufferBarrierDesc, DeviceContext, ImageBarrierDesc, ImageSubresourceBarrierDesc,
-    cmd_pipeline_buffer_barriers, cmd_transition_image_subresource, resolve_msaa_sample_count,
+    BufferBarrierDesc, DdgiBackendDiagnostics, DdgiFallbackReason, DdgiTraceBackend, DeviceContext,
+    ImageBarrierDesc, ImageSubresourceBarrierDesc, RayQueryCapabilities,
+    cmd_pipeline_buffer_barriers, cmd_transition_image_subresource, probe_ray_query_capabilities,
+    resolve_ddgi_trace_backend_from_caps, resolve_msaa_sample_count,
 };
