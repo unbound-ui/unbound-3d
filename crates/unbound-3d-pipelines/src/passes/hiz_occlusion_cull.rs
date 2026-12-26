@@ -5,11 +5,11 @@ use glam::{Mat4, Vec3, Vec4};
 use serde::{Deserialize, Serialize};
 use unbound_3d_core::SurfaceShadingFlags;
 use unbound_3d_render::{
-    BindlessBufferHandle, CanvasId, ComputePipelineDesc, DispatchComputeCommand, MeshId,
-    PassBufferAccess, PassBufferBinding, PassCommand, PassDesc, PassKind, PassResourceAccess,
-    PassResourceBinding, RenderError, RenderResult, ShaderBindingDesc, ShaderBindingKind,
-    ShaderModuleDesc, ShaderPipelineDesc, ShaderPipelineHandle, ShaderReflectionDesc, ShaderStage,
-    StrategyFramePlan,
+    BindlessBufferHandle, CanvasId, CanvasLifetime, ComputePipelineDesc, DispatchComputeCommand,
+    MeshId, PassBufferAccess, PassBufferBinding, PassCommand, PassDesc, PassKind,
+    PassResourceAccess, PassResourceBinding, RenderError, RenderResult, ShaderBindingDesc,
+    ShaderBindingKind, ShaderModuleDesc, ShaderPipelineDesc, ShaderPipelineHandle,
+    ShaderReflectionDesc, ShaderStage, StrategyFramePlan,
 };
 
 use crate::passes::depth_normal_prepass::{
@@ -17,11 +17,13 @@ use crate::passes::depth_normal_prepass::{
     DepthNormalPrepassTarget,
 };
 use crate::passes::hiz_occlusion_cull_spv::{
-    HIZ_OCCLUSION_CULL_PASS1_COMP_SPV, HIZ_OCCLUSION_CULL_PASS2_COMP_SPV,
+    HIZ_OCCLUSION_CULL_MDI_COMPACT_COMP_SPV, HIZ_OCCLUSION_CULL_PASS1_COMP_SPV,
+    HIZ_OCCLUSION_CULL_PASS2_COMP_SPV,
 };
 use crate::passes::hiz_pyramid::{HiZPyramidConfig, HiZPyramidOutputs, HiZPyramidPart};
 
 pub const HIZ_CULL_WORKGROUP_SIZE: [u32; 3] = [64, 1, 1];
+pub const MDI_BATCH_COUNTER_STRIDE_WORDS: u32 = 4;
 pub const HIZ_CULL_MAX_CI_SMOKE_INSTANCES: u32 = 4_096;
 pub const INVALID_HIZ_CULL_HANDLE: u32 = u32::MAX;
 
@@ -75,6 +77,428 @@ const _: () = {
     assert!(offset_of!(GpuMeshDrawTemplate, vertex_offset) == 12);
     assert!(offset_of!(GpuMeshDrawTemplate, first_instance) == 16);
 };
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
+pub struct DrawIndexedIndirectCommand {
+    pub index_count: u32,
+    pub instance_count: u32,
+    pub first_index: u32,
+    pub vertex_offset: i32,
+    pub first_instance: u32,
+}
+
+const _: () = {
+    assert!(size_of::<DrawIndexedIndirectCommand>() == 20);
+    assert!(
+        size_of::<DrawIndexedIndirectCommand>() == size_of::<ash::vk::DrawIndexedIndirectCommand>()
+    );
+    assert!(offset_of!(DrawIndexedIndirectCommand, index_count) == 0);
+    assert!(offset_of!(DrawIndexedIndirectCommand, instance_count) == 4);
+    assert!(offset_of!(DrawIndexedIndirectCommand, first_index) == 8);
+    assert!(offset_of!(DrawIndexedIndirectCommand, vertex_offset) == 12);
+    assert!(offset_of!(DrawIndexedIndirectCommand, first_instance) == 16);
+    assert!(
+        offset_of!(DrawIndexedIndirectCommand, index_count)
+            == offset_of!(ash::vk::DrawIndexedIndirectCommand, index_count)
+    );
+    assert!(
+        offset_of!(DrawIndexedIndirectCommand, instance_count)
+            == offset_of!(ash::vk::DrawIndexedIndirectCommand, instance_count)
+    );
+    assert!(
+        offset_of!(DrawIndexedIndirectCommand, first_index)
+            == offset_of!(ash::vk::DrawIndexedIndirectCommand, first_index)
+    );
+    assert!(
+        offset_of!(DrawIndexedIndirectCommand, vertex_offset)
+            == offset_of!(ash::vk::DrawIndexedIndirectCommand, vertex_offset)
+    );
+    assert!(
+        offset_of!(DrawIndexedIndirectCommand, first_instance)
+            == offset_of!(ash::vk::DrawIndexedIndirectCommand, first_instance)
+    );
+};
+
+impl DrawIndexedIndirectCommand {
+    #[must_use]
+    pub const fn from_template(template: GpuMeshDrawTemplate, first_instance: u32) -> Self {
+        let instance_count = if template.instance_count == 0 {
+            1
+        } else {
+            template.instance_count
+        };
+        Self {
+            index_count: template.index_count,
+            instance_count,
+            first_index: template.first_index,
+            vertex_offset: template.vertex_offset,
+            first_instance,
+        }
+    }
+
+    #[must_use]
+    pub const fn to_mesh_template(self) -> GpuMeshDrawTemplate {
+        GpuMeshDrawTemplate {
+            index_count: self.index_count,
+            instance_count: self.instance_count,
+            first_index: self.first_index,
+            vertex_offset: self.vertex_offset,
+            first_instance: self.first_instance,
+        }
+    }
+
+    pub const fn to_vk(self) -> ash::vk::DrawIndexedIndirectCommand {
+        ash::vk::DrawIndexedIndirectCommand {
+            index_count: self.index_count,
+            instance_count: self.instance_count,
+            first_index: self.first_index,
+            vertex_offset: self.vertex_offset,
+            first_instance: self.first_instance,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_vk(cmd: ash::vk::DrawIndexedIndirectCommand) -> Self {
+        Self {
+            index_count: cmd.index_count,
+            instance_count: cmd.instance_count,
+            first_index: cmd.first_index,
+            vertex_offset: cmd.vertex_offset,
+            first_instance: cmd.first_instance,
+        }
+    }
+}
+
+impl From<GpuMeshDrawTemplate> for DrawIndexedIndirectCommand {
+    fn from(template: GpuMeshDrawTemplate) -> Self {
+        Self {
+            index_count: template.index_count,
+            instance_count: template.instance_count,
+            first_index: template.first_index,
+            vertex_offset: template.vertex_offset,
+            first_instance: template.first_instance,
+        }
+    }
+}
+
+impl From<DrawIndexedIndirectCommand> for GpuMeshDrawTemplate {
+    fn from(cmd: DrawIndexedIndirectCommand) -> Self {
+        cmd.to_mesh_template()
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
+pub struct GpuMdiVisibleInstanceMeta {
+    pub instance_data_idx: u32,
+    pub cull_instance_idx: u32,
+    pub material_slot: u32,
+    pub bucket_idx: u32,
+}
+
+const _: () = {
+    assert!(size_of::<GpuMdiVisibleInstanceMeta>() == 16);
+    assert!(size_of::<GpuMdiVisibleInstanceMeta>().is_multiple_of(16));
+    assert!(offset_of!(GpuMdiVisibleInstanceMeta, instance_data_idx) == 0);
+    assert!(offset_of!(GpuMdiVisibleInstanceMeta, cull_instance_idx) == 4);
+    assert!(offset_of!(GpuMdiVisibleInstanceMeta, material_slot) == 8);
+    assert!(offset_of!(GpuMdiVisibleInstanceMeta, bucket_idx) == 12);
+};
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct GpuMdiBatchCounters {
+    pub draw_count: u32,
+    pub overflow_count: u32,
+    pub frustum_passed_count: u32,
+    pub occluded_count: u32,
+}
+
+const _: () = {
+    assert!(size_of::<GpuMdiBatchCounters>() == 16);
+    assert!(size_of::<GpuMdiBatchCounters>().is_multiple_of(16));
+    assert!(size_of::<GpuMdiBatchCounters>() == (MDI_BATCH_COUNTER_STRIDE_WORDS as usize) * 4);
+    assert!(offset_of!(GpuMdiBatchCounters, draw_count) == 0);
+    assert!(offset_of!(GpuMdiBatchCounters, overflow_count) == 4);
+    assert!(offset_of!(GpuMdiBatchCounters, frustum_passed_count) == 8);
+    assert!(offset_of!(GpuMdiBatchCounters, occluded_count) == 12);
+};
+
+impl GpuMdiBatchCounters {
+    #[must_use]
+    pub const fn effective_draw_count(self, max_draws: u32) -> u32 {
+        if self.draw_count > max_draws {
+            max_draws
+        } else {
+            self.draw_count
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct MdiCompactionParamsGpu {
+    pub hiz_view_proj: [[f32; 4]; 4],
+    pub frustum_view_proj: [[f32; 4]; 4],
+    pub viewport_width: u32,
+    pub viewport_height: u32,
+    pub hiz_mip_count: u32,
+    pub instance_count: u32,
+    pub instances_buf_handle: u32,
+    pub templates_buf_handle: u32,
+    pub buckets_buf_handle: u32,
+    pub indirect_cmds_buf_handle: u32,
+    pub batch_counters_buf_handle: u32,
+    pub visible_meta_buf_handle: u32,
+    pub visibility_bitset_buf_handle: u32,
+    pub frustum_bitset_buf_handle: u32,
+    pub hiz_tex_handle: u32,
+    pub hiz_sampler_handle: u32,
+    pub history_valid: u32,
+    pub layer_mask_filter: u32,
+    pub batch_count: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+    pub _pad2: u32,
+}
+
+const _: () = {
+    assert!(size_of::<MdiCompactionParamsGpu>() == 208);
+    assert!(size_of::<MdiCompactionParamsGpu>().is_multiple_of(16));
+    assert!(offset_of!(MdiCompactionParamsGpu, hiz_view_proj) == 0);
+    assert!(offset_of!(MdiCompactionParamsGpu, frustum_view_proj) == 64);
+    assert!(offset_of!(MdiCompactionParamsGpu, viewport_width) == 128);
+    assert!(offset_of!(MdiCompactionParamsGpu, viewport_height) == 132);
+    assert!(offset_of!(MdiCompactionParamsGpu, hiz_mip_count) == 136);
+    assert!(offset_of!(MdiCompactionParamsGpu, instance_count) == 140);
+    assert!(offset_of!(MdiCompactionParamsGpu, instances_buf_handle) == 144);
+    assert!(offset_of!(MdiCompactionParamsGpu, templates_buf_handle) == 148);
+    assert!(offset_of!(MdiCompactionParamsGpu, buckets_buf_handle) == 152);
+    assert!(offset_of!(MdiCompactionParamsGpu, indirect_cmds_buf_handle) == 156);
+    assert!(offset_of!(MdiCompactionParamsGpu, batch_counters_buf_handle) == 160);
+    assert!(offset_of!(MdiCompactionParamsGpu, visible_meta_buf_handle) == 164);
+    assert!(offset_of!(MdiCompactionParamsGpu, visibility_bitset_buf_handle) == 168);
+    assert!(offset_of!(MdiCompactionParamsGpu, frustum_bitset_buf_handle) == 172);
+    assert!(offset_of!(MdiCompactionParamsGpu, hiz_tex_handle) == 176);
+    assert!(offset_of!(MdiCompactionParamsGpu, hiz_sampler_handle) == 180);
+    assert!(offset_of!(MdiCompactionParamsGpu, history_valid) == 184);
+    assert!(offset_of!(MdiCompactionParamsGpu, layer_mask_filter) == 188);
+    assert!(offset_of!(MdiCompactionParamsGpu, batch_count) == 192);
+    assert!(offset_of!(MdiCompactionParamsGpu, _pad0) == 196);
+    assert!(offset_of!(MdiCompactionParamsGpu, _pad1) == 200);
+    assert!(offset_of!(MdiCompactionParamsGpu, _pad2) == 204);
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MdiBatchMeta {
+    pub mesh_id: MeshId,
+    pub pipeline: ShaderPipelineHandle,
+    pub cmd_offset: u32,
+    pub max_draws: u32,
+    pub counter_index: u32,
+}
+
+impl MdiBatchMeta {
+    #[must_use]
+    pub const fn count_word_offset(self) -> u32 {
+        self.counter_index
+            .saturating_mul(MDI_BATCH_COUNTER_STRIDE_WORDS)
+    }
+
+    #[must_use]
+    pub const fn to_indirect_bucket(
+        self,
+        indirect_buffer: BindlessBufferHandle,
+        batch_counters_buffer: BindlessBufferHandle,
+    ) -> DepthNormalIndirectBucket {
+        DepthNormalIndirectBucket {
+            mesh_id: self.mesh_id,
+            indirect_buffer,
+            indirect_offset_bytes: (self.cmd_offset as u64)
+                * (size_of::<DrawIndexedIndirectCommand>() as u64),
+            count_buffer: batch_counters_buffer,
+            count_offset_bytes: (self.counter_index as u64)
+                * (size_of::<GpuMdiBatchCounters>() as u64),
+            max_draw_count: self.max_draws,
+            stride_bytes: size_of::<DrawIndexedIndirectCommand>() as u32,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MdiCompactionPlan {
+    pub batches: Vec<MdiBatchMeta>,
+    pub gpu_buckets: Vec<GpuHiZCullBucket>,
+    pub instances: Vec<GpuCullInstance>,
+    pub total_cmd_capacity: u32,
+}
+
+#[must_use]
+pub fn build_mdi_compaction_plan(inputs: &[HiZCullInstanceInput]) -> MdiCompactionPlan {
+    let base = build_hiz_cull_buckets(inputs);
+    let mut batches = Vec::with_capacity(base.buckets.len());
+    let mut gpu_buckets = Vec::with_capacity(base.buckets.len());
+
+    for (batch_idx, bucket) in base.buckets.iter().enumerate() {
+        let counter_index = batch_idx as u32;
+        let meta = MdiBatchMeta {
+            mesh_id: bucket.mesh_id,
+            pipeline: bucket.pipeline,
+            cmd_offset: bucket.cmd_offset,
+            max_draws: bucket.max_draws,
+            counter_index,
+        };
+        batches.push(meta);
+        gpu_buckets.push(GpuHiZCullBucket {
+            cmd_offset: meta.cmd_offset,
+            max_draws: meta.max_draws,
+            count_offset: meta.count_word_offset(),
+            _pad: 0,
+        });
+    }
+
+    MdiCompactionPlan {
+        batches,
+        gpu_buckets,
+        instances: base.instances,
+        total_cmd_capacity: base.total_cmd_capacity,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MdiCompactionBufferSet {
+    pub params_buf: BindlessBufferHandle,
+    pub instances_buf: BindlessBufferHandle,
+    pub templates_buf: BindlessBufferHandle,
+    pub buckets_buf: BindlessBufferHandle,
+    pub indirect_cmds_buf: BindlessBufferHandle,
+    pub batch_counters_buf: BindlessBufferHandle,
+    pub visible_meta_buf: Option<BindlessBufferHandle>,
+    pub visibility_bitset_buf: Option<BindlessBufferHandle>,
+    pub frustum_bitset_buf: Option<BindlessBufferHandle>,
+}
+
+impl MdiCompactionBufferSet {
+    pub fn validate(&self) -> RenderResult<()> {
+        let required = [
+            ("params_buf", self.params_buf),
+            ("instances_buf", self.instances_buf),
+            ("templates_buf", self.templates_buf),
+            ("buckets_buf", self.buckets_buf),
+            ("indirect_cmds_buf", self.indirect_cmds_buf),
+            ("batch_counters_buf", self.batch_counters_buf),
+        ];
+        for (label, handle) in required {
+            if !handle.is_valid() {
+                return Err(RenderError::InvalidInput(format!(
+                    "MdiCompactionBufferSet.{label} must be a valid BindlessBufferHandle"
+                )));
+            }
+        }
+        let optional = [
+            ("visible_meta_buf", self.visible_meta_buf),
+            ("visibility_bitset_buf", self.visibility_bitset_buf),
+            ("frustum_bitset_buf", self.frustum_bitset_buf),
+        ];
+        for (label, maybe_handle) in optional {
+            if let Some(handle) = maybe_handle
+                && !handle.is_valid()
+            {
+                return Err(RenderError::InvalidInput(format!(
+                    "MdiCompactionBufferSet.{label} must be a valid BindlessBufferHandle when provided"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MdiCpuCompactionBatch {
+    pub counters: GpuMdiBatchCounters,
+    pub commands: Vec<DrawIndexedIndirectCommand>,
+    pub visible_meta: Vec<GpuMdiVisibleInstanceMeta>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MdiCpuCompactionResult {
+    pub batches: Vec<MdiCpuCompactionBatch>,
+}
+
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn evaluate_mdi_compaction_cpu(
+    instances: &[GpuCullInstance],
+    templates: &[GpuMeshDrawTemplate],
+    buckets: &[GpuHiZCullBucket],
+    frustum_view_proj: [[f32; 4]; 4],
+    hiz_view_proj: [[f32; 4]; 4],
+    hiz_mips: &[(&[f32], u32, u32)],
+    viewport_width: u32,
+    viewport_height: u32,
+    history_valid: bool,
+    layer_mask_filter: u32,
+) -> MdiCpuCompactionResult {
+    let mut batches: Vec<MdiCpuCompactionBatch> = buckets
+        .iter()
+        .map(|_| MdiCpuCompactionBatch {
+            counters: GpuMdiBatchCounters::default(),
+            commands: Vec::new(),
+            visible_meta: Vec::new(),
+        })
+        .collect();
+
+    for (idx, inst) in instances.iter().enumerate() {
+        let bidx = inst.bucket_idx as usize;
+        if bidx >= buckets.len() {
+            continue;
+        }
+        if layer_mask_filter != u32::MAX && (inst.layer_mask_low32 & layer_mask_filter) == 0 {
+            continue;
+        }
+        let decision = evaluate_hiz_cull_cpu(
+            inst,
+            frustum_view_proj,
+            hiz_view_proj,
+            hiz_mips,
+            viewport_width,
+            viewport_height,
+            history_valid,
+        );
+        if !decision.frustum_visible {
+            continue;
+        }
+        let batch = &mut batches[bidx];
+        batch.counters.frustum_passed_count = batch.counters.frustum_passed_count.saturating_add(1);
+        if decision.occluded {
+            batch.counters.occluded_count = batch.counters.occluded_count.saturating_add(1);
+            continue;
+        }
+        let local_idx = batch.counters.draw_count;
+        batch.counters.draw_count = batch.counters.draw_count.saturating_add(1);
+        if local_idx < buckets[bidx].max_draws {
+            if let Some(&template) = templates.get(inst.mesh_template_id as usize) {
+                batch
+                    .commands
+                    .push(DrawIndexedIndirectCommand::from_template(
+                        template,
+                        inst.instance_data_idx,
+                    ));
+                batch.visible_meta.push(GpuMdiVisibleInstanceMeta {
+                    instance_data_idx: inst.instance_data_idx,
+                    cull_instance_idx: idx as u32,
+                    material_slot: inst.material_slot,
+                    bucket_idx: inst.bucket_idx,
+                });
+            }
+        } else {
+            batch.counters.overflow_count = batch.counters.overflow_count.saturating_add(1);
+        }
+    }
+
+    MdiCpuCompactionResult { batches }
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
@@ -637,6 +1061,11 @@ impl HiZOcclusionCullPart {
     }
 
     #[must_use]
+    pub const fn mdi_compact_shader_spirv() -> &'static [u32] {
+        HIZ_OCCLUSION_CULL_MDI_COMPACT_COMP_SPV
+    }
+
+    #[must_use]
     pub const fn dispatch_groups(instance_count: u32) -> [u32; 3] {
         [instance_count.div_ceil(HIZ_CULL_WORKGROUP_SIZE[0]), 1, 1]
     }
@@ -982,6 +1411,127 @@ impl HiZOcclusionCullPart {
             hiz_final,
         }))
     }
+
+    pub fn attach_mdi_compaction_pass(
+        &self,
+        plan: &mut StrategyFramePlan,
+        pass_name: impl Into<String>,
+        buffers: &MdiCompactionBufferSet,
+        hiz_canvas: Option<CanvasId>,
+        instance_count: u32,
+    ) -> RenderResult<Option<HiZCullPassOutputs>> {
+        if !self.config.enabled {
+            return Ok(None);
+        }
+        let pass_name = pass_name.into();
+        if pass_name.is_empty() {
+            return Err(RenderError::InvalidInput(
+                "attach_mdi_compaction_pass requires a non-empty pass_name".to_owned(),
+            ));
+        }
+        buffers.validate()?;
+
+        let mut accesses = Vec::new();
+        if let Some(hiz_id) = hiz_canvas {
+            if !hiz_id.is_valid() {
+                return Err(RenderError::InvalidInput(
+                    "hiz_canvas must be a valid CanvasId when provided".to_owned(),
+                ));
+            }
+            let access = match plan.canvases.get(hiz_id.raw() as usize) {
+                Some(desc) if desc.lifetime == CanvasLifetime::History => {
+                    PassResourceAccess::HistoryPreviousRead
+                }
+                _ => PassResourceAccess::SampledRead,
+            };
+            accesses.push(PassResourceBinding {
+                canvas: hiz_id,
+                access,
+            });
+        }
+
+        let push_size = size_of::<HiZCullPushConstants>() as u32;
+        let pipeline = plan.add_pipeline(ShaderPipelineDesc::compute(ComputePipelineDesc {
+            compute_shader: ShaderModuleDesc {
+                stage: ShaderStage::Compute,
+                entry_point: "main".to_owned(),
+                spirv_words: HIZ_OCCLUSION_CULL_MDI_COMPACT_COMP_SPV.to_vec(),
+                source_label: "hiz_occlusion_cull_mdi_compact.comp".to_owned(),
+                reflection: ShaderReflectionDesc {
+                    push_constant_size: push_size,
+                    workgroup_size: HIZ_CULL_WORKGROUP_SIZE,
+                    bindings: Self::bindless_cull_bindings(),
+                },
+            },
+            push_constant_size: push_size,
+            workgroup_size: HIZ_CULL_WORKGROUP_SIZE,
+        }));
+
+        let mut buffer_accesses = vec![
+            PassBufferBinding::whole(buffers.params_buf, PassBufferAccess::ShaderRead),
+            PassBufferBinding::whole(buffers.instances_buf, PassBufferAccess::ShaderRead),
+            PassBufferBinding::whole(buffers.templates_buf, PassBufferAccess::ShaderRead),
+            PassBufferBinding::whole(buffers.buckets_buf, PassBufferAccess::ShaderRead),
+            PassBufferBinding::whole(buffers.indirect_cmds_buf, PassBufferAccess::ShaderWrite),
+            PassBufferBinding::whole(
+                buffers.batch_counters_buf,
+                PassBufferAccess::ShaderReadWrite,
+            ),
+        ];
+        if let Some(visible_meta_buf) = buffers.visible_meta_buf {
+            buffer_accesses.push(PassBufferBinding::whole(
+                visible_meta_buf,
+                PassBufferAccess::ShaderWrite,
+            ));
+        }
+        if let Some(visibility_bitset_buf) = buffers.visibility_bitset_buf {
+            buffer_accesses.push(PassBufferBinding::whole(
+                visibility_bitset_buf,
+                PassBufferAccess::ShaderReadWrite,
+            ));
+        }
+        if let Some(frustum_bitset_buf) = buffers.frustum_bitset_buf {
+            buffer_accesses.push(PassBufferBinding::whole(
+                frustum_bitset_buf,
+                PassBufferAccess::ShaderReadWrite,
+            ));
+        }
+
+        let push = HiZCullPushConstants {
+            params_buf_handle: buffers.params_buf.raw(),
+            pass_index: 0,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        let dispatch_groups = Self::dispatch_groups(instance_count);
+        let commands = if dispatch_groups[0] > 0 {
+            vec![PassCommand::DispatchCompute(DispatchComputeCommand {
+                pipeline,
+                push_constants: bytemuck::bytes_of(&push).to_vec(),
+                group_count: dispatch_groups,
+            })]
+        } else {
+            Vec::new()
+        };
+
+        plan.add_pass(PassDesc {
+            name: pass_name.clone(),
+            kind: PassKind::Compute,
+            accesses,
+            buffer_accesses,
+            color_attachments: Vec::new(),
+            depth_stencil_attachment: None,
+            side_effect: self.config.side_effect,
+            capture_output: self.config.capture_output,
+            commands,
+        });
+
+        Ok(Some(HiZCullPassOutputs {
+            pass_name,
+            pipeline,
+            dispatch_groups,
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -994,9 +1544,11 @@ mod tests {
     };
 
     use super::{
-        CULL_FLAG_DISABLE_OCCLUSION, GpuCullInstance, HiZCullBufferSet, HiZCullInstanceInput,
-        HiZOcclusionCullConfig, HiZOcclusionCullPart, build_hiz_cull_buckets,
-        evaluate_hiz_cull_cpu, hiz_cull_bitset_u32_words,
+        CULL_FLAG_DISABLE_OCCLUSION, DrawIndexedIndirectCommand, GpuCullInstance,
+        GpuMeshDrawTemplate, HiZCullBufferSet, HiZCullInstanceInput, HiZOcclusionCullConfig,
+        HiZOcclusionCullPart, MDI_BATCH_COUNTER_STRIDE_WORDS, MdiCompactionBufferSet,
+        build_hiz_cull_buckets, build_mdi_compaction_plan, evaluate_hiz_cull_cpu,
+        evaluate_mdi_compaction_cpu, hiz_cull_bitset_u32_words,
     };
     use crate::passes::depth_normal_prepass::{DepthNormalPrepassConfig, DepthNormalPrepassPart};
 
@@ -1170,6 +1722,173 @@ mod tests {
             out.prepass_pass2.depth_canvas
         );
         assert_ne!(out.hiz_mid.hiz_canvas, out.hiz_final.hiz_canvas);
+        assert!(plan.validate().is_ok());
+    }
+
+    #[test]
+    fn mdi_command_binary_equivalence_and_compaction_plan() {
+        let template = GpuMeshDrawTemplate {
+            index_count: 36,
+            instance_count: 0,
+            first_index: 12,
+            vertex_offset: -4,
+            first_instance: 0,
+        };
+        let cmd = DrawIndexedIndirectCommand::from_template(template, 7);
+        assert_eq!(cmd.index_count, 36);
+        assert_eq!(cmd.instance_count, 1);
+        assert_eq!(cmd.first_index, 12);
+        assert_eq!(cmd.vertex_offset, -4);
+        assert_eq!(cmd.first_instance, 7);
+        let vk_cmd = cmd.to_vk();
+        assert_eq!(DrawIndexedIndirectCommand::from_vk(vk_cmd), cmd);
+
+        let inputs = vec![
+            HiZCullInstanceInput {
+                mesh_id: MeshId::new(2),
+                pipeline: ShaderPipelineHandle::new(0),
+                instance: sample_instance(10, [-1.0; 3], [1.0; 3]),
+            },
+            HiZCullInstanceInput {
+                mesh_id: MeshId::new(1),
+                pipeline: ShaderPipelineHandle::new(0),
+                instance: sample_instance(20, [-1.0; 3], [1.0; 3]),
+            },
+            HiZCullInstanceInput {
+                mesh_id: MeshId::new(2),
+                pipeline: ShaderPipelineHandle::new(0),
+                instance: sample_instance(30, [-1.0; 3], [1.0; 3]),
+            },
+        ];
+        let mdi_plan = build_mdi_compaction_plan(&inputs);
+        assert_eq!(mdi_plan.batches.len(), 2);
+        assert_eq!(mdi_plan.gpu_buckets.len(), 2);
+        assert_eq!(mdi_plan.total_cmd_capacity, 3);
+        assert_eq!(mdi_plan.batches[0].counter_index, 0);
+        assert_eq!(mdi_plan.gpu_buckets[0].count_offset, 0);
+        assert_eq!(mdi_plan.batches[1].counter_index, 1);
+        assert_eq!(
+            mdi_plan.gpu_buckets[1].count_offset,
+            MDI_BATCH_COUNTER_STRIDE_WORDS
+        );
+
+        let indirect_bucket = mdi_plan.batches[1]
+            .to_indirect_bucket(BindlessBufferHandle::new(5), BindlessBufferHandle::new(6));
+        assert_eq!(indirect_bucket.indirect_offset_bytes, 20);
+        assert_eq!(indirect_bucket.count_offset_bytes, 16);
+        assert_eq!(indirect_bucket.stride_bytes, 20);
+        assert_eq!(indirect_bucket.max_draw_count, 2);
+    }
+
+    #[test]
+    fn mdi_cpu_compaction_matches_frustum_hiz_and_layer_filter() {
+        let cam = unbound_3d_core::CameraState {
+            position: [0.0, 0.0, 5.0],
+            target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            near: 0.1,
+            far: 100.0,
+            projection: unbound_3d_core::CameraProjection::Perspective {
+                fov_y_rad: 60.0_f32.to_radians(),
+            },
+        };
+        let vp = unbound_3d_render::math::camera_view_proj(&cam, 1.0);
+        let hiz_full = vec![0.5_f32; 16 * 16];
+        let mips: Vec<(&[f32], u32, u32)> = vec![(&hiz_full, 16, 16)];
+
+        let visible_near = sample_instance(100, [-0.5, -0.5, 4.7], [0.5, 0.5, 4.85]);
+        let occluded_far = sample_instance(101, [-0.5, -0.5, -5.0], [0.5, 0.5, -4.0]);
+        let frustum_out = sample_instance(102, [50.0, 50.0, -2.0], [51.0, 51.0, -1.0]);
+        let mut wrong_layer = sample_instance(103, [-0.5, -0.5, 4.7], [0.5, 0.5, 4.85]);
+        wrong_layer.layer_mask_low32 = 2;
+
+        let inputs = vec![
+            HiZCullInstanceInput {
+                mesh_id: MeshId::new(1),
+                pipeline: ShaderPipelineHandle::new(0),
+                instance: visible_near,
+            },
+            HiZCullInstanceInput {
+                mesh_id: MeshId::new(1),
+                pipeline: ShaderPipelineHandle::new(0),
+                instance: occluded_far,
+            },
+            HiZCullInstanceInput {
+                mesh_id: MeshId::new(1),
+                pipeline: ShaderPipelineHandle::new(0),
+                instance: frustum_out,
+            },
+            HiZCullInstanceInput {
+                mesh_id: MeshId::new(1),
+                pipeline: ShaderPipelineHandle::new(0),
+                instance: wrong_layer,
+            },
+        ];
+        let mdi_plan = build_mdi_compaction_plan(&inputs);
+        let templates = [GpuMeshDrawTemplate {
+            index_count: 36,
+            instance_count: 1,
+            first_index: 0,
+            vertex_offset: 0,
+            first_instance: 0,
+        }];
+        let res = evaluate_mdi_compaction_cpu(
+            &mdi_plan.instances,
+            &templates,
+            &mdi_plan.gpu_buckets,
+            vp,
+            vp,
+            &mips,
+            16,
+            16,
+            true,
+            1,
+        );
+        assert_eq!(res.batches.len(), 1);
+        let b = &res.batches[0];
+        assert_eq!(b.counters.frustum_passed_count, 2);
+        assert_eq!(b.counters.occluded_count, 1);
+        assert_eq!(b.counters.draw_count, 1);
+        assert_eq!(b.counters.overflow_count, 0);
+        assert_eq!(b.commands.len(), 1);
+        assert_eq!(b.commands[0].first_instance, 100);
+        assert_eq!(b.visible_meta.len(), 1);
+        assert_eq!(b.visible_meta[0].instance_data_idx, 100);
+    }
+
+    #[test]
+    fn mdi_compaction_pass_builds_valid_frame_plan() {
+        let mut plan = StrategyFramePlan::new(CanvasDesc {
+            name: "output_color".to_owned(),
+            format: CanvasFormat::Rgba8Unorm,
+            dimension: CanvasDimension::D2,
+            extent: CanvasExtent::FULL_VIEWPORT,
+            msaa_samples: 1,
+            mip_levels: 1,
+            lifetime: CanvasLifetime::Transient,
+            usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::TRANSFER_SRC,
+        });
+        let cull =
+            HiZOcclusionCullPart::new(HiZOcclusionCullConfig::standard()).expect("valid hiz cull");
+        assert!(!HiZOcclusionCullPart::mdi_compact_shader_spirv().is_empty());
+
+        let buffers = MdiCompactionBufferSet {
+            params_buf: BindlessBufferHandle::new(0),
+            instances_buf: BindlessBufferHandle::new(1),
+            templates_buf: BindlessBufferHandle::new(2),
+            buckets_buf: BindlessBufferHandle::new(3),
+            indirect_cmds_buf: BindlessBufferHandle::new(4),
+            batch_counters_buf: BindlessBufferHandle::new(5),
+            visible_meta_buf: Some(BindlessBufferHandle::new(6)),
+            visibility_bitset_buf: Some(BindlessBufferHandle::new(7)),
+            frustum_bitset_buf: Some(BindlessBufferHandle::new(8)),
+        };
+        let out = cull
+            .attach_mdi_compaction_pass(&mut plan, "hiz_mdi_compact", &buffers, None, 128)
+            .expect("attach mdi compaction pass")
+            .expect("enabled mdi pass");
+        assert_eq!(out.pass_name, "hiz_mdi_compact");
+        assert_eq!(out.dispatch_groups, [2, 1, 1]);
         assert!(plan.validate().is_ok());
     }
 }
