@@ -1,6 +1,7 @@
 import unbound.bindless;
 import unbound.camera;
 import unbound.csm_shadow;
+import unbound.gi;
 import unbound.height_fog;
 import unbound.lighting;
 import unbound.volumetric_fog;
@@ -16,6 +17,21 @@ struct InjectPushConstants {
     uint4 buf_handles;
     uint4 aux_handles;
     uint4 extra_handles;
+};
+
+static const uint VOL_FOG_FLAG_USE_DDGI = 1u << 4u;
+static const uint DDGI_COUPLING_FLAG_VALID = 1u << 0u;
+static const uint DDGI_COUPLING_FLAG_HAS_PROBE_META = 1u << 1u;
+
+struct VolumetricFogDdgiCouplingParams {
+    uint volume_params_buf_handle;
+    uint probe_meta_buf_handle;
+    uint irradiance_tex_handle;
+    uint visibility_tex_handle;
+    uint linear_sampler_handle;
+    uint flags;
+    float gi_indirect_weight;
+    float _pad0;
 };
 
 [[vk::push_constant]] InjectPushConstants pc;
@@ -41,6 +57,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
     uint shadow_sampler = pc.extra_handles.x;
     uint history_prev_tex = pc.extra_handles.y;
     uint noise_tex = pc.extra_handles.z;
+    uint ddgi_coupling_buf = pc.extra_handles.w;
 
     if (!is_valid_handle(cam_buf) || !is_valid_handle(fog_buf) || !is_valid_handle(dst_rw3d)) {
         return;
@@ -149,6 +166,89 @@ void main(uint3 tid : SV_DispatchThreadID) {
             float phase = volumetric_fog_henyey_greenstein(cos_theta, phase_g);
             inscatter += s.radiance * phase;
             used_local += 1u;
+        }
+    }
+
+    if ((fog_p.handle_and_flags.w & VOL_FOG_FLAG_USE_DDGI) != 0u
+        && is_valid_handle(ddgi_coupling_buf)) {
+        VolumetricFogDdgiCouplingParams ddgi = g_buffers[NonUniformResourceIndex(ddgi_coupling_buf)]
+            .Load<VolumetricFogDdgiCouplingParams>(0);
+        float gi_weight = clamp(ddgi.gi_indirect_weight, 0.0, 4.0);
+        bool ddgi_valid = (ddgi.flags & DDGI_COUPLING_FLAG_VALID) != 0u
+            && is_valid_handle(ddgi.volume_params_buf_handle)
+            && is_valid_handle(ddgi.irradiance_tex_handle)
+            && is_valid_handle(ddgi.visibility_tex_handle)
+            && is_valid_handle(ddgi.linear_sampler_handle)
+            && isfinite(gi_weight)
+            && gi_weight > 0.0;
+        if (ddgi_valid) {
+            ByteAddressBuffer vp_buf = g_buffers[NonUniformResourceIndex(ddgi.volume_params_buf_handle)];
+            uint4 p0 = vp_buf.Load4(0u);
+            uint4 p1 = vp_buf.Load4(16u);
+            uint4 p2 = vp_buf.Load4(32u);
+            uint4 p3 = vp_buf.Load4(48u);
+
+            float3 grid_origin = asfloat(p0.xyz);
+            float3 probe_spacing = asfloat(p1.xyz);
+            uint3 probe_counts = uint3(
+                p2.x & 0x3FFu,
+                (p2.x >> 10u) & 0x3FFu,
+                (p2.x >> 20u) & 0x3FFu
+            );
+            uint3 scroll_offset = uint3(
+                p2.y & 0x3FFu,
+                (p2.y >> 10u) & 0x3FFu,
+                (p2.y >> 20u) & 0x3FFu
+            );
+            float view_bias = max(asfloat(p3.y), 0.0);
+            uint meta_handle = ((ddgi.flags & DDGI_COUPLING_FLAG_HAS_PROBE_META) != 0u)
+                ? ddgi.probe_meta_buf_handle
+                : 0xFFFFFFFFu;
+
+            float3 dir_fwd = -ray_dir;
+            float3 dir_back = ray_dir;
+            DdgiIndirectDiffuseDetail sample_fwd = eval_ddgi_indirect_diffuse_detailed(
+                g_textures_2d,
+                g_samplers,
+                g_buffers,
+                ddgi.irradiance_tex_handle,
+                ddgi.visibility_tex_handle,
+                ddgi.linear_sampler_handle,
+                meta_handle,
+                world_pos,
+                dir_fwd,
+                dir_fwd,
+                grid_origin,
+                probe_spacing,
+                probe_counts,
+                scroll_offset,
+                0.0,
+                view_bias * 0.5
+            );
+            DdgiIndirectDiffuseDetail sample_back = eval_ddgi_indirect_diffuse_detailed(
+                g_textures_2d,
+                g_samplers,
+                g_buffers,
+                ddgi.irradiance_tex_handle,
+                ddgi.visibility_tex_handle,
+                ddgi.linear_sampler_handle,
+                meta_handle,
+                world_pos,
+                dir_back,
+                dir_fwd,
+                grid_origin,
+                probe_spacing,
+                probe_counts,
+                scroll_offset,
+                0.0,
+                view_bias * 0.5
+            );
+            float3 avg_irr = 0.5 * (
+                volumetric_fog_sanitize_rgb(sample_fwd.irradiance)
+                + volumetric_fog_sanitize_rgb(sample_back.irradiance)
+            );
+            float conf = saturate(0.5 * (sample_fwd.confidence + sample_back.confidence));
+            inscatter += (avg_irr / VOL_FOG_PI) * (gi_weight * conf);
         }
     }
 

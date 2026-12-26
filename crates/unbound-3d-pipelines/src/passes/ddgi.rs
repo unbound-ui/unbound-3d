@@ -40,6 +40,13 @@ pub const DDGI_DEFAULT_HYSTERESIS: f32 = 0.90;
 pub const DDGI_SUDDEN_HYSTERESIS: f32 = 0.75;
 pub const DDGI_DEFAULT_MULTI_BOUNCE_WEIGHT: f32 = 0.85;
 pub const DDGI_DEFAULT_BACKFACE_SLEEP_RATIO: f32 = 0.25;
+pub const DDGI_DEFAULT_MIN_FRONTFACE_DISTANCE_FRACTION: f32 = 0.15;
+pub const DDGI_DEFAULT_MAX_OFFSET_FRACTION: f32 = 0.45;
+pub const DDGI_DEFAULT_RELOCATION_LERP: f32 = 0.25;
+
+pub const DDGI_IRRADIANCE_BINDING_FLAG_VALID: u32 = 1 << 0;
+pub const DDGI_IRRADIANCE_BINDING_FLAG_HAS_PROBE_META: u32 = 1 << 1;
+pub const DDGI_IRRADIANCE_BINDING_FLAG_PROBE_RELOCATION_ENABLED: u32 = 1 << 2;
 
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
@@ -126,6 +133,291 @@ const _: () = {
     assert!(offset_of!(DdgiProbeMetadata, offset_ws) == 0);
     assert!(offset_of!(DdgiProbeMetadata, state_flags) == 12);
 };
+
+impl DdgiProbeMetadata {
+    #[must_use]
+    pub const fn is_sleeping(&self) -> bool {
+        (self.state_flags & DDGI_PROBE_STATE_SLEEPING) != 0
+    }
+
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        (self.state_flags & DDGI_PROBE_STATE_ACTIVE) != 0 && !self.is_sleeping()
+    }
+
+    #[must_use]
+    pub const fn is_newly_scrolled(&self) -> bool {
+        (self.state_flags & DDGI_PROBE_STATE_NEWLY_SCROLLED) != 0
+    }
+
+    #[must_use]
+    pub fn is_offset_finite(&self) -> bool {
+        self.offset_ws.iter().all(|v| v.is_finite())
+    }
+
+    #[must_use]
+    pub fn offset_length(&self) -> f32 {
+        Vec3::from_array(self.offset_ws).length()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DdgiProbeRelocationConfig {
+    pub enabled: bool,
+    pub min_frontface_distance_fraction: f32,
+    pub max_offset_fraction: f32,
+    pub relocation_lerp: f32,
+    pub backface_sleep_ratio: f32,
+}
+
+impl Default for DdgiProbeRelocationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            min_frontface_distance_fraction: DDGI_DEFAULT_MIN_FRONTFACE_DISTANCE_FRACTION,
+            max_offset_fraction: DDGI_DEFAULT_MAX_OFFSET_FRACTION,
+            relocation_lerp: DDGI_DEFAULT_RELOCATION_LERP,
+            backface_sleep_ratio: DDGI_DEFAULT_BACKFACE_SLEEP_RATIO,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct DdgiProbeStateSummary {
+    pub total_probes: u32,
+    pub active_probes: u32,
+    pub sleeping_probes: u32,
+    pub newly_scrolled_probes: u32,
+    pub relocated_probes: u32,
+    pub max_offset_ws: f32,
+}
+
+impl DdgiProbeRelocationConfig {
+    pub fn validate(&self) -> RenderResult<()> {
+        if !self.min_frontface_distance_fraction.is_finite()
+            || self.min_frontface_distance_fraction <= 0.0
+            || self.min_frontface_distance_fraction > 1.0
+        {
+            return Err(RenderError::InvalidInput(format!(
+                "DDGI relocation min_frontface_distance_fraction must be in (0.0, 1.0], got {}",
+                self.min_frontface_distance_fraction
+            )));
+        }
+        if !self.max_offset_fraction.is_finite()
+            || !(0.0..=0.49).contains(&self.max_offset_fraction)
+        {
+            return Err(RenderError::InvalidInput(format!(
+                "DDGI relocation max_offset_fraction must be in [0.0, 0.49], got {}",
+                self.max_offset_fraction
+            )));
+        }
+        if !self.relocation_lerp.is_finite() || !(0.0..=1.0).contains(&self.relocation_lerp) {
+            return Err(RenderError::InvalidInput(format!(
+                "DDGI relocation_lerp must be in [0.0, 1.0], got {}",
+                self.relocation_lerp
+            )));
+        }
+        if !self.backface_sleep_ratio.is_finite()
+            || self.backface_sleep_ratio <= 0.0
+            || self.backface_sleep_ratio > 1.0
+        {
+            return Err(RenderError::InvalidInput(format!(
+                "DDGI relocation backface_sleep_ratio must be in (0.0, 1.0], got {}",
+                self.backface_sleep_ratio
+            )));
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn max_offset_distance(&self, probe_spacing_ws: [f32; 3]) -> f32 {
+        let min_sp = probe_spacing_ws[0]
+            .min(probe_spacing_ws[1])
+            .min(probe_spacing_ws[2])
+            .max(1e-4);
+        min_sp * self.max_offset_fraction
+    }
+
+    pub fn validate_probe_states(
+        &self,
+        metadata: &[DdgiProbeMetadata],
+        probe_spacing_ws: [f32; 3],
+    ) -> RenderResult<DdgiProbeStateSummary> {
+        self.validate()?;
+        if probe_spacing_ws.iter().any(|s| !s.is_finite() || *s <= 0.0) {
+            return Err(RenderError::InvalidInput(format!(
+                "DDGI probe_spacing_ws must be finite and positive, got {probe_spacing_ws:?}"
+            )));
+        }
+        let max_allowed = self.max_offset_distance(probe_spacing_ws) + 1e-3;
+        let known_mask =
+            DDGI_PROBE_STATE_ACTIVE | DDGI_PROBE_STATE_SLEEPING | DDGI_PROBE_STATE_NEWLY_SCROLLED;
+        let mut summary = DdgiProbeStateSummary {
+            total_probes: metadata.len() as u32,
+            ..DdgiProbeStateSummary::default()
+        };
+
+        for (idx, probe) in metadata.iter().enumerate() {
+            if !probe.is_offset_finite() {
+                return Err(RenderError::InvalidInput(format!(
+                    "DDGI probe {idx} has non-finite relocation offset {:?}",
+                    probe.offset_ws
+                )));
+            }
+            if (probe.state_flags & !known_mask) != 0 {
+                return Err(RenderError::InvalidInput(format!(
+                    "DDGI probe {idx} has unknown state flags {:#x}",
+                    probe.state_flags
+                )));
+            }
+            if (probe.state_flags & DDGI_PROBE_STATE_ACTIVE) != 0
+                && (probe.state_flags & DDGI_PROBE_STATE_SLEEPING) != 0
+            {
+                return Err(RenderError::InvalidInput(format!(
+                    "DDGI probe {idx} cannot be both ACTIVE and SLEEPING"
+                )));
+            }
+            let len = probe.offset_length();
+            if self.enabled && len > max_allowed {
+                return Err(RenderError::InvalidInput(format!(
+                    "DDGI probe {idx} offset length {len:.5} exceeds max allowed {max_allowed:.5}"
+                )));
+            }
+            if len > 1e-4 {
+                summary.relocated_probes += 1;
+            }
+            if len > summary.max_offset_ws {
+                summary.max_offset_ws = len;
+            }
+            if probe.is_sleeping() {
+                summary.sleeping_probes += 1;
+            } else if probe.is_active() {
+                summary.active_probes += 1;
+            }
+            if probe.is_newly_scrolled() {
+                summary.newly_scrolled_probes += 1;
+            }
+        }
+        Ok(summary)
+    }
+}
+
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
+pub struct GpuDdgiIrradianceBinding {
+    pub volume_params_buf_handle: u32,
+    pub probe_meta_buf_handle: u32,
+    pub irradiance_tex_handle: u32,
+    pub visibility_tex_handle: u32,
+    pub linear_sampler_handle: u32,
+    pub cascade_idx: u32,
+    pub flags: u32,
+    pub _pad0: u32,
+}
+
+const _: () = {
+    assert!(size_of::<GpuDdgiIrradianceBinding>() == 32);
+    assert!(offset_of!(GpuDdgiIrradianceBinding, volume_params_buf_handle) == 0);
+    assert!(offset_of!(GpuDdgiIrradianceBinding, probe_meta_buf_handle) == 4);
+    assert!(offset_of!(GpuDdgiIrradianceBinding, irradiance_tex_handle) == 8);
+    assert!(offset_of!(GpuDdgiIrradianceBinding, visibility_tex_handle) == 12);
+    assert!(offset_of!(GpuDdgiIrradianceBinding, linear_sampler_handle) == 16);
+    assert!(offset_of!(GpuDdgiIrradianceBinding, cascade_idx) == 20);
+    assert!(offset_of!(GpuDdgiIrradianceBinding, flags) == 24);
+    assert!(offset_of!(GpuDdgiIrradianceBinding, _pad0) == 28);
+};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DdgiIrradianceVolumeBinding {
+    pub volume_params_buf_handle: u32,
+    pub probe_meta_buf_handle: u32,
+    pub irradiance_tex_handle: u32,
+    pub visibility_tex_handle: u32,
+    pub linear_sampler_handle: u32,
+    pub cascade_idx: u32,
+    pub probe_counts: [u32; 3],
+    pub probe_spacing_ws: [f32; 3],
+    pub origin_ws: [f32; 3],
+    pub scroll_offset: [u32; 3],
+    pub normal_bias: f32,
+    pub view_bias: f32,
+    pub relocation: DdgiProbeRelocationConfig,
+    pub flags: u32,
+}
+
+impl DdgiIrradianceVolumeBinding {
+    pub fn validate(&self) -> RenderResult<()> {
+        if self.volume_params_buf_handle == DDGI_INVALID_HANDLE
+            || self.irradiance_tex_handle == DDGI_INVALID_HANDLE
+            || self.visibility_tex_handle == DDGI_INVALID_HANDLE
+            || self.linear_sampler_handle == DDGI_INVALID_HANDLE
+        {
+            return Err(RenderError::InvalidInput(
+                "DDGI irradiance volume binding requires valid volume params, atlas, and sampler handles".to_owned(),
+            ));
+        }
+        if self.probe_counts.iter().any(|&c| !(2..=1023).contains(&c)) {
+            return Err(RenderError::InvalidInput(format!(
+                "DDGI probe_counts must be in [2, 1023] per axis, got {:?}",
+                self.probe_counts
+            )));
+        }
+        if self
+            .probe_spacing_ws
+            .iter()
+            .any(|&s| !s.is_finite() || s <= 0.0)
+        {
+            return Err(RenderError::InvalidInput(format!(
+                "DDGI probe_spacing_ws must be finite and positive, got {:?}",
+                self.probe_spacing_ws
+            )));
+        }
+        if self.origin_ws.iter().any(|&o| !o.is_finite()) {
+            return Err(RenderError::InvalidInput(format!(
+                "DDGI origin_ws must be finite, got {:?}",
+                self.origin_ws
+            )));
+        }
+        if !self.normal_bias.is_finite()
+            || self.normal_bias < 0.0
+            || !self.view_bias.is_finite()
+            || self.view_bias < 0.0
+        {
+            return Err(RenderError::InvalidInput(
+                "DDGI normal_bias and view_bias must be finite and non-negative".to_owned(),
+            ));
+        }
+        self.relocation.validate()?;
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn world_bounds(&self) -> ([f32; 3], [f32; 3]) {
+        let max_corner = [
+            self.origin_ws[0]
+                + (self.probe_counts[0].saturating_sub(1) as f32) * self.probe_spacing_ws[0],
+            self.origin_ws[1]
+                + (self.probe_counts[1].saturating_sub(1) as f32) * self.probe_spacing_ws[1],
+            self.origin_ws[2]
+                + (self.probe_counts[2].saturating_sub(1) as f32) * self.probe_spacing_ws[2],
+        ];
+        (self.origin_ws, max_corner)
+    }
+
+    #[must_use]
+    pub const fn to_gpu_binding(&self) -> GpuDdgiIrradianceBinding {
+        GpuDdgiIrradianceBinding {
+            volume_params_buf_handle: self.volume_params_buf_handle,
+            probe_meta_buf_handle: self.probe_meta_buf_handle,
+            irradiance_tex_handle: self.irradiance_tex_handle,
+            visibility_tex_handle: self.visibility_tex_handle,
+            linear_sampler_handle: self.linear_sampler_handle,
+            cascade_idx: self.cascade_idx,
+            flags: self.flags,
+            _pad0: 0,
+        }
+    }
+}
 
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
@@ -340,6 +632,72 @@ impl DdgiCascadeConfig {
         irr_bytes + vis_bytes + meta_bytes + ray_bytes + active_bytes
     }
 
+    pub fn validate(&self) -> RenderResult<()> {
+        if self.probe_counts.iter().any(|&c| !(2..=1023).contains(&c)) {
+            return Err(RenderError::InvalidInput(format!(
+                "DDGI cascade probe_counts must be in [2, 1023], got {:?}",
+                self.probe_counts
+            )));
+        }
+        if self
+            .probe_spacing_ws
+            .iter()
+            .any(|&s| !s.is_finite() || s <= 0.0)
+        {
+            return Err(RenderError::InvalidInput(format!(
+                "DDGI cascade probe_spacing_ws must be finite and positive, got {:?}",
+                self.probe_spacing_ws
+            )));
+        }
+        if self.origin_ws.iter().any(|&o| !o.is_finite()) {
+            return Err(RenderError::InvalidInput(format!(
+                "DDGI cascade origin_ws must be finite, got {:?}",
+                self.origin_ws
+            )));
+        }
+        if self.rays_per_probe == 0 || self.rays_per_probe > 65535 {
+            return Err(RenderError::InvalidInput(format!(
+                "DDGI cascade rays_per_probe must be in [1, 65535], got {}",
+                self.rays_per_probe
+            )));
+        }
+        if !self.max_ray_distance.is_finite() || self.max_ray_distance <= 0.0 {
+            return Err(RenderError::InvalidInput(format!(
+                "DDGI cascade max_ray_distance must be finite and positive, got {}",
+                self.max_ray_distance
+            )));
+        }
+        if !self.hysteresis.is_finite() || !(0.0..=0.999).contains(&self.hysteresis) {
+            return Err(RenderError::InvalidInput(format!(
+                "DDGI cascade hysteresis must be in [0.0, 0.999], got {}",
+                self.hysteresis
+            )));
+        }
+        if !self.multi_bounce_weight.is_finite() || !(0.0..=2.0).contains(&self.multi_bounce_weight)
+        {
+            return Err(RenderError::InvalidInput(format!(
+                "DDGI cascade multi_bounce_weight must be in [0.0, 2.0], got {}",
+                self.multi_bounce_weight
+            )));
+        }
+        if !self.backface_sleep_ratio.is_finite()
+            || self.backface_sleep_ratio <= 0.0
+            || self.backface_sleep_ratio > 1.0
+        {
+            return Err(RenderError::InvalidInput(format!(
+                "DDGI cascade backface_sleep_ratio must be in (0.0, 1.0], got {}",
+                self.backface_sleep_ratio
+            )));
+        }
+        if self.update_stride == 0 || self.update_stride > 255 {
+            return Err(RenderError::InvalidInput(format!(
+                "DDGI cascade update_stride must be in [1, 255], got {}",
+                self.update_stride
+            )));
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn min_spacing(&self) -> f32 {
         self.probe_spacing_ws[0]
@@ -406,6 +764,20 @@ impl Default for DdgiPassConfig {
             enabled: true,
             cascades: vec![DdgiCascadeConfig::standard_preset()],
         }
+    }
+}
+
+impl DdgiPassConfig {
+    pub fn validate(&self) -> RenderResult<()> {
+        if self.enabled && self.cascades.is_empty() {
+            return Err(RenderError::InvalidInput(
+                "DDGI pass config is enabled but has zero cascades".to_owned(),
+            ));
+        }
+        for cascade in &self.cascades {
+            cascade.validate()?;
+        }
+        Ok(())
     }
 }
 
@@ -833,6 +1205,58 @@ impl DdgiCascadeResources {
     #[must_use]
     pub fn probe_meta_handle(&self) -> u32 {
         self.probe_meta_buf.handle.raw()
+    }
+
+    #[must_use]
+    pub fn irradiance_volume_binding(
+        &self,
+        linear_sampler_handle: u32,
+    ) -> DdgiIrradianceVolumeBinding {
+        self.irradiance_volume_binding_with_relocation(
+            linear_sampler_handle,
+            DdgiProbeRelocationConfig {
+                backface_sleep_ratio: self.config.backface_sleep_ratio,
+                ..DdgiProbeRelocationConfig::default()
+            },
+        )
+    }
+
+    #[must_use]
+    pub fn irradiance_volume_binding_with_relocation(
+        &self,
+        linear_sampler_handle: u32,
+        relocation: DdgiProbeRelocationConfig,
+    ) -> DdgiIrradianceVolumeBinding {
+        let min_sp = self.config.min_spacing();
+        let mut flags =
+            DDGI_IRRADIANCE_BINDING_FLAG_VALID | DDGI_IRRADIANCE_BINDING_FLAG_HAS_PROBE_META;
+        if relocation.enabled {
+            flags |= DDGI_IRRADIANCE_BINDING_FLAG_PROBE_RELOCATION_ENABLED;
+        }
+        DdgiIrradianceVolumeBinding {
+            volume_params_buf_handle: self.volume_params_handle(),
+            probe_meta_buf_handle: self.probe_meta_handle(),
+            irradiance_tex_handle: self.current_irr_sampled_handle(),
+            visibility_tex_handle: self.current_vis_sampled_handle(),
+            linear_sampler_handle,
+            cascade_idx: self.cascade_idx,
+            probe_counts: self.config.probe_counts,
+            probe_spacing_ws: self.config.probe_spacing_ws,
+            origin_ws: self.config.origin_ws,
+            scroll_offset: self.scroll_offset,
+            normal_bias: 0.1 * min_sp,
+            view_bias: 0.15 * min_sp,
+            relocation,
+            flags,
+        }
+    }
+
+    pub fn validate_probe_states(
+        &self,
+        relocation: &DdgiProbeRelocationConfig,
+    ) -> RenderResult<DdgiProbeStateSummary> {
+        let metadata = self.read_probe_metadata();
+        relocation.validate_probe_states(&metadata, self.config.probe_spacing_ws)
     }
 
     #[must_use]
@@ -1725,5 +2149,103 @@ mod tests {
             .expect("attach secondary");
         assert!(!out_secondary.is_primary_viewport);
         assert_eq!(secondary_plan.passes.len(), 0);
+    }
+
+    #[test]
+    fn ddgi_relocation_config_and_probe_state_validation() {
+        let cfg = DdgiProbeRelocationConfig::default();
+        assert!(cfg.validate().is_ok());
+
+        let spacing = [0.6, 0.6, 0.6];
+        let meta = vec![
+            DdgiProbeMetadata {
+                offset_ws: [0.1, -0.05, 0.05],
+                state_flags: DDGI_PROBE_STATE_ACTIVE,
+            },
+            DdgiProbeMetadata {
+                offset_ws: [0.0, 0.0, 0.0],
+                state_flags: DDGI_PROBE_STATE_SLEEPING,
+            },
+            DdgiProbeMetadata {
+                offset_ws: [0.0, 0.0, 0.0],
+                state_flags: DDGI_PROBE_STATE_ACTIVE | DDGI_PROBE_STATE_NEWLY_SCROLLED,
+            },
+        ];
+        let summary = cfg
+            .validate_probe_states(&meta, spacing)
+            .expect("valid probe states");
+        assert_eq!(summary.total_probes, 3);
+        assert_eq!(summary.active_probes, 2);
+        assert_eq!(summary.sleeping_probes, 1);
+        assert_eq!(summary.newly_scrolled_probes, 1);
+        assert_eq!(summary.relocated_probes, 1);
+        assert!(summary.max_offset_ws <= cfg.max_offset_distance(spacing) + 1e-4);
+
+        let oversized = vec![DdgiProbeMetadata {
+            offset_ws: [0.5, 0.0, 0.0],
+            state_flags: DDGI_PROBE_STATE_ACTIVE,
+        }];
+        assert!(cfg.validate_probe_states(&oversized, spacing).is_err());
+
+        let conflicting_flags = vec![DdgiProbeMetadata {
+            offset_ws: [0.0, 0.0, 0.0],
+            state_flags: DDGI_PROBE_STATE_ACTIVE | DDGI_PROBE_STATE_SLEEPING,
+        }];
+        assert!(
+            cfg.validate_probe_states(&conflicting_flags, spacing)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn ddgi_irradiance_volume_binding_validation_and_gpu_packing() {
+        let binding = DdgiIrradianceVolumeBinding {
+            volume_params_buf_handle: 10,
+            probe_meta_buf_handle: 11,
+            irradiance_tex_handle: 12,
+            visibility_tex_handle: 13,
+            linear_sampler_handle: 14,
+            cascade_idx: 0,
+            probe_counts: [8, 4, 8],
+            probe_spacing_ws: [0.6, 0.6, 0.6],
+            origin_ws: [-2.1, 0.2, -2.1],
+            scroll_offset: [0, 0, 0],
+            normal_bias: 0.06,
+            view_bias: 0.09,
+            relocation: DdgiProbeRelocationConfig::default(),
+            flags: DDGI_IRRADIANCE_BINDING_FLAG_VALID
+                | DDGI_IRRADIANCE_BINDING_FLAG_HAS_PROBE_META
+                | DDGI_IRRADIANCE_BINDING_FLAG_PROBE_RELOCATION_ENABLED,
+        };
+        assert!(binding.validate().is_ok());
+        let (min_b, max_b) = binding.world_bounds();
+        assert_eq!(min_b, [-2.1, 0.2, -2.1]);
+        assert!((max_b[0] - 2.1).abs() < 1e-5);
+        assert!((max_b[1] - 2.0).abs() < 1e-5);
+        assert!((max_b[2] - 2.1).abs() < 1e-5);
+
+        let gpu = binding.to_gpu_binding();
+        assert_eq!(gpu.volume_params_buf_handle, 10);
+        assert_eq!(gpu.probe_meta_buf_handle, 11);
+        assert_eq!(gpu.irradiance_tex_handle, 12);
+        assert_eq!(gpu.visibility_tex_handle, 13);
+        assert_eq!(gpu.linear_sampler_handle, 14);
+
+        let mut invalid = binding;
+        invalid.irradiance_tex_handle = DDGI_INVALID_HANDLE;
+        assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn ddgi_cascade_and_pass_config_validation() {
+        assert!(DdgiCascadeConfig::standard_preset().validate().is_ok());
+        assert!(DdgiCascadeConfig::lavapipe_ci_preset().validate().is_ok());
+        assert!(DdgiPassConfig::default().validate().is_ok());
+
+        let empty_enabled = DdgiPassConfig {
+            enabled: true,
+            cascades: Vec::new(),
+        };
+        assert!(empty_enabled.validate().is_err());
     }
 }

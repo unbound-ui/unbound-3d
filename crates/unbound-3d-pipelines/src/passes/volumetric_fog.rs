@@ -13,6 +13,9 @@ use unbound_3d_render::{
     StoreOp, StrategyFramePlan, VertexInputLayout,
 };
 
+use crate::passes::ddgi::{
+    DDGI_INVALID_HANDLE, DDGI_IRRADIANCE_BINDING_FLAG_VALID, DdgiIrradianceVolumeBinding,
+};
 use crate::passes::height_fog::{HeightFogEvalCpu, eval_height_fog_cpu, eval_sky_horizon_fog_cpu};
 use crate::passes::shaders_spv::FULLSCREEN_UV_VERT_SPV;
 use crate::passes::volumetric_fog_spv::{
@@ -32,11 +35,14 @@ pub const VOLUMETRIC_FOG_DEFAULT_FAR: f32 = 120.0;
 pub const VOLUMETRIC_FOG_DEFAULT_HISTORY_WEIGHT: f32 = 0.9;
 pub const VOLUMETRIC_FOG_DEFAULT_PHASE_G: f32 = 0.5;
 pub const VOLUMETRIC_FOG_DEFAULT_EXTINCTION_SCALE: f32 = 1.0;
+pub const VOLUMETRIC_FOG_DEFAULT_GI_INDIRECT_WEIGHT: f32 = 0.0;
+pub const VOLUMETRIC_FOG_MAX_GI_INDIRECT_WEIGHT: f32 = 4.0;
 
 pub const VOLUMETRIC_FOG_FLAG_ENABLED: u32 = 1 << 0;
 pub const VOLUMETRIC_FOG_FLAG_USE_CSM: u32 = 1 << 1;
 pub const VOLUMETRIC_FOG_FLAG_USE_NOISE: u32 = 1 << 2;
 pub const VOLUMETRIC_FOG_FLAG_DISTANT_HEIGHT_FOG: u32 = 1 << 3;
+pub const VOLUMETRIC_FOG_FLAG_USE_DDGI: u32 = 1 << 4;
 pub const VOLUMETRIC_FOG_INVALID_HANDLE: u32 = u32::MAX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -181,6 +187,8 @@ pub struct VolumetricFogConfig {
     pub history_weight: f32,
     pub phase_g: f32,
     pub extinction_scale: f32,
+    #[serde(default)]
+    pub gi_indirect_weight: f32,
     pub use_csm: bool,
     pub use_noise: bool,
     pub inscatter_tint: [f32; 3],
@@ -215,6 +223,7 @@ impl VolumetricFogConfig {
             history_weight: VOLUMETRIC_FOG_DEFAULT_HISTORY_WEIGHT,
             phase_g: VOLUMETRIC_FOG_DEFAULT_PHASE_G,
             extinction_scale: VOLUMETRIC_FOG_DEFAULT_EXTINCTION_SCALE,
+            gi_indirect_weight: VOLUMETRIC_FOG_DEFAULT_GI_INDIRECT_WEIGHT,
             use_csm: tier.csm_enabled_by_default(),
             use_noise: false,
             inscatter_tint: [1.0, 1.0, 1.0],
@@ -275,6 +284,14 @@ impl VolumetricFogConfig {
                 self.extinction_scale
             )));
         }
+        if !self.gi_indirect_weight.is_finite()
+            || !(0.0..=VOLUMETRIC_FOG_MAX_GI_INDIRECT_WEIGHT).contains(&self.gi_indirect_weight)
+        {
+            return Err(RenderError::InvalidInput(format!(
+                "volumetric fog gi_indirect_weight must be in [0.0, {VOLUMETRIC_FOG_MAX_GI_INDIRECT_WEIGHT}], got {}",
+                self.gi_indirect_weight
+            )));
+        }
         if !self.transmittance_floor.is_finite() || !(0.0..=1.0).contains(&self.transmittance_floor)
         {
             return Err(RenderError::InvalidInput(format!(
@@ -306,6 +323,9 @@ impl VolumetricFogConfig {
         }
         if self.fog_mode.uses_distant_height_fog() {
             flags |= VOLUMETRIC_FOG_FLAG_DISTANT_HEIGHT_FOG;
+        }
+        if self.gi_indirect_weight > 0.0 {
+            flags |= VOLUMETRIC_FOG_FLAG_USE_DDGI;
         }
         flags
     }
@@ -412,6 +432,89 @@ pub struct VolumetricFogInjectPushConstants {
 const _: () = {
     assert!(size_of::<VolumetricFogInjectPushConstants>() == 80);
 };
+
+impl VolumetricFogInjectPushConstants {
+    #[must_use]
+    pub const fn with_ddgi_coupling_buf(mut self, ddgi_coupling_buf_handle: u32) -> Self {
+        self.extra_handles[3] = ddgi_coupling_buf_handle;
+        self
+    }
+
+    #[must_use]
+    pub const fn ddgi_coupling_buf_handle(&self) -> u32 {
+        self.extra_handles[3]
+    }
+}
+
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct VolumetricFogDdgiCouplingUniform {
+    pub volume_params_buf_handle: u32,
+    pub probe_meta_buf_handle: u32,
+    pub irradiance_tex_handle: u32,
+    pub visibility_tex_handle: u32,
+    pub linear_sampler_handle: u32,
+    pub flags: u32,
+    pub gi_indirect_weight: f32,
+    pub _pad0: f32,
+}
+
+const _: () = {
+    assert!(size_of::<VolumetricFogDdgiCouplingUniform>() == 32);
+    assert!(offset_of!(VolumetricFogDdgiCouplingUniform, volume_params_buf_handle) == 0);
+    assert!(offset_of!(VolumetricFogDdgiCouplingUniform, probe_meta_buf_handle) == 4);
+    assert!(offset_of!(VolumetricFogDdgiCouplingUniform, irradiance_tex_handle) == 8);
+    assert!(offset_of!(VolumetricFogDdgiCouplingUniform, visibility_tex_handle) == 12);
+    assert!(offset_of!(VolumetricFogDdgiCouplingUniform, linear_sampler_handle) == 16);
+    assert!(offset_of!(VolumetricFogDdgiCouplingUniform, flags) == 20);
+    assert!(offset_of!(VolumetricFogDdgiCouplingUniform, gi_indirect_weight) == 24);
+    assert!(offset_of!(VolumetricFogDdgiCouplingUniform, _pad0) == 28);
+};
+
+impl VolumetricFogDdgiCouplingUniform {
+    #[must_use]
+    pub const fn disabled() -> Self {
+        Self {
+            volume_params_buf_handle: DDGI_INVALID_HANDLE,
+            probe_meta_buf_handle: DDGI_INVALID_HANDLE,
+            irradiance_tex_handle: DDGI_INVALID_HANDLE,
+            visibility_tex_handle: DDGI_INVALID_HANDLE,
+            linear_sampler_handle: DDGI_INVALID_HANDLE,
+            flags: 0,
+            gi_indirect_weight: 0.0,
+            _pad0: 0.0,
+        }
+    }
+
+    pub fn from_ddgi_binding(
+        binding: &DdgiIrradianceVolumeBinding,
+        gi_indirect_weight: f32,
+    ) -> RenderResult<Self> {
+        binding.validate()?;
+        if !gi_indirect_weight.is_finite()
+            || !(0.0..=VOLUMETRIC_FOG_MAX_GI_INDIRECT_WEIGHT).contains(&gi_indirect_weight)
+        {
+            return Err(RenderError::InvalidInput(format!(
+                "volumetric fog gi_indirect_weight must be in [0.0, {VOLUMETRIC_FOG_MAX_GI_INDIRECT_WEIGHT}], got {gi_indirect_weight}"
+            )));
+        }
+        let flags = if gi_indirect_weight > 0.0 {
+            binding.flags | DDGI_IRRADIANCE_BINDING_FLAG_VALID
+        } else {
+            binding.flags & !DDGI_IRRADIANCE_BINDING_FLAG_VALID
+        };
+        Ok(Self {
+            volume_params_buf_handle: binding.volume_params_buf_handle,
+            probe_meta_buf_handle: binding.probe_meta_buf_handle,
+            irradiance_tex_handle: binding.irradiance_tex_handle,
+            visibility_tex_handle: binding.visibility_tex_handle,
+            linear_sampler_handle: binding.linear_sampler_handle,
+            flags,
+            gi_indirect_weight,
+            _pad0: 0.0,
+        })
+    }
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
@@ -536,6 +639,25 @@ fn sanitize_rgb(rgb: [f32; 3]) -> [f32; 3] {
         sanitize_scalar(rgb[0]),
         sanitize_scalar(rgb[1]),
         sanitize_scalar(rgb[2]),
+    ]
+}
+
+#[inline]
+#[must_use]
+pub fn volumetric_fog_ddgi_inscatter_cpu(
+    irradiance_rgb: [f32; 3],
+    confidence: f32,
+    gi_indirect_weight: f32,
+) -> [f32; 3] {
+    let safe_irr = sanitize_rgb(irradiance_rgb);
+    let safe_conf = sanitize_scalar(confidence).clamp(0.0, 1.0);
+    let safe_weight =
+        sanitize_scalar(gi_indirect_weight).clamp(0.0, VOLUMETRIC_FOG_MAX_GI_INDIRECT_WEIGHT);
+    let scale = (safe_weight * safe_conf) / core::f32::consts::PI;
+    [
+        sanitize_scalar(safe_irr[0] * scale),
+        sanitize_scalar(safe_irr[1] * scale),
+        sanitize_scalar(safe_irr[2] * scale),
     ]
 }
 
@@ -1053,5 +1175,74 @@ impl VolumetricFogPart {
             inject_dispatch_groups: inject_groups,
             integrate_dispatch_groups: integrate_groups,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::passes::ddgi::{
+        DDGI_IRRADIANCE_BINDING_FLAG_HAS_PROBE_META,
+        DDGI_IRRADIANCE_BINDING_FLAG_PROBE_RELOCATION_ENABLED, DdgiProbeRelocationConfig,
+    };
+
+    #[test]
+    fn volumetric_fog_ddgi_coupling_defaults_backward_compatible() {
+        let cfg = VolumetricFogConfig::for_tier(VolumetricFogTier::LavapipeCi);
+        assert_eq!(cfg.gi_indirect_weight, 0.0);
+        assert_eq!(cfg.flags_bits() & VOLUMETRIC_FOG_FLAG_USE_DDGI, 0);
+        assert!(cfg.validate().is_ok());
+
+        let mut enabled_cfg = cfg.clone();
+        enabled_cfg.gi_indirect_weight = 1.25;
+        assert_ne!(enabled_cfg.flags_bits() & VOLUMETRIC_FOG_FLAG_USE_DDGI, 0);
+        assert!(enabled_cfg.validate().is_ok());
+
+        let mut invalid_neg = cfg.clone();
+        invalid_neg.gi_indirect_weight = -0.1;
+        assert!(invalid_neg.validate().is_err());
+
+        let mut invalid_over = cfg;
+        invalid_over.gi_indirect_weight = VOLUMETRIC_FOG_MAX_GI_INDIRECT_WEIGHT + 0.5;
+        assert!(invalid_over.validate().is_err());
+    }
+
+    #[test]
+    fn volumetric_fog_ddgi_coupling_uniform_and_cpu_reference() {
+        let binding = DdgiIrradianceVolumeBinding {
+            volume_params_buf_handle: 21,
+            probe_meta_buf_handle: 22,
+            irradiance_tex_handle: 23,
+            visibility_tex_handle: 24,
+            linear_sampler_handle: 25,
+            cascade_idx: 0,
+            probe_counts: [8, 4, 8],
+            probe_spacing_ws: [0.6, 0.6, 0.6],
+            origin_ws: [-2.1, 0.2, -2.1],
+            scroll_offset: [0, 0, 0],
+            normal_bias: 0.06,
+            view_bias: 0.09,
+            relocation: DdgiProbeRelocationConfig::default(),
+            flags: DDGI_IRRADIANCE_BINDING_FLAG_VALID
+                | DDGI_IRRADIANCE_BINDING_FLAG_HAS_PROBE_META
+                | DDGI_IRRADIANCE_BINDING_FLAG_PROBE_RELOCATION_ENABLED,
+        };
+        let ubo = VolumetricFogDdgiCouplingUniform::from_ddgi_binding(&binding, 1.5)
+            .expect("valid coupling uniform");
+        assert_eq!(ubo.volume_params_buf_handle, 21);
+        assert_eq!(ubo.irradiance_tex_handle, 23);
+        assert_ne!(ubo.flags & DDGI_IRRADIANCE_BINDING_FLAG_VALID, 0);
+        assert!((ubo.gi_indirect_weight - 1.5).abs() < 1e-6);
+
+        let zero_ubo = VolumetricFogDdgiCouplingUniform::from_ddgi_binding(&binding, 0.0)
+            .expect("zero weight coupling uniform");
+        assert_eq!(zero_ubo.flags & DDGI_IRRADIANCE_BINDING_FLAG_VALID, 0);
+
+        let e0 = volumetric_fog_ddgi_inscatter_cpu([3.0, 1.5, 0.6], 1.0, 0.0);
+        let e1 = volumetric_fog_ddgi_inscatter_cpu([3.0, 1.5, 0.6], 1.0, 0.5);
+        let e2 = volumetric_fog_ddgi_inscatter_cpu([3.0, 1.5, 0.6], 1.0, 1.5);
+        assert_eq!(e0, [0.0, 0.0, 0.0]);
+        assert!(e1[0] > 0.0 && e2[0] > e1[0]);
+        assert!((e2[0] / e1[0] - 3.0).abs() < 1e-5);
     }
 }
