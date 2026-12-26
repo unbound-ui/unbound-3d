@@ -1,3 +1,17 @@
+---
+id: 2026-12-26-r2-default-pbr-assembly-and-lookdev-r2
+kind: new-system
+crates:
+  - unbound-3d-pipelines
+  - unbound-3d-sandbox
+summary: 在 DefaultPbrStrategy 与 PbrRenderer 中装配 R2 全链路（GTAO、HeightFog、MotionVectors、TransparentRefraction、FXAA/SMAA），并落地独立 LookDevR2 展厅与 Lavapipe 回归测试。
+verification:
+  - UNBOUND_TEST_GPU=cpu cargo test -p unbound-3d-pipelines --test pbr_strategy_and_parity -- --nocapture
+  - UNBOUND_TEST_GPU=cpu cargo test -p unbound-3d-sandbox --test lookdev_r2_regression -- --nocapture
+  - cargo clippy --workspace --all-targets -- -D warnings
+  - python3 scripts/check_visual_coverage.py
+---
+
 # R2 DefaultPbrStrategy Assembly & Standalone LookDev R2 Gallery Migration Ledger
 
 - **Date**: 2026-12-26
