@@ -16,13 +16,32 @@ use unbound_3d_render::vk_helpers::{
     DeviceContext, GpuBuffer, GpuImage, ImageBarrierDesc, ImageDesc, cmd_transition_image,
 };
 use unbound_3d_render::{
-    HeadlessDevice, OutputColorContract, RenderResult, RenderStrategy, StrategyFrameInput,
+    HeadlessDevice, OutputColorContract, RenderError, RenderResult, RenderStrategy,
+    StrategyFrameInput,
 };
 use unbound_3d_sandbox::ShowcaseApp;
 use unbound_3d_sandbox::scenes::{
     GeometryPreset, LookDevR1Scene, LookDevSunPreset, build_lookdev_r1_scene,
 };
 use unbound_app::prelude::{OffscreenInitError, OffscreenTestHarness};
+
+fn is_vulkan_unavailable(err: &RenderError) -> bool {
+    matches!(
+        err,
+        RenderError::VulkanLoad(_)
+            | RenderError::NoSuitableDevice(_)
+            | RenderError::Vulkan(vk::Result::ERROR_INCOMPATIBLE_DRIVER)
+    )
+}
+
+fn vulkan_required_by_env() -> bool {
+    std::env::var("UNBOUND_TEST_GPU").is_ok_and(|value| {
+        let normalized = value.trim();
+        normalized.eq_ignore_ascii_case("cpu")
+            || normalized.eq_ignore_ascii_case("gpu")
+            || normalized.eq_ignore_ascii_case("vulkan")
+    })
+}
 
 struct LookDevHarness {
     device: HeadlessDevice,
@@ -40,6 +59,20 @@ impl LookDevHarness {
             renderer,
             target_image: None,
         })
+    }
+
+    /// 创建无头渲染测试宿主；当宿主机未安装 Vulkan 驱动（如无头 Windows CI）且未通过
+    /// `UNBOUND_TEST_GPU` 强制要求时优雅跳过，Linux Lavapipe CI 下仍强断言初始化成功。
+    #[track_caller]
+    fn try_new() -> Option<Self> {
+        match Self::new() {
+            Ok(harness) => Some(harness),
+            Err(err) if is_vulkan_unavailable(&err) && !vulkan_required_by_env() => {
+                eprintln!("[lookdev_r1_regression] skipping GPU test (no Vulkan driver): {err}");
+                None
+            }
+            Err(err) => panic!("Lavapipe headless renderer init failed: {err}"),
+        }
     }
 
     fn renderer_mut(&mut self) -> &mut PbrRenderer {
@@ -204,7 +237,9 @@ fn pixel_luma(px: &[u8]) -> f32 {
 
 #[test]
 fn lookdev_r1_csm_shadow_contrast_and_zero_nan() {
-    let mut harness = LookDevHarness::new().expect("Lavapipe headless renderer init");
+    let Some(mut harness) = LookDevHarness::try_new() else {
+        return;
+    };
     let scene = build_lookdev_r1_scene(LookDevSunPreset::GoldenHour);
     scene
         .apply_to_renderer(harness.renderer_mut())
@@ -263,7 +298,9 @@ fn lookdev_r1_csm_shadow_contrast_and_zero_nan() {
 
 #[test]
 fn lookdev_r1_multi_light_point_and_spot_coloring() {
-    let mut harness = LookDevHarness::new().expect("Lavapipe headless renderer init");
+    let Some(mut harness) = LookDevHarness::try_new() else {
+        return;
+    };
     let scene = build_lookdev_r1_scene(LookDevSunPreset::Noon);
     scene
         .apply_to_renderer(harness.renderer_mut())
@@ -320,7 +357,9 @@ fn lookdev_r1_multi_light_point_and_spot_coloring() {
 
 #[test]
 fn lookdev_r1_sky_atmosphere_sun_angle_and_ibl_linkage() {
-    let mut harness = LookDevHarness::new().expect("Lavapipe headless renderer init");
+    let Some(mut harness) = LookDevHarness::try_new() else {
+        return;
+    };
     let noon_scene = build_lookdev_r1_scene(LookDevSunPreset::Noon);
     noon_scene
         .apply_to_renderer(harness.renderer_mut())
@@ -366,7 +405,9 @@ fn lookdev_r1_sky_atmosphere_sun_angle_and_ibl_linkage() {
 
 #[test]
 fn lookdev_r1_hdr_bloom_halo_contrast_on_emissive_strips() {
-    let mut harness = LookDevHarness::new().expect("Lavapipe headless renderer init");
+    let Some(mut harness) = LookDevHarness::try_new() else {
+        return;
+    };
     let scene = build_lookdev_r1_scene(LookDevSunPreset::Noon);
     scene
         .apply_to_renderer(harness.renderer_mut())
@@ -436,7 +477,30 @@ fn lookdev_r1_quality_tiers_and_all_12_debug_modes() {
     );
     let plan_input = StrategyFrameInput::new(320, 240);
 
-    let mut harness = LookDevHarness::new().expect("Lavapipe headless renderer init");
+    // 先在纯 CPU 侧校验全部三档画质与 12 种调试模式的帧计划契约，确保无 Vulkan 环境也覆盖。
+    for tier in [
+        RenderQualityTier::Preview,
+        RenderQualityTier::Studio,
+        RenderQualityTier::Ultra,
+    ] {
+        strategy.set_quality_tier(tier);
+        let plan = strategy
+            .build_frame_plan(&plan_input)
+            .expect("R1 strategy plan must validate");
+        assert!(plan.validate().is_ok());
+    }
+    strategy.set_quality_tier(RenderQualityTier::Studio);
+    for mode in DebugShadingMode::ALL {
+        strategy.set_debug_mode(mode);
+        let plan = strategy
+            .build_frame_plan(&plan_input)
+            .expect("debug mode strategy plan");
+        assert!(plan.validate().is_ok());
+    }
+
+    let Some(mut harness) = LookDevHarness::try_new() else {
+        return;
+    };
     let scene = build_lookdev_r1_scene(LookDevSunPreset::Noon);
     scene
         .apply_to_renderer(harness.renderer_mut())
@@ -453,12 +517,6 @@ fn lookdev_r1_quality_tiers_and_all_12_debug_modes() {
         RenderQualityTier::Studio,
         RenderQualityTier::Ultra,
     ] {
-        strategy.set_quality_tier(tier);
-        let plan = strategy
-            .build_frame_plan(&plan_input)
-            .expect("R1 strategy plan must validate");
-        assert!(plan.validate().is_ok());
-
         input.quality_tier = tier;
         input.debug_mode = DebugShadingMode::SolidLit;
         let rgba = harness
@@ -479,12 +537,6 @@ fn lookdev_r1_quality_tiers_and_all_12_debug_modes() {
     // 全部 12 种 DebugShadingMode 在 R1 展厅中均正常渲染且不破坏输出契约。
     input.quality_tier = RenderQualityTier::Studio;
     for mode in DebugShadingMode::ALL {
-        strategy.set_debug_mode(mode);
-        let plan = strategy
-            .build_frame_plan(&plan_input)
-            .expect("debug mode strategy plan");
-        assert!(plan.validate().is_ok());
-
         input.debug_mode = mode;
         let rgba = harness
             .render_rgba8(&input)
