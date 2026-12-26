@@ -976,3 +976,350 @@ fn sh9_outside_volume_sky_fallback_and_zero_weight_safety() {
     assert_eq!(stats.total_pending_retire(), 0);
     pool.destroy();
 }
+
+#[test]
+fn sh9_dominant_direction_epsilon_and_desc_alias_parity() {
+    const SSOT_SHADER_SLANG: &str = r#"
+import unbound.gi;
+import unbound.gi_sh9_volume;
+
+struct SsotParams {
+    GpuSh9VolumeDesc volume;
+    uint probe_count;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+};
+
+struct SsotOutput {
+    float4 dom_default;
+    float4 dom_fallback;
+};
+
+[[vk::binding(0, 0)]]
+StructuredBuffer<SsotParams> g_params;
+
+[[vk::binding(1, 0)]]
+StructuredBuffer<GpuSh9Probe> g_probes;
+
+[[vk::binding(2, 0)]]
+RWStructuredBuffer<SsotOutput> g_outputs;
+
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void main(uint3 gid : SV_DispatchThreadID) {
+    SsotParams params = g_params[0];
+    uint idx = gid.x;
+    if (idx >= params.probe_count) {
+        return;
+    }
+
+    GiSh9VolumeDesc aliased_desc = params.volume;
+    float edge_w = sh9_volume_edge_weight(aliased_desc, float3(0.0, 0.0, 0.0));
+    GpuSh9Probe probe = g_probes[idx];
+    float3 d0 = eval_sh9_dominant_direction(probe);
+    float3 d1 = eval_sh9_dominant_direction_with_fallback(probe, float3(0.0, 1.0, 0.0));
+
+    SsotOutput out_val;
+    out_val.dom_default = float4(d0, edge_w);
+    out_val.dom_fallback = float4(d1, SH9_DOMINANT_DIR_LEN_SQ_EPSILON);
+    g_outputs[idx] = out_val;
+}
+"#;
+
+    #[repr(C, align(16))]
+    #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+    struct SsotParamsGpu {
+        volume: GpuSh9VolumeDesc,
+        probe_count: u32,
+        _pad0: u32,
+        _pad1: u32,
+        _pad2: u32,
+    }
+
+    #[repr(C, align(16))]
+    #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+    struct SsotOutputGpu {
+        dom_default: [f32; 4],
+        dom_fallback: [f32; 4],
+    }
+
+    let Ok(toolchain) = SlangcToolchain::discover() else {
+        return;
+    };
+    let unique = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp_dir = std::env::temp_dir().join(format!(
+        "unbound_3d_sh9_ssot_{}_{}",
+        std::process::id(),
+        unique
+    ));
+    std::fs::create_dir_all(&temp_dir).expect("create temp shader dir");
+    let source_path = temp_dir.join("sh9_ssot_test.comp.slang");
+    std::fs::write(&source_path, SSOT_SHADER_SLANG).expect("write temp ssot shader");
+
+    let compiled = toolchain
+        .compile_to_module(&SlangcCompileRequest {
+            source_path,
+            entry_point: "main".to_owned(),
+            stage: ShaderStage::Compute,
+            source_label: "sh9_ssot_test.comp".to_owned(),
+            include_dirs: vec![builtin_slang_module_root()],
+            defines: Vec::new(),
+            optimization: SlangOptimizationLevel::Default,
+            validate_spirv: false,
+        })
+        .expect("compile sh9_ssot_test.comp.slang");
+    let _ = std::fs::remove_dir_all(&temp_dir);
+
+    let mut drift_band_probe = GpuSh9Probe::uniform_radiance([0.5, 0.5, 0.5]);
+    drift_band_probe.r_l0_l1[3] = 5e-5;
+    drift_band_probe.g_l0_l1[3] = 5e-5;
+    drift_band_probe.b_l0_l1[3] = 5e-5;
+
+    let mut above_threshold_probe = GpuSh9Probe::uniform_radiance([0.5, 0.5, 0.5]);
+    above_threshold_probe.r_l0_l1[3] = 2e-3;
+    above_threshold_probe.g_l0_l1[3] = 2e-3;
+    above_threshold_probe.b_l0_l1[3] = 2e-3;
+
+    let zero_probe = GpuSh9Probe::uniform_radiance([0.5, 0.5, 0.5]);
+    let probes = [drift_band_probe, above_threshold_probe, zero_probe];
+
+    let volume = GpuSh9VolumeDesc::try_from_input(&Sh9VolumeDescInput {
+        aabb_min: [-1.0, -1.0, -1.0],
+        aabb_max: [1.0, 1.0, 1.0],
+        grid_dims: [2, 2, 2],
+        blend_distance: 0.5,
+        priority: 0,
+        probe_offset: 0,
+        probe_buffer_handle: 0,
+        flags: SH9_VOLUME_FLAG_ENABLED,
+    })
+    .expect("valid volume desc");
+
+    let params = SsotParamsGpu {
+        volume,
+        probe_count: probes.len() as u32,
+        _pad0: 0,
+        _pad1: 0,
+        _pad2: 0,
+    };
+
+    let device = HeadlessDevice::new().expect("create HeadlessDevice");
+    let ctx = device.device_context();
+    let vk_dev = &ctx.device;
+    let mem_props = &ctx.memory_properties;
+
+    let params_buf = HostBuffer::new(
+        vk_dev,
+        mem_props,
+        core::mem::size_of::<SsotParamsGpu>(),
+        Some(bytemuck::bytes_of(&params)),
+    );
+    let probes_buf = HostBuffer::new(
+        vk_dev,
+        mem_props,
+        core::mem::size_of_val(&probes),
+        Some(bytemuck::cast_slice(&probes)),
+    );
+    let outputs_buf = HostBuffer::new(
+        vk_dev,
+        mem_props,
+        core::mem::size_of::<SsotOutputGpu>() * probes.len(),
+        None,
+    );
+
+    let bindings = [
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(1)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(2)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE),
+    ];
+    let set_layout = unsafe {
+        vk_dev
+            .create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                None,
+            )
+            .expect("create ssot descriptor set layout")
+    };
+    let pool_sizes = [vk::DescriptorPoolSize::default()
+        .ty(vk::DescriptorType::STORAGE_BUFFER)
+        .descriptor_count(3)];
+    let desc_pool = unsafe {
+        vk_dev
+            .create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .max_sets(1)
+                    .pool_sizes(&pool_sizes),
+                None,
+            )
+            .expect("create ssot descriptor pool")
+    };
+    let set_layouts = [set_layout];
+    let set0 = unsafe {
+        vk_dev
+            .allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(desc_pool)
+                    .set_layouts(&set_layouts),
+            )
+            .expect("allocate ssot descriptor set")[0]
+    };
+
+    let info_params = [vk::DescriptorBufferInfo::default()
+        .buffer(params_buf.buffer)
+        .offset(0)
+        .range(vk::WHOLE_SIZE)];
+    let info_probes = [vk::DescriptorBufferInfo::default()
+        .buffer(probes_buf.buffer)
+        .offset(0)
+        .range(vk::WHOLE_SIZE)];
+    let info_outputs = [vk::DescriptorBufferInfo::default()
+        .buffer(outputs_buf.buffer)
+        .offset(0)
+        .range(vk::WHOLE_SIZE)];
+    let writes = [
+        vk::WriteDescriptorSet::default()
+            .dst_set(set0)
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&info_params),
+        vk::WriteDescriptorSet::default()
+            .dst_set(set0)
+            .dst_binding(1)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&info_probes),
+        vk::WriteDescriptorSet::default()
+            .dst_set(set0)
+            .dst_binding(2)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&info_outputs),
+    ];
+    unsafe {
+        vk_dev.update_descriptor_sets(&writes, &[]);
+    }
+
+    let shader_module = unsafe {
+        vk_dev
+            .create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(&compiled.module.spirv_words),
+                None,
+            )
+            .expect("create ssot shader module")
+    };
+    let pipeline_layout = unsafe {
+        vk_dev
+            .create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts),
+                None,
+            )
+            .expect("create ssot pipeline layout")
+    };
+    let stage_info = vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::COMPUTE)
+        .module(shader_module)
+        .name(c"main");
+    let pipeline_info = [vk::ComputePipelineCreateInfo::default()
+        .stage(stage_info)
+        .layout(pipeline_layout)];
+    let pipeline = unsafe {
+        vk_dev
+            .create_compute_pipelines(vk::PipelineCache::null(), &pipeline_info, None)
+            .expect("create ssot compute pipeline")[0]
+    };
+
+    device
+        .submit_one_time(|cmd| {
+            unsafe {
+                vk_dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+                vk_dev.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    pipeline_layout,
+                    0,
+                    &[set0],
+                    &[],
+                );
+                vk_dev.cmd_dispatch(cmd, probes.len() as u32, 1, 1);
+
+                let barrier = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                    .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                    .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+                let dep = vk::DependencyInfo::default().memory_barriers(&barrier);
+                vk_dev.cmd_pipeline_barrier2(cmd, &dep);
+            }
+            Ok(())
+        })
+        .expect("submit ssot compute evaluation");
+
+    let raw_bytes = outputs_buf.read_bytes(vk_dev);
+    let stride = core::mem::size_of::<SsotOutputGpu>();
+    let mut outputs = Vec::with_capacity(probes.len());
+    for i in 0..probes.len() {
+        let item: SsotOutputGpu =
+            bytemuck::pod_read_unaligned(&raw_bytes[i * stride..(i + 1) * stride]);
+        outputs.push(item);
+    }
+
+    unsafe {
+        vk_dev.destroy_pipeline(pipeline, None);
+        vk_dev.destroy_pipeline_layout(pipeline_layout, None);
+        vk_dev.destroy_shader_module(shader_module, None);
+        vk_dev.destroy_descriptor_pool(desc_pool, None);
+        vk_dev.destroy_descriptor_set_layout(set_layout, None);
+    }
+    params_buf.destroy(vk_dev);
+    probes_buf.destroy(vk_dev);
+    outputs_buf.destroy(vk_dev);
+
+    for (idx, (probe, out)) in probes.iter().zip(outputs.iter()).enumerate() {
+        let cpu_dom = probe.eval_dominant_direction();
+        let gpu_dom = Vec3::new(out.dom_default[0], out.dom_default[1], out.dom_default[2]);
+        let gpu_fb = Vec3::new(out.dom_fallback[0], out.dom_fallback[1], out.dom_fallback[2]);
+        assert!(
+            (gpu_dom - gpu_fb).length() < 1e-6,
+            "probe {idx}: eval_sh9_dominant_direction {gpu_dom:?} != fallback {gpu_fb:?}"
+        );
+        assert!(
+            (gpu_dom - cpu_dom).length() < 1e-5,
+            "probe {idx}: GPU {gpu_dom:?} != CPU {cpu_dom:?}"
+        );
+        assert!(
+            (out.dom_default[3] - 1.0).abs() < 1e-5,
+            "probe {idx}: expected center edge_weight 1.0, got {}",
+            out.dom_default[3]
+        );
+    }
+
+    assert!(
+        (Vec3::new(
+            outputs[0].dom_default[0],
+            outputs[0].dom_default[1],
+            outputs[0].dom_default[2]
+        ) - Vec3::Y)
+            .length()
+            < 1e-5
+    );
+    assert!(
+        (Vec3::new(
+            outputs[1].dom_default[0],
+            outputs[1].dom_default[1],
+            outputs[1].dom_default[2]
+        ) - Vec3::X)
+            .length()
+            < 1e-5
+    );
+}
