@@ -13,6 +13,7 @@
 pub mod canvas_pool;
 pub mod capture;
 pub mod executor;
+pub mod inspection;
 pub mod offscreen_session;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -40,6 +41,10 @@ pub use capture::{
     PassCaptureTarget, PendingCaptureReadback, canvas_capture_format_info,
 };
 pub use executor::{PassExecutionContext, RenderGraphExecutor};
+pub use inspection::{
+    InspectablePassEntry, PassChannelRemap, PassInspectionTarget, is_canvas_live_inspectable,
+    recommend_remap_for_canvas, supported_remaps_for_canvas,
+};
 pub use offscreen_session::OffscreenGraphSession;
 
 /// Render Graph 逻辑图像资源句柄。
@@ -507,6 +512,7 @@ pub struct RenderGraphBuilder {
     passes: Vec<PassDecl>,
     canvas_to_resource: BTreeMap<CanvasId, ResourceId>,
     history_prev_to_resource: BTreeMap<CanvasId, ResourceId>,
+    pinned_to_end_resources: BTreeSet<ResourceId>,
 }
 
 impl RenderGraphBuilder {
@@ -632,6 +638,12 @@ impl RenderGraphBuilder {
     /// 开始声明一个 Compute Pass 节点。
     pub fn add_compute_pass(&mut self, name: impl Into<String>) -> PassBuilder<'_> {
         self.add_pass_with_kind(name, PassKind::Compute)
+    }
+
+    /// 将指定逻辑资源的生命周期强制延长至帧尾，防止在实时检视期间被后续不相交画布别名覆写。
+    pub fn pin_resource_to_end(&mut self, resource: ResourceId) -> &mut Self {
+        self.pinned_to_end_resources.insert(resource);
+        self
     }
 
     /// 执行编译：依赖建图、确定性拓扑排序、环检测、死 Pass 剔除、状态转换校验、Barrier 规划与瞬态别名槽位分配。
@@ -784,11 +796,15 @@ impl RenderGraphBuilder {
             });
         }
 
-        // 4. 死 Pass 剔除：从所有标记 side_effect 的根输出 Pass 沿反向依赖边 BFS 标记活跃节点。
+        // 4. 死 Pass 剔除：从所有标记 side_effect 的根输出 Pass 或写入被钉选资源的 Pass 沿反向依赖边 BFS 标记活跃节点。
         let mut active = vec![false; pass_count];
         let mut queue = VecDeque::new();
         for (idx, pass) in self.passes.iter().enumerate() {
-            if pass.side_effect {
+            let writes_pinned = !self.pinned_to_end_resources.is_empty()
+                && pass.accesses.iter().any(|acc| {
+                    acc.is_write && self.pinned_to_end_resources.contains(&acc.resource)
+                });
+            if pass.side_effect || writes_pinned {
                 active[idx] = true;
                 queue.push_back(idx);
             }
@@ -863,6 +879,16 @@ impl RenderGraphBuilder {
                     res_first_pass[res_idx] = Some(exec_idx);
                 }
                 res_last_pass[res_idx] = Some(exec_idx);
+            }
+        }
+
+        // 5.5 实时检视生命周期保护：将被钉选至帧尾的瞬态资源最后使用点延长至帧末哨兵，
+        // 阻止贪心区间着色将其与后续不相交画布分配到同一物理别名槽位。
+        let frame_end_sentinel = execution_order.len() as u32;
+        for &pinned_res in &self.pinned_to_end_resources {
+            let res_idx = pinned_res.0 as usize;
+            if res_idx < res_count && res_first_pass[res_idx].is_some() {
+                res_last_pass[res_idx] = Some(frame_end_sentinel);
             }
         }
 
@@ -1025,6 +1051,24 @@ impl CompiledRenderGraph {
         viewport_height: u32,
         history_prev_states: &BTreeMap<String, ResourceState>,
     ) -> Result<Self, RenderGraphError> {
+        Self::from_strategy_plan_with_inspection(
+            plan,
+            viewport_width,
+            viewport_height,
+            history_prev_states,
+            None,
+        )
+    }
+
+    /// 纯 CPU 将声明式 [`StrategyFramePlan`] 编译为可执行 [`CompiledRenderGraph`]，
+    /// 并在启用实时检视目标画布时将其生命周期强制延长至帧尾，避免被后续瞬态别名槽位覆写。
+    pub fn from_strategy_plan_with_inspection(
+        plan: &StrategyFramePlan,
+        viewport_width: u32,
+        viewport_height: u32,
+        history_prev_states: &BTreeMap<String, ResourceState>,
+        inspected_canvas: Option<CanvasId>,
+    ) -> Result<Self, RenderGraphError> {
         plan.validate()
             .map_err(|err| RenderGraphError::InvalidStrategyPlan(err.to_string()))?;
 
@@ -1167,6 +1211,12 @@ impl CompiledRenderGraph {
             pb.build();
         }
 
+        if let Some(canvas_id) = inspected_canvas
+            && let Some(&res_id) = canvas_res_ids.get(canvas_id.raw() as usize)
+        {
+            builder.pin_resource_to_end(res_id);
+        }
+
         builder.compile()
     }
 
@@ -1177,6 +1227,22 @@ impl CompiledRenderGraph {
         viewport_height: u32,
     ) -> Result<Self, RenderGraphError> {
         Self::from_strategy_plan(plan, viewport_width, viewport_height, &BTreeMap::new())
+    }
+
+    /// 便捷纯 CPU 编译入口（支持显式指定实时检视保护的目标画布）。
+    pub fn compile_strategy_plan_with_inspection(
+        plan: &StrategyFramePlan,
+        viewport_width: u32,
+        viewport_height: u32,
+        inspected_canvas: Option<CanvasId>,
+    ) -> Result<Self, RenderGraphError> {
+        Self::from_strategy_plan_with_inspection(
+            plan,
+            viewport_width,
+            viewport_height,
+            &BTreeMap::new(),
+            inspected_canvas,
+        )
     }
 
     /// 返回图内声明的逻辑资源总数。
@@ -1234,6 +1300,98 @@ impl CompiledRenderGraph {
             .get(resource.0 as usize)
             .copied()
             .flatten()
+    }
+
+    /// 查询资源在活跃执行序列中的生命周期闭区间 `(first_pass, last_pass)`（未参与执行返回 `None`）。
+    #[must_use]
+    pub fn resource_lifetime(&self, resource: ResourceId) -> Option<(u32, u32)> {
+        let idx = resource.0 as usize;
+        let first = self.res_first_pass.get(idx).copied().flatten()?;
+        let last = self.res_last_pass.get(idx).copied().flatten()?;
+        Some((first, last))
+    }
+
+    /// 判断指定资源是否与其它瞬态资源共享了同一物理别名槽位。
+    #[must_use]
+    pub fn is_resource_aliased(&self, resource: ResourceId) -> bool {
+        self.res_aliased
+            .get(resource.0 as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// 画风中立地自动枚举当前已编译 [`StrategyFramePlan`] 中所有活跃 Pass 产出的可检视中间画布列表，
+    /// 按拓扑执行顺序输出，严禁硬编码任何 PBR Pass 名称。
+    #[must_use]
+    pub fn enumerate_inspectable_passes(
+        &self,
+        plan: &StrategyFramePlan,
+    ) -> Vec<InspectablePassEntry> {
+        let mut entries = Vec::new();
+        for (exec_idx, &pass_id) in self.execution_order.iter().enumerate() {
+            let Some(pass_desc) = plan.passes.get(pass_id.0 as usize) else {
+                continue;
+            };
+            let mut written_canvases: Vec<CanvasId> = Vec::new();
+            let mut push_unique = |id: CanvasId| {
+                if !written_canvases.contains(&id) {
+                    written_canvases.push(id);
+                }
+            };
+            for att in &pass_desc.color_attachments {
+                push_unique(att.canvas);
+                if let Some(resolve_id) = att.resolve_target {
+                    push_unique(resolve_id);
+                }
+            }
+            if let Some(ds) = &pass_desc.depth_stencil_attachment
+                && !ds.read_only
+            {
+                push_unique(ds.canvas);
+            }
+            for binding in &pass_desc.accesses {
+                if binding.access.is_write() {
+                    push_unique(binding.canvas);
+                }
+            }
+
+            for canvas_id in written_canvases {
+                let Some(desc) = plan.canvases.get(canvas_id.raw() as usize) else {
+                    continue;
+                };
+                let array_layers = match desc.dimension {
+                    crate::contract::pass_desc::CanvasDimension::D2Array { layers } => {
+                        layers.max(1)
+                    }
+                    crate::contract::pass_desc::CanvasDimension::Cube => 6,
+                    _ => 1,
+                };
+                entries.push(InspectablePassEntry {
+                    pass_name: pass_desc.name.clone(),
+                    pass_kind: pass_desc.kind,
+                    execution_order: exec_idx as u32,
+                    canvas_id,
+                    canvas_name: desc.name.clone(),
+                    format: desc.format,
+                    dimension: desc.dimension,
+                    array_layers,
+                    lifetime: desc.lifetime,
+                    msaa_samples: desc.msaa_samples,
+                    inspectable: is_canvas_live_inspectable(
+                        desc.format,
+                        desc.dimension,
+                        desc.msaa_samples,
+                    ),
+                    default_remap: recommend_remap_for_canvas(
+                        desc.format,
+                        desc.dimension,
+                        &desc.name,
+                    ),
+                    supported_remaps: supported_remaps_for_canvas(desc.format, desc.dimension),
+                });
+            }
+        }
+        entries
     }
 
     /// 查询资源在所有活跃 Pass 执行完毕后的最终语义状态。
