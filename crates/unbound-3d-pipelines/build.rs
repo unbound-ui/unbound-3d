@@ -53,6 +53,22 @@ const SHADERS: &[ShaderSpec] = &[
         name: "tonemap.frag",
         stage: "fragment",
     },
+    ShaderSpec {
+        name: "toon.vert",
+        stage: "vertex",
+    },
+    ShaderSpec {
+        name: "toon.frag",
+        stage: "fragment",
+    },
+    ShaderSpec {
+        name: "toon_outline.vert",
+        stage: "vertex",
+    },
+    ShaderSpec {
+        name: "toon_outline.frag",
+        stage: "fragment",
+    },
 ];
 
 fn main() {
