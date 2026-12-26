@@ -34,26 +34,27 @@ pub use batching::{
     RenderPassBucket, RenderableInstanceInput, SortedDrawItem,
 };
 pub use bindless::{
-    BINDLESS_MATERIALS_BINDING, BINDLESS_SAMPLERS_BINDING, BINDLESS_SET_INDEX,
-    BINDLESS_STORAGE_BUFFERS_BINDING, BINDLESS_TEXTURES_BINDING, BindlessDeviceCapabilities,
-    BindlessPoolConfig, BindlessPoolStats, BindlessReclaimStats, BindlessSamplerDesc,
-    MATERIAL_SLOT_ALIGNMENT, VulkanBindlessPool, probe_bindless_capabilities,
+    BINDLESS_CUBEMAPS_BINDING, BINDLESS_MATERIALS_BINDING, BINDLESS_SAMPLERS_BINDING,
+    BINDLESS_SET_INDEX, BINDLESS_STORAGE_BUFFERS_BINDING, BINDLESS_TEXTURES_BINDING,
+    BindlessDeviceCapabilities, BindlessPoolConfig, BindlessPoolStats, BindlessReclaimStats,
+    BindlessSamplerDesc, BindlessTextureUploadDesc, MATERIAL_SLOT_ALIGNMENT,
+    RECOMMENDED_MIN_SAMPLED_IMAGES, VulkanBindlessPool, probe_bindless_capabilities,
     query_bindless_support, required_bindless_vulkan12_features,
     validate_bindless_vulkan12_features,
 };
 pub use contract::{
-    BindlessBufferHandle, BindlessHandleKind, BindlessResourcePool, BindlessSamplerHandle,
-    BindlessTextureHandle, BlendFactor, BlendOp, BlendState, CanvasDesc, CanvasDimension,
-    CanvasExtent, CanvasFormat, CanvasId, CanvasLifetime, CanvasUsage, ColorAttachmentDesc,
-    ColorWriteMask, CompareOp, ComputePipelineDesc, DepthState, DepthStencilAttachmentDesc,
-    DispatchComputeCommand, DrawCommand, DrawPrimitive, DrawSortMode, FrameGeneration,
-    GraphicsPipelineDesc, LoadOp, MaterialHandle, OutputColorContract, PassCommand, PassDesc,
-    PassKind, PassResourceAccess, PassResourceBinding, PolygonMode, PrimitiveTopology,
-    RenderLayerMask, RenderStrategy, ShaderBindingDesc, ShaderBindingKind, ShaderModuleDesc,
-    ShaderPipelineCacheKey, ShaderPipelineDesc, ShaderPipelineHandle, ShaderReflectionDesc,
-    ShaderStage, StencilFaceState, StencilOp, StencilState, StoreOp, StrategyFrameInput,
-    StrategyFramePlan, VertexAttributeDesc, VertexAttributeFormat, VertexBindingDesc,
-    VertexInputLayout,
+    BindlessBufferHandle, BindlessCubemapHandle, BindlessHandleKind, BindlessResourcePool,
+    BindlessSamplerHandle, BindlessTextureHandle, BlendFactor, BlendOp, BlendState, CanvasDesc,
+    CanvasDimension, CanvasExtent, CanvasFormat, CanvasId, CanvasLifetime, CanvasUsage,
+    ColorAttachmentDesc, ColorWriteMask, CompareOp, ComputePipelineDesc, DepthState,
+    DepthStencilAttachmentDesc, DispatchComputeCommand, DrawCommand, DrawPrimitive, DrawSortMode,
+    FrameGeneration, GraphicsPipelineDesc, HistoryResetReason, LoadOp, MaterialHandle,
+    OutputColorContract, PassCommand, PassDesc, PassKind, PassResourceAccess, PassResourceBinding,
+    PolygonMode, PrimitiveTopology, RenderLayerMask, RenderStrategy, ShaderBindingDesc,
+    ShaderBindingKind, ShaderModuleDesc, ShaderPipelineCacheKey, ShaderPipelineDesc,
+    ShaderPipelineHandle, ShaderReflectionDesc, ShaderStage, StencilFaceState, StencilOp,
+    StencilState, StoreOp, StrategyFrameInput, StrategyFramePlan, VertexAttributeDesc,
+    VertexAttributeFormat, VertexBindingDesc, VertexInputLayout, full_mip_chain_levels,
 };
 pub use debug_draw::{DEFAULT_DEBUG_LAYER, DebugWireframeQueue};
 pub use diagnostics::{
@@ -75,11 +76,12 @@ pub use instancing::{
     build_scene_bvh, cull_and_batch_view, cull_and_batch_view_with_layer_mask,
 };
 pub use math::{
-    Mat4Array, camera_view_and_proj, camera_view_and_proj_glam, camera_view_proj_glam,
-    canonicalize_mat4, canonicalize_zero, compute_motion_vector, compute_motion_vector_from_clip,
-    look_at_rh_glam, ndc_to_uv, orthographic_rh_zo_glam, orthographic_rh_zo_reverse_z_glam,
-    perspective_rh_zo_glam, perspective_rh_zo_reverse_z_glam, reconstruct_view_pos,
-    reconstruct_world_pos, uv_to_ndc, viewport_aspect, world_to_view_normal,
+    CAMERA_HISTORY_VALID, CameraUniform, Mat4Array, camera_view_and_proj,
+    camera_view_and_proj_glam, camera_view_proj_glam, canonicalize_mat4, canonicalize_zero,
+    compute_motion_vector, compute_motion_vector_from_clip, look_at_rh_glam, ndc_to_uv,
+    orthographic_rh_zo_glam, orthographic_rh_zo_reverse_z_glam, perspective_rh_zo_glam,
+    perspective_rh_zo_reverse_z_glam, reconstruct_view_pos, reconstruct_world_pos, uv_to_ndc,
+    viewport_aspect, world_to_view_normal,
 };
 pub use mesh_gpu::{DEFAULT_VBO_RING_LEN, GpuMesh, compute_submesh_draw_order};
 pub use offscreen_qa::{
@@ -115,4 +117,7 @@ pub use shader_toolchain::{
 };
 pub use skinning::{DEFAULT_SKIN_RING_LEN, SkinningPalettePool, skin_vertex_input_descriptions};
 pub use texture::{TextureRgba8, TextureStore};
-pub use vk_helpers::{DeviceContext, ImageBarrierDesc, resolve_msaa_sample_count};
+pub use vk_helpers::{
+    DeviceContext, ImageBarrierDesc, ImageSubresourceBarrierDesc, cmd_transition_image_subresource,
+    resolve_msaa_sample_count,
+};

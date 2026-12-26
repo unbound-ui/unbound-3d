@@ -7,6 +7,13 @@ module bindless;
 /// 无效/哨兵 Bindless 句柄值（与 Rust 侧 `u32::MAX` 严格一致）。
 public static const uint INVALID_BINDLESS_HANDLE = 0xFFFFFFFFu;
 
+/// 标准全局 Bindless Set 0 槽位绑定编号常量（与 `VulkanBindlessPool` 保持 100% 同步）。
+public static const uint BINDLESS_TEXTURES_BINDING = 0u;
+public static const uint BINDLESS_SAMPLERS_BINDING = 1u;
+public static const uint BINDLESS_STORAGE_BUFFERS_BINDING = 2u;
+public static const uint BINDLESS_MATERIALS_BINDING = 3u;
+public static const uint BINDLESS_CUBEMAPS_BINDING = 4u;
+
 /// 校验 Bindless 贴图、缓冲、采样器或材质句柄是否有效。
 public bool is_valid_handle(uint handle) {
     return handle != INVALID_BINDLESS_HANDLE;
@@ -47,6 +54,24 @@ public float4 sample_bindless_2d_lod(
         samplers[NonUniformResourceIndex(sampler_handle)],
         uv,
         lod
+    );
+}
+
+/// 通过 `NonUniformResourceIndex` 采样 Bindless Cubemap 贴图（适用于片元着色器隐式偏导 LOD）。
+public float4 sample_bindless_cube(
+    TextureCube cubemaps[],
+    SamplerState samplers[],
+    uint cube_handle,
+    uint sampler_handle,
+    float3 dir,
+    float4 fallback_color
+) {
+    if (!is_valid_handle(cube_handle) || !is_valid_handle(sampler_handle)) {
+        return fallback_color;
+    }
+    return cubemaps[NonUniformResourceIndex(cube_handle)].Sample(
+        samplers[NonUniformResourceIndex(sampler_handle)],
+        dir
     );
 }
 

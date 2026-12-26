@@ -16,14 +16,14 @@ pub mod shader_pipeline;
 pub mod strategy;
 
 pub use bindless::{
-    BindlessBufferHandle, BindlessHandleKind, BindlessResourcePool, BindlessSamplerHandle,
-    BindlessTextureHandle, FrameGeneration, MaterialHandle, RenderLayerMask,
+    BindlessBufferHandle, BindlessCubemapHandle, BindlessHandleKind, BindlessResourcePool,
+    BindlessSamplerHandle, BindlessTextureHandle, FrameGeneration, MaterialHandle, RenderLayerMask,
 };
 pub use pass_desc::{
     CanvasDesc, CanvasDimension, CanvasExtent, CanvasFormat, CanvasId, CanvasLifetime, CanvasUsage,
     ColorAttachmentDesc, DepthStencilAttachmentDesc, DispatchComputeCommand, DrawCommand,
-    DrawPrimitive, DrawSortMode, LoadOp, PassCommand, PassDesc, PassKind, PassResourceAccess,
-    PassResourceBinding, StoreOp,
+    DrawPrimitive, DrawSortMode, HistoryResetReason, LoadOp, PassCommand, PassDesc, PassKind,
+    PassResourceAccess, PassResourceBinding, StoreOp, full_mip_chain_levels,
 };
 pub use shader_pipeline::{
     BlendFactor, BlendOp, BlendState, ColorWriteMask, CompareOp, ComputePipelineDesc, DepthState,

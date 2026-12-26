@@ -4,9 +4,12 @@
 
 module camera;
 
-/// 标准相机帧数据布局（std140/std430 16 字节对齐，列主序矩阵）。
+/// `CameraUniform.history_flags` 第 0 位：历史缓冲与上一帧相机矩阵有效标志。
+public static const uint CAMERA_HISTORY_VALID = 1u;
+
+/// 标准相机帧数据布局（std140/std430 16 字节对齐，总长 384 字节，列主序矩阵）。
 public struct CameraUniform {
-    /// 世界空间到裁剪空间的视图投影矩阵。
+    /// 世界空间到裁剪空间的视图投影矩阵（可包含当前帧 TAA 亚像素抖动）。
     public float4x4 view_proj;
     /// 世界空间到观察空间的视图矩阵。
     public float4x4 view;
@@ -16,7 +19,26 @@ public struct CameraUniform {
     public float4 camera_pos_exposure;
     /// `x` 为近裁剪面距离，`y` 为远裁剪面距离，`z` 为视口宽度，`w` 为视口高度。
     public float4 clip_and_viewport;
+    /// 当前帧未抖动（unjittered）视图投影矩阵，用于重投影与运动矢量计算。
+    public float4x4 unjittered_view_proj;
+    /// 上一帧未抖动（unjittered）视图投影矩阵，用于 TAA/时序滤波重投影。
+    public float4x4 prev_view_proj;
+    /// 当前帧亚像素抖动偏移（NDC 或像素空间由策略统一约定）。
+    public float2 jitter_offset;
+    /// 上一帧亚像素抖动偏移。
+    public float2 prev_jitter_offset;
+    /// 单调递增帧序号（用于 Halton/蓝噪声时序相位）。
+    public uint frame_index;
+    /// 时序历史状态位标志（bit0 = `CAMERA_HISTORY_VALID`）。
+    public uint history_flags;
+    /// 16 字节对齐保留填充。
+    public uint2 _pad_history;
 };
+
+/// 判断当前帧的相机历史与上一帧重投影矩阵是否有效。
+public bool is_camera_history_valid(CameraUniform cam) {
+    return (cam.history_flags & CAMERA_HISTORY_VALID) != 0u;
+}
 
 /// 将世界空间位置变换至裁剪空间。
 public float4 world_to_clip(CameraUniform cam, float3 world_pos) {
@@ -118,4 +140,24 @@ public float2 compute_motion_vector(
     float4 curr_clip = mul(unjittered_curr_vp, float4(curr_world_pos, 1.0));
     float4 prev_clip = mul(unjittered_prev_vp, float4(prev_world_pos, 1.0));
     return compute_motion_vector_from_clip(curr_clip, prev_clip);
+}
+
+/// 基于 `CameraUniform` 内置未抖动当前/历史矩阵计算屏幕 UV 运动矢量。
+///
+/// 当 `history_flags` 未置位 `CAMERA_HISTORY_VALID`（例如首帧或相机切镜）时安全回退为零速度 `float2(0.0, 0.0)`；
+/// 有效时严格遵循 `mv = curr_uv - prev_uv` 符号契约。
+public float2 compute_camera_motion_vector(
+    CameraUniform cam,
+    float3 curr_world_pos,
+    float3 prev_world_pos
+) {
+    if (!is_camera_history_valid(cam)) {
+        return float2(0.0, 0.0);
+    }
+    return compute_motion_vector(
+        cam.unjittered_view_proj,
+        cam.prev_view_proj,
+        curr_world_pos,
+        prev_world_pos
+    );
 }

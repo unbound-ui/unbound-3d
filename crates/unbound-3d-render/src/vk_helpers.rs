@@ -38,6 +38,8 @@ pub struct DeviceContext {
     pub device_properties: vk::PhysicalDeviceProperties,
     /// 物理设备基础特性缓存（用于探测 `fill_mode_non_solid` / `large_points`）。
     pub device_features: vk::PhysicalDeviceFeatures,
+    /// 逻辑设备是否实际启用了 `samplerAnisotropy` 特性（未显式声明时保守为 `false`，规避 VVL `01070`）。
+    pub sampler_anisotropy_enabled: bool,
     /// 单轨 Vulkan 1.3 Bindless Descriptor Indexing 能力快照。
     pub bindless_caps: BindlessDeviceCapabilities,
     /// 图形与传输队列句柄。
@@ -69,10 +71,19 @@ impl DeviceContext {
             memory_properties,
             device_properties,
             device_features,
+            sampler_anisotropy_enabled: false,
             bindless_caps,
             graphics_queue,
             graphics_queue_family,
         }
+    }
+
+    /// 显式声明逻辑设备是否已启用 `samplerAnisotropy` 特性（仅当物理设备同时支持时生效）。
+    #[must_use]
+    pub const fn with_sampler_anisotropy_enabled(mut self, enabled: bool) -> Self {
+        self.sampler_anisotropy_enabled =
+            enabled && self.device_features.sampler_anisotropy == vk::TRUE;
+        self
     }
 
     /// 从宿主受控上下文构建外部设备句柄（不持有裸图形队列句柄，所有一次性提交由宿主加锁代理）。
@@ -552,6 +563,99 @@ pub fn cmd_transition_images(
         .map(build_image_memory_barrier2)
         .collect();
     let dep_info = vk::DependencyInfo::default().image_memory_barriers(&barriers);
+    unsafe {
+        device.cmd_pipeline_barrier2(cmd, &dep_info);
+    }
+}
+
+/// 精细子资源范围（支持单 Mip / 任意 Mip 区间与数组层切片）的 Vulkan 1.3 `Synchronization2` 图像屏障描述符。
+#[derive(Debug, Clone, Copy)]
+pub struct ImageSubresourceBarrierDesc {
+    /// 目标 Vulkan 图像句柄。
+    pub image: vk::Image,
+    /// 子资源方面掩码。
+    pub aspect: vk::ImageAspectFlags,
+    /// 源管线阶段掩码。
+    pub src_stage: vk::PipelineStageFlags2,
+    /// 源内存访问掩码。
+    pub src_access: vk::AccessFlags2,
+    /// 目标管线阶段掩码。
+    pub dst_stage: vk::PipelineStageFlags2,
+    /// 目标内存访问掩码。
+    pub dst_access: vk::AccessFlags2,
+    /// 转换前图像布局。
+    pub old_layout: vk::ImageLayout,
+    /// 转换后图像布局。
+    pub new_layout: vk::ImageLayout,
+    /// 起始 Mip 级别。
+    pub base_mip_level: u32,
+    /// 覆盖的 Mip 层数。
+    pub level_count: u32,
+    /// 起始数组层索引。
+    pub base_array_layer: u32,
+    /// 覆盖的数组层数。
+    pub layer_count: u32,
+}
+
+impl ImageSubresourceBarrierDesc {
+    /// 构造面向单个 Mip 级别（`base_mip_level = mip_level, level_count = 1`）的图像屏障描述符。
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors explicit Vulkan Synchronization2 subresource barrier fields"
+    )]
+    #[must_use]
+    pub const fn single_mip(
+        image: vk::Image,
+        aspect: vk::ImageAspectFlags,
+        mip_level: u32,
+        array_layers: u32,
+        old_layout: vk::ImageLayout,
+        new_layout: vk::ImageLayout,
+        src_stage: vk::PipelineStageFlags2,
+        src_access: vk::AccessFlags2,
+        dst_stage: vk::PipelineStageFlags2,
+        dst_access: vk::AccessFlags2,
+    ) -> Self {
+        Self {
+            image,
+            aspect,
+            src_stage,
+            src_access,
+            dst_stage,
+            dst_access,
+            old_layout,
+            new_layout,
+            base_mip_level: mip_level,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: array_layers,
+        }
+    }
+}
+
+/// 录制单条精细子资源范围（支持 per-mip）Vulkan 1.3 `cmd_pipeline_barrier2` 图像布局转换屏障。
+pub fn cmd_transition_image_subresource(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    desc: ImageSubresourceBarrierDesc,
+) {
+    let barrier = vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(desc.src_stage)
+        .src_access_mask(desc.src_access)
+        .dst_stage_mask(desc.dst_stage)
+        .dst_access_mask(desc.dst_access)
+        .old_layout(desc.old_layout)
+        .new_layout(desc.new_layout)
+        .image(desc.image)
+        .subresource_range(vk::ImageSubresourceRange {
+            aspect_mask: desc.aspect,
+            base_mip_level: desc.base_mip_level,
+            level_count: desc.level_count,
+            base_array_layer: desc.base_array_layer,
+            layer_count: desc.layer_count,
+        });
+    let dep_info =
+        vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&barrier));
     unsafe {
         device.cmd_pipeline_barrier2(cmd, &dep_info);
     }

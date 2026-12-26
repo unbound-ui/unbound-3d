@@ -7,8 +7,8 @@ use std::time::Instant;
 use ash::vk;
 
 use crate::contract::pass_desc::{
-    CanvasDimension, CanvasFormat, CanvasId, CanvasLifetime, LoadOp, PassDesc, PassKind,
-    PassResourceAccess, StoreOp,
+    CanvasDimension, CanvasFormat, CanvasId, CanvasLifetime, HistoryResetReason, LoadOp, PassDesc,
+    PassKind, PassResourceAccess, StoreOp,
 };
 use crate::contract::strategy::StrategyFramePlan;
 use crate::diagnostics::{CullingDiagnostics, RenderDiagnosticsSnapshot};
@@ -160,6 +160,35 @@ impl RenderGraphExecutor {
     #[must_use]
     pub const fn frame_count(&self) -> u64 {
         self.frame_count
+    }
+
+    /// 显式使跨帧历史画布失效（拉低 `is_history_valid()` 并记录失效原因）。
+    pub fn invalidate_history(&mut self, reason: HistoryResetReason) {
+        self.canvas_pool.invalidate_history(reason);
+    }
+
+    /// 返回当前帧跨帧历史画布是否有效。
+    #[must_use]
+    pub const fn is_history_valid(&self) -> bool {
+        self.canvas_pool.is_history_valid()
+    }
+
+    /// 返回当前待清除的历史失效原因位标志。
+    #[must_use]
+    pub const fn pending_history_reset_reason(&self) -> HistoryResetReason {
+        self.canvas_pool.pending_history_reset_reason()
+    }
+
+    /// 返回底层 [`CanvasPool`] 只读引用（供外部查询逐 Mip 视图或历史状态）。
+    #[must_use]
+    pub const fn canvas_pool(&self) -> &CanvasPool {
+        &self.canvas_pool
+    }
+
+    /// 返回底层 [`CanvasPool`] 可变引用。
+    #[must_use]
+    pub fn canvas_pool_mut(&mut self) -> &mut CanvasPool {
+        &mut self.canvas_pool
     }
 
     /// 纯 CPU 编译指定 [`StrategyFramePlan`]（自动注入当前池中已有 `History` 画布的上一帧语义状态）。

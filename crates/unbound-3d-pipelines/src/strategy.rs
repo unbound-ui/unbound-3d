@@ -149,6 +149,7 @@ impl RenderStrategy for DefaultPbrStrategy {
             dimension: CanvasDimension::D2,
             extent: CanvasExtent::FULL_VIEWPORT,
             msaa_samples: 1,
+            mip_levels: 1,
             lifetime: CanvasLifetime::Transient,
             usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::SAMPLED,
         };
@@ -166,6 +167,7 @@ impl RenderStrategy for DefaultPbrStrategy {
                     height: shadow_res,
                 },
                 msaa_samples: 1,
+                mip_levels: 1,
                 lifetime: CanvasLifetime::Transient,
                 usage: CanvasUsage::DEPTH_STENCIL_ATTACHMENT | CanvasUsage::SAMPLED,
             }))
@@ -179,6 +181,7 @@ impl RenderStrategy for DefaultPbrStrategy {
             dimension: CanvasDimension::D2,
             extent: CanvasExtent::FULL_VIEWPORT,
             msaa_samples: 1,
+            mip_levels: 1,
             lifetime: CanvasLifetime::Transient,
             usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::SAMPLED,
         });
@@ -188,6 +191,7 @@ impl RenderStrategy for DefaultPbrStrategy {
             dimension: CanvasDimension::D2,
             extent: CanvasExtent::FULL_VIEWPORT,
             msaa_samples: 1,
+            mip_levels: 1,
             lifetime: CanvasLifetime::Transient,
             usage: CanvasUsage::DEPTH_STENCIL_ATTACHMENT,
         });

@@ -110,6 +110,7 @@ impl TestExternalOutput {
             format: vk::Format::R8G8B8A8_UNORM,
             extent: (self.width, self.height, 1),
             array_layers: 1,
+            mip_levels: 1,
             aspect: vk::ImageAspectFlags::COLOR,
         }
     }
@@ -208,6 +209,7 @@ fn strategy_agnostic_enumeration_lists_all_intermediate_canvases_without_pbr_har
         dimension: CanvasDimension::D2,
         extent: CanvasExtent::FULL_VIEWPORT,
         msaa_samples: 1,
+        mip_levels: 1,
         lifetime: CanvasLifetime::Transient,
         usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::TRANSFER_SRC,
     });
@@ -219,6 +221,7 @@ fn strategy_agnostic_enumeration_lists_all_intermediate_canvases_without_pbr_har
         dimension: CanvasDimension::D2,
         extent: CanvasExtent::FULL_VIEWPORT,
         msaa_samples: 1,
+        mip_levels: 1,
         lifetime: CanvasLifetime::Transient,
         usage: CanvasUsage::DEPTH_STENCIL_ATTACHMENT | CanvasUsage::SAMPLED,
     });
@@ -231,6 +234,7 @@ fn strategy_agnostic_enumeration_lists_all_intermediate_canvases_without_pbr_har
             height: 64,
         },
         msaa_samples: 1,
+        mip_levels: 1,
         lifetime: CanvasLifetime::Transient,
         usage: CanvasUsage::DEPTH_STENCIL_ATTACHMENT | CanvasUsage::SAMPLED,
     });
@@ -240,6 +244,7 @@ fn strategy_agnostic_enumeration_lists_all_intermediate_canvases_without_pbr_har
         dimension: CanvasDimension::D2,
         extent: CanvasExtent::FULL_VIEWPORT,
         msaa_samples: 1,
+        mip_levels: 1,
         lifetime: CanvasLifetime::Transient,
         usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::SAMPLED,
     });
@@ -249,6 +254,7 @@ fn strategy_agnostic_enumeration_lists_all_intermediate_canvases_without_pbr_har
         dimension: CanvasDimension::D2,
         extent: CanvasExtent::FULL_VIEWPORT,
         msaa_samples: 1,
+        mip_levels: 1,
         lifetime: CanvasLifetime::Transient,
         usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::SAMPLED,
     });
@@ -258,6 +264,7 @@ fn strategy_agnostic_enumeration_lists_all_intermediate_canvases_without_pbr_har
         dimension: CanvasDimension::D2,
         extent: CanvasExtent::FULL_VIEWPORT,
         msaa_samples: 1,
+        mip_levels: 1,
         lifetime: CanvasLifetime::Transient,
         usage: CanvasUsage::COLOR_ATTACHMENT,
     });
@@ -436,6 +443,7 @@ fn transient_lifetime_extension_prevents_aliasing_overwrite_and_zero_drift_when_
         dimension: CanvasDimension::D2,
         extent: CanvasExtent::FULL_VIEWPORT,
         msaa_samples: 1,
+        mip_levels: 1,
         lifetime: CanvasLifetime::Transient,
         usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::TRANSFER_SRC,
     });
@@ -446,6 +454,7 @@ fn transient_lifetime_extension_prevents_aliasing_overwrite_and_zero_drift_when_
         dimension: CanvasDimension::D2,
         extent: CanvasExtent::FULL_VIEWPORT,
         msaa_samples: 1,
+        mip_levels: 1,
         lifetime: CanvasLifetime::Transient,
         usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::SAMPLED,
     });
@@ -455,6 +464,7 @@ fn transient_lifetime_extension_prevents_aliasing_overwrite_and_zero_drift_when_
         dimension: CanvasDimension::D2,
         extent: CanvasExtent::FULL_VIEWPORT,
         msaa_samples: 1,
+        mip_levels: 1,
         lifetime: CanvasLifetime::Transient,
         usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::SAMPLED,
     });
@@ -464,6 +474,7 @@ fn transient_lifetime_extension_prevents_aliasing_overwrite_and_zero_drift_when_
         dimension: CanvasDimension::D2,
         extent: CanvasExtent::FULL_VIEWPORT,
         msaa_samples: 1,
+        mip_levels: 1,
         lifetime: CanvasLifetime::Transient,
         usage: CanvasUsage::COLOR_ATTACHMENT,
     });
@@ -659,6 +670,7 @@ fn lavapipe_depth_linearization_for_d32_and_d32s8_with_dont_care_store_upgrade()
                 dimension: CanvasDimension::D2,
                 extent: CanvasExtent::FULL_VIEWPORT,
                 msaa_samples: 1,
+                mip_levels: 1,
                 lifetime: CanvasLifetime::Transient,
                 usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::TRANSFER_SRC,
             });
@@ -669,6 +681,7 @@ fn lavapipe_depth_linearization_for_d32_and_d32s8_with_dont_care_store_upgrade()
                 dimension: CanvasDimension::D2,
                 extent: CanvasExtent::FULL_VIEWPORT,
                 msaa_samples: 1,
+                mip_levels: 1,
                 lifetime: CanvasLifetime::Transient,
                 // 故意省略 CanvasUsage::SAMPLED，验证执行器自动补齐采样用途。
                 usage: CanvasUsage::DEPTH_STENCIL_ATTACHMENT,
@@ -758,6 +771,7 @@ fn lavapipe_world_normal_ao_grayscale_hdr_false_color_and_csm_d2array_slices() {
         dimension: CanvasDimension::D2,
         extent: CanvasExtent::FULL_VIEWPORT,
         msaa_samples: 1,
+        mip_levels: 1,
         lifetime: CanvasLifetime::Transient,
         usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::TRANSFER_SRC,
     });
@@ -769,6 +783,7 @@ fn lavapipe_world_normal_ao_grayscale_hdr_false_color_and_csm_d2array_slices() {
         dimension: CanvasDimension::D2,
         extent: CanvasExtent::FULL_VIEWPORT,
         msaa_samples: 1,
+        mip_levels: 1,
         lifetime: CanvasLifetime::Transient,
         usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::SAMPLED,
     });
@@ -778,6 +793,7 @@ fn lavapipe_world_normal_ao_grayscale_hdr_false_color_and_csm_d2array_slices() {
         dimension: CanvasDimension::D2,
         extent: CanvasExtent::FULL_VIEWPORT,
         msaa_samples: 1,
+        mip_levels: 1,
         lifetime: CanvasLifetime::Transient,
         usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::SAMPLED,
     });
@@ -787,6 +803,7 @@ fn lavapipe_world_normal_ao_grayscale_hdr_false_color_and_csm_d2array_slices() {
         dimension: CanvasDimension::D2,
         extent: CanvasExtent::FULL_VIEWPORT,
         msaa_samples: 1,
+        mip_levels: 1,
         lifetime: CanvasLifetime::Transient,
         usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::SAMPLED,
     });
@@ -796,6 +813,7 @@ fn lavapipe_world_normal_ao_grayscale_hdr_false_color_and_csm_d2array_slices() {
         dimension: CanvasDimension::D2,
         extent: CanvasExtent::FULL_VIEWPORT,
         msaa_samples: 1,
+        mip_levels: 1,
         lifetime: CanvasLifetime::Transient,
         usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::SAMPLED,
     });
@@ -808,6 +826,7 @@ fn lavapipe_world_normal_ao_grayscale_hdr_false_color_and_csm_d2array_slices() {
             height: 16,
         },
         msaa_samples: 1,
+        mip_levels: 1,
         lifetime: CanvasLifetime::Transient,
         usage: CanvasUsage::TRANSFER_DST | CanvasUsage::SAMPLED,
     });

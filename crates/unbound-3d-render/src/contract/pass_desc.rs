@@ -4,7 +4,7 @@
 //! 用于对接 `RenderGraph` 执行器（瞬态画布与跨帧 History、Graphics/Compute 混排）与灵活绘制原语。
 
 use core::fmt;
-use core::ops::{BitAnd, BitOr};
+use core::ops::{BitAnd, BitOr, BitOrAssign};
 
 use serde::{Deserialize, Serialize};
 use unbound_3d_core::{AlphaMode, MaterialHandle, RenderLayerMask};
@@ -132,7 +132,7 @@ impl CanvasFormat {
     }
 }
 
-/// 画布维度类型（支持 2D、2D 数组、3D 体纹理与 Cubemap）。
+/// 画布维度类型（支持 2D、2D 数组、3D 体纹理、Cubemap 与 Cubemap 数组）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum CanvasDimension {
     /// 标准 2D 画布（默认）。
@@ -150,6 +150,11 @@ pub enum CanvasDimension {
     },
     /// 6 面立方体贴图（Cubemap）。
     Cube,
+    /// 立方体贴图数组（预留用于多探针 IBL / 点光源阴影，总数组层数 = `layers * 6`）。
+    CubeArray {
+        /// 立方体数量（必须 `>= 1`）。
+        layers: u32,
+    },
 }
 
 /// 画布尺寸策略（以整数千分比避免浮点哈希不确定性）。
@@ -323,6 +328,93 @@ impl BitAnd for CanvasUsage {
     }
 }
 
+/// 跨帧时序历史（`History`）失效原因位标志，用于避免首帧或切镜时采样清黑缓冲引发黑闪。
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct HistoryResetReason(pub u32);
+
+impl HistoryResetReason {
+    /// 无失效原因（历史有效）。
+    pub const NONE: Self = Self(0);
+    /// 首帧尚未积累任何有效历史。
+    pub const FIRST_FRAME: Self = Self(1 << 0);
+    /// 视口或画布分辨率变化导致历史重建。
+    pub const RESIZE: Self = Self(1 << 1);
+    /// 相机瞬间切镜/跳变，上一帧重投影不再连续。
+    pub const CAMERA_CUT: Self = Self(1 << 2);
+    /// 环境贴图/IBL 或全局光照条件发生突变。
+    pub const ENV_CHANGE: Self = Self(1 << 3);
+    /// 外部调用方或策略主动触发手动重置。
+    pub const MANUAL_RESET: Self = Self(1 << 4);
+
+    /// 返回底层位掩码。
+    #[inline]
+    #[must_use]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// 判断是否未置位任何失效原因。
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// 判断是否完整包含 `other` 的全部标志位。
+    #[inline]
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// 判断是否与 `other` 存在任意重合标志位。
+    #[inline]
+    #[must_use]
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+}
+
+impl BitOr for HistoryResetReason {
+    type Output = Self;
+
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl BitOrAssign for HistoryResetReason {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl BitAnd for HistoryResetReason {
+    type Output = Self;
+
+    #[inline]
+    fn bitand(self, rhs: Self) -> Self::Output {
+        Self(self.0 & rhs.0)
+    }
+}
+
+/// Serde 反序列化向后兼容默认值：未显式提供 `mip_levels` 时默认为 `1`。
+const fn default_canvas_mip_levels() -> u32 {
+    1
+}
+
+/// 计算指定二维像素尺寸对应的完整 Mip 金字塔层数（`floor(log2(max(W, H))) + 1`，至少为 `1`）。
+#[inline]
+#[must_use]
+pub const fn full_mip_chain_levels(width: u32, height: u32) -> u32 {
+    let max_dim = if width > height { width } else { height };
+    let clamped = if max_dim == 0 { 1 } else { max_dim };
+    32 - clamped.leading_zeros()
+}
+
 /// 单张画布（Render Target / History Buffer）描述符。
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CanvasDesc {
@@ -334,6 +426,9 @@ pub struct CanvasDesc {
     pub dimension: CanvasDimension,
     /// 画布尺寸策略。
     pub extent: CanvasExtent,
+    /// Mipmap 层数（默认 `1`；`0` 表示自动解析完整金字塔 `floor(log2(max(W, H))) + 1`）。
+    #[serde(default = "default_canvas_mip_levels")]
+    pub mip_levels: u32,
     /// MSAA 采样数（合法值：`1` / `2` / `4` / `8`）。
     pub msaa_samples: u8,
     /// 生命周期（单帧瞬态或跨帧 History）。
@@ -343,6 +438,18 @@ pub struct CanvasDesc {
 }
 
 impl CanvasDesc {
+    /// 按已解析的画布像素宽高计算实际物理 Mip 层数（`mip_levels == 0` 时展开为完整金字塔）。
+    #[inline]
+    #[must_use]
+    pub const fn resolve_mip_levels(&self, width: u32, height: u32) -> u32 {
+        let full = full_mip_chain_levels(width, height);
+        if self.mip_levels == 0 || self.mip_levels > full {
+            full
+        } else {
+            self.mip_levels
+        }
+    }
+
     /// 校验画布描述符的纯 CPU 合法性。
     pub fn validate(&self) -> RenderResult<()> {
         if self.name.is_empty() {
@@ -354,6 +461,12 @@ impl CanvasDesc {
             return Err(RenderError::InvalidInput(format!(
                 "canvas '{}' has invalid msaa_samples {}",
                 self.name, self.msaa_samples
+            )));
+        }
+        if self.msaa_samples > 1 && self.mip_levels != 1 {
+            return Err(RenderError::InvalidInput(format!(
+                "multisampled canvas '{}' (msaa_samples={}) must use mip_levels=1, got {}",
+                self.name, self.msaa_samples, self.mip_levels
             )));
         }
         if self.usage.is_empty() {
@@ -375,10 +488,17 @@ impl CanvasDesc {
                     self.name
                 )));
             }
+            CanvasDimension::CubeArray { layers: 0 } => {
+                return Err(RenderError::InvalidInput(format!(
+                    "canvas '{}' CubeArray layers must be >= 1",
+                    self.name
+                )));
+            }
             CanvasDimension::D2
             | CanvasDimension::D2Array { .. }
             | CanvasDimension::D3 { .. }
-            | CanvasDimension::Cube => {}
+            | CanvasDimension::Cube
+            | CanvasDimension::CubeArray { .. } => {}
         }
         if self.format.is_depth_stencil() && self.usage.contains(CanvasUsage::COLOR_ATTACHMENT) {
             return Err(RenderError::InvalidInput(format!(
@@ -808,6 +928,7 @@ mod tests {
             format: CanvasFormat::D32FloatS8Uint,
             dimension: CanvasDimension::D2,
             extent: CanvasExtent::FULL_VIEWPORT,
+            mip_levels: 1,
             msaa_samples: 1,
             lifetime: CanvasLifetime::Transient,
             usage: CanvasUsage::DEPTH_STENCIL_ATTACHMENT | CanvasUsage::SAMPLED,
@@ -825,9 +946,51 @@ mod tests {
         bad_msaa.msaa_samples = 3;
         assert!(bad_msaa.validate().is_err());
 
-        let mut bad_layers = valid_depth;
+        let mut bad_msaa_mip = valid_depth.clone();
+        bad_msaa_mip.msaa_samples = 4;
+        bad_msaa_mip.mip_levels = 0;
+        assert!(bad_msaa_mip.validate().is_err());
+
+        let mut bad_layers = valid_depth.clone();
         bad_layers.dimension = CanvasDimension::D2Array { layers: 0 };
         assert!(bad_layers.validate().is_err());
+
+        let mut bad_cube_array = valid_depth.clone();
+        bad_cube_array.dimension = CanvasDimension::CubeArray { layers: 0 };
+        assert!(bad_cube_array.validate().is_err());
+
+        let mut ok_cube_array = valid_depth;
+        ok_cube_array.dimension = CanvasDimension::CubeArray { layers: 2 };
+        assert!(ok_cube_array.validate().is_ok());
+
+        // Mipmap 完整金字塔计算与旧版 serde JSON 向后兼容（缺省 mip_levels 自动补 1）。
+        assert_eq!(super::full_mip_chain_levels(256, 128), 9);
+        assert_eq!(super::full_mip_chain_levels(1, 1), 1);
+        assert_eq!(super::full_mip_chain_levels(64, 64), 7);
+        let legacy_json = r#"{
+            "name": "legacy_hdr",
+            "format": "Rgba16Float",
+            "dimension": "D2",
+            "extent": {"Absolute": {"width": 64, "height": 64}},
+            "msaa_samples": 1,
+            "lifetime": "Transient",
+            "usage": 5
+        }"#;
+        let decoded: CanvasDesc =
+            serde_json::from_str(legacy_json).expect("legacy CanvasDesc JSON must deserialize");
+        assert_eq!(decoded.mip_levels, 1);
+        assert_eq!(decoded.resolve_mip_levels(64, 64), 1);
+        let mut auto_mip = decoded;
+        auto_mip.mip_levels = 0;
+        assert_eq!(auto_mip.resolve_mip_levels(64, 32), 7);
+
+        // HistoryResetReason 位标志组合与判定。
+        let reason = super::HistoryResetReason::FIRST_FRAME | super::HistoryResetReason::CAMERA_CUT;
+        assert!(!reason.is_empty());
+        assert!(reason.contains(super::HistoryResetReason::FIRST_FRAME));
+        assert!(reason.contains(super::HistoryResetReason::CAMERA_CUT));
+        assert!(!reason.contains(super::HistoryResetReason::RESIZE));
+        assert!(super::HistoryResetReason::NONE.is_empty());
 
         assert!(PassResourceAccess::ColorAttachmentWrite.is_write());
         assert!(PassResourceAccess::StorageReadWrite.is_write());
