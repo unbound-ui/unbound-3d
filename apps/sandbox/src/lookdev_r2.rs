@@ -506,7 +506,7 @@ fn append_uv_sphere(
         for s in 0..segments {
             let a = base + r * stride + s;
             let b = a + stride;
-            indices.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
+            indices.extend_from_slice(&[a, a + 1, b, a + 1, b + 1, b]);
         }
     }
 }
