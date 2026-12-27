@@ -32,6 +32,7 @@ pub const VISBUF_MATERIAL_SLOT_MASK: u32 = 0xFFFF;
 pub const VISBUF_INDEX_VERTEX_MASK: u32 = 0x01FF_FFFF;
 pub const VISBUF_INDEX_TRI_SHIFT: u32 = 25;
 pub const VISBUF_INDEX_TRI_MASK: u32 = 0x7F;
+pub const VISBUF_MAX_TRIANGLES_PER_MESHLET: u32 = VISBUF_INDEX_TRI_MASK + 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecodedVisbufId {
@@ -69,29 +70,72 @@ pub const fn unpack_visbuf_id(packed: [u32; 2]) -> Option<DecodedVisbufId> {
     })
 }
 
-#[must_use]
-pub fn pack_meshlet_draw_indices(output: &MeshletBuildOutput) -> Vec<u32> {
+pub fn pack_meshlet_draw_indices(output: &MeshletBuildOutput) -> RenderResult<Vec<u32>> {
     let mut flat = Vec::with_capacity(output.primitive_indices.len());
-    for desc in &output.meshlets {
+    for (meshlet_idx, desc) in output.meshlets.iter().enumerate() {
+        if desc.triangle_count > VISBUF_MAX_TRIANGLES_PER_MESHLET {
+            return Err(RenderError::InvalidInput(format!(
+                "meshlet {meshlet_idx} triangle_count ({}) exceeds max supported ({VISBUF_MAX_TRIANGLES_PER_MESHLET})",
+                desc.triangle_count
+            )));
+        }
         let v_start = desc.vertex_offset as usize;
+        let v_end = v_start
+            .checked_add(desc.vertex_count as usize)
+            .ok_or_else(|| {
+                RenderError::InvalidInput(format!(
+                    "meshlet {meshlet_idx} vertex range overflows usize (offset={}, count={})",
+                    desc.vertex_offset, desc.vertex_count
+                ))
+            })?;
+        let meshlet_vertices = output.vertex_indices.get(v_start..v_end).ok_or_else(|| {
+            RenderError::InvalidInput(format!(
+                "meshlet {meshlet_idx} vertex range {v_start}..{v_end} out of bounds for vertex_indices (len={})",
+                output.vertex_indices.len()
+            ))
+        })?;
+
         let t_start = desc.triangle_offset as usize;
-        let idx_count = (desc.triangle_count as usize).saturating_mul(3);
-        let t_end = t_start.saturating_add(idx_count);
-        if let Some(local_indices) = output.primitive_indices.get(t_start..t_end) {
-            for (corner_idx, &local_idx) in local_indices.iter().enumerate() {
-                let global_v = output
-                    .vertex_indices
-                    .get(v_start + usize::from(local_idx))
-                    .copied()
-                    .unwrap_or(0);
-                let local_tri = (corner_idx / 3) as u32;
-                let packed = ((local_tri & VISBUF_INDEX_TRI_MASK) << VISBUF_INDEX_TRI_SHIFT)
-                    | (global_v & VISBUF_INDEX_VERTEX_MASK);
-                flat.push(packed);
+        let idx_count = (desc.triangle_count as usize)
+            .checked_mul(3)
+            .ok_or_else(|| {
+                RenderError::InvalidInput(format!(
+                    "meshlet {meshlet_idx} triangle index count overflows usize (triangle_count={})",
+                    desc.triangle_count
+                ))
+            })?;
+        let t_end = t_start.checked_add(idx_count).ok_or_else(|| {
+            RenderError::InvalidInput(format!(
+                "meshlet {meshlet_idx} primitive index range overflows usize (offset={}, idx_count={idx_count})",
+                desc.triangle_offset
+            ))
+        })?;
+        let local_indices = output.primitive_indices.get(t_start..t_end).ok_or_else(|| {
+            RenderError::InvalidInput(format!(
+                "meshlet {meshlet_idx} primitive index range {t_start}..{t_end} out of bounds for primitive_indices (len={})",
+                output.primitive_indices.len()
+            ))
+        })?;
+
+        for (corner_idx, &local_idx) in local_indices.iter().enumerate() {
+            let local_slot = usize::from(local_idx);
+            let &global_v = meshlet_vertices.get(local_slot).ok_or_else(|| {
+                RenderError::InvalidInput(format!(
+                    "meshlet {meshlet_idx} corner {corner_idx} local vertex index {local_idx} out of bounds for vertex_count ({})",
+                    desc.vertex_count
+                ))
+            })?;
+            if global_v > VISBUF_INDEX_VERTEX_MASK {
+                return Err(RenderError::InvalidInput(format!(
+                    "meshlet {meshlet_idx} corner {corner_idx} global vertex index {global_v} exceeds 25-bit mask ({VISBUF_INDEX_VERTEX_MASK:#x})"
+                )));
             }
+            let local_tri = (corner_idx / 3) as u32;
+            let packed = (local_tri << VISBUF_INDEX_TRI_SHIFT) | global_v;
+            flat.push(packed);
         }
     }
-    flat
+    Ok(flat)
 }
 
 #[must_use]
@@ -529,6 +573,14 @@ impl ClusterCullPart {
         ctx: &DeviceContext,
         bindless_set_layout: vk::DescriptorSetLayout,
     ) -> RenderResult<Self> {
+        Self::with_pipeline_cache(ctx, bindless_set_layout, vk::PipelineCache::null())
+    }
+
+    pub fn with_pipeline_cache(
+        ctx: &DeviceContext,
+        bindless_set_layout: vk::DescriptorSetLayout,
+        pipeline_cache: vk::PipelineCache,
+    ) -> RenderResult<Self> {
         let push_range = vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::COMPUTE)
             .offset(0)
@@ -558,7 +610,7 @@ impl ClusterCullPart {
         // SAFETY: shader_module and pipeline_layout remain valid during pipeline creation.
         let pipeline_res = unsafe {
             ctx.device
-                .create_compute_pipelines(vk::PipelineCache::null(), &[pipe_info], None)
+                .create_compute_pipelines(pipeline_cache, &[pipe_info], None)
         };
         // SAFETY: shader_module is no longer needed after pipeline creation.
         unsafe { ctx.device.destroy_shader_module(shader_module, None) };
@@ -835,12 +887,22 @@ impl VisibilityBufferPart {
         pool: &mut VulkanBindlessPool,
         config: VisibilityBufferConfig,
     ) -> RenderResult<Self> {
+        Self::with_pipeline_cache(ctx, pool, config, vk::PipelineCache::null())
+    }
+
+    pub fn with_pipeline_cache(
+        ctx: &DeviceContext,
+        pool: &mut VulkanBindlessPool,
+        config: VisibilityBufferConfig,
+        pipeline_cache: vk::PipelineCache,
+    ) -> RenderResult<Self> {
         config.validate()?;
         let bindless_set_layout = pool.descriptor_set_layout();
 
-        let mut cull_part = ClusterCullPart::create(ctx, bindless_set_layout)?;
+        let mut cull_part =
+            ClusterCullPart::with_pipeline_cache(ctx, bindless_set_layout, pipeline_cache)?;
         let (visbuf_write_layout, visbuf_write_pipeline) =
-            match create_visbuf_write_pipeline(ctx, bindless_set_layout, &config) {
+            match create_visbuf_write_pipeline(ctx, bindless_set_layout, &config, pipeline_cache) {
                 Ok(pair) => pair,
                 Err(err) => {
                     cull_part.destroy(&ctx.device);
@@ -849,7 +911,7 @@ impl VisibilityBufferPart {
             };
 
         let (visbuf_shade_layout, visbuf_shade_pipeline) =
-            match create_visbuf_shade_pipeline(ctx, bindless_set_layout) {
+            match create_visbuf_shade_pipeline(ctx, bindless_set_layout, pipeline_cache) {
                 Ok(pair) => pair,
                 Err(err) => {
                     // SAFETY: Newly created graphics pipeline and layout are unused.
@@ -1270,6 +1332,7 @@ fn create_visbuf_write_pipeline(
     ctx: &DeviceContext,
     bindless_set_layout: vk::DescriptorSetLayout,
     config: &VisibilityBufferConfig,
+    pipeline_cache: vk::PipelineCache,
 ) -> RenderResult<(vk::PipelineLayout, vk::Pipeline)> {
     let push_range = vk::PushConstantRange::default()
         .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
@@ -1365,7 +1428,7 @@ fn create_visbuf_write_pipeline(
     // SAFETY: All shader modules and pipeline create info structs remain valid for the call.
     let pipe_res = unsafe {
         ctx.device
-            .create_graphics_pipelines(vk::PipelineCache::null(), &[pipe_info], None)
+            .create_graphics_pipelines(pipeline_cache, &[pipe_info], None)
     };
     // SAFETY: Shader modules are no longer required after graphics pipeline creation.
     unsafe {
@@ -1388,6 +1451,7 @@ fn create_visbuf_write_pipeline(
 fn create_visbuf_shade_pipeline(
     ctx: &DeviceContext,
     bindless_set_layout: vk::DescriptorSetLayout,
+    pipeline_cache: vk::PipelineCache,
 ) -> RenderResult<(vk::PipelineLayout, vk::Pipeline)> {
     let push_range = vk::PushConstantRange::default()
         .stage_flags(vk::ShaderStageFlags::COMPUTE)
@@ -1418,7 +1482,7 @@ fn create_visbuf_shade_pipeline(
     // SAFETY: shader_module and layout remain valid during compute pipeline creation.
     let pipe_res = unsafe {
         ctx.device
-            .create_compute_pipelines(vk::PipelineCache::null(), &[pipe_info], None)
+            .create_compute_pipelines(pipeline_cache, &[pipe_info], None)
     };
     // SAFETY: shader_module is no longer needed after pipeline creation.
     unsafe { ctx.device.destroy_shader_module(shader_module, None) };
@@ -1459,12 +1523,14 @@ pub fn visbuf_shade_comp_spv() -> &'static [u32] {
 mod tests {
     use super::{
         ClusterCullPushConstants, DecodedVisbufId, GpuClusterCullCounters, GpuClusterCullParams,
-        GpuClusterCullTask, GpuVisibleClusterMeta, VisbufShadePushConstants,
+        GpuClusterCullTask, GpuVisibleClusterMeta, VISBUF_INDEX_TRI_MASK, VISBUF_INDEX_TRI_SHIFT,
+        VISBUF_INDEX_VERTEX_MASK, VISBUF_MAX_TRIANGLES_PER_MESHLET, VisbufShadePushConstants,
         VisbufWritePushConstants, VisibilityBufferBindings, VisibilityBufferConfig,
-        cluster_cull_comp_spv, pack_visbuf_id, unpack_visbuf_id, visbuf_shade_comp_spv,
-        visbuf_write_frag_spv, visbuf_write_vert_spv,
+        cluster_cull_comp_spv, pack_meshlet_draw_indices, pack_visbuf_id, unpack_visbuf_id,
+        visbuf_shade_comp_spv, visbuf_write_frag_spv, visbuf_write_vert_spv,
     };
-    use unbound_3d_render::BindlessBufferHandle;
+    use unbound_3d_core::{GpuMeshletBounds, GpuMeshletDesc, MeshletBuildOutput};
+    use unbound_3d_render::{BindlessBufferHandle, RenderError};
 
     #[test]
     fn pod_sizes_and_spv_magic_valid() {
@@ -1531,5 +1597,138 @@ mod tests {
         let mut bad_mat = valid;
         bad_mat.default_material_slot = 2;
         assert!(bad_mat.validate().is_err());
+    }
+
+    #[test]
+    fn pack_meshlet_draw_indices_accepts_exact_128_triangle_boundary() {
+        let tri_count = VISBUF_MAX_TRIANGLES_PER_MESHLET;
+        assert_eq!(tri_count, 128);
+        let mut primitive_indices = Vec::with_capacity((tri_count as usize) * 3);
+        for _ in 0..tri_count {
+            primitive_indices.extend_from_slice(&[0_u8, 1_u8, 2_u8]);
+        }
+        let output = MeshletBuildOutput {
+            meshlets: vec![GpuMeshletDesc {
+                vertex_offset: 0,
+                triangle_offset: 0,
+                vertex_count: 3,
+                triangle_count: tri_count,
+            }],
+            bounds: vec![GpuMeshletBounds::degenerate([0.0, 0.0, 0.0], 1.0)],
+            vertex_indices: vec![10, 20, VISBUF_INDEX_VERTEX_MASK],
+            primitive_indices,
+            deterministic_hash: 0,
+        };
+
+        let packed = pack_meshlet_draw_indices(&output)
+            .expect("exact 128-triangle meshlet must pack without error");
+        assert_eq!(packed.len(), (tri_count as usize) * 3);
+        assert_eq!(packed[0] >> VISBUF_INDEX_TRI_SHIFT, 0);
+        assert_eq!(packed[0] & VISBUF_INDEX_VERTEX_MASK, 10);
+        let last_base = ((tri_count - 1) as usize) * 3;
+        assert_eq!(
+            (packed[last_base] >> VISBUF_INDEX_TRI_SHIFT) & VISBUF_INDEX_TRI_MASK,
+            127
+        );
+        assert_eq!(packed[last_base] & VISBUF_INDEX_VERTEX_MASK, 10);
+        assert_eq!(packed[last_base + 1] >> VISBUF_INDEX_TRI_SHIFT, 127);
+        assert_eq!(packed[last_base + 1] & VISBUF_INDEX_VERTEX_MASK, 20);
+        assert_eq!(packed[last_base + 2] >> VISBUF_INDEX_TRI_SHIFT, 127);
+        assert_eq!(
+            packed[last_base + 2] & VISBUF_INDEX_VERTEX_MASK,
+            VISBUF_INDEX_VERTEX_MASK
+        );
+    }
+
+    #[test]
+    fn pack_meshlet_draw_indices_rejects_triangle_count_over_128() {
+        let tri_count = VISBUF_MAX_TRIANGLES_PER_MESHLET + 1;
+        let output = MeshletBuildOutput {
+            meshlets: vec![GpuMeshletDesc {
+                vertex_offset: 0,
+                triangle_offset: 0,
+                vertex_count: 3,
+                triangle_count: tri_count,
+            }],
+            bounds: vec![GpuMeshletBounds::degenerate([0.0, 0.0, 0.0], 1.0)],
+            vertex_indices: vec![0, 1, 2],
+            primitive_indices: vec![0_u8; (tri_count as usize) * 3],
+            deterministic_hash: 0,
+        };
+
+        let err =
+            pack_meshlet_draw_indices(&output).expect_err("triangle_count > 128 must fail fast");
+        assert!(matches!(err, RenderError::InvalidInput(_)));
+    }
+
+    #[test]
+    fn pack_meshlet_draw_indices_rejects_out_of_bounds_and_invalid_indices() {
+        let truncated_primitives = MeshletBuildOutput {
+            meshlets: vec![GpuMeshletDesc {
+                vertex_offset: 0,
+                triangle_offset: 0,
+                vertex_count: 3,
+                triangle_count: 2,
+            }],
+            bounds: vec![GpuMeshletBounds::degenerate([0.0, 0.0, 0.0], 1.0)],
+            vertex_indices: vec![0, 1, 2],
+            primitive_indices: vec![0, 1, 2],
+            deterministic_hash: 0,
+        };
+        assert!(matches!(
+            pack_meshlet_draw_indices(&truncated_primitives),
+            Err(RenderError::InvalidInput(_))
+        ));
+
+        let oob_vertex_range = MeshletBuildOutput {
+            meshlets: vec![GpuMeshletDesc {
+                vertex_offset: 2,
+                triangle_offset: 0,
+                vertex_count: 3,
+                triangle_count: 1,
+            }],
+            bounds: vec![GpuMeshletBounds::degenerate([0.0, 0.0, 0.0], 1.0)],
+            vertex_indices: vec![0, 1, 2],
+            primitive_indices: vec![0, 1, 2],
+            deterministic_hash: 0,
+        };
+        assert!(matches!(
+            pack_meshlet_draw_indices(&oob_vertex_range),
+            Err(RenderError::InvalidInput(_))
+        ));
+
+        let oob_local_vertex = MeshletBuildOutput {
+            meshlets: vec![GpuMeshletDesc {
+                vertex_offset: 0,
+                triangle_offset: 0,
+                vertex_count: 3,
+                triangle_count: 1,
+            }],
+            bounds: vec![GpuMeshletBounds::degenerate([0.0, 0.0, 0.0], 1.0)],
+            vertex_indices: vec![0, 1, 2, 3],
+            primitive_indices: vec![0, 1, 3],
+            deterministic_hash: 0,
+        };
+        assert!(matches!(
+            pack_meshlet_draw_indices(&oob_local_vertex),
+            Err(RenderError::InvalidInput(_))
+        ));
+
+        let vertex_bit_overflow = MeshletBuildOutput {
+            meshlets: vec![GpuMeshletDesc {
+                vertex_offset: 0,
+                triangle_offset: 0,
+                vertex_count: 3,
+                triangle_count: 1,
+            }],
+            bounds: vec![GpuMeshletBounds::degenerate([0.0, 0.0, 0.0], 1.0)],
+            vertex_indices: vec![0, 1, VISBUF_INDEX_VERTEX_MASK + 1],
+            primitive_indices: vec![0, 1, 2],
+            deterministic_hash: 0,
+        };
+        assert!(matches!(
+            pack_meshlet_draw_indices(&vertex_bit_overflow),
+            Err(RenderError::InvalidInput(_))
+        ));
     }
 }
