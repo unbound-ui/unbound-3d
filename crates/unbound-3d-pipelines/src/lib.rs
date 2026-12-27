@@ -72,10 +72,9 @@ pub use passes::visibility_buffer::{
     VISBUF_MATERIAL_SLOT_MASK, VISBUF_MAX_TRIANGLES_PER_MESHLET, VISBUF_PRIMITIVE_ID_MASK,
     VISBUF_SHADE_WORKGROUP_SIZE, VISBUF_VALID_BIT, VisbufShadePushConstants,
     VisbufWritePushConstants, VisibilityBufferBindings, VisibilityBufferConfig,
-    VisibilityBufferOutputs, VisibilityBufferPart, VisibilityBufferPlanIds,
-    cluster_cull_comp_spv, extract_frustum_planes_from_view_proj, pack_meshlet_draw_indices,
-    pack_visbuf_id, unpack_visbuf_id, visbuf_shade_comp_spv, visbuf_write_frag_spv,
-    visbuf_write_vert_spv,
+    VisibilityBufferOutputs, VisibilityBufferPart, VisibilityBufferPlanIds, cluster_cull_comp_spv,
+    extract_frustum_planes_from_view_proj, pack_meshlet_draw_indices, pack_visbuf_id,
+    unpack_visbuf_id, visbuf_shade_comp_spv, visbuf_write_frag_spv, visbuf_write_vert_spv,
 };
 pub use passes::volumetric_cloud::{
     VolumetricCloudShadowBindlessHandles, VolumetricCloudShadowConfig,

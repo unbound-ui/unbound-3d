@@ -1656,8 +1656,8 @@ mod tests {
             deterministic_hash: 0,
         };
 
-        let err = pack_meshlet_draw_indices(&output)
-            .expect_err("triangle_count > 128 must fail fast");
+        let err =
+            pack_meshlet_draw_indices(&output).expect_err("triangle_count > 128 must fail fast");
         assert!(matches!(err, RenderError::InvalidInput(_)));
     }
 

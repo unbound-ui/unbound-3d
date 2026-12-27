@@ -738,8 +738,7 @@ fn visibility_buffer_with_shared_pipeline_cache_zero_vvl_lavapipe() {
     }
     pool.destroy();
 
-    harness.assert_zero_vvl_errors(
-        "visibility_buffer_with_shared_pipeline_cache_zero_vvl_lavapipe",
-    );
+    harness
+        .assert_zero_vvl_errors("visibility_buffer_with_shared_pipeline_cache_zero_vvl_lavapipe");
     let _ = harness.destroy_device_and_assert_clean();
 }
