@@ -1,3 +1,6 @@
+#[path = "vsm.rs"]
+pub mod vsm;
+
 use core::f32::consts::{FRAC_PI_4, PI};
 
 use unbound_3d_core::{
