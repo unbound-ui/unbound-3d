@@ -13,7 +13,7 @@ use unbound_widgets::{ControlState, OverlayElevationTier, SurfaceChrome, WidgetO
 use crate::r5_inspector::R5DiagnosticSnapshot;
 use crate::viewport_3d::VIEWPORT_3D_DEFAULT_Z;
 
-pub const DEBUG_INSPECTOR_DEFAULT_WIDTH: f32 = 280.0;
+pub const DEBUG_INSPECTOR_DEFAULT_WIDTH: f32 = 296.0;
 
 pub const DEBUG_INSPECTOR_DEFAULT_Z: u16 = VIEWPORT_3D_DEFAULT_Z + 14;
 
@@ -60,20 +60,28 @@ pub struct Viewport3DDebugInspectorLabels<'a> {
     pub shader_reload: &'a str,
     pub reload_now: &'a str,
     pub no_diagnostics: &'a str,
+    pub badge_idle: &'a str,
+    pub badge_compiling: &'a str,
+    pub badge_ok: &'a str,
+    pub badge_error: &'a str,
 }
 
 impl Default for Viewport3DDebugInspectorLabels<'static> {
     fn default() -> Self {
         Self {
-            title: "Debug Inspector",
+            title: "Render Diagnostics",
             pass_buffer: "Pass Buffer",
-            beauty: "Beauty",
+            beauty: "Final Output",
             capture: "Capture",
             layers: "Render Layers",
             layers_all: "All",
             shader_reload: "Shader Reload",
             reload_now: "Reload",
-            no_diagnostics: "No shader diagnostics.",
+            no_diagnostics: "No active diagnostics.",
+            badge_idle: "Idle",
+            badge_compiling: "Compiling",
+            badge_ok: "Ready",
+            badge_error: "Error",
         }
     }
 }
@@ -180,6 +188,25 @@ impl ShaderReloadBadgeState {
             Self::Error {
                 retained_version, ..
             } => format!("Error (v{retained_version} kept)"),
+        }
+    }
+
+    #[must_use]
+    pub fn localized_badge_text(&self, labels: &Viewport3DDebugInspectorLabels<'_>) -> String {
+        match self {
+            Self::Idle { watched_count } => format!("{} ({watched_count})", labels.badge_idle),
+            Self::Compiling { pending, .. } => format!("{} ({pending})", labels.badge_compiling),
+            Self::Ok {
+                version,
+                duration_ms,
+                ..
+            } => match duration_ms {
+                Some(ms) => format!("{} v{version} ({ms}ms)", labels.badge_ok),
+                None => format!("{} v{version}", labels.badge_ok),
+            },
+            Self::Error {
+                retained_version, ..
+            } => format!("{} (v{retained_version})", labels.badge_error),
         }
     }
 
@@ -467,7 +494,15 @@ impl Viewport3DDebugInspectorPanel {
         );
         cursor_y += SECTION_LABEL_HEIGHT + ITEM_GAP;
 
-        let cols = LAYER_COLUMNS.max(1);
+        let cols = if self
+            .layer_toggles
+            .iter()
+            .any(|toggle| toggle.label.chars().count() > 4)
+        {
+            2
+        } else {
+            LAYER_COLUMNS.max(1)
+        };
         let col_w = ((inner_w - ITEM_GAP * (cols - 1) as f32) / cols as f32).max(20.0);
         let mut layer_buttons = Vec::with_capacity(self.layer_toggles.len());
         for (idx, _) in self.layer_toggles.iter().enumerate() {
@@ -685,9 +720,13 @@ where
     dropdown_bg.z_and_opacity = GpuPrimitiveInstance::pack_z_opacity(ctrl_z, opacity);
     primitives.push(dropdown_bg);
 
-    let selected_label = panel
-        .selected_buffer()
-        .map_or(panel.labels.beauty, |opt| opt.label.as_str());
+    let selected_label = panel.selected_buffer().map_or(panel.labels.beauty, |opt| {
+        if opt.is_beauty() {
+            panel.labels.beauty
+        } else {
+            opt.label.as_str()
+        }
+    });
     let dropdown_glyphs = shape_text(
         selected_label,
         Vec2::new(
@@ -793,8 +832,13 @@ where
         } else {
             Token::TEXT_SECONDARY
         };
+        let opt_label = if opt.is_beauty() {
+            panel.labels.beauty
+        } else {
+            opt.label.as_str()
+        };
         let opt_glyphs = shape_text(
-            &opt.label,
+            opt_label,
             Vec2::new(opt_rect.origin.x + 8.0, opt_rect.origin.y + 4.0),
             11.0,
         );
@@ -907,8 +951,9 @@ where
         btn_bg.z_and_opacity = GpuPrimitiveInstance::pack_z_opacity(ctrl_z, opacity);
         primitives.push(btn_bg);
 
+        let clipped_label = clip_panel_label(&toggle.label, (btn_rect.size.x - 12.0).max(16.0));
         let btn_glyphs = shape_text(
-            &toggle.label,
+            &clipped_label,
             Vec2::new(btn_rect.origin.x + 6.0, btn_rect.origin.y + 5.0),
             10.5,
         );
@@ -979,7 +1024,7 @@ where
     badge_bg.z_and_opacity = GpuPrimitiveInstance::pack_z_opacity(ctrl_z, opacity);
     primitives.push(badge_bg);
 
-    let badge_text = panel.reload_badge.badge_text();
+    let badge_text = panel.reload_badge.localized_badge_text(&panel.labels);
     let badge_glyphs = shape_text(
         &badge_text,
         Vec2::new(
@@ -1110,4 +1155,31 @@ where
         ..Default::default()
     }
     .with_surface(chrome)
+}
+
+fn clip_panel_label(text: &str, max_width: f32) -> String {
+    if max_width <= 0.0 || text.is_empty() {
+        return String::new();
+    }
+    let char_w = |c: char| if c.is_ascii() { 6.2 } else { 11.2 };
+    let total_w: f32 = text.chars().map(char_w).sum();
+    if total_w <= max_width {
+        return text.to_owned();
+    }
+    let ellipsis_w = 8.0;
+    if max_width <= ellipsis_w {
+        return "…".to_owned();
+    }
+    let mut acc = 0.0;
+    let mut out = String::new();
+    for ch in text.chars() {
+        let w = char_w(ch);
+        if acc + w + ellipsis_w > max_width {
+            break;
+        }
+        out.push(ch);
+        acc += w;
+    }
+    out.push('…');
+    out
 }

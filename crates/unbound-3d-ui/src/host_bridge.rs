@@ -182,13 +182,7 @@ pub fn build_buffer_options_from_entries(
             PassChannelRemap::LinearDepth => "Depth",
             PassChannelRemap::WorldNormal | PassChannelRemap::OctahedralNormal => "Normal",
             PassChannelRemap::ShadowCascade { .. } => "CSM Cascade",
-            PassChannelRemap::AoGrayscale => {
-                if lower_canvas.contains("gtao") || lower_pass.contains("gtao") {
-                    "GTAO"
-                } else {
-                    "AO"
-                }
-            }
+            PassChannelRemap::AoGrayscale => "Ambient Occlusion",
             PassChannelRemap::HdrFalseColor => {
                 if lower_canvas.contains("bloom") || lower_pass.contains("bloom") {
                     "Bloom"

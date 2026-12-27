@@ -1,21 +1,21 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use unbound_3d_core::{RenderQualityTier, UpAxis};
+use unbound_3d_core::{AntiAliasingMode, RenderQualityTier, UpAxis};
 use unbound_3d_ui::Viewport3DNavigationPreset;
-use unbound_app::prelude::{
-    AppContext, ButtonDesc, ButtonVariant, Dim, RawNodeDesc, Rect, ThemeKind,
-};
+use unbound_app::mix_key;
+use unbound_app::prelude::{AppContext, ThemeKind};
 use unbound_i18n::{Locale, global_locale, set_global_locale};
 use unbound_settings::{
     BuiltinSettingsModule, LocalizedText, MigrationPipeline, SettingsEvent,
     SettingsModuleDescriptor, SettingsModuleId, SettingsRegistry, SettingsRenderHooks,
-    SettingsStore, SettingsViewConfig, StandardDesktopCapabilities, store_theme_preference,
+    SettingsStore, SettingsViewConfig, StandardDesktopCapabilities, resolve_locale_tag_with_system,
+    store_resolved_locale, store_resolved_locale_with_system, store_theme_preference,
 };
 use unbound_ui::prelude::ThemePreference;
 use unbound_ui::settings::{
     DebounceConfig, FileSettingsPersistence, InMemorySettingsPersistence, SettingsController,
-    SettingsPage, WriteUrgency,
+    SettingsIconSlot, SettingsPage, WriteUrgency,
 };
 use unbound_widgets::FluentIcon;
 
@@ -46,38 +46,42 @@ impl Default for LookDevR1Settings {
 
 pub const SETTINGS_MODULE_VIEWPORT_3D: &str = "viewport_3d";
 
-pub const BTN_SETTINGS_VP_QUALITY_PREVIEW: u64 = 52_001;
-pub const BTN_SETTINGS_VP_QUALITY_STUDIO: u64 = 52_002;
-pub const BTN_SETTINGS_VP_QUALITY_ULTRA: u64 = 52_003;
-pub const BTN_SETTINGS_VP_SHADOWS: u64 = 52_010;
-pub const BTN_SETTINGS_VP_GRID: u64 = 52_011;
-pub const BTN_SETTINGS_VP_AABB: u64 = 52_012;
-pub const BTN_SETTINGS_VP_UP_AXIS: u64 = 52_013;
-pub const BTN_SETTINGS_VP_NAV_STANDARD: u64 = 52_020;
-pub const BTN_SETTINGS_VP_NAV_BLENDER: u64 = 52_021;
-pub const BTN_SETTINGS_VP_NAV_MAYA: u64 = 52_022;
-pub const BTN_SETTINGS_VP_TURNTABLE: u64 = 52_030;
-pub const BTN_SETTINGS_VP_DEBUG_INSPECTOR: u64 = 52_031;
-pub const BTN_SETTINGS_VP_MIXED_LOOKDEV: u64 = 52_032;
-pub const BTN_SETTINGS_VP_R2_GTAO: u64 = 52_040;
-pub const BTN_SETTINGS_VP_R2_HEIGHT_FOG: u64 = 52_041;
-pub const BTN_SETTINGS_VP_R2_REFRACTION: u64 = 52_042;
-pub const BTN_SETTINGS_VP_R2_MOTION_VECTORS: u64 = 52_043;
-pub const BTN_SETTINGS_VP_R2_AA_OFF: u64 = 52_044;
-pub const BTN_SETTINGS_VP_R2_AA_FXAA: u64 = 52_045;
-pub const BTN_SETTINGS_VP_R2_AA_SMAA: u64 = 52_046;
+const NODE_SETTINGS_VP_SEC_RENDERING: u64 = 52_100;
+const NODE_SETTINGS_VP_GRP_RENDERING: u64 = 52_101;
+const NODE_SETTINGS_VP_SEC_VIEWPORT: u64 = 52_110;
+const NODE_SETTINGS_VP_GRP_VIEWPORT: u64 = 52_111;
+const NODE_SETTINGS_VP_SEC_CAMERA: u64 = 52_120;
+const NODE_SETTINGS_VP_GRP_CAMERA: u64 = 52_121;
+const NODE_SETTINGS_VP_SEC_ATMOSPHERE: u64 = 52_130;
+const NODE_SETTINGS_VP_GRP_ATMOSPHERE: u64 = 52_131;
 
-const NODE_SETTINGS_VP_SECTION: u64 = 52_100;
-const NODE_SETTINGS_VP_QUALITY_ROW: u64 = 52_110;
-const NODE_SETTINGS_VP_TOGGLES_ROW: u64 = 52_120;
-const NODE_SETTINGS_VP_NAV_ROW: u64 = 52_130;
-const NODE_SETTINGS_VP_R2_ROW: u64 = 52_140;
+pub const CARD_SETTINGS_VP_QUALITY: u64 = 52_200;
+pub const CARD_SETTINGS_VP_SHADOWS: u64 = 52_201;
+pub const CARD_SETTINGS_VP_MIXED_LOOKDEV: u64 = 52_202;
+pub const CARD_SETTINGS_VP_GRID: u64 = 52_210;
+pub const CARD_SETTINGS_VP_AABB: u64 = 52_211;
+pub const CARD_SETTINGS_VP_UP_AXIS: u64 = 52_212;
+pub const CARD_SETTINGS_VP_DEBUG_INSPECTOR: u64 = 52_213;
+pub const CARD_SETTINGS_VP_NAV_PRESET: u64 = 52_220;
+pub const CARD_SETTINGS_VP_TURNTABLE: u64 = 52_221;
+pub const CARD_SETTINGS_VP_AA_MODE: u64 = 52_230;
+pub const CARD_SETTINGS_VP_R2_GTAO: u64 = 52_231;
+pub const CARD_SETTINGS_VP_R2_HEIGHT_FOG: u64 = 52_232;
+pub const CARD_SETTINGS_VP_R2_REFRACTION: u64 = 52_233;
+pub const CARD_SETTINGS_VP_R2_MOTION_VECTORS: u64 = 52_234;
+
+#[must_use]
+pub fn settings_card_control_key(card_key: u64) -> u64 {
+    mix_key(card_key, 0xca2d_0001)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Viewport3DSettingsSnapshot {
     pub quality_tier: RenderQualityTier,
 
     pub shadows_enabled: bool,
+
+    pub shadow_resolution: u32,
 
     pub show_grid: bool,
 
@@ -194,7 +198,12 @@ impl ShowcaseSettings {
 
     #[must_use]
     pub fn locale(&self) -> Locale {
-        parse_locale_tag(&self.controller.store().builtin().language.locale)
+        store_resolved_locale(self.controller.store())
+    }
+
+    #[must_use]
+    pub fn locale_with_system(&self, system_locale: Locale) -> Locale {
+        store_resolved_locale_with_system(self.controller.store(), system_locale)
     }
 
     pub fn cycle_theme(&mut self, ctx: &mut AppContext) -> ThemePreference {
@@ -293,43 +302,7 @@ pub const fn locale_bcp47_tag(locale: Locale) -> &'static str {
 
 #[must_use]
 pub fn parse_locale_tag(tag: &str) -> Locale {
-    let trimmed = tag.trim();
-    if trimmed.eq_ignore_ascii_case("zh-cn")
-        || trimmed.eq_ignore_ascii_case("zh_cn")
-        || trimmed.eq_ignore_ascii_case("zh-hans")
-        || trimmed.eq_ignore_ascii_case("zh")
-    {
-        Locale::ZhCn
-    } else if trimmed.eq_ignore_ascii_case("zh-tw")
-        || trimmed.eq_ignore_ascii_case("zh_tw")
-        || trimmed.eq_ignore_ascii_case("zh-hant")
-        || trimmed.eq_ignore_ascii_case("zh-hk")
-        || trimmed.eq_ignore_ascii_case("zh_hk")
-    {
-        Locale::ZhTw
-    } else if trimmed.eq_ignore_ascii_case("ja-jp")
-        || trimmed.eq_ignore_ascii_case("ja_jp")
-        || trimmed.eq_ignore_ascii_case("ja")
-    {
-        Locale::JaJp
-    } else if trimmed.eq_ignore_ascii_case("ko-kr")
-        || trimmed.eq_ignore_ascii_case("ko_kr")
-        || trimmed.eq_ignore_ascii_case("ko")
-    {
-        Locale::KoKr
-    } else if trimmed.eq_ignore_ascii_case("de-de")
-        || trimmed.eq_ignore_ascii_case("de_de")
-        || trimmed.eq_ignore_ascii_case("de")
-    {
-        Locale::DeDe
-    } else if trimmed.eq_ignore_ascii_case("fr-fr")
-        || trimmed.eq_ignore_ascii_case("fr_fr")
-        || trimmed.eq_ignore_ascii_case("fr")
-    {
-        Locale::FrFr
-    } else {
-        Locale::EnUs
-    }
+    resolve_locale_tag_with_system(tag, Locale::EnUs)
 }
 
 #[must_use]
@@ -391,184 +364,189 @@ impl SettingsRenderHooks for Viewport3DSettingsHooks {
         let strings = SandboxStrings::for_locale(self.locale);
         let snap = self.snapshot;
 
-        page.custom_block(NODE_SETTINGS_VP_SECTION, |ui| {
-            let col_desc = RawNodeDesc::container()
-                .column()
-                .width(Dim::percent(100.0))
-                .gap(12.0);
-            ui.container(NODE_SETTINGS_VP_SECTION + 1, col_desc, |col| {
-                col.text_primary(
-                    NODE_SETTINGS_VP_QUALITY_ROW - 1,
-                    strings.settings_item_quality_tier,
-                    14.0,
-                    600,
-                );
-                col.row_wrap(NODE_SETTINGS_VP_QUALITY_ROW, 8.0, |row| {
-                    row.button(
-                        BTN_SETTINGS_VP_QUALITY_PREVIEW,
-                        ButtonDesc::toggle_button(
-                            strings.quality_preview,
-                            snap.quality_tier == RenderQualityTier::Preview,
-                        ),
-                    );
-                    row.button(
-                        BTN_SETTINGS_VP_QUALITY_STUDIO,
-                        ButtonDesc::toggle_button(
-                            strings.quality_studio,
-                            snap.quality_tier == RenderQualityTier::Studio,
-                        ),
-                    );
-                    row.button(
-                        BTN_SETTINGS_VP_QUALITY_ULTRA,
-                        ButtonDesc::toggle_button(
-                            strings.quality_ultra,
-                            snap.quality_tier == RenderQualityTier::Ultra,
-                        ),
-                    );
-                });
+        let quality_idx = match snap.quality_tier {
+            RenderQualityTier::Preview => 0,
+            RenderQualityTier::Studio => 1,
+            RenderQualityTier::Ultra => 2,
+        };
+        let quality_subtitle = if snap.shadows_enabled && snap.shadow_resolution > 0 {
+            strings.fmt_settings_desc_quality_tier(snap.shadow_resolution)
+        } else {
+            String::from(strings.settings_desc_quality_tier_off)
+        };
 
-                col.text_primary(
-                    NODE_SETTINGS_VP_TOGGLES_ROW - 1,
-                    strings.settings_module_viewport_3d,
-                    14.0,
-                    600,
-                );
-                col.row_wrap(NODE_SETTINGS_VP_TOGGLES_ROW, 8.0, |row| {
-                    row.button(
-                        BTN_SETTINGS_VP_SHADOWS,
-                        ButtonDesc::toggle_button(
-                            strings.settings_item_shadows,
-                            snap.shadows_enabled,
-                        ),
+        page.section(
+            NODE_SETTINGS_VP_SEC_RENDERING,
+            strings.settings_sec_rendering,
+            |sec| {
+                sec.card_group(NODE_SETTINGS_VP_GRP_RENDERING, |group| {
+                    group.segmented_card(
+                        CARD_SETTINGS_VP_QUALITY,
+                        SettingsIconSlot::fluent(FluentIcon::Sparkles),
+                        strings.settings_item_quality_tier,
+                        quality_subtitle,
+                        vec![
+                            String::from(strings.quality_preview),
+                            String::from(strings.quality_studio),
+                            String::from(strings.quality_ultra),
+                        ],
+                        quality_idx,
                     );
-                    row.button(
-                        BTN_SETTINGS_VP_GRID,
-                        ButtonDesc::toggle_button(
-                            strings.settings_item_ground_grid,
-                            snap.show_grid,
-                        ),
+                    group.toggle_switch_card(
+                        CARD_SETTINGS_VP_SHADOWS,
+                        SettingsIconSlot::fluent(FluentIcon::Sun),
+                        strings.settings_item_shadows,
+                        strings.settings_desc_shadows,
+                        snap.shadows_enabled,
                     );
-                    row.button(
-                        BTN_SETTINGS_VP_AABB,
-                        ButtonDesc::toggle_button(strings.settings_item_aabb, snap.show_aabb),
-                    );
-                    row.button(
-                        BTN_SETTINGS_VP_UP_AXIS,
-                        ButtonDesc::new(
-                            Rect::ZERO,
-                            match snap.up_axis {
-                                UpAxis::YUp => strings.btn_axis_y_up,
-                                UpAxis::ZUp => strings.btn_axis_z_up,
-                            },
-                        )
-                        .with_variant(ButtonVariant::Secondary),
-                    );
-                    row.button(
-                        BTN_SETTINGS_VP_TURNTABLE,
-                        ButtonDesc::toggle_button(
-                            strings.settings_item_turntable,
-                            snap.turntable_enabled,
-                        ),
-                    );
-                    row.button(
-                        BTN_SETTINGS_VP_DEBUG_INSPECTOR,
-                        ButtonDesc::toggle_button(
-                            strings.settings_item_debug_inspector,
-                            snap.show_debug_inspector,
-                        ),
-                    );
-                    row.button(
-                        BTN_SETTINGS_VP_MIXED_LOOKDEV,
-                        ButtonDesc::toggle_button(
-                            strings.settings_item_mixed_lookdev,
-                            snap.mixed_style_lookdev,
-                        ),
+                    group.toggle_switch_card(
+                        CARD_SETTINGS_VP_MIXED_LOOKDEV,
+                        SettingsIconSlot::fluent(FluentIcon::Palette),
+                        strings.settings_item_mixed_lookdev,
+                        strings.settings_desc_mixed_lookdev,
+                        snap.mixed_style_lookdev,
                     );
                 });
+            },
+        );
 
-                col.row_wrap(NODE_SETTINGS_VP_R2_ROW, 8.0, |row| {
-                    row.button(
-                        BTN_SETTINGS_VP_R2_GTAO,
-                        ButtonDesc::toggle_button(
-                            strings.settings_item_r2_gtao,
-                            snap.lookdev_r2.gtao_enabled,
-                        ),
+        let up_axis_idx = match snap.up_axis {
+            UpAxis::YUp => 0,
+            UpAxis::ZUp => 1,
+        };
+        page.section(
+            NODE_SETTINGS_VP_SEC_VIEWPORT,
+            strings.settings_sec_viewport,
+            |sec| {
+                sec.card_group(NODE_SETTINGS_VP_GRP_VIEWPORT, |group| {
+                    group.toggle_switch_card(
+                        CARD_SETTINGS_VP_GRID,
+                        SettingsIconSlot::fluent(FluentIcon::Grid),
+                        strings.settings_item_ground_grid,
+                        strings.settings_desc_ground_grid,
+                        snap.show_grid,
                     );
-                    row.button(
-                        BTN_SETTINGS_VP_R2_HEIGHT_FOG,
-                        ButtonDesc::toggle_button(
-                            strings.settings_item_r2_height_fog,
-                            snap.lookdev_r2.height_fog_enabled,
-                        ),
+                    group.toggle_switch_card(
+                        CARD_SETTINGS_VP_AABB,
+                        SettingsIconSlot::fluent(FluentIcon::Square),
+                        strings.settings_item_aabb,
+                        strings.settings_desc_aabb,
+                        snap.show_aabb,
                     );
-                    row.button(
-                        BTN_SETTINGS_VP_R2_REFRACTION,
-                        ButtonDesc::toggle_button(
-                            strings.settings_item_r2_refraction,
-                            snap.lookdev_r2.refraction_enabled,
-                        ),
+                    group.segmented_card(
+                        CARD_SETTINGS_VP_UP_AXIS,
+                        SettingsIconSlot::fluent(FluentIcon::ArrowUp),
+                        strings.settings_item_up_axis,
+                        strings.settings_desc_up_axis,
+                        vec![
+                            String::from(strings.cam_y_up),
+                            String::from(strings.cam_z_up),
+                        ],
+                        up_axis_idx,
                     );
-                    row.button(
-                        BTN_SETTINGS_VP_R2_MOTION_VECTORS,
-                        ButtonDesc::toggle_button(
-                            strings.settings_item_r2_motion_vectors,
-                            snap.lookdev_r2.motion_vectors_enabled,
-                        ),
-                    );
-                    row.button(
-                        BTN_SETTINGS_VP_R2_AA_OFF,
-                        ButtonDesc::toggle_button(
-                            strings.settings_item_r2_aa_off,
-                            snap.lookdev_r2.aa_mode == unbound_3d_core::AntiAliasingMode::Off,
-                        ),
-                    );
-                    row.button(
-                        BTN_SETTINGS_VP_R2_AA_FXAA,
-                        ButtonDesc::toggle_button(
-                            strings.settings_item_r2_aa_fxaa,
-                            snap.lookdev_r2.aa_mode == unbound_3d_core::AntiAliasingMode::Fxaa,
-                        ),
-                    );
-                    row.button(
-                        BTN_SETTINGS_VP_R2_AA_SMAA,
-                        ButtonDesc::toggle_button(
-                            strings.settings_item_r2_aa_smaa,
-                            snap.lookdev_r2.aa_mode == unbound_3d_core::AntiAliasingMode::Smaa,
-                        ),
+                    group.toggle_switch_card(
+                        CARD_SETTINGS_VP_DEBUG_INSPECTOR,
+                        SettingsIconSlot::fluent(FluentIcon::Inspect),
+                        strings.settings_item_debug_inspector,
+                        strings.settings_desc_debug_inspector,
+                        snap.show_debug_inspector,
                     );
                 });
+            },
+        );
 
-                col.text_primary(
-                    NODE_SETTINGS_VP_NAV_ROW - 1,
-                    strings.settings_item_nav_preset,
-                    14.0,
-                    600,
-                );
-                col.row_wrap(NODE_SETTINGS_VP_NAV_ROW, 8.0, |row| {
-                    row.button(
-                        BTN_SETTINGS_VP_NAV_STANDARD,
-                        ButtonDesc::toggle_button(
-                            strings.nav_preset_label(Viewport3DNavigationPreset::Standard),
-                            snap.nav_preset == Viewport3DNavigationPreset::Standard,
-                        ),
+        let nav_idx = match snap.nav_preset {
+            Viewport3DNavigationPreset::Standard => 0,
+            Viewport3DNavigationPreset::Blender => 1,
+            Viewport3DNavigationPreset::Maya => 2,
+        };
+        page.section(
+            NODE_SETTINGS_VP_SEC_CAMERA,
+            strings.settings_sec_camera,
+            |sec| {
+                sec.card_group(NODE_SETTINGS_VP_GRP_CAMERA, |group| {
+                    group.segmented_card(
+                        CARD_SETTINGS_VP_NAV_PRESET,
+                        SettingsIconSlot::fluent(FluentIcon::Sliders),
+                        strings.settings_item_nav_preset,
+                        strings.settings_desc_nav_preset,
+                        vec![
+                            String::from(
+                                strings.nav_preset_label(Viewport3DNavigationPreset::Standard),
+                            ),
+                            String::from(
+                                strings.nav_preset_label(Viewport3DNavigationPreset::Blender),
+                            ),
+                            String::from(
+                                strings.nav_preset_label(Viewport3DNavigationPreset::Maya),
+                            ),
+                        ],
+                        nav_idx,
                     );
-                    row.button(
-                        BTN_SETTINGS_VP_NAV_BLENDER,
-                        ButtonDesc::toggle_button(
-                            strings.nav_preset_label(Viewport3DNavigationPreset::Blender),
-                            snap.nav_preset == Viewport3DNavigationPreset::Blender,
-                        ),
-                    );
-                    row.button(
-                        BTN_SETTINGS_VP_NAV_MAYA,
-                        ButtonDesc::toggle_button(
-                            strings.nav_preset_label(Viewport3DNavigationPreset::Maya),
-                            snap.nav_preset == Viewport3DNavigationPreset::Maya,
-                        ),
+                    group.toggle_switch_card(
+                        CARD_SETTINGS_VP_TURNTABLE,
+                        SettingsIconSlot::fluent(FluentIcon::RotateCw),
+                        strings.settings_item_turntable,
+                        strings.settings_desc_turntable,
+                        snap.turntable_enabled,
                     );
                 });
-            });
-        });
+            },
+        );
+
+        let aa_idx = match snap.lookdev_r2.aa_mode {
+            AntiAliasingMode::Off => 0,
+            AntiAliasingMode::Fxaa => 1,
+            AntiAliasingMode::Smaa | AntiAliasingMode::Taa => 2,
+        };
+        page.section(
+            NODE_SETTINGS_VP_SEC_ATMOSPHERE,
+            strings.settings_sec_atmosphere,
+            |sec| {
+                sec.card_group(NODE_SETTINGS_VP_GRP_ATMOSPHERE, |group| {
+                    group.segmented_card(
+                        CARD_SETTINGS_VP_AA_MODE,
+                        SettingsIconSlot::fluent(FluentIcon::ViewOptions),
+                        strings.settings_item_anti_aliasing,
+                        strings.settings_desc_anti_aliasing,
+                        vec![
+                            String::from(strings.settings_item_r2_aa_off),
+                            String::from(strings.settings_item_r2_aa_fxaa),
+                            String::from(strings.settings_item_r2_aa_smaa),
+                        ],
+                        aa_idx,
+                    );
+                    group.toggle_switch_card(
+                        CARD_SETTINGS_VP_R2_GTAO,
+                        SettingsIconSlot::fluent(FluentIcon::Eye),
+                        strings.settings_item_r2_gtao,
+                        strings.settings_desc_r2_gtao,
+                        snap.lookdev_r2.gtao_enabled,
+                    );
+                    group.toggle_switch_card(
+                        CARD_SETTINGS_VP_R2_HEIGHT_FOG,
+                        SettingsIconSlot::fluent(FluentIcon::Cloud),
+                        strings.settings_item_r2_height_fog,
+                        strings.settings_desc_r2_height_fog,
+                        snap.lookdev_r2.height_fog_enabled,
+                    );
+                    group.toggle_switch_card(
+                        CARD_SETTINGS_VP_R2_REFRACTION,
+                        SettingsIconSlot::fluent(FluentIcon::Layers),
+                        strings.settings_item_r2_refraction,
+                        strings.settings_desc_r2_refraction,
+                        snap.lookdev_r2.refraction_enabled,
+                    );
+                    group.toggle_switch_card(
+                        CARD_SETTINGS_VP_R2_MOTION_VECTORS,
+                        SettingsIconSlot::fluent(FluentIcon::Pulse),
+                        strings.settings_item_r2_motion_vectors,
+                        strings.settings_desc_r2_motion_vectors,
+                        snap.lookdev_r2.motion_vectors_enabled,
+                    );
+                });
+            },
+        );
     }
 }
 
@@ -605,6 +583,46 @@ mod tests {
         assert!(!settings.is_on_updates_page());
         settings.navigate_to_updates();
         assert!(settings.is_on_updates_page());
+    }
+
+    #[test]
+    fn settings_registry_exposes_all_eight_locale_options() {
+        let settings = ShowcaseSettings::new_in_memory();
+        let locales = settings.controller().registry().locales();
+        assert_eq!(
+            locales.len(),
+            8,
+            "language picker must expose auto plus all 7 supported locales"
+        );
+        assert_eq!(locales[0].tag, "auto");
+        for locale in Locale::ALL {
+            let tag = locale_bcp47_tag(locale);
+            assert!(
+                locales.iter().any(|opt| opt.tag == tag),
+                "missing locale option {tag} in settings registry"
+            );
+        }
+    }
+
+    #[test]
+    fn auto_locale_resolves_to_zh_cn_on_zh_cn_system() {
+        let mut settings = ShowcaseSettings::new_in_memory();
+        assert_eq!(
+            settings.controller().store().builtin().language.locale,
+            "auto"
+        );
+        assert_eq!(settings.locale_with_system(Locale::ZhCn), Locale::ZhCn);
+        assert_eq!(settings.locale_with_system(Locale::EnUs), Locale::EnUs);
+        assert_eq!(
+            resolve_locale_tag_with_system("auto", Locale::ZhCn),
+            Locale::ZhCn
+        );
+
+        settings.controller_mut().handle_settings_event(
+            &SettingsEvent::LocaleChanged("ja-JP".to_owned()),
+            WriteUrgency::Immediate,
+        );
+        assert_eq!(settings.locale_with_system(Locale::ZhCn), Locale::JaJp);
     }
 
     #[test]
@@ -669,7 +687,8 @@ mod tests {
         let _ = std::fs::write(&corrupt_file, "[[[not valid toml = ???\0\n");
 
         let settings = ShowcaseSettings::new_from_path(corrupt_file);
-        assert_eq!(settings.locale(), Locale::EnUs);
+        assert_eq!(settings.locale_with_system(Locale::EnUs), Locale::EnUs);
+        assert_eq!(settings.locale_with_system(Locale::ZhCn), Locale::ZhCn);
         assert!(
             settings
                 .controller()

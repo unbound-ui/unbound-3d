@@ -210,7 +210,7 @@ impl Default for Viewport3DToolbarLabels<'static> {
             projection_perspective: "Persp",
             projection_orthographic: "Ortho",
             grid: "Grid",
-            aabb: "AABB",
+            aabb: "Bounds",
             turntable: "Spin",
             reset_camera: "Reset",
             focus_bounds: "Focus",
