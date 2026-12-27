@@ -17,6 +17,9 @@ use crate::contract::shader_pipeline::{
 use crate::error::{RenderError, RenderResult};
 use crate::vk_helpers::DeviceContext;
 
+#[path = "pipeline_cache_store.rs"]
+pub mod cache_store;
+
 pub const SPIRV_MAGIC_NUMBER: u32 = 0x0723_0203;
 
 #[inline]
@@ -664,6 +667,7 @@ pub struct ShaderPipelineCache {
     misses: u64,
     graphics_count: usize,
     compute_count: usize,
+    load_outcome: cache_store::PipelineCacheLoadOutcome,
 }
 
 impl ShaderPipelineCache {
@@ -678,7 +682,84 @@ impl ShaderPipelineCache {
             misses: 0,
             graphics_count: 0,
             compute_count: 0,
+            load_outcome: cache_store::PipelineCacheLoadOutcome::Rebuilt(
+                cache_store::PipelineCacheInvalidateReason::EmptyInput,
+            ),
         })
+    }
+
+    pub fn new_with_persisted_bytes(ctx: &DeviceContext, bytes: &[u8]) -> RenderResult<Self> {
+        let validated =
+            cache_store::validate_persisted_pipeline_cache(bytes, &ctx.device_properties);
+        if let Some(payload) = validated.payload_bytes.as_deref() {
+            let create_info = vk::PipelineCacheCreateInfo::default().initial_data(payload);
+            // SAFETY: Valid logical device and validated initial_data slice remains alive for the Vulkan call.
+            if let Ok(vk_cache) = unsafe { ctx.device.create_pipeline_cache(&create_info, None) } {
+                return Ok(Self {
+                    vk_cache,
+                    entries: HashMap::new(),
+                    retired_pipelines: VecDeque::new(),
+                    hits: 0,
+                    misses: 0,
+                    graphics_count: 0,
+                    compute_count: 0,
+                    load_outcome: cache_store::PipelineCacheLoadOutcome::Loaded,
+                });
+            }
+            // SAFETY: Falling back to an empty pipeline cache on a valid logical device.
+            let vk_cache = unsafe {
+                ctx.device
+                    .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)?
+            };
+            return Ok(Self {
+                vk_cache,
+                entries: HashMap::new(),
+                retired_pipelines: VecDeque::new(),
+                hits: 0,
+                misses: 0,
+                graphics_count: 0,
+                compute_count: 0,
+                load_outcome: cache_store::PipelineCacheLoadOutcome::Rebuilt(
+                    cache_store::PipelineCacheInvalidateReason::DriverRejected,
+                ),
+            });
+        }
+
+        // SAFETY: Creating an empty pipeline cache on a valid logical device after validation fallback.
+        let vk_cache = unsafe {
+            ctx.device
+                .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)?
+        };
+        Ok(Self {
+            vk_cache,
+            entries: HashMap::new(),
+            retired_pipelines: VecDeque::new(),
+            hits: 0,
+            misses: 0,
+            graphics_count: 0,
+            compute_count: 0,
+            load_outcome: validated.outcome,
+        })
+    }
+
+    pub fn export_persisted_bytes(&self, ctx: &DeviceContext) -> RenderResult<Vec<u8>> {
+        if self.vk_cache == vk::PipelineCache::null() {
+            return Err(RenderError::InvalidInput(
+                "pipeline cache has already been destroyed".to_owned(),
+            ));
+        }
+        // SAFETY: Valid logical device and live non-null vk_cache handle.
+        let raw_payload = unsafe { ctx.device.get_pipeline_cache_data(self.vk_cache)? };
+        Ok(cache_store::encode_persisted_pipeline_cache(
+            &ctx.device_properties,
+            &raw_payload,
+        ))
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn load_outcome(&self) -> cache_store::PipelineCacheLoadOutcome {
+        self.load_outcome
     }
 
     #[inline]
