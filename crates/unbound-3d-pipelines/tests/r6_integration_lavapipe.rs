@@ -2,15 +2,16 @@ use std::collections::BTreeMap;
 use std::mem::size_of;
 
 use ash::vk;
+use glam::{Mat4, Vec3};
 use unbound_3d_core::{
-    CameraState, DebugShadingMode, GpuLightBuffer, HeightFogConfig, RenderQualityTier,
-    SurfaceShadingFlags,
+    CameraState, DebugShadingMode, GpuLightBuffer, HeightFogConfig, MeshData, PbrMaterial,
+    PbrVertex, RenderQualityTier, Submesh, SurfaceShadingFlags,
 };
 use unbound_3d_pipelines::passes::ddgi::{
     DDGI_IRRADIANCE_BINDING_FLAG_HAS_PROBE_META,
     DDGI_IRRADIANCE_BINDING_FLAG_PROBE_RELOCATION_ENABLED, DDGI_PROBE_STATE_ACTIVE,
     DdgiCascadeConfig, DdgiIrradianceVolumeBinding, DdgiPassConfig, DdgiProbeMetadata,
-    DdgiProbeRelocationConfig, GpuDdgiVolumeParams,
+    DdgiProbeRelocationConfig, DdgiRelocatePushConstants, GpuDdgiVolumeParams,
 };
 use unbound_3d_pipelines::passes::height_fog::HeightFogUniform;
 use unbound_3d_pipelines::passes::hiz_occlusion_cull::{
@@ -47,9 +48,10 @@ use unbound_3d_render::vvl_test_support::{VvlHarnessConfig, VvlLavapipeHarness};
 use unbound_3d_render::{
     BindlessBufferHandle, BindlessPoolConfig, BindlessSamplerDesc, BindlessSamplerHandle,
     BindlessStorageImage2dHandle, BindlessTexture3dHandle, BindlessTextureHandle, CanvasFormat,
-    CanvasId, HistoryResetReason, ImageBarrierDesc, MeshId, PassBufferAccess, PassCommand,
-    PassResourceAccess, RenderStrategy, ShaderPipelineDesc, ShaderPipelineHandle,
-    StrategyFrameInput, StrategyFramePlan, VulkanBindlessPool,
+    CanvasId, GpuInstanceData, GpuMesh, HistoryResetReason, ImageBarrierDesc, MeshDrawBinding,
+    MeshId, PassBufferAccess, PassCommand, PassResourceAccess, RenderStrategy, ShaderPipelineCache,
+    ShaderPipelineDesc, ShaderPipelineHandle, SimpleDrawResourceTable, StrategyFrameInput,
+    StrategyFramePlan, VulkanBindlessPool, record_draw_primitive,
 };
 
 const IDENTITY_MAT4: [[f32; 4]; 4] = [
@@ -620,10 +622,75 @@ fn find_compute_spirv(plan: &StrategyFramePlan, source_label: &str) -> Vec<u32> 
         .unwrap_or_else(|| panic!("missing compute pipeline SPIR-V for {source_label}"))
 }
 
+fn make_unit_cube_mesh() -> MeshData {
+    let corners: [([f32; 3], [f32; 3]); 24] = [
+        ([-0.5, -0.5, 0.5], [0.0, 0.0, 1.0]),
+        ([0.5, -0.5, 0.5], [0.0, 0.0, 1.0]),
+        ([0.5, 0.5, 0.5], [0.0, 0.0, 1.0]),
+        ([-0.5, 0.5, 0.5], [0.0, 0.0, 1.0]),
+        ([0.5, -0.5, -0.5], [0.0, 0.0, -1.0]),
+        ([-0.5, -0.5, -0.5], [0.0, 0.0, -1.0]),
+        ([-0.5, 0.5, -0.5], [0.0, 0.0, -1.0]),
+        ([0.5, 0.5, -0.5], [0.0, 0.0, -1.0]),
+        ([-0.5, 0.5, 0.5], [0.0, 1.0, 0.0]),
+        ([0.5, 0.5, 0.5], [0.0, 1.0, 0.0]),
+        ([0.5, 0.5, -0.5], [0.0, 1.0, 0.0]),
+        ([-0.5, 0.5, -0.5], [0.0, 1.0, 0.0]),
+        ([-0.5, -0.5, -0.5], [0.0, -1.0, 0.0]),
+        ([0.5, -0.5, -0.5], [0.0, -1.0, 0.0]),
+        ([0.5, -0.5, 0.5], [0.0, -1.0, 0.0]),
+        ([-0.5, -0.5, 0.5], [0.0, -1.0, 0.0]),
+        ([0.5, -0.5, 0.5], [1.0, 0.0, 0.0]),
+        ([0.5, -0.5, -0.5], [1.0, 0.0, 0.0]),
+        ([0.5, 0.5, -0.5], [1.0, 0.0, 0.0]),
+        ([0.5, 0.5, 0.5], [1.0, 0.0, 0.0]),
+        ([-0.5, -0.5, -0.5], [-1.0, 0.0, 0.0]),
+        ([-0.5, -0.5, 0.5], [-1.0, 0.0, 0.0]),
+        ([-0.5, 0.5, 0.5], [-1.0, 0.0, 0.0]),
+        ([-0.5, 0.5, -0.5], [-1.0, 0.0, 0.0]),
+    ];
+    let vertices: Vec<PbrVertex> = corners
+        .iter()
+        .map(|&(position, normal)| PbrVertex {
+            position,
+            normal,
+            uv0: [0.0, 0.0],
+            tangent: [1.0, 0.0, 0.0, 1.0],
+            color: [1.0, 1.0, 1.0],
+            pad: 0.0,
+        })
+        .collect();
+    let mut indices = Vec::with_capacity(36);
+    for face in 0..6_u32 {
+        let base = face * 4;
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    MeshData::new(
+        vertices,
+        indices,
+        vec![Submesh::new(0, 36, 0)],
+        vec![PbrMaterial::default()],
+    )
+}
+
+fn make_gpu_instance_data(center: Vec3, half_extents: Vec3) -> GpuInstanceData {
+    let model = Mat4::from_translation(center) * Mat4::from_scale(half_extents * 2.0);
+    let cols = model.to_cols_array_2d();
+    GpuInstanceData {
+        model_col0: cols[0],
+        model_col1: cols[1],
+        model_col2: cols[2],
+        model_col3: cols[3],
+        color_tint: [1.0, 1.0, 1.0, 1.0],
+        material_params: [1.0, 0.5, 1.0, 0.0],
+    }
+}
+
 #[test]
 fn r6_wave2_end_to_end_lavapipe_zero_vvl_sync2() {
-    let config =
-        VvlHarnessConfig::new("unbound-3d-r6-integration-lavapipe").with_draw_indirect_count(true);
+    let config = VvlHarnessConfig::new("unbound-3d-r6-integration-lavapipe")
+        .with_draw_indirect_count(true)
+        .with_multi_draw_indirect(true);
     let Some(harness) = VvlLavapipeHarness::try_new(config) else {
         return;
     };
@@ -889,6 +956,60 @@ fn r6_wave2_end_to_end_lavapipe_zero_vvl_sync2() {
         };
         probe_count
     ];
+    let mut gpu_mesh = GpuMesh::upload(&ctx, make_unit_cube_mesh()).expect("upload unit cube mesh");
+    let gpu_instances = [
+        make_gpu_instance_data(Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.6, 0.6, 0.6)),
+        make_gpu_instance_data(Vec3::new(1.2, 0.9, 0.0), Vec3::new(0.4, 0.5, 0.6)),
+    ];
+    let mut instance_data_buf = GpuBuffer::new(
+        &ctx,
+        (gpu_instances.len() * size_of::<GpuInstanceData>()) as vk::DeviceSize,
+        vk::BufferUsageFlags::VERTEX_BUFFER
+            | vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::TRANSFER_DST,
+        host_props,
+    )
+    .expect("instance data buf");
+    instance_data_buf
+        .write_bytes(&ctx.device, bytemuck::cast_slice(&gpu_instances))
+        .expect("write instance data");
+    let h_instance_data = pool
+        .register_external_storage_buffer(instance_data_buf.buffer, instance_data_buf.size)
+        .expect("reg instance data buf");
+
+    let mut ddgi_active_list_buf =
+        GpuBuffer::new(&ctx, 16, storage_flags, host_props).expect("ddgi active list buf");
+    ddgi_active_list_buf
+        .write_bytes(&ctx.device, bytemuck::cast_slice(&[0_u32]))
+        .expect("write ddgi active list");
+    let h_ddgi_active = pool
+        .register_external_storage_buffer(ddgi_active_list_buf.buffer, ddgi_active_list_buf.size)
+        .expect("reg ddgi active list");
+
+    let ddgi_ray_count = 16_usize;
+    let mut ddgi_rays = vec![0_u32; ddgi_ray_count * 4];
+    for (i, chunk) in ddgi_rays.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let dist = if i < ddgi_ray_count / 2 {
+            -0.2_f32
+        } else {
+            2.0_f32
+        };
+        chunk[3] = dist.to_bits();
+    }
+    let mut ddgi_ray_payload_buf = GpuBuffer::new(
+        &ctx,
+        (ddgi_ray_count * 16) as vk::DeviceSize,
+        storage_flags,
+        host_props,
+    )
+    .expect("ddgi ray payload buf");
+    ddgi_ray_payload_buf
+        .write_bytes(&ctx.device, bytemuck::cast_slice(&ddgi_rays))
+        .expect("write ddgi ray payload");
+    let h_ddgi_ray_payload = pool
+        .register_external_storage_buffer(ddgi_ray_payload_buf.buffer, ddgi_ray_payload_buf.size)
+        .expect("reg ddgi ray payload");
+
     let mut ddgi_meta_buf = GpuBuffer::new(
         &ctx,
         (probe_count * size_of::<DdgiProbeMetadata>()) as vk::DeviceSize,
@@ -1303,8 +1424,8 @@ fn r6_wave2_end_to_end_lavapipe_zero_vvl_sync2() {
             Some(R5DdgiRuntime {
                 cascade_idx: 0,
                 probe_meta_buf: h_ddgi_meta,
-                ray_payload_buf: h_ddgi_vol,
-                active_list_buf: h_ddgi_vol,
+                ray_payload_buf: h_ddgi_ray_payload,
+                active_list_buf: h_ddgi_active,
                 trace_args_buf: h_ddgi_vol,
                 update_args_buf: h_ddgi_vol,
                 irradiance_atlas_extent: (irr_dim, irr_dim),
@@ -1387,6 +1508,76 @@ fn r6_wave2_end_to_end_lavapipe_zero_vvl_sync2() {
         .expect("plan f0");
     let fog_inject_spirv = find_compute_spirv(&plan_f0, "volumetric_fog_inject.comp");
 
+    let relocate_pass_f0 = plan_f0
+        .passes
+        .iter()
+        .find(|p| p.name == "ddgi_c0_relocate")
+        .expect("ddgi_c0_relocate pass in plan_f0");
+    let PassCommand::DispatchComputeIndirect(relocate_disp_f0) = &relocate_pass_f0.commands[0]
+    else {
+        panic!("expected DispatchComputeIndirect on ddgi_c0_relocate");
+    };
+    let ShaderPipelineDesc::Compute(relocate_desc) =
+        &plan_f0.pipelines[relocate_disp_f0.pipeline.raw() as usize]
+    else {
+        panic!("expected compute pipeline desc for ddgi_c0_relocate");
+    };
+    let (ddgi_reloc_shader, ddgi_reloc_layout, ddgi_reloc_pipe) = create_compute_pipeline(
+        &ctx.device,
+        pool.descriptor_set_layout(),
+        &relocate_desc.compute_shader.spirv_words,
+        size_of::<DdgiRelocatePushConstants>() as u32,
+    );
+
+    let prepass_pass_f0 = plan_f0
+        .passes
+        .iter()
+        .find(|p| p.name == "prepass_mdi")
+        .expect("prepass_mdi pass in plan_f0");
+    let PassCommand::Draw(prepass_draw_f0) = &prepass_pass_f0.commands[0] else {
+        panic!("expected Draw command on prepass_mdi");
+    };
+    let prepass_pipe_desc = &plan_f0.pipelines[prepass_draw_f0.pipeline.raw() as usize];
+    let ShaderPipelineDesc::Graphics(prepass_gfx_desc) = prepass_pipe_desc else {
+        panic!("expected graphics pipeline desc for prepass_mdi");
+    };
+    let prepass_pc_range = vk::PushConstantRange {
+        stage_flags: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+        offset: 0,
+        size: prepass_gfx_desc.push_constant_size,
+    };
+    let prepass_layout_info = vk::PipelineLayoutCreateInfo::default()
+        .push_constant_ranges(std::slice::from_ref(&prepass_pc_range));
+    // SAFETY: Creating graphics pipeline layout on valid device.
+    let prepass_layout = unsafe {
+        ctx.device
+            .create_pipeline_layout(&prepass_layout_info, None)
+    }
+    .expect("create prepass_mdi pipeline layout");
+    let mut pipeline_cache = ShaderPipelineCache::new(&ctx.device).expect("create pipeline cache");
+    let prepass_pipe_info = pipeline_cache
+        .get_or_create(&ctx, prepass_pipe_desc, prepass_layout)
+        .expect("create prepass_mdi graphics pipeline");
+
+    let mut draw_resolver = SimpleDrawResourceTable::new();
+    draw_resolver.insert_buffer(h_mdi_cmds, mdi_cmds_buf.buffer);
+    draw_resolver.insert_buffer(h_mdi_counters, mdi_counters_buf.buffer);
+    draw_resolver.insert_buffer(h_instance_data, instance_data_buf.buffer);
+    draw_resolver.insert_mesh(
+        MeshId::new(1),
+        MeshDrawBinding {
+            vertex_buffer: Some(gpu_mesh.active_vbo()),
+            vertex_buffer_offset: 0,
+            index_buffer: Some(gpu_mesh.ibo()),
+            index_buffer_offset: 0,
+            index_type: vk::IndexType::UINT32,
+            index_count: 36,
+            first_index: 0,
+            vertex_offset: 0,
+            vertex_count: 24,
+        },
+    );
+
     let (mdi_shader, mdi_layout, mdi_pipe) = create_compute_pipeline(
         &ctx.device,
         pool.descriptor_set_layout(),
@@ -1414,9 +1605,12 @@ fn r6_wave2_end_to_end_lavapipe_zero_vvl_sync2() {
         (h_mdi_buckets, mdi_buckets_buf.buffer),
         (h_mdi_cmds, mdi_cmds_buf.buffer),
         (h_mdi_counters, mdi_counters_buf.buffer),
+        (h_instance_data, instance_data_buf.buffer),
         (h_cloud_shadow_ubo, cloud_shadow_ubo_buf.buffer),
         (h_fog_ddgi_buf, fog_ddgi_buf.buffer),
         (h_ddgi_meta, ddgi_meta_buf.buffer),
+        (h_ddgi_active, ddgi_active_list_buf.buffer),
+        (h_ddgi_ray_payload, ddgi_ray_payload_buf.buffer),
         (h_ddgi_vol, ddgi_vol_buf.buffer),
     ];
 
@@ -1549,16 +1743,65 @@ fn r6_wave2_end_to_end_lavapipe_zero_vvl_sync2() {
         .write_bytes(&ctx.device, bytemuck::bytes_of(&fog_ddgi_uniform_on))
         .expect("write fog ddgi on");
 
+    let mut depth_readback = GpuBuffer::new(
+        &ctx,
+        64 * 64 * 4,
+        vk::BufferUsageFlags::TRANSFER_DST,
+        host_props,
+    )
+    .expect("depth readback buf");
+    let mut prepass_mdi_draw_executed = false;
+    let mut ddgi_relocate_executed = false;
+    let mut saw_compute_to_indirect_barrier = false;
+
     for frame_idx in 0_u64..2_u64 {
         let zero_counters = vec![GpuMdiBatchCounters::default(); mdi_plan.batches.len().max(1)];
         mdi_counters_buf
             .write_bytes(&ctx.device, bytemuck::cast_slice(&zero_counters))
             .expect("zero mdi counters");
+        ddgi_meta_buf
+            .write_bytes(&ctx.device, bytemuck::cast_slice(&probe_metas))
+            .expect("reset ddgi meta");
 
         let frame_input = sample_frame_input(frame_idx, frame_idx > 0);
         let plan = strategy
             .build_frame_plan(&frame_input)
             .expect("build frame plan");
+        let external_initial_states = ddgi_prev_initial_states(&plan);
+
+        let compiled = CompiledRenderGraph::from_strategy_plan_with_inspection(
+            &plan,
+            64,
+            64,
+            &BTreeMap::new(),
+            &external_initial_states,
+            None,
+        )
+        .expect("compile plan for Sync2 barrier check");
+        let prepass_pid = compiled
+            .execution_order()
+            .iter()
+            .copied()
+            .find(|&pid| compiled.pass_name(pid) == Some("prepass_mdi"))
+            .expect("prepass_mdi in compiled graph");
+        if compiled
+            .buffer_barriers_for_pass(prepass_pid)
+            .iter()
+            .any(|b| {
+                b.src_stage
+                    .contains(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                    && b.dst_stage.contains(vk::PipelineStageFlags2::DRAW_INDIRECT)
+            })
+        {
+            saw_compute_to_indirect_barrier = true;
+        }
+
+        let depth_canvas_id = plan
+            .passes
+            .iter()
+            .find(|p| p.name == "prepass_mdi")
+            .and_then(|p| p.depth_stencil_attachment.as_ref().map(|d| d.canvas));
+
         let output_binding = ResolvedCanvas {
             image: out_image.image,
             view: out_image.view,
@@ -1570,7 +1813,6 @@ fn r6_wave2_end_to_end_lavapipe_zero_vvl_sync2() {
             aspect: vk::ImageAspectFlags::COLOR,
         };
         let ds = pool.descriptor_set();
-        let external_initial_states = ddgi_prev_initial_states(&plan);
         let mut external_bindings = vec![(plan.output_canvas, output_binding)];
         for (idx, canvas) in plan.canvases.iter().enumerate() {
             if canvas.name == "ddgi_irradiance_prev" {
@@ -1603,6 +1845,9 @@ fn r6_wave2_end_to_end_lavapipe_zero_vvl_sync2() {
                 ));
             }
         }
+
+        let mut captured_depth_image = vk::Image::null();
+        let inst_vk_buf = instance_data_buf.buffer;
 
         submit_one_time(&ctx, cmd_pool, |cmd| {
             executor.execute_plan_with_external_states(
@@ -1651,6 +1896,71 @@ fn r6_wave2_end_to_end_lavapipe_zero_vvl_sync2() {
                                 dc.group_count[2],
                             );
                         }
+                    } else if pass_name == "prepass_mdi" {
+                        if let Some(cid) = depth_canvas_id
+                            && let Some(dc) = pass_ctx.canvas(cid)
+                        {
+                            captured_depth_image = dc.image;
+                        }
+                        for pcmd in &pass_desc.commands {
+                            if let PassCommand::Draw(dc) = pcmd {
+                                // SAFETY: binding instance vertex buffer before indirect-count draw.
+                                unsafe {
+                                    ctx.device.cmd_bind_vertex_buffers(
+                                        pass_ctx.cmd,
+                                        1,
+                                        &[inst_vk_buf],
+                                        &[0],
+                                    );
+                                }
+                                record_draw_primitive(
+                                    pass_ctx.device,
+                                    pass_ctx.cmd,
+                                    &prepass_pipe_info,
+                                    &dc.primitive,
+                                    &dc.push_constants,
+                                    &draw_resolver,
+                                )?;
+                                prepass_mdi_draw_executed = true;
+                            }
+                        }
+                    } else if pass_name == "ddgi_c0_relocate" {
+                        let reloc_pc = DdgiRelocatePushConstants {
+                            volume_params_buf_handle: h_ddgi_vol.raw(),
+                            probe_meta_buf_handle: h_ddgi_meta.raw(),
+                            active_list_buf_handle: h_ddgi_active.raw(),
+                            ray_payload_buf_handle: h_ddgi_ray_payload.raw(),
+                            min_frontface_distance_fraction: ddgi_reloc
+                                .min_frontface_distance_fraction,
+                            max_offset_fraction: ddgi_reloc.max_offset_fraction,
+                            relocation_lerp: ddgi_reloc.relocation_lerp,
+                            backface_sleep_ratio: ddgi_reloc.backface_sleep_ratio,
+                        };
+                        // SAFETY: Valid compute pipeline, bindless descriptor set, and push constants.
+                        unsafe {
+                            ctx.device.cmd_bind_pipeline(
+                                pass_ctx.cmd,
+                                vk::PipelineBindPoint::COMPUTE,
+                                ddgi_reloc_pipe,
+                            );
+                            ctx.device.cmd_bind_descriptor_sets(
+                                pass_ctx.cmd,
+                                vk::PipelineBindPoint::COMPUTE,
+                                ddgi_reloc_layout,
+                                0,
+                                &[ds],
+                                &[],
+                            );
+                            ctx.device.cmd_push_constants(
+                                pass_ctx.cmd,
+                                ddgi_reloc_layout,
+                                vk::ShaderStageFlags::COMPUTE,
+                                0,
+                                bytemuck::bytes_of(&reloc_pc),
+                            );
+                            ctx.device.cmd_dispatch(pass_ctx.cmd, 1, 1, 1);
+                        }
+                        ddgi_relocate_executed = true;
                     } else if pass_name == "volumetric_cloud_shadow"
                         && let Some(PassCommand::DispatchCompute(dc)) = pass_desc.commands.first()
                     {
@@ -1719,10 +2029,94 @@ fn r6_wave2_end_to_end_lavapipe_zero_vvl_sync2() {
                     Ok(Default::default())
                 },
             )?;
+
+            if frame_idx == 1 && captured_depth_image != vk::Image::null() {
+                let to_src = vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(
+                        vk::PipelineStageFlags2::FRAGMENT_SHADER
+                            | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    )
+                    .src_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+                    .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                    .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                    .image(captured_depth_image)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    });
+                let dep = vk::DependencyInfo::default()
+                    .image_memory_barriers(std::slice::from_ref(&to_src));
+                // SAFETY: transitioning depth attachment to TRANSFER_SRC_OPTIMAL for readback.
+                unsafe { ctx.device.cmd_pipeline_barrier2(cmd, &dep) };
+                let region = vk::BufferImageCopy {
+                    buffer_offset: 0,
+                    buffer_row_length: 0,
+                    buffer_image_height: 0,
+                    image_subresource: vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::DEPTH,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    },
+                    image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                    image_extent: vk::Extent3D {
+                        width: 64,
+                        height: 64,
+                        depth: 1,
+                    },
+                };
+                // SAFETY: copying depth image to host-visible readback buffer.
+                unsafe {
+                    ctx.device.cmd_copy_image_to_buffer(
+                        cmd,
+                        captured_depth_image,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        depth_readback.buffer,
+                        std::slice::from_ref(&region),
+                    );
+                }
+            }
             Ok(())
         })
         .expect("execute R6 integrated frame");
     }
+
+    assert!(
+        saw_compute_to_indirect_barrier,
+        "prepass_mdi must receive COMPUTE_SHADER -> DRAW_INDIRECT Sync2 buffer barrier"
+    );
+    assert!(
+        prepass_mdi_draw_executed,
+        "prepass_mdi must execute real vkCmdDrawIndexedIndirectCount draw"
+    );
+    assert!(
+        ddgi_relocate_executed,
+        "ddgi_c0_relocate must execute real compute dispatch"
+    );
+
+    let depth_bytes = depth_readback
+        .read_bytes(&ctx.device, 64 * 64 * 4)
+        .expect("read depth bytes");
+    let depth_pixels: &[f32] = bytemuck::cast_slice(&depth_bytes);
+    let center_depth = depth_pixels[32 * 64 + 32];
+    assert!(
+        center_depth > 0.0 && center_depth < 1.0,
+        "prepass_mdi indirect-count draw must write valid depth at center, got {center_depth}"
+    );
+
+    let probe0_raw = ddgi_meta_buf
+        .read_bytes(&ctx.device, size_of::<DdgiProbeMetadata>())
+        .expect("read relocated probe 0 metadata");
+    let probe0: DdgiProbeMetadata = *bytemuck::from_bytes(&probe0_raw);
+    assert!(
+        probe0.is_offset_finite() && probe0.offset_length() > 1e-4,
+        "ddgi_c0_relocate must compute finite non-zero offset for probe 0, got {probe0:?}"
+    );
 
     let aliasing_plan = executor.last_memory_aliasing_plan();
     let unaliased_vram = executor.unaliased_transient_vram_bytes();
@@ -1829,6 +2223,11 @@ fn r6_wave2_end_to_end_lavapipe_zero_vvl_sync2() {
     // SAFETY: Waiting for idle before cleaning up all Vulkan resources.
     unsafe {
         let _ = ctx.device.device_wait_idle();
+        pipeline_cache.destroy(&ctx.device);
+        ctx.device.destroy_pipeline_layout(prepass_layout, None);
+        ctx.device.destroy_pipeline(ddgi_reloc_pipe, None);
+        ctx.device.destroy_pipeline_layout(ddgi_reloc_layout, None);
+        ctx.device.destroy_shader_module(ddgi_reloc_shader, None);
         ctx.device.destroy_pipeline(mdi_pipe, None);
         ctx.device.destroy_pipeline_layout(mdi_layout, None);
         ctx.device.destroy_shader_module(mdi_shader, None);
@@ -1841,12 +2240,15 @@ fn r6_wave2_end_to_end_lavapipe_zero_vvl_sync2() {
     }
 
     executor.destroy();
+    depth_readback.destroy(&ctx.device);
+    gpu_mesh.destroy(&ctx.device);
     cloud_noise.destroy(&ctx, &mut pool);
     out_image.destroy(&ctx.device);
     cloud_shadow_img.destroy(&ctx.device);
     ddgi_irr_img.destroy(&ctx.device);
     ddgi_vis_img.destroy(&ctx.device);
     fog_history_img.destroy(&ctx.device);
+    instance_data_buf.destroy(&ctx.device);
     mdi_instances_buf.destroy(&ctx.device);
     mdi_templates_buf.destroy(&ctx.device);
     mdi_buckets_buf.destroy(&ctx.device);
@@ -1856,6 +2258,8 @@ fn r6_wave2_end_to_end_lavapipe_zero_vvl_sync2() {
     cloud_shadow_ubo_buf.destroy(&ctx.device);
     ddgi_vol_buf.destroy(&ctx.device);
     ddgi_meta_buf.destroy(&ctx.device);
+    ddgi_active_list_buf.destroy(&ctx.device);
+    ddgi_ray_payload_buf.destroy(&ctx.device);
     irr_stage.destroy(&ctx.device);
     fog_ddgi_buf.destroy(&ctx.device);
     fog_ubo_buf.destroy(&ctx.device);
