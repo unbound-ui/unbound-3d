@@ -501,13 +501,21 @@ pub struct DdgiAtlasUpdatePushConstants {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct DdgiRelocatePushConstants {
     pub volume_params_buf_handle: u32,
     pub probe_meta_buf_handle: u32,
     pub active_list_buf_handle: u32,
     pub ray_payload_buf_handle: u32,
+    pub min_frontface_distance_fraction: f32,
+    pub max_offset_fraction: f32,
+    pub relocation_lerp: f32,
+    pub backface_sleep_ratio: f32,
 }
+
+const _: () = {
+    assert!(size_of::<DdgiRelocatePushConstants>() == 32);
+};
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
@@ -1449,6 +1457,43 @@ impl DdgiPart {
         trace_args_buf: BindlessBufferHandle,
         update_args_buf: BindlessBufferHandle,
     ) -> RenderResult<DdgiOutputs> {
+        self.attach_with_relocation(
+            plan,
+            cascade_idx,
+            is_primary_viewport,
+            irr_prev_canvas,
+            vis_prev_canvas,
+            irr_curr_canvas,
+            vis_curr_canvas,
+            probe_meta_buf,
+            ray_payload_buf,
+            active_list_buf,
+            trace_args_buf,
+            update_args_buf,
+            DdgiProbeRelocationConfig::default(),
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "DDGI frame-graph attachment takes explicit ping-pong atlas canvases, compute SSBO handles, and relocation config"
+    )]
+    pub fn attach_with_relocation(
+        &self,
+        plan: &mut StrategyFramePlan,
+        cascade_idx: usize,
+        is_primary_viewport: bool,
+        irr_prev_canvas: CanvasId,
+        vis_prev_canvas: CanvasId,
+        irr_curr_canvas: CanvasId,
+        vis_curr_canvas: CanvasId,
+        probe_meta_buf: BindlessBufferHandle,
+        ray_payload_buf: BindlessBufferHandle,
+        active_list_buf: BindlessBufferHandle,
+        trace_args_buf: BindlessBufferHandle,
+        update_args_buf: BindlessBufferHandle,
+        relocation: DdgiProbeRelocationConfig,
+    ) -> RenderResult<DdgiOutputs> {
         let prefix = format!("ddgi_c{cascade_idx}");
         let clear_name = format!("{prefix}_clear_args");
         let classify_name = format!("{prefix}_classify");
@@ -1535,13 +1580,18 @@ impl DdgiPart {
             DDGI_ATLAS_UPDATE_WORKGROUP_SIZE,
             size_of::<DdgiAtlasUpdatePushConstants>() as u32,
         );
-        let relocate_pipe = make_compute_pipeline(
-            plan,
-            &relocate_name,
-            DDGI_RELOCATE_COMP_SPV,
-            DDGI_RELOCATE_WORKGROUP_SIZE,
-            size_of::<DdgiRelocatePushConstants>() as u32,
-        );
+        let relocate_pipe = if relocation.enabled {
+            relocation.validate()?;
+            Some(make_compute_pipeline(
+                plan,
+                &relocate_name,
+                DDGI_RELOCATE_COMP_SPV,
+                DDGI_RELOCATE_WORKGROUP_SIZE,
+                size_of::<DdgiRelocatePushConstants>() as u32,
+            ))
+        } else {
+            None
+        };
 
         let total_probes = cascade.total_probes();
         let classify_groups = total_probes.div_ceil(DDGI_CLASSIFY_WORKGROUP_SIZE[0]);
@@ -1661,29 +1711,44 @@ impl DdgiPart {
             )],
         });
 
-        plan.add_pass(PassDesc {
-            name: relocate_name.clone(),
-            kind: PassKind::Compute,
-            accesses: Vec::new(),
-            buffer_accesses: vec![
-                PassBufferBinding::whole(update_args_buf, PassBufferAccess::IndirectCommandRead),
-                PassBufferBinding::whole(active_list_buf, PassBufferAccess::ShaderRead),
-                PassBufferBinding::whole(ray_payload_buf, PassBufferAccess::ShaderRead),
-                PassBufferBinding::whole(probe_meta_buf, PassBufferAccess::ShaderReadWrite),
-            ],
-            color_attachments: Vec::new(),
-            depth_stencil_attachment: None,
-            side_effect: true,
-            capture_output: false,
-            commands: vec![PassCommand::DispatchComputeIndirect(
-                DispatchComputeIndirectCommand {
-                    pipeline: relocate_pipe,
-                    indirect_buffer: update_args_buf,
-                    offset_bytes: 0,
-                    push_constants: Vec::new(),
-                },
-            )],
-        });
+        if let Some(relocate_pipe) = relocate_pipe {
+            let relocate_pc = DdgiRelocatePushConstants {
+                volume_params_buf_handle: DDGI_INVALID_HANDLE,
+                probe_meta_buf_handle: probe_meta_buf.raw(),
+                active_list_buf_handle: active_list_buf.raw(),
+                ray_payload_buf_handle: ray_payload_buf.raw(),
+                min_frontface_distance_fraction: relocation.min_frontface_distance_fraction,
+                max_offset_fraction: relocation.max_offset_fraction,
+                relocation_lerp: relocation.relocation_lerp,
+                backface_sleep_ratio: relocation.backface_sleep_ratio,
+            };
+            plan.add_pass(PassDesc {
+                name: relocate_name.clone(),
+                kind: PassKind::Compute,
+                accesses: Vec::new(),
+                buffer_accesses: vec![
+                    PassBufferBinding::whole(
+                        update_args_buf,
+                        PassBufferAccess::IndirectCommandRead,
+                    ),
+                    PassBufferBinding::whole(active_list_buf, PassBufferAccess::ShaderRead),
+                    PassBufferBinding::whole(ray_payload_buf, PassBufferAccess::ShaderRead),
+                    PassBufferBinding::whole(probe_meta_buf, PassBufferAccess::ShaderReadWrite),
+                ],
+                color_attachments: Vec::new(),
+                depth_stencil_attachment: None,
+                side_effect: true,
+                capture_output: false,
+                commands: vec![PassCommand::DispatchComputeIndirect(
+                    DispatchComputeIndirectCommand {
+                        pipeline: relocate_pipe,
+                        indirect_buffer: update_args_buf,
+                        offset_bytes: 0,
+                        push_constants: bytemuck::bytes_of(&relocate_pc).to_vec(),
+                    },
+                )],
+            });
+        }
 
         Ok(DdgiOutputs {
             clear_args_pass: clear_name,
@@ -1710,6 +1775,38 @@ impl DdgiPart {
         linear_sampler_handle: u32,
         sky_cube_tex_handle: u32,
         reset_all: bool,
+    ) {
+        Self::record_cascade_update_with_relocation(
+            ctx,
+            pipelines,
+            bindless_set,
+            cmd,
+            cascade,
+            bvh_handles,
+            shade_params,
+            linear_sampler_handle,
+            sky_cube_tex_handle,
+            reset_all,
+            DdgiProbeRelocationConfig::default(),
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Direct Vulkan 1.3 compute recording takes explicit pipeline, bindless, cascade, BVH, shading, and relocation parameters"
+    )]
+    pub fn record_cascade_update_with_relocation(
+        ctx: &DeviceContext,
+        pipelines: &DdgiComputePipelines,
+        bindless_set: vk::DescriptorSet,
+        cmd: vk::CommandBuffer,
+        cascade: &mut DdgiCascadeResources,
+        bvh_handles: &DdgiBvhFrameHandles,
+        shade_params: &GpuDdgiShadeParams,
+        linear_sampler_handle: u32,
+        sky_cube_tex_handle: u32,
+        reset_all: bool,
+        relocation: DdgiProbeRelocationConfig,
     ) {
         let device = &ctx.device;
         let prev_idx = cascade.ping;
@@ -1928,32 +2025,38 @@ impl DdgiPart {
             device.cmd_dispatch_indirect(cmd, cascade.update_args_buf.buffer, 0);
         }
 
-        Self::record_compute_barrier(
-            device,
-            cmd,
-            vk::PipelineStageFlags2::COMPUTE_SHADER,
-            vk::AccessFlags2::SHADER_STORAGE_WRITE,
-            vk::PipelineStageFlags2::COMPUTE_SHADER,
-            vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
-        );
-
-        let relocate_pc = DdgiRelocatePushConstants {
-            volume_params_buf_handle: cascade.volume_params_buf.handle.raw(),
-            probe_meta_buf_handle: cascade.probe_meta_buf.handle.raw(),
-            active_list_buf_handle: cascade.active_list_buf.handle.raw(),
-            ray_payload_buf_handle: cascade.ray_payload_buf.handle.raw(),
-        };
-        // SAFETY: pipeline, push constants, and update_args_buf are valid.
-        unsafe {
-            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipelines.relocate);
-            device.cmd_push_constants(
+        if relocation.enabled {
+            Self::record_compute_barrier(
+                device,
                 cmd,
-                pipelines.pipeline_layout,
-                vk::ShaderStageFlags::COMPUTE,
-                0,
-                bytemuck::bytes_of(&relocate_pc),
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
             );
-            device.cmd_dispatch_indirect(cmd, cascade.update_args_buf.buffer, 0);
+
+            let relocate_pc = DdgiRelocatePushConstants {
+                volume_params_buf_handle: cascade.volume_params_buf.handle.raw(),
+                probe_meta_buf_handle: cascade.probe_meta_buf.handle.raw(),
+                active_list_buf_handle: cascade.active_list_buf.handle.raw(),
+                ray_payload_buf_handle: cascade.ray_payload_buf.handle.raw(),
+                min_frontface_distance_fraction: relocation.min_frontface_distance_fraction,
+                max_offset_fraction: relocation.max_offset_fraction,
+                relocation_lerp: relocation.relocation_lerp,
+                backface_sleep_ratio: relocation.backface_sleep_ratio,
+            };
+            // SAFETY: pipeline, push constants, and update_args_buf are valid.
+            unsafe {
+                device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipelines.relocate);
+                device.cmd_push_constants(
+                    cmd,
+                    pipelines.pipeline_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    bytemuck::bytes_of(&relocate_pc),
+                );
+                device.cmd_dispatch_indirect(cmd, cascade.update_args_buf.buffer, 0);
+            }
         }
 
         let post_barriers = [
@@ -2247,5 +2350,86 @@ mod tests {
             cascades: Vec::new(),
         };
         assert!(empty_enabled.validate().is_err());
+    }
+
+    #[test]
+    fn ddgi_relocate_attach_respects_enabled_and_packs_push_constants() {
+        let mut cfg = DdgiCascadeConfig::standard_preset();
+        cfg.probe_counts = [4, 4, 4];
+        cfg.rays_per_probe = 16;
+        let part = DdgiPart::new(DdgiPassConfig {
+            enabled: true,
+            cascades: vec![cfg],
+        });
+
+        let make_plan = |relocation: DdgiProbeRelocationConfig| {
+            let canvas_desc = unbound_3d_render::CanvasDesc {
+                name: "ddgi_test".to_owned(),
+                format: unbound_3d_render::CanvasFormat::Rgba16Float,
+                dimension: unbound_3d_render::CanvasDimension::D2,
+                extent: unbound_3d_render::CanvasExtent::Absolute {
+                    width: 16,
+                    height: 16,
+                },
+                msaa_samples: 1,
+                mip_levels: 1,
+                lifetime: unbound_3d_render::CanvasLifetime::Transient,
+                usage: unbound_3d_render::CanvasUsage::STORAGE
+                    | unbound_3d_render::CanvasUsage::SAMPLED,
+            };
+            let mut plan = StrategyFramePlan::new(canvas_desc);
+            let canvas = plan.output_canvas;
+            part.attach_with_relocation(
+                &mut plan,
+                0,
+                true,
+                canvas,
+                canvas,
+                canvas,
+                canvas,
+                BindlessBufferHandle::new(10),
+                BindlessBufferHandle::new(11),
+                BindlessBufferHandle::new(12),
+                BindlessBufferHandle::new(13),
+                BindlessBufferHandle::new(14),
+                relocation,
+            )
+            .expect("attach ddgi with relocation");
+            plan
+        };
+
+        let disabled_plan = make_plan(DdgiProbeRelocationConfig {
+            enabled: false,
+            ..DdgiProbeRelocationConfig::default()
+        });
+        assert!(
+            !disabled_plan
+                .passes
+                .iter()
+                .any(|p| p.name == "ddgi_c0_relocate")
+        );
+
+        let custom = DdgiProbeRelocationConfig {
+            enabled: true,
+            min_frontface_distance_fraction: 0.22,
+            max_offset_fraction: 0.35,
+            relocation_lerp: 0.6,
+            backface_sleep_ratio: 0.4,
+        };
+        let enabled_plan = make_plan(custom);
+        let relocate_pass = enabled_plan
+            .passes
+            .iter()
+            .find(|p| p.name == "ddgi_c0_relocate")
+            .expect("ddgi_c0_relocate pass must be attached");
+        let PassCommand::DispatchComputeIndirect(cmd) = &relocate_pass.commands[0] else {
+            panic!("expected DispatchComputeIndirect");
+        };
+        let pc: DdgiRelocatePushConstants = *bytemuck::from_bytes(&cmd.push_constants);
+        assert_eq!(pc.min_frontface_distance_fraction, 0.22);
+        assert_eq!(pc.max_offset_fraction, 0.35);
+        assert_eq!(pc.relocation_lerp, 0.6);
+        assert_eq!(pc.backface_sleep_ratio, 0.4);
+        assert_eq!(size_of::<DdgiRelocatePushConstants>(), 32);
     }
 }

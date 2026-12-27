@@ -1,5 +1,5 @@
 // DDGI Pass 4: Probe relocation to push probes out of thin walls and geometry interiors.
-// Hard-clamps `length(offset_ws) <= 0.45 * min_spacing` with NaN/Inf fallback to zero.
+// Hard-clamps `length(offset_ws) <= max_offset_fraction * min_spacing` with NaN/Inf fallback to zero.
 // Dispatched indirectly via `update_args = { active_probe_count, 1, 1 }`.
 
 import unbound.bindless;
@@ -10,6 +10,10 @@ struct DdgiRelocatePushConstants {
     uint probe_meta_buf_handle;
     uint active_list_buf_handle;
     uint ray_payload_buf_handle;
+    float min_frontface_distance_fraction;
+    float max_offset_fraction;
+    float relocation_lerp;
+    float backface_sleep_ratio;
 };
 
 [[vk::binding(2, 0)]]
@@ -78,8 +82,14 @@ void cs_main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
 
     float3 spacing = asfloat(p1.xyz);
     float min_spacing = min(spacing.x, min(spacing.y, spacing.z));
-    float max_offset = 0.45 * max(min_spacing, 1e-3);
-    float min_frontface_dist = 0.15 * max(min_spacing, 1e-3);
+    float safe_min_spacing = max(min_spacing, 1e-3);
+    float max_offset_frac = isfinite(pc.max_offset_fraction) ? max(pc.max_offset_fraction, 0.0) : 0.0;
+    float min_ff_frac = isfinite(pc.min_frontface_distance_fraction) ? max(pc.min_frontface_distance_fraction, 0.0) : 0.0;
+    float reloc_lerp = isfinite(pc.relocation_lerp) ? clamp(pc.relocation_lerp, 0.0, 1.0) : 0.0;
+    float bf_sleep_ratio = isfinite(pc.backface_sleep_ratio) ? clamp(pc.backface_sleep_ratio, 0.0, 1.0) : 1.0;
+
+    float max_offset = max_offset_frac * safe_min_spacing;
+    float min_frontface_dist = min_ff_frac * safe_min_spacing;
 
     uint cascade_idx = (p2.x >> 30u) & 0x3u;
     uint rays_per_probe = max(p2.z & 0xFFFFu, 1u);
@@ -132,18 +142,18 @@ void cs_main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     }
 
     float3 delta = float3(0.0);
-    if (bf_count > 0u && float(bf_count) / float(rays_per_probe) > 0.1) {
+    if (bf_count > 0u && float(bf_count) / float(rays_per_probe) >= bf_sleep_ratio) {
         // Probe is inside geometry: push along the closest backface ray to exit.
-        delta = closest_bf_dir * (closest_bf_dist + 0.05 * min_spacing);
+        delta = closest_bf_dir * (closest_bf_dist + 0.05 * min_spacing) * reloc_lerp;
     } else if (closest_ff_dist < min_frontface_dist) {
         // Probe is very close to a frontface: push away toward open space.
         float3 push_dir = (farthest_ff_dist > min_frontface_dist && dot(closest_ff_dir, farthest_ff_dir) < 0.5)
             ? farthest_ff_dir
             : -closest_ff_dir;
-        delta = push_dir * min(min_frontface_dist - closest_ff_dist, 0.2 * min_spacing);
+        delta = push_dir * min(min_frontface_dist - closest_ff_dist, 0.2 * min_spacing) * reloc_lerp;
     } else if (closest_ff_dist > min_frontface_dist * 2.0) {
         // Open space: gently relax offset back toward the lattice point.
-        delta = -offset_ws * 0.15;
+        delta = -offset_ws * reloc_lerp;
     }
 
     float3 next_offset = offset_ws + delta;
