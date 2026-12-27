@@ -43,6 +43,7 @@ unbound-i18n-codegen.workspace = true
 
 [dev-dependencies]
 ash.workspace = true
+unbound-3d-render = { path = "../../crates/unbound-3d-render", features = ["vvl-test-support"] }
 unbound-app = { workspace = true, features = ["offscreen"] }
 
 [lints]
