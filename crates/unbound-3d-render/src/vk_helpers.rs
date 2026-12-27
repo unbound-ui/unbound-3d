@@ -215,6 +215,223 @@ pub unsafe fn probe_ray_query_capabilities(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AsyncComputeCapabilities {
+    pub is_cpu_device: bool,
+    pub graphics_queue_family: u32,
+    pub compute_queue_family: Option<u32>,
+    pub dedicated_compute_family: bool,
+    pub compute_queue_count: u32,
+    pub timeline_semaphore_feature: bool,
+    pub synchronization2_feature: bool,
+}
+
+impl AsyncComputeCapabilities {
+    #[must_use]
+    pub const fn is_usable(&self) -> bool {
+        !self.is_cpu_device
+            && self.dedicated_compute_family
+            && self.compute_queue_family.is_some()
+            && self.compute_queue_count > 0
+            && self.timeline_semaphore_feature
+            && self.synchronization2_feature
+    }
+
+    #[must_use]
+    pub const fn has_dedicated_compute_family(&self) -> bool {
+        self.dedicated_compute_family
+            && self.compute_queue_family.is_some()
+            && self.compute_queue_count > 0
+    }
+
+    #[must_use]
+    pub const fn has_timeline_semaphore(&self) -> bool {
+        self.timeline_semaphore_feature
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AsyncComputeMode {
+    #[default]
+    SingleQueueFallback,
+    DedicatedAsyncCompute,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AsyncComputeFallbackReason {
+    DisabledByRequest,
+    CpuDeviceForcedFallback,
+    NoDedicatedComputeFamily,
+    MissingTimelineSemaphoreFeature,
+    MissingSynchronization2Feature,
+    MissingComputeQueueHandle,
+    SameQueueFamilyAsGraphics,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AsyncComputeDiagnostics {
+    pub requested_enabled: bool,
+    pub active_mode: AsyncComputeMode,
+    pub async_compute_active: bool,
+    pub fallback_reason: Option<AsyncComputeFallbackReason>,
+    pub capabilities: AsyncComputeCapabilities,
+    pub active_compute_queue_family: u32,
+    pub requires_qfot: bool,
+}
+
+#[must_use]
+pub const fn resolve_async_compute_mode(
+    caps: AsyncComputeCapabilities,
+    requested_enabled: bool,
+    has_compute_queue_handle: bool,
+    attached_compute_queue_family: Option<u32>,
+) -> AsyncComputeDiagnostics {
+    if !requested_enabled {
+        return AsyncComputeDiagnostics {
+            requested_enabled,
+            active_mode: AsyncComputeMode::SingleQueueFallback,
+            async_compute_active: false,
+            fallback_reason: Some(AsyncComputeFallbackReason::DisabledByRequest),
+            capabilities: caps,
+            active_compute_queue_family: caps.graphics_queue_family,
+            requires_qfot: false,
+        };
+    }
+    if caps.is_cpu_device {
+        return AsyncComputeDiagnostics {
+            requested_enabled,
+            active_mode: AsyncComputeMode::SingleQueueFallback,
+            async_compute_active: false,
+            fallback_reason: Some(AsyncComputeFallbackReason::CpuDeviceForcedFallback),
+            capabilities: caps,
+            active_compute_queue_family: caps.graphics_queue_family,
+            requires_qfot: false,
+        };
+    }
+    if !caps.synchronization2_feature {
+        return AsyncComputeDiagnostics {
+            requested_enabled,
+            active_mode: AsyncComputeMode::SingleQueueFallback,
+            async_compute_active: false,
+            fallback_reason: Some(AsyncComputeFallbackReason::MissingSynchronization2Feature),
+            capabilities: caps,
+            active_compute_queue_family: caps.graphics_queue_family,
+            requires_qfot: false,
+        };
+    }
+    if !caps.timeline_semaphore_feature {
+        return AsyncComputeDiagnostics {
+            requested_enabled,
+            active_mode: AsyncComputeMode::SingleQueueFallback,
+            async_compute_active: false,
+            fallback_reason: Some(AsyncComputeFallbackReason::MissingTimelineSemaphoreFeature),
+            capabilities: caps,
+            active_compute_queue_family: caps.graphics_queue_family,
+            requires_qfot: false,
+        };
+    }
+    if !caps.has_dedicated_compute_family() {
+        return AsyncComputeDiagnostics {
+            requested_enabled,
+            active_mode: AsyncComputeMode::SingleQueueFallback,
+            async_compute_active: false,
+            fallback_reason: Some(AsyncComputeFallbackReason::NoDedicatedComputeFamily),
+            capabilities: caps,
+            active_compute_queue_family: caps.graphics_queue_family,
+            requires_qfot: false,
+        };
+    }
+    if !has_compute_queue_handle {
+        return AsyncComputeDiagnostics {
+            requested_enabled,
+            active_mode: AsyncComputeMode::SingleQueueFallback,
+            async_compute_active: false,
+            fallback_reason: Some(AsyncComputeFallbackReason::MissingComputeQueueHandle),
+            capabilities: caps,
+            active_compute_queue_family: caps.graphics_queue_family,
+            requires_qfot: false,
+        };
+    }
+    let compute_family = match attached_compute_queue_family {
+        Some(family) => family,
+        None => caps.graphics_queue_family,
+    };
+    if compute_family == caps.graphics_queue_family {
+        return AsyncComputeDiagnostics {
+            requested_enabled,
+            active_mode: AsyncComputeMode::SingleQueueFallback,
+            async_compute_active: false,
+            fallback_reason: Some(AsyncComputeFallbackReason::SameQueueFamilyAsGraphics),
+            capabilities: caps,
+            active_compute_queue_family: caps.graphics_queue_family,
+            requires_qfot: false,
+        };
+    }
+    AsyncComputeDiagnostics {
+        requested_enabled,
+        active_mode: AsyncComputeMode::DedicatedAsyncCompute,
+        async_compute_active: true,
+        fallback_reason: None,
+        capabilities: caps,
+        active_compute_queue_family: compute_family,
+        requires_qfot: true,
+    }
+}
+
+#[must_use]
+pub unsafe fn probe_async_compute_capabilities(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    graphics_queue_family: u32,
+) -> AsyncComputeCapabilities {
+    // SAFETY: Caller guarantees instance and physical_device are valid Vulkan handles.
+    let props = unsafe { instance.get_physical_device_properties(physical_device) };
+    let is_cpu_device = props.device_type == vk::PhysicalDeviceType::CPU;
+
+    let mut vk12_features = vk::PhysicalDeviceVulkan12Features::default();
+    let mut vk13_features = vk::PhysicalDeviceVulkan13Features::default();
+    let mut features2 = vk::PhysicalDeviceFeatures2::default()
+        .push_next(&mut vk12_features)
+        .push_next(&mut vk13_features);
+    // SAFETY: All pNext feature structs remain alive across the Vulkan query call.
+    unsafe {
+        instance.get_physical_device_features2(physical_device, &mut features2);
+    }
+
+    // SAFETY: Caller guarantees instance and physical_device are valid Vulkan handles.
+    let queue_families =
+        unsafe { instance.get_physical_device_queue_family_properties(physical_device) };
+
+    let dedicated = queue_families.iter().enumerate().find(|&(idx, q)| {
+        idx as u32 != graphics_queue_family
+            && q.queue_count > 0
+            && q.queue_flags.contains(vk::QueueFlags::COMPUTE)
+            && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS)
+    });
+
+    let (compute_queue_family, dedicated_compute_family, compute_queue_count) =
+        if let Some((idx, q)) = dedicated {
+            (Some(idx as u32), true, q.queue_count)
+        } else if let Some(gfx_q) = queue_families.get(graphics_queue_family as usize)
+            && gfx_q.queue_count > 0
+            && gfx_q.queue_flags.contains(vk::QueueFlags::COMPUTE)
+        {
+            (Some(graphics_queue_family), false, gfx_q.queue_count)
+        } else {
+            (None, false, 0)
+        };
+
+    AsyncComputeCapabilities {
+        is_cpu_device,
+        graphics_queue_family,
+        compute_queue_family,
+        dedicated_compute_family,
+        compute_queue_count,
+        timeline_semaphore_feature: vk12_features.timeline_semaphore == vk::TRUE,
+        synchronization2_feature: vk13_features.synchronization2 == vk::TRUE,
+    }
+}
+
 #[must_use]
 pub fn resolve_msaa_sample_count(
     requested: u32,
@@ -242,8 +459,12 @@ pub struct DeviceContext {
     pub bindless_caps: BindlessDeviceCapabilities,
     pub ray_query_caps: RayQueryCapabilities,
     pub ray_query_enabled: bool,
+    pub async_compute_caps: AsyncComputeCapabilities,
+    pub timeline_semaphore_enabled: bool,
     pub graphics_queue: vk::Queue,
     pub graphics_queue_family: u32,
+    pub compute_queue: Option<vk::Queue>,
+    pub compute_queue_family: Option<u32>,
 }
 
 impl DeviceContext {
@@ -261,6 +482,9 @@ impl DeviceContext {
         let device_features = unsafe { instance.get_physical_device_features(physical_device) };
         let bindless_caps = unsafe { probe_bindless_capabilities(instance, physical_device) };
         let ray_query_caps = unsafe { probe_ray_query_capabilities(instance, physical_device) };
+        let async_compute_caps = unsafe {
+            probe_async_compute_capabilities(instance, physical_device, graphics_queue_family)
+        };
         Self {
             device,
             memory_properties,
@@ -270,8 +494,12 @@ impl DeviceContext {
             bindless_caps,
             ray_query_caps,
             ray_query_enabled: false,
+            async_compute_caps,
+            timeline_semaphore_enabled: false,
             graphics_queue,
             graphics_queue_family,
+            compute_queue: None,
+            compute_queue_family: None,
         }
     }
 
@@ -286,6 +514,49 @@ impl DeviceContext {
     pub const fn with_ray_query_enabled(mut self, enabled: bool) -> Self {
         self.ray_query_enabled = enabled && self.ray_query_caps.is_usable();
         self
+    }
+
+    #[must_use]
+    pub fn with_compute_queue(mut self, queue: vk::Queue, queue_family: u32) -> Self {
+        if queue != vk::Queue::null() {
+            self.compute_queue = Some(queue);
+            self.compute_queue_family = Some(queue_family);
+        }
+        self
+    }
+
+    #[must_use]
+    pub const fn with_timeline_semaphore_enabled(mut self, enabled: bool) -> Self {
+        self.timeline_semaphore_enabled =
+            enabled && self.async_compute_caps.timeline_semaphore_feature;
+        self
+    }
+
+    #[must_use]
+    pub fn effective_compute_queue(&self) -> (vk::Queue, u32) {
+        if let (Some(queue), Some(family)) = (self.compute_queue, self.compute_queue_family)
+            && queue != vk::Queue::null()
+        {
+            (queue, family)
+        } else {
+            (self.graphics_queue, self.graphics_queue_family)
+        }
+    }
+
+    #[must_use]
+    pub const fn resolve_async_compute_mode(
+        &self,
+        requested_enabled: bool,
+    ) -> AsyncComputeDiagnostics {
+        let mut effective_caps = self.async_compute_caps;
+        effective_caps.timeline_semaphore_feature =
+            effective_caps.timeline_semaphore_feature && self.timeline_semaphore_enabled;
+        resolve_async_compute_mode(
+            effective_caps,
+            requested_enabled,
+            self.compute_queue.is_some(),
+            self.compute_queue_family,
+        )
     }
 
     #[must_use]

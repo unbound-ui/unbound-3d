@@ -40,6 +40,7 @@ pub struct VvlHarnessConfig {
     pub fail_on_warnings: bool,
     pub require_bindless_vulkan12: bool,
     pub enable_sync_validation: bool,
+    pub enable_timeline_semaphore: bool,
 }
 
 impl Default for VvlHarnessConfig {
@@ -56,6 +57,7 @@ impl Default for VvlHarnessConfig {
             fail_on_warnings: false,
             require_bindless_vulkan12: true,
             enable_sync_validation: true,
+            enable_timeline_semaphore: true,
         }
     }
 }
@@ -102,6 +104,12 @@ impl VvlHarnessConfig {
     #[must_use]
     pub const fn with_fail_on_warnings(mut self, enabled: bool) -> Self {
         self.fail_on_warnings = enabled;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_timeline_semaphore(mut self, enabled: bool) -> Self {
+        self.enable_timeline_semaphore = enabled;
         self
     }
 }
@@ -176,8 +184,10 @@ unsafe extern "system" fn vvl_debug_callback(
 struct SelectedPhysicalDevice {
     physical_device: vk::PhysicalDevice,
     queue_family: u32,
+    compute_queue_family: Option<u32>,
     device_name: String,
     supported_features: vk::PhysicalDeviceFeatures,
+    supported_vk12: vk::PhysicalDeviceVulkan12Features<'static>,
     supported_vk13: vk::PhysicalDeviceVulkan13Features<'static>,
 }
 
@@ -256,6 +266,9 @@ fn select_physical_device(
         {
             continue;
         }
+        if config.enable_timeline_semaphore && vk12.timeline_semaphore == vk::FALSE {
+            continue;
+        }
 
         // SAFETY: Querying queue family properties from valid physical device.
         let queue_families = unsafe { instance.get_physical_device_queue_family_properties(pdev) };
@@ -265,6 +278,16 @@ fn select_physical_device(
         }) else {
             continue;
         };
+        let compute_queue_family = queue_families
+            .iter()
+            .enumerate()
+            .find(|&(idx, q)| {
+                idx != q_idx
+                    && q.queue_count > 0
+                    && q.queue_flags.contains(vk::QueueFlags::COMPUTE)
+                    && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS)
+            })
+            .map(|(idx, _)| idx as u32);
 
         let score = match props.device_type {
             vk::PhysicalDeviceType::CPU if force_cpu => 100,
@@ -281,8 +304,13 @@ fn select_physical_device(
         let candidate = SelectedPhysicalDevice {
             physical_device: pdev,
             queue_family: q_idx as u32,
+            compute_queue_family,
             device_name,
             supported_features,
+            supported_vk12: vk::PhysicalDeviceVulkan12Features {
+                p_next: std::ptr::null_mut(),
+                ..vk12
+            },
             supported_vk13: vk::PhysicalDeviceVulkan13Features {
                 p_next: std::ptr::null_mut(),
                 ..vk13
@@ -511,15 +539,26 @@ impl VvlLavapipeHarness {
         };
 
         let priorities = [1.0_f32];
-        let queue_info = vk::DeviceQueueCreateInfo::default()
-            .queue_family_index(selected.queue_family)
-            .queue_priorities(&priorities);
+        let mut queue_infos = vec![
+            vk::DeviceQueueCreateInfo::default()
+                .queue_family_index(selected.queue_family)
+                .queue_priorities(&priorities),
+        ];
+        if let Some(compute_family) = selected.compute_queue_family {
+            queue_infos.push(
+                vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(compute_family)
+                    .queue_priorities(&priorities),
+            );
+        }
 
         let supported = selected.supported_features;
         let anisotropy_enabled =
             config.enable_sampler_anisotropy && supported.sampler_anisotropy == vk::TRUE;
         let multi_draw_indirect_enabled = config.enable_multi_draw_indirect
             || (config.enable_draw_indirect_count && supported.multi_draw_indirect == vk::TRUE);
+        let timeline_semaphore_enabled = config.enable_timeline_semaphore
+            && selected.supported_vk12.timeline_semaphore == vk::TRUE;
 
         let enabled_features = vk::PhysicalDeviceFeatures::default()
             .fill_mode_non_solid(
@@ -537,7 +576,8 @@ impl VvlLavapipeHarness {
         } else {
             vk::PhysicalDeviceVulkan12Features::default()
         }
-        .draw_indirect_count(config.enable_draw_indirect_count);
+        .draw_indirect_count(config.enable_draw_indirect_count)
+        .timeline_semaphore(timeline_semaphore_enabled);
         let mut vk13_features = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
             .synchronization2(true)
@@ -549,7 +589,7 @@ impl VvlLavapipeHarness {
             .push_next(&mut vk11_features)
             .push_next(&mut vk12_features)
             .push_next(&mut vk13_features)
-            .queue_create_infos(std::slice::from_ref(&queue_info))
+            .queue_create_infos(&queue_infos)
             .enabled_features(&enabled_features);
 
         // SAFETY: Creating logical device with verified Vulkan 1.1/1.2/1.3 features.
@@ -564,8 +604,15 @@ impl VvlLavapipeHarness {
 
         // SAFETY: Retrieving queue 0 from valid queue family.
         let graphics_queue = unsafe { device.get_device_queue(selected.queue_family, 0) };
+        let compute_queue = selected.compute_queue_family.map(|compute_family| {
+            // SAFETY: Retrieving queue 0 from dedicated compute queue family requested in DeviceCreateInfo.
+            (
+                unsafe { device.get_device_queue(compute_family, 0) },
+                compute_family,
+            )
+        });
         // SAFETY: Wrapping valid Vulkan device handles into DeviceContext.
-        let ctx = unsafe {
+        let mut ctx = unsafe {
             DeviceContext::from_vulkan(
                 &instance,
                 selected.physical_device,
@@ -574,7 +621,11 @@ impl VvlLavapipeHarness {
                 selected.queue_family,
             )
         }
-        .with_sampler_anisotropy_enabled(anisotropy_enabled);
+        .with_sampler_anisotropy_enabled(anisotropy_enabled)
+        .with_timeline_semaphore_enabled(timeline_semaphore_enabled);
+        if let Some((queue, family)) = compute_queue {
+            ctx = ctx.with_compute_queue(queue, family);
+        }
 
         let pool_info = vk::CommandPoolCreateInfo::default()
             .queue_family_index(selected.queue_family)
@@ -741,6 +792,7 @@ mod tests {
         assert!(!default_cfg.fail_on_warnings);
         assert!(default_cfg.require_bindless_vulkan12);
         assert!(default_cfg.enable_sync_validation);
+        assert!(default_cfg.enable_timeline_semaphore);
 
         let custom = VvlHarnessConfig::new("custom-vvl")
             .with_shader_draw_parameters(false)
@@ -748,7 +800,8 @@ mod tests {
             .with_sampler_anisotropy(false)
             .with_draw_indirect_count(true)
             .with_multi_draw_indirect(true)
-            .with_fail_on_warnings(true);
+            .with_fail_on_warnings(true)
+            .with_timeline_semaphore(false);
         assert_eq!(custom.app_name, "custom-vvl");
         assert!(!custom.enable_shader_draw_parameters);
         assert!(custom.enable_image_cube_array);
@@ -756,6 +809,7 @@ mod tests {
         assert!(custom.enable_draw_indirect_count);
         assert!(custom.enable_multi_draw_indirect);
         assert!(custom.fail_on_warnings);
+        assert!(!custom.enable_timeline_semaphore);
     }
 
     #[test]
