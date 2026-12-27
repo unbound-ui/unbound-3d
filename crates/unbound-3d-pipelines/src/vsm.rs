@@ -1,4 +1,5 @@
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
@@ -25,6 +26,7 @@ pub const VSM_MAX_LAYERS: u32 = 4095;
 pub const VSM_MAX_POOL_AXIS_PAGES: u32 = 4095;
 pub const VSM_MAX_ATLAS_EXTENT: u32 = 16384;
 const VSM_INVALID_OWNER: u32 = 0xFFFF_FFFF;
+const VSM_FRAMES_IN_FLIGHT: usize = 3;
 
 #[derive(Debug)]
 pub enum VsmError {
@@ -533,8 +535,12 @@ struct VsmAllocatorStateGpu {
     dirty_pages: u32,
     evicted_pages: u32,
     dropped_pages: u32,
+    free_head: u32,
+    free_tail: u32,
+    free_pop_limit: u32,
     _pad0: u32,
     _pad1: u32,
+    _pad2: u32,
 }
 
 #[repr(C)]
@@ -580,7 +586,7 @@ struct PageAllocPush {
     max_dirty_pages: u32,
     index_count: u32,
     mesh_instance_count: u32,
-    _pad0: u32,
+    phase: u32,
 }
 
 #[repr(C)]
@@ -596,6 +602,140 @@ struct RasterPush {
     _pad0: u32,
 }
 
+struct VsmFrameSlot {
+    views_buf: GpuBuffer,
+    mark_set: vk::DescriptorSet,
+    alloc_set: vk::DescriptorSet,
+    raster_set: vk::DescriptorSet,
+}
+
+struct VsmInitGuard<'a> {
+    device: &'a ash::Device,
+    physical_pool: Option<VsmPhysicalPagePool>,
+    page_table: Option<GpuImage>,
+    views_bufs: Vec<GpuBuffer>,
+    phys_meta_buf: Option<GpuBuffer>,
+    free_slots_buf: Option<GpuBuffer>,
+    dirty_tasks_buf: Option<GpuBuffer>,
+    state_buf: Option<GpuBuffer>,
+    clear_indirect_buf: Option<GpuBuffer>,
+    raster_indirect_buf: Option<GpuBuffer>,
+    mark_set_layout: vk::DescriptorSetLayout,
+    alloc_set_layout: vk::DescriptorSetLayout,
+    raster_set_layout: vk::DescriptorSetLayout,
+    descriptor_pool: vk::DescriptorPool,
+    mark_pipeline_layout: vk::PipelineLayout,
+    alloc_pipeline_layout: vk::PipelineLayout,
+    raster_pipeline_layout: vk::PipelineLayout,
+    mark_pipeline: vk::Pipeline,
+    alloc_pipeline: vk::Pipeline,
+    clear_pipeline: vk::Pipeline,
+    raster_pipeline: vk::Pipeline,
+}
+
+impl<'a> VsmInitGuard<'a> {
+    fn new(device: &'a ash::Device) -> Self {
+        Self {
+            device,
+            physical_pool: None,
+            page_table: None,
+            views_bufs: Vec::new(),
+            phys_meta_buf: None,
+            free_slots_buf: None,
+            dirty_tasks_buf: None,
+            state_buf: None,
+            clear_indirect_buf: None,
+            raster_indirect_buf: None,
+            mark_set_layout: vk::DescriptorSetLayout::null(),
+            alloc_set_layout: vk::DescriptorSetLayout::null(),
+            raster_set_layout: vk::DescriptorSetLayout::null(),
+            descriptor_pool: vk::DescriptorPool::null(),
+            mark_pipeline_layout: vk::PipelineLayout::null(),
+            alloc_pipeline_layout: vk::PipelineLayout::null(),
+            raster_pipeline_layout: vk::PipelineLayout::null(),
+            mark_pipeline: vk::Pipeline::null(),
+            alloc_pipeline: vk::Pipeline::null(),
+            clear_pipeline: vk::Pipeline::null(),
+            raster_pipeline: vk::Pipeline::null(),
+        }
+    }
+}
+
+impl Drop for VsmInitGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: All non-null Vulkan handles stored in the guard were created on self.device and not yet transferred to VsmPart.
+        unsafe {
+            if self.raster_pipeline != vk::Pipeline::null() {
+                self.device.destroy_pipeline(self.raster_pipeline, None);
+            }
+            if self.clear_pipeline != vk::Pipeline::null() {
+                self.device.destroy_pipeline(self.clear_pipeline, None);
+            }
+            if self.alloc_pipeline != vk::Pipeline::null() {
+                self.device.destroy_pipeline(self.alloc_pipeline, None);
+            }
+            if self.mark_pipeline != vk::Pipeline::null() {
+                self.device.destroy_pipeline(self.mark_pipeline, None);
+            }
+            if self.raster_pipeline_layout != vk::PipelineLayout::null() {
+                self.device
+                    .destroy_pipeline_layout(self.raster_pipeline_layout, None);
+            }
+            if self.alloc_pipeline_layout != vk::PipelineLayout::null() {
+                self.device
+                    .destroy_pipeline_layout(self.alloc_pipeline_layout, None);
+            }
+            if self.mark_pipeline_layout != vk::PipelineLayout::null() {
+                self.device
+                    .destroy_pipeline_layout(self.mark_pipeline_layout, None);
+            }
+            if self.descriptor_pool != vk::DescriptorPool::null() {
+                self.device
+                    .destroy_descriptor_pool(self.descriptor_pool, None);
+            }
+            if self.raster_set_layout != vk::DescriptorSetLayout::null() {
+                self.device
+                    .destroy_descriptor_set_layout(self.raster_set_layout, None);
+            }
+            if self.alloc_set_layout != vk::DescriptorSetLayout::null() {
+                self.device
+                    .destroy_descriptor_set_layout(self.alloc_set_layout, None);
+            }
+            if self.mark_set_layout != vk::DescriptorSetLayout::null() {
+                self.device
+                    .destroy_descriptor_set_layout(self.mark_set_layout, None);
+            }
+        }
+        if let Some(mut buf) = self.raster_indirect_buf.take() {
+            buf.destroy(self.device);
+        }
+        if let Some(mut buf) = self.clear_indirect_buf.take() {
+            buf.destroy(self.device);
+        }
+        if let Some(mut buf) = self.state_buf.take() {
+            buf.destroy(self.device);
+        }
+        if let Some(mut buf) = self.dirty_tasks_buf.take() {
+            buf.destroy(self.device);
+        }
+        if let Some(mut buf) = self.free_slots_buf.take() {
+            buf.destroy(self.device);
+        }
+        if let Some(mut buf) = self.phys_meta_buf.take() {
+            buf.destroy(self.device);
+        }
+        for mut buf in self.views_bufs.drain(..) {
+            buf.destroy(self.device);
+        }
+        if let Some(mut img) = self.page_table.take() {
+            img.destroy(self.device);
+        }
+        if let Some(mut pool) = self.physical_pool.take() {
+            pool.destroy(self.device);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VsmPlanIds {
     pub physical_pool_canvas: CanvasId,
@@ -608,8 +748,8 @@ pub struct VsmPart {
     config: VsmPageTableConfig,
     physical_pool: VsmPhysicalPagePool,
     page_table: GpuImage,
-    views_buf: GpuBuffer,
     phys_meta_buf: GpuBuffer,
+    free_slots_buf: GpuBuffer,
     dirty_tasks_buf: GpuBuffer,
     state_buf: GpuBuffer,
     clear_indirect_buf: GpuBuffer,
@@ -618,9 +758,10 @@ pub struct VsmPart {
     mark_set_layout: vk::DescriptorSetLayout,
     alloc_set_layout: vk::DescriptorSetLayout,
     raster_set_layout: vk::DescriptorSetLayout,
-    mark_set: vk::DescriptorSet,
-    alloc_set: vk::DescriptorSet,
-    raster_set: vk::DescriptorSet,
+    frame_slots: [VsmFrameSlot; VSM_FRAMES_IN_FLIGHT],
+    prepared_slot: usize,
+    next_prepare_slot: usize,
+    record_cursor: AtomicUsize,
     mark_pipeline_layout: vk::PipelineLayout,
     alloc_pipeline_layout: vk::PipelineLayout,
     raster_pipeline_layout: vk::PipelineLayout,
@@ -715,13 +856,23 @@ impl VsmPart {
     }
 
     pub fn new(ctx: &DeviceContext, config: VsmPageTableConfig) -> Result<Self, VsmError> {
+        Self::with_pipeline_cache(ctx, config, vk::PipelineCache::null())
+    }
+
+    pub fn with_pipeline_cache(
+        ctx: &DeviceContext,
+        config: VsmPageTableConfig,
+        pipeline_cache: vk::PipelineCache,
+    ) -> Result<Self, VsmError> {
         config.validate()?;
         let device = &ctx.device;
         let total_layers = config.total_layers();
         let pool_cap = config.physical_page_capacity() as usize;
 
-        let physical_pool = VsmPhysicalPagePool::new(ctx, &config)?;
-        let page_table = GpuImage::new(
+        let mut guard = VsmInitGuard::new(device);
+
+        guard.physical_pool = Some(VsmPhysicalPagePool::new(ctx, &config)?);
+        guard.page_table = Some(GpuImage::new(
             ctx,
             ImageDesc {
                 width: config.page_table_dim,
@@ -738,18 +889,21 @@ impl VsmPart {
                 flags: vk::ImageCreateFlags::empty(),
                 aspect: vk::ImageAspectFlags::COLOR,
             },
-        )?;
+        )?);
 
         let host_props =
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
 
         let views_bytes = (total_layers as u64) * (std::mem::size_of::<VsmViewGpu>() as u64);
-        let views_buf = GpuBuffer::new(
-            ctx,
-            views_bytes.max(64),
-            vk::BufferUsageFlags::STORAGE_BUFFER,
-            host_props,
-        )?;
+        for _ in 0..VSM_FRAMES_IN_FLIGHT {
+            let views_buf = GpuBuffer::new(
+                ctx,
+                views_bytes.max(64),
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                host_props,
+            )?;
+            guard.views_bufs.push(views_buf);
+        }
 
         let meta_bytes = (pool_cap as u64) * (std::mem::size_of::<VsmPhysicalMetaGpu>() as u64);
         let phys_meta_buf = GpuBuffer::new(
@@ -768,15 +922,31 @@ impl VsmPart {
             pool_cap
         ];
         phys_meta_buf.write_bytes(device, bytemuck::cast_slice(&init_meta))?;
+        guard.phys_meta_buf = Some(phys_meta_buf);
+
+        let free_ring_cap = pool_cap.saturating_mul(2);
+        let free_slots_bytes = (free_ring_cap as u64) * (std::mem::size_of::<u32>() as u64);
+        let free_slots_buf = GpuBuffer::new(
+            ctx,
+            free_slots_bytes.max(64),
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            host_props,
+        )?;
+        let mut init_free_slots = vec![0_u32; free_ring_cap];
+        for (idx, slot) in init_free_slots.iter_mut().take(pool_cap).enumerate() {
+            *slot = idx as u32;
+        }
+        free_slots_buf.write_bytes(device, bytemuck::cast_slice(&init_free_slots))?;
+        guard.free_slots_buf = Some(free_slots_buf);
 
         let dirty_bytes = (config.max_dirty_pages_per_frame as u64)
             * (std::mem::size_of::<VsmDirtyPageTaskGpu>() as u64);
-        let dirty_tasks_buf = GpuBuffer::new(
+        guard.dirty_tasks_buf = Some(GpuBuffer::new(
             ctx,
             dirty_bytes.max(64),
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
             host_props,
-        )?;
+        )?);
 
         let state_buf = GpuBuffer::new(
             ctx,
@@ -786,25 +956,40 @@ impl VsmPart {
                 | vk::BufferUsageFlags::TRANSFER_SRC,
             host_props,
         )?;
-        state_buf.write_bytes(device, bytemuck::bytes_of(&VsmAllocatorStateGpu::zeroed()))?;
+        let init_state = VsmAllocatorStateGpu {
+            alloc_cursor: 0,
+            requested_pages: 0,
+            cached_hit_pages: 0,
+            dirty_pages: 0,
+            evicted_pages: 0,
+            dropped_pages: 0,
+            free_head: 0,
+            free_tail: pool_cap as u32,
+            free_pop_limit: pool_cap as u32,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        state_buf.write_bytes(device, bytemuck::bytes_of(&init_state))?;
+        guard.state_buf = Some(state_buf);
 
-        let clear_indirect_buf = GpuBuffer::new(
+        guard.clear_indirect_buf = Some(GpuBuffer::new(
             ctx,
             std::mem::size_of::<DrawIndirectCmdGpu>() as u64,
             vk::BufferUsageFlags::STORAGE_BUFFER
                 | vk::BufferUsageFlags::INDIRECT_BUFFER
                 | vk::BufferUsageFlags::TRANSFER_DST,
             host_props,
-        )?;
+        )?);
 
-        let raster_indirect_buf = GpuBuffer::new(
+        guard.raster_indirect_buf = Some(GpuBuffer::new(
             ctx,
             std::mem::size_of::<DrawIndexedIndirectCmdGpu>() as u64,
             vk::BufferUsageFlags::STORAGE_BUFFER
                 | vk::BufferUsageFlags::INDIRECT_BUFFER
                 | vk::BufferUsageFlags::TRANSFER_DST,
             host_props,
-        )?;
+        )?);
 
         let mark_bindings = [
             vk::DescriptorSetLayoutBinding::default()
@@ -823,7 +1008,7 @@ impl VsmPart {
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::COMPUTE),
         ];
-        let mark_set_layout = create_set_layout(device, &mark_bindings)?;
+        guard.mark_set_layout = create_set_layout(device, &mark_bindings)?;
 
         let alloc_bindings = [
             vk::DescriptorSetLayoutBinding::default()
@@ -861,8 +1046,13 @@ impl VsmPart {
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(7)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
         ];
-        let alloc_set_layout = create_set_layout(device, &alloc_bindings)?;
+        guard.alloc_set_layout = create_set_layout(device, &alloc_bindings)?;
 
         let raster_bindings = [
             vk::DescriptorSetLayoutBinding::default()
@@ -886,97 +1076,224 @@ impl VsmPart {
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::VERTEX),
         ];
-        let raster_set_layout = create_set_layout(device, &raster_bindings)?;
+        guard.raster_set_layout = create_set_layout(device, &raster_bindings)?;
 
+        let frames_u32 = VSM_FRAMES_IN_FLIGHT as u32;
         let pool_sizes = [
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                .descriptor_count(1),
+                .descriptor_count(frames_u32),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_IMAGE)
-                .descriptor_count(2),
+                .descriptor_count(2 * frames_u32),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(11),
+                .descriptor_count(12 * frames_u32),
         ];
         let pool_info = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(3)
+            .max_sets(3 * frames_u32)
             .pool_sizes(&pool_sizes);
         // SAFETY: pool_info references valid stack-allocated pool_sizes.
-        let descriptor_pool = unsafe { device.create_descriptor_pool(&pool_info, None)? };
+        guard.descriptor_pool = unsafe { device.create_descriptor_pool(&pool_info, None)? };
 
-        let layouts = [mark_set_layout, alloc_set_layout, raster_set_layout];
+        let mut layouts = Vec::with_capacity(3 * VSM_FRAMES_IN_FLIGHT);
+        for _ in 0..VSM_FRAMES_IN_FLIGHT {
+            layouts.push(guard.mark_set_layout);
+            layouts.push(guard.alloc_set_layout);
+            layouts.push(guard.raster_set_layout);
+        }
         let alloc_info = vk::DescriptorSetAllocateInfo::default()
-            .descriptor_pool(descriptor_pool)
+            .descriptor_pool(guard.descriptor_pool)
             .set_layouts(&layouts);
         // SAFETY: descriptor_pool and layouts are valid handles created above.
         let sets = unsafe { device.allocate_descriptor_sets(&alloc_info)? };
-        let mark_set = sets[0];
-        let alloc_set = sets[1];
-        let raster_set = sets[2];
 
-        write_static_descriptors(
-            device,
-            mark_set,
-            alloc_set,
-            raster_set,
-            &page_table,
-            &views_buf,
-            &phys_meta_buf,
-            &dirty_tasks_buf,
-            &state_buf,
-            &clear_indirect_buf,
-            &raster_indirect_buf,
-        );
+        {
+            let page_table_ref = guard
+                .page_table
+                .as_ref()
+                .expect("page_table initialized above");
+            let phys_meta_ref = guard
+                .phys_meta_buf
+                .as_ref()
+                .expect("phys_meta_buf initialized above");
+            let free_slots_ref = guard
+                .free_slots_buf
+                .as_ref()
+                .expect("free_slots_buf initialized above");
+            let dirty_tasks_ref = guard
+                .dirty_tasks_buf
+                .as_ref()
+                .expect("dirty_tasks_buf initialized above");
+            let state_ref = guard
+                .state_buf
+                .as_ref()
+                .expect("state_buf initialized above");
+            let clear_ind_ref = guard
+                .clear_indirect_buf
+                .as_ref()
+                .expect("clear_indirect_buf initialized above");
+            let raster_ind_ref = guard
+                .raster_indirect_buf
+                .as_ref()
+                .expect("raster_indirect_buf initialized above");
+            for (slot_idx, views_buf) in guard
+                .views_bufs
+                .iter()
+                .enumerate()
+                .take(VSM_FRAMES_IN_FLIGHT)
+            {
+                let base = slot_idx * 3;
+                write_static_descriptors(
+                    device,
+                    sets[base],
+                    sets[base + 1],
+                    sets[base + 2],
+                    page_table_ref,
+                    views_buf,
+                    phys_meta_ref,
+                    free_slots_ref,
+                    dirty_tasks_ref,
+                    state_ref,
+                    clear_ind_ref,
+                    raster_ind_ref,
+                );
+            }
+        }
 
-        let mark_pipeline_layout = create_pipeline_layout(
+        guard.mark_pipeline_layout = create_pipeline_layout(
             device,
-            mark_set_layout,
+            guard.mark_set_layout,
             vk::ShaderStageFlags::COMPUTE,
             std::mem::size_of::<MarkPagesPush>() as u32,
         )?;
-        let alloc_pipeline_layout = create_pipeline_layout(
+        guard.alloc_pipeline_layout = create_pipeline_layout(
             device,
-            alloc_set_layout,
+            guard.alloc_set_layout,
             vk::ShaderStageFlags::COMPUTE,
             std::mem::size_of::<PageAllocPush>() as u32,
         )?;
-        let raster_pipeline_layout = create_pipeline_layout(
+        guard.raster_pipeline_layout = create_pipeline_layout(
             device,
-            raster_set_layout,
+            guard.raster_set_layout,
             vk::ShaderStageFlags::VERTEX,
             std::mem::size_of::<RasterPush>() as u32,
         )?;
 
-        let mark_pipeline = create_compute_pipeline(
+        guard.mark_pipeline = create_compute_pipeline(
             device,
-            mark_pipeline_layout,
+            guard.mark_pipeline_layout,
             vsm_spv::VSM_MARK_PAGES_COMP_SPV,
+            pipeline_cache,
         )?;
-        let alloc_pipeline = create_compute_pipeline(
+        guard.alloc_pipeline = create_compute_pipeline(
             device,
-            alloc_pipeline_layout,
+            guard.alloc_pipeline_layout,
             vsm_spv::VSM_PAGE_ALLOC_COMP_SPV,
+            pipeline_cache,
         )?;
-        let clear_pipeline =
-            create_raster_pipeline(device, raster_pipeline_layout, vk::CompareOp::ALWAYS)?;
+        guard.clear_pipeline = create_raster_pipeline(
+            device,
+            guard.raster_pipeline_layout,
+            vk::CompareOp::ALWAYS,
+            pipeline_cache,
+        )?;
         let depth_compare = if config.reverse_z {
             vk::CompareOp::GREATER_OR_EQUAL
         } else {
             vk::CompareOp::LESS_OR_EQUAL
         };
-        let raster_pipeline =
-            create_raster_pipeline(device, raster_pipeline_layout, depth_compare)?;
+        guard.raster_pipeline = create_raster_pipeline(
+            device,
+            guard.raster_pipeline_layout,
+            depth_compare,
+            pipeline_cache,
+        )?;
 
-        initialize_gpu_images(ctx, &page_table, &physical_pool, config.reverse_z)?;
+        initialize_gpu_images(
+            ctx,
+            guard
+                .page_table
+                .as_ref()
+                .expect("page_table initialized above"),
+            guard
+                .physical_pool
+                .as_ref()
+                .expect("physical_pool initialized above"),
+            config.reverse_z,
+        )?;
+
+        let mut views_iter = guard.views_bufs.drain(..);
+        let frame_slots = std::array::from_fn(|slot_idx| {
+            let base = slot_idx * 3;
+            VsmFrameSlot {
+                views_buf: views_iter.next().expect("views_buf per frame slot"),
+                mark_set: sets[base],
+                alloc_set: sets[base + 1],
+                raster_set: sets[base + 2],
+            }
+        });
+
+        let physical_pool = guard
+            .physical_pool
+            .take()
+            .expect("physical_pool initialized above");
+        let page_table = guard
+            .page_table
+            .take()
+            .expect("page_table initialized above");
+        let phys_meta_buf = guard
+            .phys_meta_buf
+            .take()
+            .expect("phys_meta_buf initialized above");
+        let free_slots_buf = guard
+            .free_slots_buf
+            .take()
+            .expect("free_slots_buf initialized above");
+        let dirty_tasks_buf = guard
+            .dirty_tasks_buf
+            .take()
+            .expect("dirty_tasks_buf initialized above");
+        let state_buf = guard.state_buf.take().expect("state_buf initialized above");
+        let clear_indirect_buf = guard
+            .clear_indirect_buf
+            .take()
+            .expect("clear_indirect_buf initialized above");
+        let raster_indirect_buf = guard
+            .raster_indirect_buf
+            .take()
+            .expect("raster_indirect_buf initialized above");
+
+        let descriptor_pool =
+            std::mem::replace(&mut guard.descriptor_pool, vk::DescriptorPool::null());
+        let mark_set_layout =
+            std::mem::replace(&mut guard.mark_set_layout, vk::DescriptorSetLayout::null());
+        let alloc_set_layout =
+            std::mem::replace(&mut guard.alloc_set_layout, vk::DescriptorSetLayout::null());
+        let raster_set_layout = std::mem::replace(
+            &mut guard.raster_set_layout,
+            vk::DescriptorSetLayout::null(),
+        );
+        let mark_pipeline_layout =
+            std::mem::replace(&mut guard.mark_pipeline_layout, vk::PipelineLayout::null());
+        let alloc_pipeline_layout =
+            std::mem::replace(&mut guard.alloc_pipeline_layout, vk::PipelineLayout::null());
+        let raster_pipeline_layout = std::mem::replace(
+            &mut guard.raster_pipeline_layout,
+            vk::PipelineLayout::null(),
+        );
+        let mark_pipeline = std::mem::replace(&mut guard.mark_pipeline, vk::Pipeline::null());
+        let alloc_pipeline = std::mem::replace(&mut guard.alloc_pipeline, vk::Pipeline::null());
+        let clear_pipeline = std::mem::replace(&mut guard.clear_pipeline, vk::Pipeline::null());
+        let raster_pipeline = std::mem::replace(&mut guard.raster_pipeline, vk::Pipeline::null());
 
         let total_usize = total_layers as usize;
         Ok(Self {
             config,
             physical_pool,
             page_table,
-            views_buf,
             phys_meta_buf,
+            free_slots_buf,
             dirty_tasks_buf,
             state_buf,
             clear_indirect_buf,
@@ -985,9 +1302,10 @@ impl VsmPart {
             mark_set_layout,
             alloc_set_layout,
             raster_set_layout,
-            mark_set,
-            alloc_set,
-            raster_set,
+            frame_slots,
+            prepared_slot: 0,
+            next_prepare_slot: 0,
+            record_cursor: AtomicUsize::new(0),
             mark_pipeline_layout,
             alloc_pipeline_layout,
             raster_pipeline_layout,
@@ -1086,10 +1404,14 @@ impl VsmPart {
             }
         }
 
+        let slot_idx = self.next_prepare_slot;
+        self.frame_slots[slot_idx]
+            .views_buf
+            .write_bytes(device, bytemuck::cast_slice(&views))?;
+        self.prepared_slot = slot_idx;
+        self.next_prepare_slot = (slot_idx + 1) % VSM_FRAMES_IN_FLIGHT;
         self.active_local_lights = input.local_lights.len() as u32;
         self.initialized = true;
-        self.views_buf
-            .write_bytes(device, bytemuck::cast_slice(&views))?;
         Ok(clipmaps)
     }
 
@@ -1099,9 +1421,17 @@ impl VsmPart {
         cmd: vk::CommandBuffer,
         input: &VsmFrameInput<'_>,
     ) {
+        let ds_slot = self.record_cursor.fetch_add(1, Ordering::Relaxed) % VSM_FRAMES_IN_FLIGHT;
+        let slot = &self.frame_slots[ds_slot];
+        let views_buf = &self.frame_slots[self.prepared_slot].views_buf;
+
         let depth_img_info = vk::DescriptorImageInfo::default()
             .image_view(input.depth_image_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let views_buf_info = vk::DescriptorBufferInfo::default()
+            .buffer(views_buf.buffer)
+            .offset(0)
+            .range(vk::WHOLE_SIZE);
         let pos_buf_info = vk::DescriptorBufferInfo::default()
             .buffer(input.geometry.positions_buffer)
             .offset(0)
@@ -1112,27 +1442,119 @@ impl VsmPart {
             .range(input.geometry.models_size);
         let dynamic_writes = [
             vk::WriteDescriptorSet::default()
-                .dst_set(self.mark_set)
+                .dst_set(slot.mark_set)
                 .dst_binding(0)
                 .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                 .image_info(std::slice::from_ref(&depth_img_info)),
             vk::WriteDescriptorSet::default()
-                .dst_set(self.raster_set)
+                .dst_set(slot.mark_set)
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(std::slice::from_ref(&views_buf_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(slot.alloc_set)
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(std::slice::from_ref(&views_buf_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(slot.raster_set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(std::slice::from_ref(&views_buf_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(slot.raster_set)
                 .dst_binding(2)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .buffer_info(std::slice::from_ref(&pos_buf_info)),
             vk::WriteDescriptorSet::default()
-                .dst_set(self.raster_set)
+                .dst_set(slot.raster_set)
                 .dst_binding(3)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .buffer_info(std::slice::from_ref(&model_buf_info)),
         ];
-        // SAFETY: Descriptor sets and referenced image/buffer handles are valid for this command buffer.
+        // SAFETY: Per-frame ring descriptor sets are isolated across frames in flight and all handles are valid.
         unsafe {
             device.update_descriptor_sets(&dynamic_writes, &[]);
         }
 
-        let reset_counters = [0_u32; 7];
+        cmd_pipeline_buffer_barriers(
+            device,
+            cmd,
+            &[
+                BufferBarrierDesc {
+                    buffer: self.state_buf.buffer,
+                    src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER
+                        | vk::PipelineStageFlags2::TRANSFER,
+                    src_access: vk::AccessFlags2::SHADER_STORAGE_READ
+                        | vk::AccessFlags2::SHADER_STORAGE_WRITE
+                        | vk::AccessFlags2::TRANSFER_READ
+                        | vk::AccessFlags2::TRANSFER_WRITE,
+                    dst_stage: vk::PipelineStageFlags2::TRANSFER,
+                    dst_access: vk::AccessFlags2::TRANSFER_WRITE,
+                    offset: 0,
+                    size: vk::WHOLE_SIZE,
+                },
+                BufferBarrierDesc {
+                    buffer: self.clear_indirect_buf.buffer,
+                    src_stage: vk::PipelineStageFlags2::DRAW_INDIRECT
+                        | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    src_access: vk::AccessFlags2::INDIRECT_COMMAND_READ
+                        | vk::AccessFlags2::SHADER_STORAGE_READ
+                        | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                    dst_stage: vk::PipelineStageFlags2::TRANSFER,
+                    dst_access: vk::AccessFlags2::TRANSFER_WRITE,
+                    offset: 0,
+                    size: vk::WHOLE_SIZE,
+                },
+                BufferBarrierDesc {
+                    buffer: self.raster_indirect_buf.buffer,
+                    src_stage: vk::PipelineStageFlags2::DRAW_INDIRECT
+                        | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    src_access: vk::AccessFlags2::INDIRECT_COMMAND_READ
+                        | vk::AccessFlags2::SHADER_STORAGE_READ
+                        | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                    dst_stage: vk::PipelineStageFlags2::TRANSFER,
+                    dst_access: vk::AccessFlags2::TRANSFER_WRITE,
+                    offset: 0,
+                    size: vk::WHOLE_SIZE,
+                },
+                BufferBarrierDesc {
+                    buffer: self.dirty_tasks_buf.buffer,
+                    src_stage: vk::PipelineStageFlags2::VERTEX_SHADER
+                        | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    src_access: vk::AccessFlags2::SHADER_STORAGE_READ
+                        | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                    dst_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    dst_access: vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                    offset: 0,
+                    size: vk::WHOLE_SIZE,
+                },
+                BufferBarrierDesc {
+                    buffer: self.phys_meta_buf.buffer,
+                    src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    src_access: vk::AccessFlags2::SHADER_STORAGE_READ
+                        | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                    dst_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    dst_access: vk::AccessFlags2::SHADER_STORAGE_READ
+                        | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                    offset: 0,
+                    size: vk::WHOLE_SIZE,
+                },
+                BufferBarrierDesc {
+                    buffer: self.free_slots_buf.buffer,
+                    src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    src_access: vk::AccessFlags2::SHADER_STORAGE_READ
+                        | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                    dst_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    dst_access: vk::AccessFlags2::SHADER_STORAGE_READ
+                        | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                    offset: 0,
+                    size: vk::WHOLE_SIZE,
+                },
+            ],
+        );
+
+        let reset_counters = [0_u32; 5];
         let reset_clear_cmd = DrawIndirectCmdGpu {
             vertex_count: 6,
             instance_count: 0,
@@ -1228,7 +1650,7 @@ impl VsmPart {
                 vk::PipelineBindPoint::COMPUTE,
                 self.mark_pipeline_layout,
                 0,
-                &[self.mark_set],
+                &[slot.mark_set],
                 &[],
             );
             device.cmd_push_constants(
@@ -1260,7 +1682,7 @@ impl VsmPart {
             },
         );
 
-        let alloc_push = PageAllocPush {
+        let alloc_push_pass_a = PageAllocPush {
             page_table_dim: self.config.page_table_dim,
             total_layers: self.config.total_layers(),
             pool_pages_x: self.config.physical_pool_pages_x,
@@ -1268,11 +1690,15 @@ impl VsmPart {
             max_dirty_pages: self.config.max_dirty_pages_per_frame,
             index_count: input.geometry.index_count,
             mesh_instance_count: input.geometry.mesh_instance_count.max(1),
-            _pad0: 0,
+            phase: 0,
+        };
+        let alloc_push_pass_b = PageAllocPush {
+            phase: 1,
+            ..alloc_push_pass_a
         };
         let alloc_groups = self.config.page_table_dim.div_ceil(8).max(1);
 
-        // SAFETY: Compute pipeline, layout, descriptor set, and push constants match shader interface.
+        // SAFETY: Compute pipeline, layout, descriptor set, and push constants match Pass A shader interface.
         unsafe {
             device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.alloc_pipeline);
             device.cmd_bind_descriptor_sets(
@@ -1280,7 +1706,7 @@ impl VsmPart {
                 vk::PipelineBindPoint::COMPUTE,
                 self.alloc_pipeline_layout,
                 0,
-                &[self.alloc_set],
+                &[slot.alloc_set],
                 &[],
             );
             device.cmd_push_constants(
@@ -1288,7 +1714,106 @@ impl VsmPart {
                 self.alloc_pipeline_layout,
                 vk::ShaderStageFlags::COMPUTE,
                 0,
-                bytemuck::bytes_of(&alloc_push),
+                bytemuck::bytes_of(&alloc_push_pass_a),
+            );
+            device.cmd_dispatch(cmd, alloc_groups, alloc_groups, self.config.total_layers());
+        }
+
+        cmd_transition_image(
+            device,
+            cmd,
+            ImageBarrierDesc {
+                image: self.page_table.image,
+                aspect: vk::ImageAspectFlags::COLOR,
+                src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+                src_access: vk::AccessFlags2::SHADER_STORAGE_READ
+                    | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                dst_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+                dst_access: vk::AccessFlags2::SHADER_STORAGE_READ
+                    | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                old_layout: vk::ImageLayout::GENERAL,
+                new_layout: vk::ImageLayout::GENERAL,
+                mip_levels: 1,
+                array_layers: self.config.total_layers(),
+            },
+        );
+
+        cmd_pipeline_buffer_barriers(
+            device,
+            cmd,
+            &[
+                BufferBarrierDesc {
+                    buffer: self.phys_meta_buf.buffer,
+                    src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    src_access: vk::AccessFlags2::SHADER_STORAGE_READ
+                        | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                    dst_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    dst_access: vk::AccessFlags2::SHADER_STORAGE_READ
+                        | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                    offset: 0,
+                    size: vk::WHOLE_SIZE,
+                },
+                BufferBarrierDesc {
+                    buffer: self.free_slots_buf.buffer,
+                    src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    src_access: vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                    dst_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    dst_access: vk::AccessFlags2::SHADER_STORAGE_READ
+                        | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                    offset: 0,
+                    size: vk::WHOLE_SIZE,
+                },
+                BufferBarrierDesc {
+                    buffer: self.state_buf.buffer,
+                    src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    src_access: vk::AccessFlags2::SHADER_STORAGE_READ
+                        | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                    dst_stage: vk::PipelineStageFlags2::TRANSFER,
+                    dst_access: vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
+                    offset: 0,
+                    size: vk::WHOLE_SIZE,
+                },
+            ],
+        );
+
+        let snapshot_copy = vk::BufferCopy {
+            src_offset: 28,
+            dst_offset: 32,
+            size: 4,
+        };
+        // SAFETY: state_buf has TRANSFER_SRC | TRANSFER_DST usage and src/dst ranges [28..32) and [32..36) do not overlap.
+        unsafe {
+            device.cmd_copy_buffer(
+                cmd,
+                self.state_buf.buffer,
+                self.state_buf.buffer,
+                std::slice::from_ref(&snapshot_copy),
+            );
+        }
+
+        cmd_pipeline_buffer_barriers(
+            device,
+            cmd,
+            &[BufferBarrierDesc {
+                buffer: self.state_buf.buffer,
+                src_stage: vk::PipelineStageFlags2::TRANSFER,
+                src_access: vk::AccessFlags2::TRANSFER_WRITE,
+                dst_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+                dst_access: vk::AccessFlags2::SHADER_STORAGE_READ
+                    | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                offset: 0,
+                size: vk::WHOLE_SIZE,
+            }],
+        );
+
+        // SAFETY: Compute pipeline, layout, descriptor set, and push constants match Pass B shader interface.
+        unsafe {
+            device.cmd_push_constants(
+                cmd,
+                self.alloc_pipeline_layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                bytemuck::bytes_of(&alloc_push_pass_b),
             );
             device.cmd_dispatch(cmd, alloc_groups, alloc_groups, self.config.total_layers());
         }
@@ -1423,7 +1948,7 @@ impl VsmPart {
                 vk::PipelineBindPoint::GRAPHICS,
                 self.raster_pipeline_layout,
                 0,
-                &[self.raster_set],
+                &[slot.raster_set],
                 &[],
             );
             device.cmd_push_constants(
@@ -1597,8 +2122,11 @@ impl VsmPart {
         self.clear_indirect_buf.destroy(device);
         self.state_buf.destroy(device);
         self.dirty_tasks_buf.destroy(device);
+        self.free_slots_buf.destroy(device);
         self.phys_meta_buf.destroy(device);
-        self.views_buf.destroy(device);
+        for slot in &mut self.frame_slots {
+            slot.views_buf.destroy(device);
+        }
         self.page_table.destroy(device);
         self.physical_pool.destroy(device);
     }
@@ -1654,6 +2182,7 @@ fn create_compute_pipeline(
     device: &ash::Device,
     layout: vk::PipelineLayout,
     spv_words: &[u32],
+    pipeline_cache: vk::PipelineCache,
 ) -> Result<vk::Pipeline, VsmError> {
     let module = create_shader_module_words(device, spv_words)?;
     let stage = vk::PipelineShaderStageCreateInfo::default()
@@ -1663,8 +2192,8 @@ fn create_compute_pipeline(
     let info = vk::ComputePipelineCreateInfo::default()
         .stage(stage)
         .layout(layout);
-    // SAFETY: module and layout are valid Vulkan handles.
-    let res = unsafe { device.create_compute_pipelines(vk::PipelineCache::null(), &[info], None) };
+    // SAFETY: module, layout, and pipeline_cache are valid Vulkan handles (or null cache).
+    let res = unsafe { device.create_compute_pipelines(pipeline_cache, &[info], None) };
     // SAFETY: shader module is no longer needed after pipeline creation.
     unsafe { device.destroy_shader_module(module, None) };
     match res {
@@ -1677,6 +2206,7 @@ fn create_raster_pipeline(
     device: &ash::Device,
     layout: vk::PipelineLayout,
     depth_compare_op: vk::CompareOp,
+    pipeline_cache: vk::PipelineCache,
 ) -> Result<vk::Pipeline, VsmError> {
     let vert_mod = create_shader_module_words(device, vsm_spv::VSM_RASTER_VERT_SPV)?;
     let frag_mod = match create_shader_module_words(device, vsm_spv::VSM_RASTER_FRAG_SPV) {
@@ -1735,10 +2265,8 @@ fn create_raster_pipeline(
         .layout(layout)
         .push_next(&mut rendering_info);
 
-    // SAFETY: All pipeline state structs and shader modules remain valid for this call.
-    let res = unsafe {
-        device.create_graphics_pipelines(vk::PipelineCache::null(), &[pipeline_info], None)
-    };
+    // SAFETY: All pipeline state structs, pipeline_cache, and shader modules remain valid for this call.
+    let res = unsafe { device.create_graphics_pipelines(pipeline_cache, &[pipeline_info], None) };
     // SAFETY: Shader modules are destroyed after pipeline creation.
     unsafe {
         device.destroy_shader_module(frag_mod, None);
@@ -1762,6 +2290,7 @@ fn write_static_descriptors(
     page_table: &GpuImage,
     views_buf: &GpuBuffer,
     phys_meta_buf: &GpuBuffer,
+    free_slots_buf: &GpuBuffer,
     dirty_tasks_buf: &GpuBuffer,
     state_buf: &GpuBuffer,
     clear_indirect_buf: &GpuBuffer,
@@ -1776,6 +2305,10 @@ fn write_static_descriptors(
         .range(vk::WHOLE_SIZE);
     let meta_info = vk::DescriptorBufferInfo::default()
         .buffer(phys_meta_buf.buffer)
+        .offset(0)
+        .range(vk::WHOLE_SIZE);
+    let free_slots_info = vk::DescriptorBufferInfo::default()
+        .buffer(free_slots_buf.buffer)
         .offset(0)
         .range(vk::WHOLE_SIZE);
     let dirty_info = vk::DescriptorBufferInfo::default()
@@ -1841,6 +2374,11 @@ fn write_static_descriptors(
             .dst_binding(6)
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .buffer_info(std::slice::from_ref(&raster_ind_info)),
+        vk::WriteDescriptorSet::default()
+            .dst_set(alloc_set)
+            .dst_binding(7)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(std::slice::from_ref(&free_slots_info)),
         vk::WriteDescriptorSet::default()
             .dst_set(raster_set)
             .dst_binding(0)
