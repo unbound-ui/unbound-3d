@@ -649,7 +649,7 @@ fn render_graph_diagnostics_snapshot_tracks_passes_draws_triangles_and_vram() {
     let snap = renderer.diagnostics_snapshot().clone();
     assert!(snap.executed_pass_count >= 3);
     assert_eq!(snap.culled_pass_count, 0);
-    assert_eq!(snap.shadow_resolution, 1024);
+    assert_eq!(snap.shadow_resolution, 2048);
     assert_eq!(snap.hdr_extent, Some((64, 64)));
     assert_eq!(snap.target_extent, Some((64, 64)));
     assert_eq!(snap.msaa_samples, 1);

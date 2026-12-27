@@ -314,7 +314,7 @@ pub fn perspective_rh_zo(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Ma
 
     canonicalize_mat4([
         [f / safe_aspect, 0.0, 0.0, 0.0],
-        [0.0, f, 0.0, 0.0],
+        [0.0, -f, 0.0, 0.0],
         [0.0, 0.0, k, -1.0],
         [0.0, 0.0, k * safe_near, 0.0],
     ])
@@ -330,7 +330,7 @@ pub fn perspective_rh_zo_reverse_z(fov_y_rad: f32, aspect: f32, near: f32, far: 
 
     canonicalize_mat4([
         [f / safe_aspect, 0.0, 0.0, 0.0],
-        [0.0, f, 0.0, 0.0],
+        [0.0, -f, 0.0, 0.0],
         [0.0, 0.0, c22, -1.0],
         [0.0, 0.0, c32, 0.0],
     ])
@@ -350,7 +350,7 @@ pub fn orthographic_rh_zo(half_height: f32, aspect: f32, near: f32, far: f32) ->
 
     canonicalize_mat4([
         [1.0 / w, 0.0, 0.0, 0.0],
-        [0.0, 1.0 / h, 0.0, 0.0],
+        [0.0, -1.0 / h, 0.0, 0.0],
         [0.0, 0.0, inv_z, 0.0],
         [0.0, 0.0, safe_near * inv_z, 1.0],
     ])
@@ -375,7 +375,7 @@ pub fn orthographic_rh_zo_reverse_z(
 
     canonicalize_mat4([
         [1.0 / w, 0.0, 0.0, 0.0],
-        [0.0, 1.0 / h, 0.0, 0.0],
+        [0.0, -1.0 / h, 0.0, 0.0],
         [0.0, 0.0, inv_z, 0.0],
         [0.0, 0.0, safe_far * inv_z, 1.0],
     ])
@@ -1090,5 +1090,75 @@ mod tests {
         assert_eq!(view_legacy, view);
         assert_eq!(view_proj, super::mul_mat4(expected_proj, view));
         assert!(view_proj[0][0].abs() < 1e-5);
+    }
+
+    #[test]
+    fn vulkan_projection_maps_world_pos_y_to_upper_screen() {
+        let aspect = 16.0 / 9.0;
+        let fov_y = core::f32::consts::FRAC_PI_3;
+        let persp_std = super::perspective_rh_zo(fov_y, aspect, 0.1, 100.0);
+        let persp_rz = perspective_rh_zo_reverse_z(fov_y, aspect, 0.1, 100.0);
+        let ortho_std = orthographic_rh_zo(2.0, aspect, 0.1, 100.0);
+        let ortho_rz = orthographic_rh_zo_reverse_z(2.0, aspect, 0.1, 100.0);
+
+        for proj in [persp_std, persp_rz, ortho_std, ortho_rz] {
+            assert!(
+                proj[1][1] < 0.0,
+                "Vulkan projection y_axis.y must be negative"
+            );
+        }
+
+        let cam_persp = unbound_3d_core::CameraState {
+            position: [0.0, 0.0, 5.0],
+            target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            projection: unbound_3d_core::CameraProjection::Perspective { fov_y_rad: fov_y },
+            near: 0.1,
+            far: 100.0,
+        };
+        let cam_ortho = unbound_3d_core::CameraState {
+            projection: unbound_3d_core::CameraProjection::Orthographic { half_height: 2.0 },
+            ..cam_persp
+        };
+
+        for cam in [cam_persp, cam_ortho] {
+            let vp = super::camera_view_proj(&cam, aspect);
+            let inv_vp = glam::Mat4::from_cols_array_2d(&vp)
+                .inverse()
+                .to_cols_array_2d();
+
+            let clip_up = super::mul_mat4_vec4(vp, [0.0, 1.0, 0.0, 1.0]);
+            let ndc_up = [
+                clip_up[0] / clip_up[3],
+                clip_up[1] / clip_up[3],
+                clip_up[2] / clip_up[3],
+            ];
+            let uv_up = super::ndc_to_uv([ndc_up[0], ndc_up[1]]);
+            assert!(
+                ndc_up[1] < 0.0,
+                "world +Y must map to negative Vulkan NDC Y"
+            );
+            assert!(uv_up[1] < 0.5, "world +Y must map to upper half of screen");
+            let rec_up = super::reconstruct_world_pos(inv_vp, uv_up, ndc_up[2]);
+            assert!((rec_up[1] - 1.0).abs() < 1e-4);
+
+            let clip_down = super::mul_mat4_vec4(vp, [0.0, -1.0, 0.0, 1.0]);
+            let ndc_down = [
+                clip_down[0] / clip_down[3],
+                clip_down[1] / clip_down[3],
+                clip_down[2] / clip_down[3],
+            ];
+            let uv_down = super::ndc_to_uv([ndc_down[0], ndc_down[1]]);
+            assert!(
+                ndc_down[1] > 0.0,
+                "world -Y must map to positive Vulkan NDC Y"
+            );
+            assert!(
+                uv_down[1] > 0.5,
+                "world -Y must map to lower half of screen"
+            );
+            let rec_down = super::reconstruct_world_pos(inv_vp, uv_down, ndc_down[2]);
+            assert!((rec_down[1] + 1.0).abs() < 1e-4);
+        }
     }
 }

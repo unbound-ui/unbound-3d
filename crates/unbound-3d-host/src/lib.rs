@@ -1996,7 +1996,8 @@ impl CustomViewportPass for Unbound3DViewportPass {
                             let mut state = lock_state(&self.state);
                             state.diagnostics.last_vram_bytes = vram;
                             state.diagnostics.shared_vram_bytes = shared_vram;
-                            state.diagnostics.last_shadow_resolution = 0;
+                            state.diagnostics.last_shadow_resolution =
+                                render_diag.shadow_resolution;
                             state.diagnostics.last_hdr_extent = render_diag.target_extent;
                             state.last_render_diagnostics = render_diag;
                             state.last_error = frame_error;
@@ -2048,7 +2049,7 @@ impl CustomViewportPass for Unbound3DViewportPass {
             let mut state = lock_state(&self.state);
             state.diagnostics.last_vram_bytes = vram;
             state.diagnostics.shared_vram_bytes = shared_vram;
-            state.diagnostics.last_shadow_resolution = 0;
+            state.diagnostics.last_shadow_resolution = render_diag.shadow_resolution;
             state.diagnostics.last_hdr_extent = render_diag.hdr_extent;
             state.last_render_diagnostics = render_diag;
             if let Some(err) = frame_error {

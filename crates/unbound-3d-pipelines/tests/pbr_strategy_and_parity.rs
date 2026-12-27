@@ -58,9 +58,15 @@ fn default_pbr_strategy_plans_all_quality_tiers_and_debug_modes() {
         .collect();
     assert_eq!(
         preview_names,
-        vec!["main_hdr_pbr", "sky_atmosphere", "post_tonemap"]
+        vec![
+            "csm_shadow_cascade_0",
+            "csm_shadow_cascade_1",
+            "main_hdr_pbr",
+            "sky_atmosphere",
+            "post_tonemap"
+        ]
     );
-    assert_eq!(strategy.effective_csm_cascade_count(), 0);
+    assert_eq!(strategy.effective_csm_cascade_count(), 2);
     assert!(!strategy.effective_bloom_enabled());
 
     strategy.set_quality_tier(RenderQualityTier::Studio);
@@ -87,8 +93,8 @@ fn default_pbr_strategy_plans_all_quality_tiers_and_debug_modes() {
     assert_eq!(
         studio_plan.canvases[1].extent,
         CanvasExtent::Absolute {
-            width: 1024,
-            height: 1024,
+            width: 2048,
+            height: 2048,
         }
     );
 
@@ -103,8 +109,8 @@ fn default_pbr_strategy_plans_all_quality_tiers_and_debug_modes() {
     assert_eq!(
         ultra_plan.canvases[1].extent,
         CanvasExtent::Absolute {
-            width: 2048,
-            height: 2048,
+            width: 4096,
+            height: 4096,
         }
     );
 

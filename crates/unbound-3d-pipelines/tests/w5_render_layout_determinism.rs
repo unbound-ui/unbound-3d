@@ -457,9 +457,9 @@ fn zero_viewport_render_scale_and_msaa_state_invariants() {
 
         let (main_vp, main_sc) = build_main_viewport_and_scissor(w, h);
         assert_eq!(main_vp.x, 0.0);
-        assert_eq!(main_vp.y, expected_h as f32);
+        assert_eq!(main_vp.y, 0.0);
         assert_eq!(main_vp.width, expected_w as f32);
-        assert_eq!(main_vp.height, -(expected_h as f32));
+        assert_eq!(main_vp.height, expected_h as f32);
         assert_eq!(main_vp.min_depth, 0.0);
         assert_eq!(main_vp.max_depth, 1.0);
         assert_eq!(main_sc.offset, vk::Offset2D { x: 0, y: 0 });

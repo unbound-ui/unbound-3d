@@ -281,9 +281,9 @@ mod tests {
         let preview = RenderQualityTier::Preview.shadow_settings();
         let studio = RenderQualityTier::Studio.shadow_settings();
         let ultra = RenderQualityTier::Ultra.shadow_settings();
-        assert!(!preview.enabled && preview.resolution == 0);
-        assert!(studio.enabled && studio.resolution == 1024);
-        assert!(ultra.enabled && ultra.resolution == 2048);
+        assert!(preview.enabled && preview.resolution == 1024);
+        assert!(studio.enabled && studio.resolution == 2048);
+        assert!(ultra.enabled && ultra.resolution == 4096);
         assert_eq!(RenderQualityTier::Preview.msaa_samples(), 1);
         assert_eq!(RenderQualityTier::Studio.msaa_samples(), 4);
         assert_eq!(RenderQualityTier::Ultra.msaa_samples(), 4);

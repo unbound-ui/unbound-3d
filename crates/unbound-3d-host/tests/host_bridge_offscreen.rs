@@ -206,7 +206,7 @@ fn host_bridge_attaches_renders_pbr_pixels_and_reports_vram() {
 
     let diag_after_render = controller.diagnostics();
     assert_eq!(diag_after_render.rendered_frames, 1);
-    assert_eq!(diag_after_render.last_shadow_resolution, 1024);
+    assert_eq!(diag_after_render.last_shadow_resolution, 2048);
     assert!(
         diag_after_render.last_vram_bytes > diag_after_attach.last_vram_bytes,
         "expected VRAM to grow after uploading mesh, texture, HDR targets, and shadow map"
@@ -359,7 +359,7 @@ fn host_bridge_debug_modes_and_shadow_tiers_render_distinct_outputs() {
             .expect("readback")
             .rgba8
     };
-    assert_eq!(controller.diagnostics().last_shadow_resolution, 0);
+    assert_eq!(controller.diagnostics().last_shadow_resolution, 1024);
 
     controller.set_quality_tier(RenderQualityTier::Studio);
     controller.set_debug_mode(DebugShadingMode::Normals);
@@ -372,7 +372,7 @@ fn host_bridge_debug_modes_and_shadow_tiers_render_distinct_outputs() {
             .expect("readback")
             .rgba8
     };
-    assert_eq!(controller.diagnostics().last_shadow_resolution, 1024);
+    assert_eq!(controller.diagnostics().last_shadow_resolution, 2048);
 
     let mode_diff = mean_abs_pixel_diff(&solid_rgba, &normals_rgba);
     assert!(

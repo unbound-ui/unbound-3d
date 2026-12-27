@@ -215,6 +215,42 @@ impl StrategyFramePlan {
     }
 
     #[must_use]
+    pub fn infer_shadow_resolution(&self, viewport_width: u32, viewport_height: u32) -> u32 {
+        let mut max_res = 0_u32;
+        for (idx, canvas) in self.canvases.iter().enumerate() {
+            let name_lower = canvas.name.to_ascii_lowercase();
+            let is_shadow_canvas = name_lower.contains("shadow") || name_lower.contains("csm");
+            if !is_shadow_canvas {
+                continue;
+            }
+            let canvas_id = CanvasId::new(idx as u32);
+            let used_by_pass = self.passes.iter().any(|pass| {
+                pass.depth_stencil_attachment
+                    .as_ref()
+                    .is_some_and(|att| att.canvas == canvas_id)
+                    || pass.accesses.iter().any(|acc| acc.canvas == canvas_id)
+            });
+            if !used_by_pass {
+                continue;
+            }
+            let (w, h) = match canvas.extent {
+                super::pass_desc::CanvasExtent::Absolute { width, height } => (width, height),
+                super::pass_desc::CanvasExtent::ViewportRelative {
+                    scale_x_milli,
+                    scale_y_milli,
+                } => (
+                    ((u64::from(viewport_width.max(1)) * u64::from(scale_x_milli)) / 1000).max(1)
+                        as u32,
+                    ((u64::from(viewport_height.max(1)) * u64::from(scale_y_milli)) / 1000).max(1)
+                        as u32,
+                ),
+            };
+            max_res = max_res.max(w.max(h));
+        }
+        max_res
+    }
+
+    #[must_use]
     pub fn pass_queue_hint(&self, pass_name: &str) -> PassQueueHint {
         self.pass_queue_hints
             .get(pass_name)

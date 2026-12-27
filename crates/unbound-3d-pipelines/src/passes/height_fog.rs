@@ -585,7 +585,7 @@ fn extract_camera_basis(
     (
         eye,
         right * half_x,
-        cam_up * half_y,
+        -cam_up * half_y,
         forward,
         near,
         far,

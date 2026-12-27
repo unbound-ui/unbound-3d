@@ -2554,9 +2554,8 @@ impl PbrRenderer {
                 let mut effective_csm = self.csm_config.clone();
                 let cascade_count = match input.quality_tier {
                     RenderQualityTier::Ultra => 4,
-                    RenderQualityTier::Studio | RenderQualityTier::Preview => {
-                        self.csm_config.cascade_count.clamp(1, 3)
-                    }
+                    RenderQualityTier::Studio => self.csm_config.cascade_count.clamp(1, 3),
+                    RenderQualityTier::Preview => self.csm_config.cascade_count.clamp(1, 2),
                 };
                 effective_csm.cascade_count = cascade_count;
 
@@ -4335,9 +4334,9 @@ impl PbrRenderer {
 
             let viewport = vk::Viewport {
                 x: 0.0,
-                y: targets.height as f32,
+                y: 0.0,
                 width: targets.width as f32,
-                height: -(targets.height as f32),
+                height: targets.height as f32,
                 min_depth: 0.0,
                 max_depth: 1.0,
             };
@@ -5655,9 +5654,9 @@ pub fn build_main_viewport_and_scissor(width: u32, height: u32) -> (vk::Viewport
     let h = height.max(1);
     let viewport = vk::Viewport {
         x: 0.0,
-        y: h as f32,
+        y: 0.0,
         width: w as f32,
-        height: -(h as f32),
+        height: h as f32,
         min_depth: 0.0,
         max_depth: 1.0,
     };

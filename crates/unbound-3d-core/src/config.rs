@@ -24,22 +24,22 @@ impl RenderQualityTier {
     pub const fn shadow_settings(self) -> ShadowSettings {
         match self {
             Self::Preview => ShadowSettings {
-                enabled: false,
-                resolution: 0,
-                pcf_radius: 0.0,
-                depth_bias: 0.0,
+                enabled: true,
+                resolution: 1024,
+                pcf_radius: 1.25,
+                depth_bias: 0.0008,
             },
             Self::Studio => ShadowSettings {
                 enabled: true,
-                resolution: 1024,
+                resolution: 2048,
                 pcf_radius: 1.5,
-                depth_bias: 0.0015,
+                depth_bias: 0.0006,
             },
             Self::Ultra => ShadowSettings {
                 enabled: true,
-                resolution: 2048,
+                resolution: 4096,
                 pcf_radius: 2.0,
-                depth_bias: 0.001,
+                depth_bias: 0.0005,
             },
         }
     }
