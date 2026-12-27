@@ -38,3 +38,7 @@ R6 已打通 Hi-Z 遮挡剔除与 MDI 命令压缩（`hiz_cull_mdi_compact`）�
 ## 兼容与回滚说明
 
 - 本工单严格限定在新增 `main_pbr_mdi` Pass Part、着色器与独立 Lavapipe 测试内，不修改 `pbr.{vert,frag}.slang`、`strategy.rs`、`renderer.rs` 及既有管线，对现有渲染路径零影响。
+
+## 回归验证记录
+- PR #318 已通过全量 `ci.yml`（Linux Clippy、Windows Check 与 6 个 Linux 测试分区全绿）与 `gate.yml`。
+- `main_pbr_bindless_mdi_lavapipe` 在 Lavapipe + VVL Sync2 下验证 `hiz_cull_mdi_compact -> main_pbr_mdi` 单次 `IndirectCount` 跨材质绘制与 0 VVL Error。
