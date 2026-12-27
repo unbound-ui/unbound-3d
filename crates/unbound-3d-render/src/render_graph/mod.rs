@@ -1027,7 +1027,13 @@ impl PlannedBarrier {
         array_layers: u32,
     ) -> ImageBarrierDesc {
         let (old_layout, base_src_stage, base_src_access) = self.old_state.to_vk_sync();
-        let (new_layout, dst_stage, dst_access) = self.new_state.to_vk_sync();
+        let (new_layout, dst_stage, base_dst_access) = self.new_state.to_vk_sync();
+        let dst_access = match self.new_state {
+            ResourceState::ColorAttachmentWrite => vk::AccessFlags2::from_raw(
+                base_dst_access.as_raw() | vk::AccessFlags2::COLOR_ATTACHMENT_READ.as_raw(),
+            ),
+            _ => base_dst_access,
+        };
         let src_access = if self.old_state.is_write() {
             base_src_access
         } else {
@@ -2741,7 +2747,11 @@ impl CompiledRenderGraph {
 
         for pass in &plan.passes {
             let mut pb = builder.add_pass_with_kind(pass.name.clone(), pass.kind);
-            if let Some(&hint) = pass_queue_hints.get(&pass.name) {
+            if let Some(hint) = pass_queue_hints
+                .get(&pass.name)
+                .copied()
+                .or_else(|| plan.pass_queue_hints.get(&pass.name).copied())
+            {
                 pb = pb.queue_hint(hint);
             }
             let mut recorded_pairs: Vec<(ResourceId, ResourceState)> = Vec::new();

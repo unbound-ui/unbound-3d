@@ -116,6 +116,7 @@ pub struct RenderGraphExecutor {
     frame_count: u64,
     active_inspection: Option<PassInspectionTarget>,
     inspect_blit: Option<DebugInspectBlitRenderer>,
+    pipeline_cache: Option<vk::PipelineCache>,
     pass_queue_hints: BTreeMap<String, PassQueueHint>,
 }
 
@@ -132,8 +133,21 @@ impl RenderGraphExecutor {
             frame_count: 0,
             active_inspection: None,
             inspect_blit: None,
+            pipeline_cache: None,
             pass_queue_hints: BTreeMap::new(),
         }
+    }
+
+    pub fn set_pipeline_cache(&mut self, cache: vk::PipelineCache) {
+        self.pipeline_cache = if cache == vk::PipelineCache::null() {
+            None
+        } else {
+            Some(cache)
+        };
+    }
+
+    pub fn clear_pipeline_cache(&mut self) {
+        self.pipeline_cache = None;
     }
 
     pub fn set_pass_queue_hint(&mut self, pass_name: impl Into<String>, hint: PassQueueHint) {
@@ -1139,7 +1153,7 @@ impl RenderGraphExecutor {
                 });
 
             if self.inspect_blit.is_none() {
-                match DebugInspectBlitRenderer::new(&self.ctx.device) {
+                match DebugInspectBlitRenderer::new(&self.ctx.device, self.pipeline_cache) {
                     Ok(renderer) => self.inspect_blit = Some(renderer),
                     Err(err) => {
                         destroy_indexed_pending(&self.ctx.device, indexed_pending);

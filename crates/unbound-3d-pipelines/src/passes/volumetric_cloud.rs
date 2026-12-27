@@ -16,11 +16,11 @@ use unbound_3d_render::{
     CanvasLifetime, CanvasUsage, ColorAttachmentDesc, ColorWriteMask, ComputePipelineDesc,
     DepthState, DeviceContext, DispatchComputeCommand, DrawCommand, DrawPrimitive,
     GraphicsPipelineDesc, HistoryResetReason, ImageBarrierDesc, LoadOp, PassBufferAccess,
-    PassBufferBinding, PassCommand, PassDesc, PassKind, PassResourceAccess, PassResourceBinding,
-    PolygonMode, PrimitiveTopology, RenderError, RenderResult, ShaderBindingDesc,
-    ShaderBindingKind, ShaderModuleDesc, ShaderPipelineDesc, ShaderPipelineHandle,
-    ShaderReflectionDesc, ShaderStage, StencilState, StoreOp, StrategyFramePlan, VertexInputLayout,
-    VulkanBindlessPool,
+    PassBufferBinding, PassCommand, PassDesc, PassKind, PassQueueHint, PassResourceAccess,
+    PassResourceBinding, PolygonMode, PrimitiveTopology, RenderError, RenderResult,
+    ShaderBindingDesc, ShaderBindingKind, ShaderModuleDesc, ShaderPipelineDesc,
+    ShaderPipelineHandle, ShaderReflectionDesc, ShaderStage, StencilState, StoreOp,
+    StrategyFramePlan, VertexInputLayout, VulkanBindlessPool,
 };
 
 use crate::ibl_bake::EnvironmentConstants;
@@ -1900,6 +1900,11 @@ impl VolumetricCloudPart {
                 group_count: dispatch_groups,
             })],
         });
+
+        plan.set_pass_queue_hint(
+            shadow_config.shadow_pass_name.clone(),
+            PassQueueHint::AsyncCompute,
+        );
 
         Ok(Some(VolumetricCloudShadowOutputs {
             pass_name: shadow_config.shadow_pass_name.clone(),

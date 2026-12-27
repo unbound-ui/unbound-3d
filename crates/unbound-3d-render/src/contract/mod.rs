@@ -13,8 +13,8 @@ pub use pass_desc::{
     CanvasDesc, CanvasDimension, CanvasExtent, CanvasFormat, CanvasId, CanvasLifetime, CanvasUsage,
     ColorAttachmentDesc, DepthStencilAttachmentDesc, DispatchComputeCommand,
     DispatchComputeIndirectCommand, DrawCommand, DrawPrimitive, DrawSortMode, HistoryResetReason,
-    LoadOp, PassBufferAccess, PassBufferBinding, PassCommand, PassDesc, PassKind,
-    PassResourceAccess, PassResourceBinding, StoreOp, full_mip_chain_levels,
+    LoadOp, PassBufferAccess, PassBufferBinding, PassCommand, PassDesc, PassKind, PassQueueHint,
+    PassQueueHintOverride, PassResourceAccess, PassResourceBinding, StoreOp, full_mip_chain_levels,
 };
 pub use shader_pipeline::{
     BlendFactor, BlendOp, BlendState, ColorWriteMask, CompareOp, ComputePipelineDesc, DepthState,

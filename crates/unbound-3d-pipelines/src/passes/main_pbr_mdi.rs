@@ -18,6 +18,7 @@ use super::hiz_occlusion_cull::{
     DrawIndexedIndirectCommand, GpuMdiBatchCounters, MdiBatchMeta, MdiCompactionBufferSet,
 };
 use super::main_pbr_mdi_spv::{PBR_BINDLESS_MDI_FRAG_SPV, PBR_BINDLESS_MDI_VERT_SPV};
+use crate::strategy::MainPbrPassInjection;
 
 pub const INVALID_MAIN_PBR_MDI_HANDLE: u32 = u32::MAX;
 pub const BINDLESS_PBR_MAT_FLAG_ALPHA_MASK: u32 = 1 << 0;
@@ -357,6 +358,177 @@ impl MainPbrMdiPart {
         ]
     }
 
+    fn build_graphics_pipeline_desc(&self) -> ShaderPipelineDesc {
+        let depth_state = if self.config.reverse_z {
+            DepthState {
+                test_enabled: true,
+                write_enabled: self.config.depth_write,
+                compare_op: CompareOp::GreaterOrEqual,
+            }
+        } else {
+            DepthState {
+                test_enabled: true,
+                write_enabled: self.config.depth_write,
+                compare_op: CompareOp::LessOrEqual,
+            }
+        };
+
+        let push_size = size_of::<MainPbrMdiPushConstants>() as u32;
+        ShaderPipelineDesc::graphics(GraphicsPipelineDesc {
+            vertex_shader: ShaderModuleDesc {
+                stage: ShaderStage::Vertex,
+                entry_point: "main".to_owned(),
+                spirv_words: PBR_BINDLESS_MDI_VERT_SPV.to_vec(),
+                source_label: "pbr_bindless_mdi.vert".to_owned(),
+                reflection: ShaderReflectionDesc {
+                    push_constant_size: push_size,
+                    workgroup_size: [0, 0, 0],
+                    bindings: Self::bindless_vert_bindings(),
+                },
+            },
+            fragment_shader: Some(ShaderModuleDesc {
+                stage: ShaderStage::Fragment,
+                entry_point: "main".to_owned(),
+                spirv_words: PBR_BINDLESS_MDI_FRAG_SPV.to_vec(),
+                source_label: "pbr_bindless_mdi.frag".to_owned(),
+                reflection: ShaderReflectionDesc {
+                    push_constant_size: push_size,
+                    workgroup_size: [0, 0, 0],
+                    bindings: Self::bindless_frag_bindings(),
+                },
+            }),
+            vertex_layout: main_pbr_mdi_vertex_layout(),
+            topology: PrimitiveTopology::TriangleList,
+            polygon_mode: PolygonMode::Fill,
+            cull_mode: self.config.cull_mode,
+            front_face: self.config.front_face,
+            depth_state,
+            stencil_state: StencilState::default(),
+            blend_states: vec![BlendState::OPAQUE],
+            color_formats: vec![self.config.color_format],
+            depth_stencil_format: Some(self.config.depth_format),
+            msaa_samples: 1,
+            push_constant_size: push_size,
+        })
+    }
+
+    fn build_buffer_accesses(bindings: &MainPbrMdiBindings) -> Vec<PassBufferBinding> {
+        let mut buffer_accesses = Vec::with_capacity(6);
+        push_unique_buffer_access(
+            &mut buffer_accesses,
+            bindings.mdi.indirect_cmds_buf,
+            PassBufferAccess::IndirectCommandRead,
+        );
+        push_unique_buffer_access(
+            &mut buffer_accesses,
+            bindings.mdi.batch_counters_buf,
+            PassBufferAccess::IndirectCommandRead,
+        );
+        if let Some(visible_meta_buf) = bindings.mdi.visible_meta_buf {
+            push_unique_buffer_access(
+                &mut buffer_accesses,
+                visible_meta_buf,
+                PassBufferAccess::ShaderRead,
+            );
+        }
+        push_unique_buffer_access(
+            &mut buffer_accesses,
+            bindings.instance_data_buf,
+            PassBufferAccess::ShaderRead,
+        );
+        push_unique_buffer_access(
+            &mut buffer_accesses,
+            bindings.frame_globals_buf,
+            PassBufferAccess::ShaderRead,
+        );
+        push_unique_buffer_access(
+            &mut buffer_accesses,
+            bindings.material_buf,
+            PassBufferAccess::ShaderRead,
+        );
+        buffer_accesses
+    }
+
+    fn build_draw_commands(
+        pipeline: ShaderPipelineHandle,
+        bindings: &MainPbrMdiBindings,
+        batches: &[MdiBatchMeta],
+    ) -> RenderResult<Vec<DrawCommand>> {
+        let visible_meta_raw = bindings
+            .mdi
+            .visible_meta_buf
+            .map_or(INVALID_MAIN_PBR_MDI_HANDLE, BindlessBufferHandle::raw);
+        let cmd_stride = size_of::<DrawIndexedIndirectCommand>() as u32;
+        let cmd_stride_u64 = u64::from(cmd_stride);
+        let counter_stride_u64 = size_of::<GpuMdiBatchCounters>() as u64;
+
+        let mut commands = Vec::with_capacity(batches.len());
+        for batch in batches {
+            let payload = MainPbrMdiPushConstants {
+                frame_globals_buf_handle: bindings.frame_globals_buf.raw(),
+                material_buf_handle: bindings.material_buf.raw(),
+                instance_data_buf_handle: bindings.instance_data_buf.raw(),
+                visible_meta_buf_handle: visible_meta_raw,
+                cmd_offset: batch.cmd_offset,
+                material_count: bindings.material_count,
+                default_material_slot: bindings.default_material_slot,
+                flags: 0,
+            };
+            let indirect_offset_bytes = u64::from(batch.cmd_offset)
+                .checked_mul(cmd_stride_u64)
+                .ok_or_else(|| {
+                    RenderError::InvalidInput("MdiBatchMeta.cmd_offset byte overflow".to_owned())
+                })?;
+            let count_offset_bytes = u64::from(batch.counter_index)
+                .checked_mul(counter_stride_u64)
+                .ok_or_else(|| {
+                    RenderError::InvalidInput("MdiBatchMeta.counter_index byte overflow".to_owned())
+                })?;
+            commands.push(DrawCommand {
+                pipeline,
+                push_constants: bytemuck::bytes_of(&payload).to_vec(),
+                primitive: DrawPrimitive::IndirectCount {
+                    mesh_id: batch.mesh_id,
+                    indirect_buffer: bindings.mdi.indirect_cmds_buf,
+                    indirect_offset_bytes,
+                    count_buffer: bindings.mdi.batch_counters_buf,
+                    count_offset_bytes,
+                    max_draw_count: batch.max_draws,
+                    stride_bytes: cmd_stride,
+                },
+            });
+        }
+        Ok(commands)
+    }
+
+    pub fn build_injection(
+        &self,
+        bindings: &MainPbrMdiBindings,
+        batches: &[MdiBatchMeta],
+    ) -> RenderResult<Option<MainPbrPassInjection>> {
+        if !self.config.enabled {
+            return Ok(None);
+        }
+        self.config.validate()?;
+        bindings.validate()?;
+        if batches.is_empty() {
+            return Err(RenderError::InvalidInput(
+                "MainPbrMdiPart::build_injection requires at least one MdiBatchMeta".to_owned(),
+            ));
+        }
+
+        let mut injection = MainPbrPassInjection::new().with_clear_color(self.config.clear_color);
+        let pipeline = injection.add_pipeline(self.build_graphics_pipeline_desc());
+        for binding in Self::build_buffer_accesses(bindings) {
+            injection.add_buffer_access(binding);
+        }
+        for draw in Self::build_draw_commands(pipeline, bindings, batches)? {
+            injection.add_draw_command(draw);
+        }
+        injection.validate()?;
+        Ok(Some(injection))
+    }
+
     pub fn attach(
         &self,
         plan: &mut StrategyFramePlan,
@@ -434,136 +606,12 @@ impl MainPbrMdiPart {
             }
         };
 
-        let depth_state = if self.config.reverse_z {
-            DepthState {
-                test_enabled: true,
-                write_enabled: self.config.depth_write,
-                compare_op: CompareOp::GreaterOrEqual,
-            }
-        } else {
-            DepthState {
-                test_enabled: true,
-                write_enabled: self.config.depth_write,
-                compare_op: CompareOp::LessOrEqual,
-            }
-        };
-
-        let push_size = size_of::<MainPbrMdiPushConstants>() as u32;
-        let pipeline = plan.add_pipeline(ShaderPipelineDesc::graphics(GraphicsPipelineDesc {
-            vertex_shader: ShaderModuleDesc {
-                stage: ShaderStage::Vertex,
-                entry_point: "main".to_owned(),
-                spirv_words: PBR_BINDLESS_MDI_VERT_SPV.to_vec(),
-                source_label: "pbr_bindless_mdi.vert".to_owned(),
-                reflection: ShaderReflectionDesc {
-                    push_constant_size: push_size,
-                    workgroup_size: [0, 0, 0],
-                    bindings: Self::bindless_vert_bindings(),
-                },
-            },
-            fragment_shader: Some(ShaderModuleDesc {
-                stage: ShaderStage::Fragment,
-                entry_point: "main".to_owned(),
-                spirv_words: PBR_BINDLESS_MDI_FRAG_SPV.to_vec(),
-                source_label: "pbr_bindless_mdi.frag".to_owned(),
-                reflection: ShaderReflectionDesc {
-                    push_constant_size: push_size,
-                    workgroup_size: [0, 0, 0],
-                    bindings: Self::bindless_frag_bindings(),
-                },
-            }),
-            vertex_layout: main_pbr_mdi_vertex_layout(),
-            topology: PrimitiveTopology::TriangleList,
-            polygon_mode: PolygonMode::Fill,
-            cull_mode: self.config.cull_mode,
-            front_face: self.config.front_face,
-            depth_state,
-            stencil_state: StencilState::default(),
-            blend_states: vec![BlendState::OPAQUE],
-            color_formats: vec![self.config.color_format],
-            depth_stencil_format: Some(self.config.depth_format),
-            msaa_samples: 1,
-            push_constant_size: push_size,
-        }));
-
-        let mut buffer_accesses = Vec::with_capacity(6);
-        push_unique_buffer_access(
-            &mut buffer_accesses,
-            bindings.mdi.indirect_cmds_buf,
-            PassBufferAccess::IndirectCommandRead,
-        );
-        push_unique_buffer_access(
-            &mut buffer_accesses,
-            bindings.mdi.batch_counters_buf,
-            PassBufferAccess::IndirectCommandRead,
-        );
-        if let Some(visible_meta_buf) = bindings.mdi.visible_meta_buf {
-            push_unique_buffer_access(
-                &mut buffer_accesses,
-                visible_meta_buf,
-                PassBufferAccess::ShaderRead,
-            );
-        }
-        push_unique_buffer_access(
-            &mut buffer_accesses,
-            bindings.instance_data_buf,
-            PassBufferAccess::ShaderRead,
-        );
-        push_unique_buffer_access(
-            &mut buffer_accesses,
-            bindings.frame_globals_buf,
-            PassBufferAccess::ShaderRead,
-        );
-        push_unique_buffer_access(
-            &mut buffer_accesses,
-            bindings.material_buf,
-            PassBufferAccess::ShaderRead,
-        );
-
-        let visible_meta_raw = bindings
-            .mdi
-            .visible_meta_buf
-            .map_or(INVALID_MAIN_PBR_MDI_HANDLE, BindlessBufferHandle::raw);
-        let cmd_stride = size_of::<DrawIndexedIndirectCommand>() as u32;
-        let cmd_stride_u64 = u64::from(cmd_stride);
-        let counter_stride_u64 = size_of::<GpuMdiBatchCounters>() as u64;
-
-        let mut commands = Vec::with_capacity(batches.len());
-        for batch in batches {
-            let payload = MainPbrMdiPushConstants {
-                frame_globals_buf_handle: bindings.frame_globals_buf.raw(),
-                material_buf_handle: bindings.material_buf.raw(),
-                instance_data_buf_handle: bindings.instance_data_buf.raw(),
-                visible_meta_buf_handle: visible_meta_raw,
-                cmd_offset: batch.cmd_offset,
-                material_count: bindings.material_count,
-                default_material_slot: bindings.default_material_slot,
-                flags: 0,
-            };
-            let indirect_offset_bytes = u64::from(batch.cmd_offset)
-                .checked_mul(cmd_stride_u64)
-                .ok_or_else(|| {
-                    RenderError::InvalidInput("MdiBatchMeta.cmd_offset byte overflow".to_owned())
-                })?;
-            let count_offset_bytes = u64::from(batch.counter_index)
-                .checked_mul(counter_stride_u64)
-                .ok_or_else(|| {
-                    RenderError::InvalidInput("MdiBatchMeta.counter_index byte overflow".to_owned())
-                })?;
-            commands.push(PassCommand::Draw(DrawCommand {
-                pipeline,
-                push_constants: bytemuck::bytes_of(&payload).to_vec(),
-                primitive: DrawPrimitive::IndirectCount {
-                    mesh_id: batch.mesh_id,
-                    indirect_buffer: bindings.mdi.indirect_cmds_buf,
-                    indirect_offset_bytes,
-                    count_buffer: bindings.mdi.batch_counters_buf,
-                    count_offset_bytes,
-                    max_draw_count: batch.max_draws,
-                    stride_bytes: cmd_stride,
-                },
-            }));
-        }
+        let pipeline = plan.add_pipeline(self.build_graphics_pipeline_desc());
+        let buffer_accesses = Self::build_buffer_accesses(bindings);
+        let commands = Self::build_draw_commands(pipeline, bindings, batches)?
+            .into_iter()
+            .map(PassCommand::Draw)
+            .collect();
 
         let clear_depth = if self.config.reverse_z { 0.0 } else { 1.0 };
         let color_load_op = if load_existing {
