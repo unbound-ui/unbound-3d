@@ -8,9 +8,10 @@ use unbound_3d_render::math::camera_view_and_proj;
 use unbound_3d_render::{
     BindlessBufferHandle, BindlessSamplerHandle, BindlessTextureHandle, CanvasDesc,
     CanvasDimension, CanvasExtent, CanvasFormat, CanvasLifetime, CanvasUsage, ColorAttachmentDesc,
-    DepthStencilAttachmentDesc, HistoryResetReason, LoadOp, OutputColorContract, PassBufferAccess,
-    PassBufferBinding, PassDesc, PassKind, PassResourceAccess, PassResourceBinding, RenderError,
-    RenderResult, RenderStrategy, StoreOp, StrategyFrameInput, StrategyFramePlan,
+    DepthStencilAttachmentDesc, DrawCommand, HistoryResetReason, LoadOp, OutputColorContract,
+    PassBufferAccess, PassBufferBinding, PassCommand, PassDesc, PassKind, PassResourceAccess,
+    PassResourceBinding, RenderError, RenderResult, RenderStrategy, ShaderPipelineDesc,
+    ShaderPipelineHandle, StoreOp, StrategyFrameInput, StrategyFramePlan,
 };
 
 use crate::ibl_bake::{EnvironmentConstants, GiProbeBindings};
@@ -360,9 +361,116 @@ pub struct R5AssemblyConfig {
     pub volumetric_cloud_shadow: Option<VolumetricCloudShadowConfig>,
 }
 
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MainPbrPassInjection {
+    pub pipelines: Vec<ShaderPipelineDesc>,
+    pub commands: Vec<PassCommand>,
+    pub buffer_accesses: Vec<PassBufferBinding>,
+    pub extra_canvas_accesses: Vec<PassResourceBinding>,
+    pub clear_color: Option<[f32; 4]>,
+    pub side_effect: bool,
+    pub capture_output: bool,
+}
+
+impl MainPbrPassInjection {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            pipelines: Vec::new(),
+            commands: Vec::new(),
+            buffer_accesses: Vec::new(),
+            extra_canvas_accesses: Vec::new(),
+            clear_color: None,
+            side_effect: false,
+            capture_output: false,
+        }
+    }
+
+    pub fn add_pipeline(&mut self, desc: ShaderPipelineDesc) -> ShaderPipelineHandle {
+        let handle = ShaderPipelineHandle::new(self.pipelines.len() as u32);
+        self.pipelines.push(desc);
+        handle
+    }
+
+    pub fn add_draw_command(&mut self, cmd: DrawCommand) -> &mut Self {
+        self.commands.push(PassCommand::Draw(cmd));
+        self
+    }
+
+    pub fn add_buffer_access(&mut self, binding: PassBufferBinding) -> &mut Self {
+        self.buffer_accesses.push(binding);
+        self
+    }
+
+    pub fn add_canvas_access(&mut self, binding: PassResourceBinding) -> &mut Self {
+        self.extra_canvas_accesses.push(binding);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_clear_color(mut self, color: [f32; 4]) -> Self {
+        self.clear_color = Some(color);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_side_effect(mut self, side_effect: bool) -> Self {
+        self.side_effect = side_effect;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_capture_output(mut self, capture_output: bool) -> Self {
+        self.capture_output = capture_output;
+        self
+    }
+
+    pub fn validate(&self) -> RenderResult<()> {
+        for (idx, pipe) in self.pipelines.iter().enumerate() {
+            if !matches!(pipe, ShaderPipelineDesc::Graphics(_)) {
+                return Err(RenderError::InvalidInput(format!(
+                    "MainPbrPassInjection pipeline[{idx}] must be a graphics pipeline"
+                )));
+            }
+            pipe.validate()?;
+        }
+        for (idx, cmd) in self.commands.iter().enumerate() {
+            let PassCommand::Draw(draw) = cmd else {
+                return Err(RenderError::InvalidInput(format!(
+                    "MainPbrPassInjection command[{idx}] must be a PassCommand::Draw"
+                )));
+            };
+            if (draw.pipeline.raw() as usize) >= self.pipelines.len() {
+                return Err(RenderError::InvalidInput(format!(
+                    "MainPbrPassInjection command[{idx}] references out-of-bounds local pipeline handle {} (declared {})",
+                    draw.pipeline.raw(),
+                    self.pipelines.len()
+                )));
+            }
+        }
+        for (idx, binding) in self.buffer_accesses.iter().enumerate() {
+            if !binding.buffer.is_valid() {
+                return Err(RenderError::InvalidInput(format!(
+                    "MainPbrPassInjection buffer_accesses[{idx}] has invalid BindlessBufferHandle"
+                )));
+            }
+        }
+        if let Some(color) = self.clear_color
+            && !color.iter().all(|c| c.is_finite())
+        {
+            return Err(RenderError::InvalidInput(
+                "MainPbrPassInjection clear_color must contain finite values".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DefaultPbrStrategy {
     config: DefaultPbrConfig,
+    clear_color: [f32; 4],
+    main_pbr_injection: Option<MainPbrPassInjection>,
     csm_config: CsmShadowConfig,
     light_buffer: GpuLightBuffer,
     gi_probe_bindings: GiProbeBindings,
@@ -407,6 +515,8 @@ impl DefaultPbrStrategy {
         csm_config.atlas_layout = true;
         Self {
             config,
+            clear_color: [0.02, 0.02, 0.03, 1.0],
+            main_pbr_injection: None,
             csm_config,
             light_buffer: GpuLightBuffer::default(),
             gi_probe_bindings: GiProbeBindings::disabled(),
@@ -432,6 +542,56 @@ impl DefaultPbrStrategy {
             last_extent: None,
             detach_count: 0,
         }
+    }
+
+    #[must_use]
+    pub const fn clear_color(&self) -> [f32; 4] {
+        self.clear_color
+    }
+
+    pub fn set_clear_color(&mut self, color: [f32; 4]) {
+        self.clear_color = [
+            if color[0].is_finite() {
+                color[0].max(0.0)
+            } else {
+                0.0
+            },
+            if color[1].is_finite() {
+                color[1].max(0.0)
+            } else {
+                0.0
+            },
+            if color[2].is_finite() {
+                color[2].max(0.0)
+            } else {
+                0.0
+            },
+            if color[3].is_finite() {
+                color[3].clamp(0.0, 1.0)
+            } else {
+                1.0
+            },
+        ];
+    }
+
+    #[must_use]
+    pub const fn main_pbr_injection(&self) -> Option<&MainPbrPassInjection> {
+        self.main_pbr_injection.as_ref()
+    }
+
+    pub fn set_main_pbr_injection(
+        &mut self,
+        injection: Option<MainPbrPassInjection>,
+    ) -> RenderResult<()> {
+        if let Some(ref inj) = injection {
+            inj.validate()?;
+        }
+        self.main_pbr_injection = injection;
+        Ok(())
+    }
+
+    pub fn clear_main_pbr_injection(&mut self) {
+        self.main_pbr_injection = None;
     }
 
     #[must_use]
@@ -1621,9 +1781,14 @@ impl RenderStrategy for DefaultPbrStrategy {
             },
         });
 
+        let main_clear_color = self
+            .main_pbr_injection
+            .as_ref()
+            .and_then(|inj| inj.clear_color)
+            .unwrap_or(self.clear_color);
         let mut main_color_attachments = vec![ColorAttachmentDesc {
             canvas: hdr_color_id,
-            load_op: LoadOp::Clear([0.02, 0.02, 0.03, 1.0]),
+            load_op: LoadOp::Clear(main_clear_color),
             store_op: StoreOp::Store,
             resolve_target: None,
         }];
@@ -1650,6 +1815,34 @@ impl RenderStrategy for DefaultPbrStrategy {
                 cs_buf,
                 PassBufferAccess::ShaderRead,
             ));
+        }
+        let mut main_commands = Vec::new();
+        let mut main_side_effect = false;
+        let mut main_capture_output = false;
+        if let Some(injection) = &self.main_pbr_injection {
+            let mut remapped_handles = Vec::with_capacity(injection.pipelines.len());
+            for pipe in &injection.pipelines {
+                remapped_handles.push(plan.add_pipeline(pipe.clone()));
+            }
+            for cmd in &injection.commands {
+                if let PassCommand::Draw(draw) = cmd {
+                    let mut remapped = draw.clone();
+                    remapped.pipeline = remapped_handles[draw.pipeline.raw() as usize];
+                    main_commands.push(PassCommand::Draw(remapped));
+                }
+            }
+            for binding in &injection.buffer_accesses {
+                if !main_buffer_accesses.contains(binding) {
+                    main_buffer_accesses.push(*binding);
+                }
+            }
+            for access in &injection.extra_canvas_accesses {
+                if !main_accesses.contains(access) {
+                    main_accesses.push(*access);
+                }
+            }
+            main_side_effect = injection.side_effect;
+            main_capture_output = injection.capture_output;
         }
         plan.add_pass(PassDesc {
             name: "main_hdr_pbr".to_owned(),
@@ -1681,9 +1874,9 @@ impl RenderStrategy for DefaultPbrStrategy {
                 },
                 read_only: main_depth_read_only,
             }),
-            side_effect: false,
-            capture_output: false,
-            commands: Vec::new(),
+            side_effect: main_side_effect,
+            capture_output: main_capture_output,
+            commands: main_commands,
         });
 
         let hiz_out = if let Some(hiz) = two_pass_hiz_out {

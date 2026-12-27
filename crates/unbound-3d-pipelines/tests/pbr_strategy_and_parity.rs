@@ -3,16 +3,34 @@ use unbound_3d_core::{
     DebugShadingMode, GtaoConfig, HeightFogConfig, LightingConfig, MaterialHandle, MeshData,
     PbrMaterial, PbrVertex, RenderQualityTier, Submesh,
 };
-use unbound_3d_pipelines::passes::{HiZPyramidConfig, SsrConfig};
+use unbound_3d_pipelines::passes::volumetric_cloud::{
+    VolumetricCloudAtmosphereInput, VolumetricCloudBindlessHandles, VolumetricCloudConfig,
+    VolumetricCloudFrameInput, VolumetricCloudNoiseHandles, VolumetricCloudShadowBindlessHandles,
+    VolumetricCloudShadowConfig,
+};
+use unbound_3d_pipelines::passes::{
+    BloomTonemapConfig, HiZPyramidConfig, SkyAtmosphereConfig, SsrConfig,
+};
+use unbound_3d_pipelines::renderer::PbrExecutionBackend;
 use unbound_3d_pipelines::sh9::{SH9_VOLUME_FLAG_ENABLED, Sh9VolumeDescInput};
 use unbound_3d_pipelines::sh9_bake::{bake_sh9_probe_from_radiance_fn, upload_sh9_volume};
+use unbound_3d_pipelines::strategy::MainPbrPassInjection;
 use unbound_3d_pipelines::{
     DEFAULT_PBR_STRATEGY_NAME, DefaultPbrConfig, DefaultPbrStrategy, GiProbeBindings,
-    HeadlessPbrRenderer, PbrMaterialHandle, PbrMaterialTextureFlags, RenderPassInput,
+    HeadlessPbrRenderer, PbrMaterialHandle, PbrMaterialTextureFlags, R5VolumetricCloudRuntime,
+    R6VolumetricCloudShadowRuntime, RenderPassInput,
 };
+use unbound_3d_render::contract::strategy::ViewportRole;
 use unbound_3d_render::{
-    BindlessPoolConfig, BindlessResourcePool, CAMERA_HISTORY_VALID, CanvasExtent, CanvasLifetime,
-    HeadlessDevice, OutputColorContract, RenderStrategy, StrategyFrameInput, VulkanBindlessPool,
+    BindlessBufferHandle, BindlessPoolConfig, BindlessResourcePool, BindlessSamplerHandle,
+    BindlessStorageImage2dHandle, BindlessTexture3dHandle, BindlessTextureHandle, BlendState,
+    CAMERA_HISTORY_VALID, CanvasExtent, CanvasFormat, CanvasLifetime, ComputePipelineDesc,
+    DepthState, DispatchComputeCommand, DrawCommand, DrawPrimitive, GraphicsPipelineDesc,
+    HeadlessDevice, HistoryResetReason, LoadOp, OutputColorContract, PassBufferAccess,
+    PassBufferBinding, PassCommand, PolygonMode, PrimitiveTopology, RenderStrategy,
+    SPIRV_MAGIC_NUMBER, ShaderModuleDesc, ShaderPipelineDesc, ShaderPipelineHandle,
+    ShaderReflectionDesc, ShaderStage, StencilState, StrategyFrameInput, VertexInputLayout,
+    VulkanBindlessPool,
 };
 
 #[test]
@@ -630,4 +648,463 @@ fn default_pbr_strategy_has_zero_ash_private_backdoors() {
         !source.contains("ash::"),
         "DefaultPbrStrategy must remain 100% parity-compliant with zero ash:: backdoors"
     );
+}
+
+fn minimal_valid_spirv_words() -> Vec<u32> {
+    vec![SPIRV_MAGIC_NUMBER, 0x0001_0000, 0, 1, 0]
+}
+
+fn sample_injected_graphics_pipeline(label: &str) -> ShaderPipelineDesc {
+    ShaderPipelineDesc::Graphics(Box::new(GraphicsPipelineDesc {
+        vertex_shader: ShaderModuleDesc {
+            stage: ShaderStage::Vertex,
+            entry_point: "main".to_owned(),
+            spirv_words: minimal_valid_spirv_words(),
+            reflection: ShaderReflectionDesc::default(),
+            source_label: format!("{label}.vert"),
+        },
+        fragment_shader: Some(ShaderModuleDesc {
+            stage: ShaderStage::Fragment,
+            entry_point: "main".to_owned(),
+            spirv_words: minimal_valid_spirv_words(),
+            reflection: ShaderReflectionDesc::default(),
+            source_label: format!("{label}.frag"),
+        }),
+        vertex_layout: VertexInputLayout::default(),
+        topology: PrimitiveTopology::TriangleList,
+        polygon_mode: PolygonMode::Fill,
+        cull_mode: unbound_3d_core::CullMode::None,
+        front_face: unbound_3d_core::FrontFace::CounterClockwise,
+        depth_state: DepthState::default(),
+        stencil_state: StencilState::default(),
+        blend_states: vec![BlendState::default()],
+        color_formats: vec![CanvasFormat::Rgba16Float],
+        depth_stencil_format: Some(CanvasFormat::D32Float),
+        msaa_samples: 1,
+        push_constant_size: 4,
+    }))
+}
+
+fn build_parity_quad_mesh() -> MeshData {
+    let vertices = vec![
+        PbrVertex {
+            position: [-0.9, -0.9, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            tangent: [1.0, 0.0, 0.0, 1.0],
+            uv0: [0.0, 0.0],
+            color: [1.0, 1.0, 1.0],
+            pad: 0.0,
+        },
+        PbrVertex {
+            position: [0.9, -0.9, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            tangent: [1.0, 0.0, 0.0, 1.0],
+            uv0: [1.0, 0.0],
+            color: [1.0, 1.0, 1.0],
+            pad: 0.0,
+        },
+        PbrVertex {
+            position: [0.9, 0.9, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            tangent: [1.0, 0.0, 0.0, 1.0],
+            uv0: [1.0, 1.0],
+            color: [1.0, 1.0, 1.0],
+            pad: 0.0,
+        },
+        PbrVertex {
+            position: [-0.9, 0.9, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            tangent: [1.0, 0.0, 0.0, 1.0],
+            uv0: [0.0, 1.0],
+            color: [1.0, 1.0, 1.0],
+            pad: 0.0,
+        },
+    ];
+    MeshData::new(
+        vertices,
+        vec![0, 1, 2, 0, 2, 3],
+        vec![Submesh::new(0, 6, 0)],
+        vec![
+            PbrMaterial::default()
+                .with_base_color([0.75, 0.55, 0.35, 1.0])
+                .with_roughness(0.45),
+        ],
+    )
+}
+
+#[test]
+fn pbr_renderer_direct_legacy_and_render_graph_unified_backend_parity_on_lavapipe() {
+    let mut renderer = HeadlessPbrRenderer::new().expect("headless PBR renderer must init");
+    assert_eq!(
+        renderer.renderer().execution_backend(),
+        PbrExecutionBackend::DirectLegacy
+    );
+    renderer
+        .upload_mesh(build_parity_quad_mesh())
+        .expect("upload parity quad mesh");
+
+    let mut input = RenderPassInput::new(64, 64);
+    input.camera = CameraState {
+        position: [0.0, 0.0, 3.0],
+        target: [0.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        near: 0.1,
+        far: 20.0,
+        projection: CameraProjection::Orthographic { half_height: 1.5 },
+    };
+    input.lighting = LightingConfig::default();
+    input.requested_msaa = 1;
+    input.clear_color = [0.05, 0.08, 0.12, 1.0];
+
+    for tier in [
+        RenderQualityTier::Preview,
+        RenderQualityTier::Studio,
+        RenderQualityTier::Ultra,
+    ] {
+        input.quality_tier = tier;
+        input.shadows_enabled = true;
+        input.debug_mode = DebugShadingMode::SolidLit;
+
+        renderer
+            .renderer_mut()
+            .set_execution_backend(PbrExecutionBackend::DirectLegacy);
+        let legacy_rgba = renderer
+            .render_rgba8(&input)
+            .expect("render DirectLegacy frame");
+        let legacy_shadow_res = renderer.diagnostics_snapshot().shadow_resolution;
+
+        renderer
+            .renderer_mut()
+            .set_execution_backend(PbrExecutionBackend::RenderGraphUnified);
+        let unified_rgba = renderer
+            .render_rgba8(&input)
+            .expect("render RenderGraphUnified frame");
+        let unified_snap = renderer.diagnostics_snapshot().clone();
+
+        assert_eq!(unified_snap.shadow_resolution, legacy_shadow_res);
+        assert!(renderer.renderer().unified_frame_count() > 0);
+        assert!(renderer.renderer().unified_transient_slot_count() > 0);
+        assert!(renderer.renderer().unified_transient_heap_count() > 0);
+
+        let max_diff = legacy_rgba
+            .iter()
+            .zip(unified_rgba.iter())
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_diff <= 2,
+            "tier {tier:?} DirectLegacy vs RenderGraphUnified max channel diff must be <= 2, got {max_diff}"
+        );
+    }
+
+    renderer
+        .renderer_mut()
+        .set_sky_atmosphere(Some(SkyAtmosphereConfig::noon()))
+        .expect("enable sky atmosphere");
+    renderer
+        .renderer_mut()
+        .set_bloom_config(BloomTonemapConfig::with_bloom(1.0, 0.25, 1.0))
+        .expect("enable bloom");
+    input.quality_tier = RenderQualityTier::Studio;
+
+    renderer
+        .renderer_mut()
+        .set_execution_backend(PbrExecutionBackend::DirectLegacy);
+    let legacy_sky_bloom = renderer
+        .render_rgba8(&input)
+        .expect("render DirectLegacy sky+bloom");
+
+    renderer
+        .renderer_mut()
+        .set_execution_backend(PbrExecutionBackend::RenderGraphUnified);
+    let unified_sky_bloom = renderer
+        .render_rgba8(&input)
+        .expect("render RenderGraphUnified sky+bloom");
+
+    let sky_bloom_max_diff = legacy_sky_bloom
+        .iter()
+        .zip(unified_sky_bloom.iter())
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        sky_bloom_max_diff <= 2,
+        "sky+bloom DirectLegacy vs RenderGraphUnified max channel diff must be <= 2, got {sky_bloom_max_diff}"
+    );
+
+    let hdr_pixels = renderer
+        .render_hdr_linear_f32(&input)
+        .expect("render HDR linear f32 in RenderGraphUnified mode");
+    assert_eq!(hdr_pixels.len(), 64 * 64);
+    let center_hdr = hdr_pixels[32 * 64 + 32];
+    assert!(
+        center_hdr[0].is_finite()
+            && center_hdr[1].is_finite()
+            && center_hdr[2].is_finite()
+            && (center_hdr[0] > 0.01 || center_hdr[1] > 0.01 || center_hdr[2] > 0.01),
+        "unified HDR center pixel must be finite and lit, got {center_hdr:?}"
+    );
+}
+
+#[test]
+fn default_pbr_strategy_main_pbr_injection_wires_pipelines_commands_and_preserves_cloud_shadow() {
+    let mut strategy = DefaultPbrStrategy::new();
+
+    let bad_compute = MainPbrPassInjection {
+        pipelines: vec![ShaderPipelineDesc::Compute(ComputePipelineDesc {
+            compute_shader: ShaderModuleDesc {
+                stage: ShaderStage::Compute,
+                entry_point: "main".to_owned(),
+                spirv_words: minimal_valid_spirv_words(),
+                reflection: ShaderReflectionDesc::default(),
+                source_label: "bad.comp".to_owned(),
+            },
+            workgroup_size: [8, 8, 1],
+            push_constant_size: 0,
+        })],
+        ..MainPbrPassInjection::new()
+    };
+    assert!(strategy.set_main_pbr_injection(Some(bad_compute)).is_err());
+
+    let bad_cmd = MainPbrPassInjection {
+        pipelines: vec![sample_injected_graphics_pipeline("pbr_mdi")],
+        commands: vec![PassCommand::DispatchCompute(DispatchComputeCommand {
+            pipeline: ShaderPipelineHandle::new(0),
+            push_constants: Vec::new(),
+            group_count: [1, 1, 1],
+        })],
+        ..MainPbrPassInjection::new()
+    };
+    assert!(strategy.set_main_pbr_injection(Some(bad_cmd)).is_err());
+
+    let bad_handle = MainPbrPassInjection {
+        pipelines: vec![sample_injected_graphics_pipeline("pbr_mdi")],
+        commands: vec![PassCommand::Draw(DrawCommand {
+            pipeline: ShaderPipelineHandle::new(3),
+            push_constants: Vec::new(),
+            primitive: DrawPrimitive::FullscreenTriangle,
+        })],
+        ..MainPbrPassInjection::new()
+    };
+    assert!(strategy.set_main_pbr_injection(Some(bad_handle)).is_err());
+
+    let mut bad_buf = MainPbrPassInjection::new();
+    bad_buf.add_buffer_access(PassBufferBinding::whole(
+        BindlessBufferHandle::INVALID,
+        PassBufferAccess::IndirectCommandRead,
+    ));
+    assert!(strategy.set_main_pbr_injection(Some(bad_buf)).is_err());
+
+    let bad_clear = MainPbrPassInjection::new().with_clear_color([f32::NAN, 0.0, 0.0, 1.0]);
+    assert!(strategy.set_main_pbr_injection(Some(bad_clear)).is_err());
+
+    let noise = VolumetricCloudNoiseHandles {
+        shape_noise_3d: BindlessTexture3dHandle::new(51),
+        detail_noise_3d: BindlessTexture3dHandle::new(52),
+        weather_map_2d: BindlessTextureHandle::new(53),
+        repeat_sampler: BindlessSamplerHandle::new(54),
+        clamp_sampler: BindlessSamplerHandle::new(57),
+    };
+    let identity = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let cloud_rt = R5VolumetricCloudRuntime {
+        frame: VolumetricCloudFrameInput {
+            inv_view_proj: identity,
+            prev_view_proj: identity,
+            camera_position: [0.0, 2.0, 6.0],
+            near_plane: 0.1,
+            far_plane: 120.0,
+            elapsed_time_sec: 1.0,
+            frame_index: 0,
+            history_flags: 0,
+            history_reset: HistoryResetReason::NONE,
+            atmosphere: VolumetricCloudAtmosphereInput::default(),
+        },
+        bindless: VolumetricCloudBindlessHandles {
+            uniform_buffer: BindlessBufferHandle::new(50),
+            noise,
+            prev_history_tex: BindlessTextureHandle::new(56),
+            out_history_rw: BindlessStorageImage2dHandle::new(58),
+            depth_tex: BindlessTextureHandle::new(55),
+        },
+    };
+    strategy
+        .set_r5_volumetric_cloud(Some(VolumetricCloudConfig::lavapipe_ci()), Some(cloud_rt))
+        .expect("configure volumetric cloud");
+    let cloud_shadow_consumer_buf = BindlessBufferHandle::new(201);
+    let shadow_rt = R6VolumetricCloudShadowRuntime::new(
+        VolumetricCloudShadowBindlessHandles {
+            uniform_buffer: BindlessBufferHandle::new(150),
+            noise,
+            out_shadow_rw: BindlessStorageImage2dHandle::new(151),
+        },
+        [0.0, 0.0, 0.0],
+    )
+    .with_consumer_bindings(cloud_shadow_consumer_buf, BindlessTextureHandle::new(202));
+    strategy
+        .set_r6_volumetric_cloud_shadow(
+            Some(VolumetricCloudShadowConfig::lavapipe_ci()),
+            Some(shadow_rt),
+        )
+        .expect("configure 2D cloud shadow");
+
+    let mdi_indirect_buf = BindlessBufferHandle::new(301);
+    let mdi_meta_buf = BindlessBufferHandle::new(302);
+    let custom_clear = [0.11, 0.22, 0.33, 1.0];
+    let mut injection = MainPbrPassInjection::new()
+        .with_clear_color(custom_clear)
+        .with_side_effect(true);
+    let local_pipe = injection.add_pipeline(sample_injected_graphics_pipeline("main_pbr_mdi"));
+    assert_eq!(local_pipe, ShaderPipelineHandle::new(0));
+    injection.add_draw_command(DrawCommand {
+        pipeline: local_pipe,
+        push_constants: vec![1, 2, 3, 4],
+        primitive: DrawPrimitive::FullscreenTriangle,
+    });
+    injection.add_buffer_access(PassBufferBinding::whole(
+        mdi_indirect_buf,
+        PassBufferAccess::IndirectCommandRead,
+    ));
+    injection.add_buffer_access(PassBufferBinding::whole(
+        mdi_meta_buf,
+        PassBufferAccess::ShaderRead,
+    ));
+
+    strategy
+        .set_main_pbr_injection(Some(injection))
+        .expect("set valid MainPbrPassInjection");
+    assert!(strategy.main_pbr_injection().is_some());
+
+    let mut input = StrategyFrameInput::new(320, 180);
+    input.output_format = CanvasFormat::Rgba8Unorm;
+    input.viewport_role = ViewportRole::Primary;
+    let plan = strategy
+        .build_frame_plan(&input)
+        .expect("frame plan with MainPbrPassInjection and cloud shadow must validate");
+    plan.validate().expect("plan must validate cleanly");
+
+    let main_pass = plan
+        .passes
+        .iter()
+        .find(|p| p.name == "main_hdr_pbr")
+        .expect("main_hdr_pbr pass must exist");
+    assert!(main_pass.side_effect);
+    assert_eq!(
+        main_pass.color_attachments[0].load_op,
+        LoadOp::Clear(custom_clear)
+    );
+    assert_eq!(main_pass.commands.len(), 1);
+    let PassCommand::Draw(remapped_draw) = &main_pass.commands[0] else {
+        panic!("expected DrawCommand in main_hdr_pbr");
+    };
+    assert!(
+        remapped_draw.pipeline.raw() > 0,
+        "local handle 0 must be remapped past preceding CSM/cloud pipelines"
+    );
+    let ShaderPipelineDesc::Graphics(g) = &plan.pipelines[remapped_draw.pipeline.raw() as usize]
+    else {
+        panic!("remapped handle must reference injected graphics pipeline");
+    };
+    assert_eq!(g.vertex_shader.source_label, "main_pbr_mdi.vert");
+
+    assert!(main_pass.buffer_accesses.iter().any(|b| {
+        b.buffer == mdi_indirect_buf && b.access == PassBufferAccess::IndirectCommandRead
+    }));
+    assert!(
+        main_pass
+            .buffer_accesses
+            .iter()
+            .any(|b| { b.buffer == mdi_meta_buf && b.access == PassBufferAccess::ShaderRead })
+    );
+    assert!(
+        main_pass.buffer_accesses.iter().any(|b| {
+            b.buffer == cloud_shadow_consumer_buf && b.access == PassBufferAccess::ShaderRead
+        }),
+        "2D cloud shadow consumer buffer auto-wiring must remain intact when MainPbrPassInjection is active"
+    );
+
+    strategy.clear_main_pbr_injection();
+    assert!(strategy.main_pbr_injection().is_none());
+    let reverted = strategy
+        .build_frame_plan(&input)
+        .expect("reverted plan must validate");
+    let reverted_main = reverted
+        .passes
+        .iter()
+        .find(|p| p.name == "main_hdr_pbr")
+        .expect("reverted main_hdr_pbr pass");
+    assert!(reverted_main.commands.is_empty());
+    assert!(reverted_main.buffer_accesses.iter().any(|b| {
+        b.buffer == cloud_shadow_consumer_buf && b.access == PassBufferAccess::ShaderRead
+    }));
+}
+
+#[test]
+fn pbr_renderer_unified_backend_executes_with_main_pbr_injection_buffer_barriers_on_lavapipe() {
+    let mut renderer = HeadlessPbrRenderer::new().expect("headless PBR renderer must init");
+    renderer
+        .upload_mesh(build_parity_quad_mesh())
+        .expect("upload quad mesh");
+    renderer
+        .renderer_mut()
+        .set_execution_backend(PbrExecutionBackend::RenderGraphUnified);
+
+    let indirect_buf = renderer
+        .bindless_pool_mut()
+        .create_storage_buffer_from_slice(&[0_u32; 16])
+        .expect("create bindless storage buffer for MainPbrPassInjection");
+
+    let mut injection = MainPbrPassInjection::new();
+    let local_pipe = injection.add_pipeline(sample_injected_graphics_pipeline("wave2_mdi_stub"));
+    injection.add_draw_command(DrawCommand {
+        pipeline: local_pipe,
+        push_constants: Vec::new(),
+        primitive: DrawPrimitive::FullscreenTriangle,
+    });
+    injection.add_buffer_access(PassBufferBinding::whole(
+        indirect_buf,
+        PassBufferAccess::ShaderRead,
+    ));
+
+    renderer
+        .renderer_mut()
+        .unified_strategy_mut()
+        .set_main_pbr_injection(Some(injection))
+        .expect("wire MainPbrPassInjection on unified strategy");
+
+    let mut input = RenderPassInput::new(64, 64);
+    input.camera = CameraState {
+        position: [0.0, 0.0, 3.0],
+        target: [0.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        near: 0.1,
+        far: 20.0,
+        projection: CameraProjection::Orthographic { half_height: 1.5 },
+    };
+    input.requested_msaa = 1;
+
+    let rgba = renderer
+        .render_rgba8(&input)
+        .expect("render unified backend with MainPbrPassInjection buffer barriers");
+    let center_idx = (32 * 64 + 32) * 4;
+    let center = &rgba[center_idx..center_idx + 4];
+    assert!(
+        center[0] > 30 || center[1] > 30 || center[2] > 30,
+        "unified backend with MainPbrPassInjection must render lit center pixels, got {center:?}"
+    );
+    assert_eq!(renderer.renderer().unified_frame_count(), 1);
+
+    renderer
+        .renderer_mut()
+        .unified_strategy_mut()
+        .clear_main_pbr_injection();
+    renderer
+        .bindless_pool_mut()
+        .destroy_storage_buffer(indirect_buf)
+        .expect("destroy bindless buffer");
 }
