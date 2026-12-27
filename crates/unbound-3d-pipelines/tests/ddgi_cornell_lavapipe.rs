@@ -107,8 +107,6 @@ impl LavapipeHarness {
         // SAFETY: Querying instance extension properties on a valid Entry is safe.
         let ext_props =
             unsafe { entry.enumerate_instance_extension_properties(None) }.unwrap_or_default();
-        // [FOW-18]: Query validation layer extensions explicitly so VK_EXT_validation_features
-        // is discovered when exposed only by VK_LAYER_KHRONOS_validation.
         let vvl_ext_props = if has_vvl {
             // SAFETY: Querying layer-scoped extension properties on a valid Entry is safe.
             unsafe {
@@ -624,7 +622,6 @@ fn ddgi_cornell_box_color_bleeding_symmetry_and_first_frame_determinism() {
         .expect("create DDGI pipelines");
     let mut bvh = DdgiGpuBvh::new();
 
-    // Cornell Box: x in [-2, 2], y in [0, 4], z in [-2, 2] with inward-facing normals.
     let white_mat = PbrMaterial {
         base_color: [0.8, 0.8, 0.8, 1.0],
         ..PbrMaterial::default()
@@ -732,7 +729,6 @@ fn ddgi_cornell_box_color_bleeding_symmetry_and_first_frame_determinism() {
         DdgiCascadeResources::new(&harness.ctx, &mut pool, cfg, 0).expect("create DDGI cascade");
 
     let queries = [
-        // Left floor point (near red wall)
         DdgiEvalQueryGpu {
             world_pos: [-1.1, 0.05, 0.0],
             _pad0: 0.0,
@@ -741,7 +737,6 @@ fn ddgi_cornell_box_color_bleeding_symmetry_and_first_frame_determinism() {
             view_dir: [0.0, 0.0, 1.0],
             _pad2: 0.0,
         },
-        // Right floor point (near green wall)
         DdgiEvalQueryGpu {
             world_pos: [1.1, 0.05, 0.0],
             _pad0: 0.0,
@@ -750,7 +745,6 @@ fn ddgi_cornell_box_color_bleeding_symmetry_and_first_frame_determinism() {
             view_dir: [0.0, 0.0, 1.0],
             _pad2: 0.0,
         },
-        // Center floor point
         DdgiEvalQueryGpu {
             world_pos: [0.0, 0.05, 0.0],
             _pad0: 0.0,
@@ -775,7 +769,6 @@ fn ddgi_cornell_box_color_bleeding_symmetry_and_first_frame_determinism() {
 
     let shade_params = GpuDdgiShadeParams::default();
 
-    // Gate 3: Frame 0 with HISTORY_VALID == 0 must initialize immediately (no black flash, no NaN/Inf).
     let frame0 = run_ddgi_frame(
         &harness,
         &pipelines,
@@ -809,7 +802,6 @@ fn ddgi_cornell_box_color_bleeding_symmetry_and_first_frame_determinism() {
         );
     }
 
-    // Converge over 8 frames.
     let mut converged = frame0;
     for _ in 0..8 {
         converged = run_ddgi_frame(
@@ -828,7 +820,6 @@ fn ddgi_cornell_box_color_bleeding_symmetry_and_first_frame_determinism() {
         );
     }
 
-    // Gate 1: Red/Green color bleeding & symmetry (< 15%).
     let left_irr = converged[0].irradiance;
     let right_irr = converged[1].irradiance;
     assert!(
@@ -846,7 +837,6 @@ fn ddgi_cornell_box_color_bleeding_symmetry_and_first_frame_determinism() {
         sym_diff * 100.0
     );
 
-    // Gate 4: Dynamic lighting change converges without NaN/Inf within 8 frames.
     let bright_sun = GpuDdgiShadeParams {
         sun_dir: [0.0, 1.0, 0.0],
         sun_intensity: 10.0,
@@ -880,7 +870,6 @@ fn ddgi_cornell_box_color_bleeding_symmetry_and_first_frame_determinism() {
     }
     assert!(last_luma.is_finite() && last_luma > 0.0);
 
-    // Clean teardown.
     // SAFETY: wait idle before destroying resources.
     unsafe {
         let _ = harness.ctx.device.device_wait_idle();
@@ -914,8 +903,6 @@ fn ddgi_thin_wall_suppresses_light_leaking_with_chebyshev_and_relocation() {
         .expect("create DDGI pipelines");
     let mut bvh = DdgiGpuBvh::new();
 
-    // Two sealed rooms separated by a thin 0.05-thick wall at x in [-0.025, 0.025].
-    // Left room (x < 0) has a bright emissive panel; Right room (x > 0) is completely dark.
     let dark_wall_mat = PbrMaterial {
         base_color: [0.5, 0.5, 0.5, 1.0],
         ..PbrMaterial::default()
@@ -975,7 +962,6 @@ fn ddgi_thin_wall_suppresses_light_leaking_with_chebyshev_and_relocation() {
         -Vec3::X,
         dark_wall_mat,
     );
-    // Thin wall of thickness 0.05 separating x < 0 and x > 0.
     let thin_wall = make_box_mesh(
         Vec3::new(-0.025, 0.0, -2.0),
         Vec3::new(0.025, 4.0, 2.0),
@@ -1009,7 +995,6 @@ fn ddgi_thin_wall_suppresses_light_leaking_with_chebyshev_and_relocation() {
         DdgiCascadeResources::new(&harness.ctx, &mut pool, cfg, 0).expect("create DDGI cascade");
 
     let queries = [
-        // Lit side of thin wall (facing -X toward bright panel).
         DdgiEvalQueryGpu {
             world_pos: [-0.08, 1.8, 0.0],
             _pad0: 0.0,
@@ -1018,7 +1003,6 @@ fn ddgi_thin_wall_suppresses_light_leaking_with_chebyshev_and_relocation() {
             view_dir: [-1.0, 0.0, 0.0],
             _pad2: 0.0,
         },
-        // Dark side of thin wall (facing +X away from thin wall).
         DdgiEvalQueryGpu {
             world_pos: [0.08, 1.8, 0.0],
             _pad0: 0.0,
@@ -1076,7 +1060,6 @@ fn ddgi_thin_wall_suppresses_light_leaking_with_chebyshev_and_relocation() {
         "light leak through 0.05 thin wall: dark_luma={dark_luma:.4} >= 20% of lit_luma={lit_luma:.4}"
     );
 
-    // Verify all relocation offsets are finite and strictly within 0.45 * min_spacing.
     let max_offset = 0.45 * cascade.config.min_spacing() + 1e-4;
     for (idx, meta) in cascade.read_probe_metadata().iter().enumerate() {
         let off = Vec3::from_array(meta.offset_ws);

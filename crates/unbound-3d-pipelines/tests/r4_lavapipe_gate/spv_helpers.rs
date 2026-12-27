@@ -1,5 +1,3 @@
-// Precompiled SPIR-V helper shaders shared by Gate 3 (Hi-Z/SSR) and Gate 4 (TAA).
-
 #[rustfmt::skip]
 pub const TEST_HIZ_MIP_EXTRACT_SPV: &[u32] = &[
     0x07230203, 0x00010600, 0x0008000b, 0x00000047, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,

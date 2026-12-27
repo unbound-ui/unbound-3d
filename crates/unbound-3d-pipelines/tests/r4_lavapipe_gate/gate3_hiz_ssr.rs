@@ -600,7 +600,6 @@ pub fn run_gate3_hiz_ssr() -> Gate3HizSsrMetrics {
     let (width, height) = (320_u32, 180_u32);
     let mut nan_inf_count = 0_usize;
 
-    // 1. Hi-Z 320x180 9-level conservative lower bound verification.
     let mut hiz_inspector = IntermediateCaptureInspector::new().expect("create inspector for Hi-Z");
     let mut verts = Vec::new();
     let mut indices = Vec::new();
@@ -721,7 +720,6 @@ pub fn run_gate3_hiz_ssr() -> Gate3HizSsrMetrics {
     );
     drop(hiz_inspector);
 
-    // 2. SSR mirror floor + bright block at 320x180: HiZ vs LinearBinary, hit rate, energy conservation.
     let mut ssr_inspector = IntermediateCaptureInspector::new().expect("create inspector for SSR");
     let (floor_v, floor_i) = build_quad_verts(
         [-3.0, -0.5, 2.0],
@@ -891,7 +889,6 @@ pub fn run_gate3_hiz_ssr() -> Gate3HizSsrMetrics {
         "SSR reflection should produce measurable floor color delta, got {ssr_roi_color_delta}"
     );
 
-    // 3. HISTORY_VALID == 0 first-frame guard (must not sample black history).
     let mut guard_strat = SsrMirrorSceneStrategy {
         trace_mode: SsrTraceMode::HiZ,
         history_valid: false,
@@ -926,7 +923,6 @@ pub fn run_gate3_hiz_ssr() -> Gate3HizSsrMetrics {
         "HISTORY_VALID=0 must fall back to IBL without black flash, max_diff={max_guard_diff}"
     );
 
-    // 4. High roughness (r = 0.85) smooth fadeout to IBL.
     let mut rough_strat = SsrMirrorSceneStrategy {
         trace_mode: SsrTraceMode::HiZ,
         history_valid: true,

@@ -16,8 +16,6 @@ use unbound_3d_render::vk_helpers::{GpuImage, ImageDesc};
 use crate::metrics::Gate5VvlInspectMetrics;
 use crate::vvl_device::{ValidatedLavapipeDevice, as_resolved_rgba8};
 
-/// Verifies that none of the workspace Cargo.toml manifests or Cargo.lock
-/// reference `unbound-engine`, preserving strict downward dependency direction.
 pub fn assert_zero_unbound_engine_dependency() -> bool {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let workspace_root = manifest_dir
@@ -48,9 +46,6 @@ pub fn assert_zero_unbound_engine_dependency() -> bool {
     true
 }
 
-/// Runs R3 `PassInspectionTarget` live inspection across all canonical R4
-/// intermediate canvases on `ValidatedLavapipeDevice`, including PR #274's
-/// `OctahedralNormal` (mode 7) and multi-mip `with_mip_level` on `hiz_depth`.
 pub fn run_gate5_vvl_inspect(dev: &ValidatedLavapipeDevice) -> Gate5VvlInspectMetrics {
     let start = Instant::now();
     let (width, height) = (320_u32, 180_u32);
@@ -158,7 +153,6 @@ pub fn run_gate5_vvl_inspect(dev: &ValidatedLavapipeDevice) -> Gate5VvlInspectMe
         usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::SAMPLED,
     });
 
-    // Pass 1: Depth + Octahedral Normal Prepass (RG=[0.5, 0.5] encodes +Z world normal).
     plan.add_pass(PassDesc {
         name: "depth_normal_prepass".to_owned(),
         kind: PassKind::Graphics,
@@ -192,7 +186,6 @@ pub fn run_gate5_vvl_inspect(dev: &ValidatedLavapipeDevice) -> Gate5VvlInspectMe
         commands: Vec::new(),
     });
 
-    // Pass 2: Motion Vectors.
     plan.add_pass(PassDesc {
         name: "motion_vectors_camera".to_owned(),
         kind: PassKind::Graphics,
@@ -219,7 +212,6 @@ pub fn run_gate5_vvl_inspect(dev: &ValidatedLavapipeDevice) -> Gate5VvlInspectMe
         commands: Vec::new(),
     });
 
-    // Pass 3: Reactive Mask.
     plan.add_pass(PassDesc {
         name: "reactive_mask_pass".to_owned(),
         kind: PassKind::Graphics,
@@ -240,7 +232,6 @@ pub fn run_gate5_vvl_inspect(dev: &ValidatedLavapipeDevice) -> Gate5VvlInspectMe
         commands: Vec::new(),
     });
 
-    // Pass 4: Hi-Z Multi-Mip Pyramid.
     plan.add_pass(PassDesc {
         name: "hiz_pyramid_build".to_owned(),
         kind: PassKind::Compute,
@@ -262,7 +253,6 @@ pub fn run_gate5_vvl_inspect(dev: &ValidatedLavapipeDevice) -> Gate5VvlInspectMe
         commands: Vec::new(),
     });
 
-    // Pass 5: SSR Trace (`ssr_radiance`).
     plan.add_pass(PassDesc {
         name: "ssr_trace".to_owned(),
         kind: PassKind::Graphics,
@@ -297,7 +287,6 @@ pub fn run_gate5_vvl_inspect(dev: &ValidatedLavapipeDevice) -> Gate5VvlInspectMe
         commands: Vec::new(),
     });
 
-    // Pass 6: TAA Resolve (`taa_history_hdr`).
     plan.add_pass(PassDesc {
         name: "taa_resolve".to_owned(),
         kind: PassKind::Graphics,
@@ -328,7 +317,6 @@ pub fn run_gate5_vvl_inspect(dev: &ValidatedLavapipeDevice) -> Gate5VvlInspectMe
         commands: Vec::new(),
     });
 
-    // Pass 7: Present sink so all upstream passes stay live.
     plan.add_pass(PassDesc {
         name: "present_output".to_owned(),
         kind: PassKind::Graphics,
@@ -401,7 +389,6 @@ pub fn run_gate5_vvl_inspect(dev: &ValidatedLavapipeDevice) -> Gate5VvlInspectMe
         [bytes[idx], bytes[idx + 1], bytes[idx + 2], bytes[idx + 3]]
     };
 
-    // Inspect all 7 R4 canvases, including PR #274 OctahedralNormal and Hi-Z mip 0 & mip 2.
     let depth_px = inspect_target(PassInspectionTarget::pass_canvas(
         "depth_normal_prepass",
         "prepass_depth",

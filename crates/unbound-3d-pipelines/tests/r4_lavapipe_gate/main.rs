@@ -1,13 +1,3 @@
-//! R4 Mesa Lavapipe 5-Gate headless visual convergence and zero-VVL integration gate.
-//!
-//! Covers all five R4 exit gates in a single deterministic suite:
-//! - Gate 1: IBL white-furnace energy conservation, prefilter mip variance monotonicity, and HDRI hot-swap
-//! - Gate 2: Reflection & Light Probe joint scene (OBB parallax, Top-2 fallback, SH9 trilinear, PBR+Toon)
-//! - Gate 3: Hi-Z 9-level conservative pyramid & SSR hit/fallback (`HiZ` vs `LinearBinary`)
-//! - Gate 4: TAA 8-16 frame Halton(2,3) convergence, `CAMERA_CUT`, `ReactiveMask`, and AA pass exclusion
-//! - Gate 5: VVL (with Synchronization Validation) zero-error assertion, R3 `PassInspectionTarget` live
-//!   inspection (`OctahedralNormal` + `with_mip_level`), and zero `unbound-engine` dependency guard.
-
 mod gate1_ibl;
 mod gate2_probes;
 mod gate3_hiz_ssr;
