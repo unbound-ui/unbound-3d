@@ -365,10 +365,7 @@ fn main_pbr_bindless_mdi_cross_material_single_indirect_count_zero_vvl_lavapipe(
             fov_y_rad: 50.0_f32.to_radians(),
         },
     };
-    let mut vp = camera_view_proj(&cam, (width as f32) / (height as f32));
-    for col in &mut vp {
-        col[1] = -col[1];
-    }
+    let vp = camera_view_proj(&cam, (width as f32) / (height as f32));
 
     let (left_inst, left_cull) =
         make_cull_instance(Vec3::new(-1.35, 0.0, 0.0), Vec3::splat(0.65), 0, 0, 0);

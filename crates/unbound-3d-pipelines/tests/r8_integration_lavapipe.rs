@@ -286,10 +286,7 @@ fn r8_w2_unified_convergence_full_pipeline_lavapipe_zero_vvl() {
             fov_y_rad: 55.0_f32.to_radians(),
         },
     };
-    let mut vp = camera_view_proj(&camera, 1.0);
-    for col in &mut vp {
-        col[1] = -col[1];
-    }
+    let vp = camera_view_proj(&camera, 1.0);
 
     let cluster_tasks: Vec<GpuClusterCullTask> = (0..cluster_count)
         .map(|cluster_id| GpuClusterCullTask {

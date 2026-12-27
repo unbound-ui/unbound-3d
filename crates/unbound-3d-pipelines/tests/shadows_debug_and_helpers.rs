@@ -107,17 +107,17 @@ fn shadow_map_casts_dark_region_and_respects_quality_tiers() {
     input.quality_tier = RenderQualityTier::Preview;
     input.shadows_enabled = true;
     let preview_img = renderer.render_rgba8(&input).expect("render preview");
-    assert_eq!(renderer.renderer().shadow_map_resolution(), 0);
+    assert_eq!(renderer.renderer().shadow_map_resolution(), 1024);
     let prev_shadow_px = pixel_at(&preview_img, 64, 32, 34);
     let prev_lit_px = pixel_at(&preview_img, 64, 52, 34);
     assert!(
-        (luma(prev_lit_px) - luma(prev_shadow_px)).abs() < 5.0,
-        "Preview tier must disable shadows: shadow={prev_shadow_px:?} lit={prev_lit_px:?}"
+        luma(prev_lit_px) > luma(prev_shadow_px) + 45.0,
+        "Preview shadow map must darken occluded region: shadow={prev_shadow_px:?} lit={prev_lit_px:?}"
     );
 
     input.quality_tier = RenderQualityTier::Studio;
     let studio_img = renderer.render_rgba8(&input).expect("render studio");
-    assert_eq!(renderer.renderer().shadow_map_resolution(), 1024);
+    assert_eq!(renderer.renderer().shadow_map_resolution(), 2048);
     let studio_shadow_px = pixel_at(&studio_img, 64, 32, 34);
     let studio_lit_px = pixel_at(&studio_img, 64, 52, 34);
     assert!(
@@ -127,7 +127,7 @@ fn shadow_map_casts_dark_region_and_respects_quality_tiers() {
 
     input.quality_tier = RenderQualityTier::Ultra;
     let ultra_img = renderer.render_rgba8(&input).expect("render ultra");
-    assert_eq!(renderer.renderer().shadow_map_resolution(), 2048);
+    assert_eq!(renderer.renderer().shadow_map_resolution(), 4096);
     let ultra_shadow_px = pixel_at(&ultra_img, 64, 32, 34);
     let ultra_lit_px = pixel_at(&ultra_img, 64, 52, 34);
     assert!(

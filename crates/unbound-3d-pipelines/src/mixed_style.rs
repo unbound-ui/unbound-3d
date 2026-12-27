@@ -205,8 +205,8 @@ impl Default for MixedStyleConfig {
 
         let mut csm_config = CsmShadowConfig::standard(light_travel_dir, layers.shadow_caster_mask);
         csm_config.cascade_count = 2;
-        csm_config.split_lambda = 0.25;
-        csm_config.resolution = 512;
+        csm_config.split_lambda = 0.40;
+        csm_config.resolution = 2048;
         csm_config.far_plane = 40.0;
         csm_config.capture_output = true;
 
@@ -414,7 +414,7 @@ impl MixedStyleStrategy {
 
         let mut prepass_cfg =
             DepthNormalPrepassConfig::standard_with_stencil(config.layers.prepass_mask);
-        prepass_cfg.front_face = FrontFace::Clockwise;
+        prepass_cfg.front_face = FrontFace::CounterClockwise;
         prepass_cfg.capture_output = config.capture_output;
         prepass_cfg.stencil_write_groups = build_mixed_style_stencil_groups(&config);
         let prepass = DepthNormalPrepassPart::new(prepass_cfg)?;
@@ -1137,7 +1137,7 @@ fn register_layered_shading_pipeline(
         topology: PrimitiveTopology::TriangleList,
         polygon_mode: PolygonMode::Fill,
         cull_mode,
-        front_face: FrontFace::Clockwise,
+        front_face: FrontFace::CounterClockwise,
         depth_state: DepthState::REVERSE_Z_READ_ONLY,
         stencil_state,
         color_formats: vec![CanvasFormat::Rgba16Float],

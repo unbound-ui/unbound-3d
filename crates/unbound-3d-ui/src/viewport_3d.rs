@@ -1574,4 +1574,84 @@ mod tests {
         assert!(ni_out.hit.is_none());
         assert!(ni_out.focus_visual.is_none());
     }
+
+    #[test]
+    fn vertical_orbit_drag_matches_standard_3d_convention_and_invert_y_toggle() {
+        let vid = ViewportId::new(9);
+        let gizmo_rect = Rect::new(0.0, 0.0, 100.0, 100.0);
+
+        let mut tracker_std = Viewport3DPointerTracker::with_config(
+            Viewport3DNavigationConfig::default().with_invert_y(false),
+        );
+        assert!(tracker_std.on_pointer_down(
+            vid,
+            PointerButton::Left,
+            false,
+            Vec2::new(50.0, 50.0)
+        ));
+        let ev_std = tracker_std
+            .on_pointer_move(Vec2::new(50.0, 70.0), 1.0)
+            .expect("downward drag emits orbit delta");
+        let Viewport3DGesture::OrbitDelta {
+            dx: std_dx,
+            dy: std_dy,
+        } = ev_std.gesture
+        else {
+            panic!("expected OrbitDelta");
+        };
+        assert_eq!(std_dx, 0.0);
+        assert!(std_dy > 0.0, "standard downward drag must emit positive dy");
+
+        let mut cam_std = OrbitCamera::default();
+        let initial_pitch = cam_std.orbit_pitch;
+        let initial_eye_y = cam_std.eye_position()[1];
+        let initial_pos_z_y = crate::orientation_gizmo_3d::project_gizmo_axes(gizmo_rect, &cam_std)
+            .into_iter()
+            .find(|a| a.axis == crate::orientation_gizmo_3d::GizmoAxis::PosZ)
+            .expect("pos_z axis")
+            .screen_pos
+            .y;
+
+        cam_std.orbit([-std_dx, std_dy], 0.01);
+        assert!(cam_std.orbit_pitch > initial_pitch);
+        assert!(cam_std.eye_position()[1] > initial_eye_y);
+        let after_std_pos_z_y =
+            crate::orientation_gizmo_3d::project_gizmo_axes(gizmo_rect, &cam_std)
+                .into_iter()
+                .find(|a| a.axis == crate::orientation_gizmo_3d::GizmoAxis::PosZ)
+                .expect("pos_z axis")
+                .screen_pos
+                .y;
+        assert!(
+            after_std_pos_z_y > initial_pos_z_y,
+            "standard downward drag must rotate front-facing +Z downward on screen"
+        );
+
+        let mut tracker_inv = Viewport3DPointerTracker::with_config(
+            Viewport3DNavigationConfig::default().with_invert_y(true),
+        );
+        assert!(tracker_inv.on_pointer_down(
+            vid,
+            PointerButton::Left,
+            false,
+            Vec2::new(50.0, 50.0)
+        ));
+        let ev_inv = tracker_inv
+            .on_pointer_move(Vec2::new(50.0, 70.0), 1.0)
+            .expect("inverted downward drag emits orbit delta");
+        let Viewport3DGesture::OrbitDelta {
+            dx: inv_dx,
+            dy: inv_dy,
+        } = ev_inv.gesture
+        else {
+            panic!("expected OrbitDelta");
+        };
+        assert_eq!(inv_dx, 0.0);
+        assert!(inv_dy < 0.0, "invert_y downward drag must emit negative dy");
+
+        let mut cam_inv = OrbitCamera::default();
+        cam_inv.orbit([-inv_dx, inv_dy], 0.01);
+        assert!(cam_inv.orbit_pitch < initial_pitch);
+        assert!(cam_inv.eye_position()[1] < initial_eye_y);
+    }
 }

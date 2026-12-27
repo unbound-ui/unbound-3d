@@ -1432,10 +1432,11 @@ impl RenderGraphExecutor {
             .max()
             .unwrap_or(1);
         let total_us = frame_start.elapsed().as_micros() as u64;
+        let shadow_resolution = plan.infer_shadow_resolution(viewport_width, viewport_height);
         let snapshot = compiled.build_diagnostics_snapshot(
             &pass_stats,
             self.canvas_pool.vram_bytes(),
-            0,
+            shadow_resolution,
             Some((viewport_width, viewport_height)),
             Some((viewport_width, viewport_height)),
             max_msaa,
@@ -2122,10 +2123,11 @@ impl RenderGraphExecutor {
             .max()
             .unwrap_or(1);
         let total_us = frame_start.elapsed().as_micros() as u64;
+        let shadow_resolution = plan.infer_shadow_resolution(viewport_width, viewport_height);
         let snapshot = compiled.build_diagnostics_snapshot(
             &pass_stats,
             self.canvas_pool.vram_bytes(),
-            0,
+            shadow_resolution,
             Some((viewport_width, viewport_height)),
             Some((viewport_width, viewport_height)),
             max_msaa,

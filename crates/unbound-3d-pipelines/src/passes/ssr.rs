@@ -693,7 +693,7 @@ mod tests {
         let fov_y_rad = core::f32::consts::FRAC_PI_3;
         let expected_f = (fov_y_rad * 0.5).tan().recip();
         let expected_proj00 = expected_f / aspect;
-        let expected_proj11 = expected_f;
+        let expected_proj11 = -expected_f;
         let expected_inv_proj00 = 1.0 / expected_proj00;
         let expected_inv_proj11 = 1.0 / expected_proj11;
 
@@ -894,9 +894,9 @@ mod tests {
         assert_ne!(flags & SSR_FLAG_HISTORY_VALID, 0);
         assert_ne!(flags & SSR_FLAG_IS_ORTHO, 0);
         assert!((pc.proj_params[0] - (1.0 / half_width)).abs() < 1e-6);
-        assert!((pc.proj_params[1] - (1.0 / half_height)).abs() < 1e-6);
+        assert!((pc.proj_params[1] - (-1.0 / half_height)).abs() < 1e-6);
         assert!((pc.proj_params[2] - half_width).abs() < 1e-5);
-        assert!((pc.proj_params[3] - half_height).abs() < 1e-5);
+        assert!((pc.proj_params[3] - (-half_height)).abs() < 1e-5);
 
         let sample_vp = [2.25_f32, -1.75_f32, -37.5_f32];
         let rz = (far - (-sample_vp[2])) / (far - near);

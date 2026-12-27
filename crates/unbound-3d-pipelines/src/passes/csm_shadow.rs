@@ -88,8 +88,8 @@ impl CsmShadowConfig {
             pass_name_prefix: "csm_shadow".to_owned(),
             shadow_canvas_name_prefix: "csm_shadow_depth".to_owned(),
             cascade_count: 3,
-            resolution: 512,
-            split_lambda: 0.65,
+            resolution: 2048,
+            split_lambda: 0.75,
             near_plane: 0.1,
             far_plane: 60.0,
             light_direction,
@@ -99,11 +99,11 @@ impl CsmShadowConfig {
             side_effect: false,
             capture_output: true,
             pcf_kernel: CsmPcfKernel::Pcf3x3,
-            pcf_radius_texels: 1.0,
-            depth_bias: 0.0005,
-            slope_bias: 0.0015,
-            normal_bias: 1.5,
-            cascade_blend_fraction: 0.1,
+            pcf_radius_texels: 1.5,
+            depth_bias: 0.0004,
+            slope_bias: 0.0012,
+            normal_bias: 1.25,
+            cascade_blend_fraction: 0.15,
             z_extension_back: 25.0,
             stabilize_texels: true,
             atlas_layout: false,
@@ -881,5 +881,27 @@ mod tests {
         assert!(compute_csm_cascades_with_aspect(&cfg, &cam, 0.0).is_err());
         assert!(compute_csm_cascades_with_aspect(&cfg, &cam, f32::NAN).is_err());
         assert!(Vec3::from_array(cfg.light_direction).length_squared() > 0.0);
+    }
+
+    #[test]
+    fn csm_standard_and_quality_tier_shadow_resolutions_meet_product_baseline() {
+        use unbound_3d_core::RenderQualityTier;
+
+        let preview = RenderQualityTier::Preview.shadow_settings();
+        let studio = RenderQualityTier::Studio.shadow_settings();
+        let ultra = RenderQualityTier::Ultra.shadow_settings();
+        assert!(preview.enabled && preview.resolution == 1024);
+        assert!(studio.enabled && studio.resolution == 2048);
+        assert!(ultra.enabled && ultra.resolution == 4096);
+
+        let std_csm = CsmShadowConfig::standard([0.0, -1.0, -0.5], RenderLayerMask::DEFAULT);
+        assert_eq!(std_csm.resolution, 2048);
+        assert!(std_csm.stabilize_texels);
+        assert!(std_csm.pcf_radius_texels >= 1.5);
+        assert_eq!(std_csm.pcf_kernel, CsmPcfKernel::Pcf3x3);
+
+        let mixed = crate::mixed_style::MixedStyleConfig::default();
+        assert_eq!(mixed.csm_config.resolution, 2048);
+        assert!(mixed.csm_config.stabilize_texels);
     }
 }

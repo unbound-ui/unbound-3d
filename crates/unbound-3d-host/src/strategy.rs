@@ -492,6 +492,7 @@ pub(crate) fn build_strategy_diagnostics(
 
     let executed_pass_count = passes.len() as u32;
     let draw_calls: u32 = passes.iter().map(|p| p.draw_calls).sum();
+    let shadow_resolution = plan.infer_shadow_resolution(viewport_width, viewport_height);
 
     RenderDiagnosticsSnapshot {
         passes,
@@ -502,7 +503,7 @@ pub(crate) fn build_strategy_diagnostics(
         triangles: 0,
         culling: CullingDiagnostics::default(),
         vram_bytes,
-        shadow_resolution: 0,
+        shadow_resolution,
         hdr_extent: Some((scaled_w, scaled_h)),
         target_extent: Some((viewport_width, viewport_height)),
         msaa_samples: 1,
@@ -1841,5 +1842,62 @@ impl crate::Viewport3DHostController {
     #[must_use]
     pub fn pipeline_cache_load_outcome(&self) -> Option<PipelineCacheLoadOutcome> {
         crate::lock_state(&self.state).last_pipeline_cache_load_outcome
+    }
+}
+
+#[cfg(test)]
+mod shadow_diagnostics_tests {
+    use super::build_strategy_diagnostics;
+    use unbound_3d_render::{
+        CanvasDesc, CanvasDimension, CanvasExtent, CanvasFormat, CanvasLifetime, CanvasUsage,
+        PassDesc, PassKind, PassResourceAccess, PassResourceBinding, StrategyFramePlan,
+    };
+
+    #[test]
+    fn build_strategy_diagnostics_reports_nonzero_shadow_resolution_from_plan() {
+        let mut plan = StrategyFramePlan::new(CanvasDesc {
+            name: "output_color".to_owned(),
+            format: CanvasFormat::Rgba8Unorm,
+            dimension: CanvasDimension::D2,
+            extent: CanvasExtent::FULL_VIEWPORT,
+            msaa_samples: 1,
+            mip_levels: 1,
+            lifetime: CanvasLifetime::Transient,
+            usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::SAMPLED,
+        });
+
+        let diag_no_shadow = build_strategy_diagnostics(&plan, 1280, 720, 1.0, 0);
+        assert_eq!(diag_no_shadow.shadow_resolution, 0);
+
+        let shadow_canvas = plan.add_canvas(CanvasDesc {
+            name: "csm_shadow_depth_0".to_owned(),
+            format: CanvasFormat::D32Float,
+            dimension: CanvasDimension::D2,
+            extent: CanvasExtent::Absolute {
+                width: 2048,
+                height: 2048,
+            },
+            msaa_samples: 1,
+            mip_levels: 1,
+            lifetime: CanvasLifetime::Transient,
+            usage: CanvasUsage::DEPTH_STENCIL_ATTACHMENT | CanvasUsage::SAMPLED,
+        });
+        plan.add_pass(PassDesc {
+            name: "csm_shadow_0".to_owned(),
+            kind: PassKind::Graphics,
+            accesses: vec![PassResourceBinding {
+                canvas: shadow_canvas,
+                access: PassResourceAccess::DepthStencilWrite,
+            }],
+            buffer_accesses: Vec::new(),
+            color_attachments: Vec::new(),
+            depth_stencil_attachment: None,
+            side_effect: false,
+            capture_output: true,
+            commands: Vec::new(),
+        });
+
+        let diag_with_shadow = build_strategy_diagnostics(&plan, 1280, 720, 1.0, 0);
+        assert_eq!(diag_with_shadow.shadow_resolution, 2048);
     }
 }

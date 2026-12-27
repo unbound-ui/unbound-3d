@@ -269,10 +269,7 @@ fn visibility_buffer_cluster_cull_and_bindless_deferred_shade_zero_vvl_lavapipe(
             fov_y_rad: 50.0_f32.to_radians(),
         },
     };
-    let mut vp = camera_view_proj(&cam, (width as f32) / (height as f32));
-    for col in &mut vp {
-        col[1] = -col[1];
-    }
+    let vp = camera_view_proj(&cam, (width as f32) / (height as f32));
 
     let instances = [
         make_instance(Vec3::new(-1.35, 0.0, 0.0), Quat::IDENTITY, Vec3::ONE),

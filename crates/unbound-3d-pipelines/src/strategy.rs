@@ -1280,7 +1280,13 @@ impl DefaultPbrStrategy {
             return 0;
         }
         match self.config.quality_tier {
-            RenderQualityTier::Preview => 0,
+            RenderQualityTier::Preview => {
+                if self.csm_config.cascade_count > 2 {
+                    2
+                } else {
+                    self.csm_config.cascade_count
+                }
+            }
             RenderQualityTier::Studio => {
                 if self.csm_config.cascade_count > 3 {
                     3
