@@ -1,6 +1,6 @@
 ---
 id: 2026-12-27-r8-fix2-async-compute-history-init
-kind: bugfix
+kind: new-system
 crates:
   - unbound-3d-render
 summary: 修复 Async Compute 首段录制历史画布初始化的队列族合规缺陷，将历史画布清零固定约束在 Graphics 队列域并补齐跨队列 Timeline Semaphore 与 QFOT 同步。
