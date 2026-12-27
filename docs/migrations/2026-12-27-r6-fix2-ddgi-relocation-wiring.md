@@ -1,6 +1,6 @@
 ---
-id: r6-fix2-ddgi-relocation-wiring
-kind: fix
+id: 2026-12-27-r6-fix2-ddgi-relocation-wiring
+kind: new-system
 crates:
   - unbound-3d-pipelines
 summary: 接通 DdgiProbeRelocationConfig 真实参数下发至 ddgi_relocate.comp.slang，并在 strategy.rs 中按配置控制 ddgi_c{i}_relocate 挂载与参数传递。
