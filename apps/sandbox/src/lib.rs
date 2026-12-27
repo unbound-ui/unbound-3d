@@ -18,14 +18,13 @@ use crate::scenes::{
     switch_nav_preset_preserving_custom, upload_showcase_textures,
 };
 use crate::settings::{
-    BTN_SETTINGS_VP_AABB, BTN_SETTINGS_VP_DEBUG_INSPECTOR, BTN_SETTINGS_VP_GRID,
-    BTN_SETTINGS_VP_MIXED_LOOKDEV, BTN_SETTINGS_VP_NAV_BLENDER, BTN_SETTINGS_VP_NAV_MAYA,
-    BTN_SETTINGS_VP_NAV_STANDARD, BTN_SETTINGS_VP_QUALITY_PREVIEW, BTN_SETTINGS_VP_QUALITY_STUDIO,
-    BTN_SETTINGS_VP_QUALITY_ULTRA, BTN_SETTINGS_VP_R2_AA_FXAA, BTN_SETTINGS_VP_R2_AA_OFF,
-    BTN_SETTINGS_VP_R2_AA_SMAA, BTN_SETTINGS_VP_R2_GTAO, BTN_SETTINGS_VP_R2_HEIGHT_FOG,
-    BTN_SETTINGS_VP_R2_MOTION_VECTORS, BTN_SETTINGS_VP_R2_REFRACTION, BTN_SETTINGS_VP_SHADOWS,
-    BTN_SETTINGS_VP_TURNTABLE, BTN_SETTINGS_VP_UP_AXIS, ShowcaseSettings, Viewport3DSettingsHooks,
-    Viewport3DSettingsSnapshot, resolve_theme_kind,
+    CARD_SETTINGS_VP_AA_MODE, CARD_SETTINGS_VP_AABB, CARD_SETTINGS_VP_DEBUG_INSPECTOR,
+    CARD_SETTINGS_VP_GRID, CARD_SETTINGS_VP_MIXED_LOOKDEV, CARD_SETTINGS_VP_NAV_PRESET,
+    CARD_SETTINGS_VP_QUALITY, CARD_SETTINGS_VP_R2_GTAO, CARD_SETTINGS_VP_R2_HEIGHT_FOG,
+    CARD_SETTINGS_VP_R2_MOTION_VECTORS, CARD_SETTINGS_VP_R2_REFRACTION, CARD_SETTINGS_VP_SHADOWS,
+    CARD_SETTINGS_VP_TURNTABLE, CARD_SETTINGS_VP_UP_AXIS, ShowcaseSettings,
+    Viewport3DSettingsHooks, Viewport3DSettingsSnapshot, resolve_theme_kind,
+    settings_card_control_key,
 };
 use crate::title_bar::{
     NODE_GLOBAL_UPDATE_BANNER, TitleBarAction, TitleBarRenderParams, emit_showcase_title_bar,
@@ -55,16 +54,17 @@ use unbound_3d_ui::{
     light_pad_event_for_part, mount_custom_3d_widget, mount_viewport_3d_with_overlay,
     shading_mode_uses_shadows, shading_select_event, translate_viewport_shortcut_with_state,
 };
+use unbound_app::Edges;
 use unbound_app::prelude::{
-    AlignX, AlignY, AppContext, AppEvent, AppKey, Application, ButtonDesc, ButtonVariant, Dim,
-    DirtyFlags, EventOutcome, FloatingSurfaceDesc, PointerButton, RawNodeDesc, Rect,
+    Align, AlignX, AlignY, AppContext, AppEvent, AppKey, Application, ButtonDesc, ButtonVariant,
+    Dim, DirtyFlags, EventOutcome, FloatingSurfaceDesc, Justify, PointerButton, RawNodeDesc, Rect,
     ScrollViewConfig, TextCtx, TextStyle, ThemeKind, Token, Vec2, ViewBuilder,
 };
 use unbound_gpu::ViewportId;
 use unbound_settings::SettingsViewBuilderExt;
 use unbound_text::GlyphQuad;
 use unbound_updater_ui::{BridgeEventOutcome, BridgeHostAction};
-use unbound_widgets::{TITLE_BAR_HEIGHT, UpdateBannerAction};
+use unbound_widgets::{FluentIcon, TITLE_BAR_HEIGHT, UpdateBannerAction, segmented_slot_node};
 
 pub const SHOWCASE_VIEWPORT_ID: ViewportId = ViewportId::new(1);
 
@@ -158,6 +158,13 @@ const BTN_TOP_SHORTCUT_HELP: u64 = 4_043;
 const BTN_TOP_RESET_CAM: u64 = 4_044;
 const NODE_TOP_SCOPE_BADGE: u64 = 4_045;
 const BTN_TOP_DEBUG_INSPECTOR: u64 = 4_046;
+const BTN_TOP_SCENE_PICKER: u64 = 4_047;
+const NODE_TOP_SCENE_POPUP: u64 = 4_048;
+const NODE_INSP_CARD_DIAG: u64 = 4_500;
+const NODE_INSP_CARD_SCENES: u64 = 4_510;
+const NODE_INSP_CARD_RENDER: u64 = 4_520;
+const NODE_INSP_CARD_NAV: u64 = 4_530;
+const NODE_INSP_CARD_UPDATES: u64 = 4_540;
 
 const NODE_DRAWER_SCRIM: u64 = 4_100;
 const NODE_INSPECTOR_TABS: u64 = 4_101;
@@ -282,6 +289,8 @@ pub struct ShowcaseState {
 
     pub shading_picker_open: bool,
 
+    pub scene_picker_open: bool,
+
     pub shortcut_help_open: bool,
 
     pub active_notice: ActiveNoticeState,
@@ -327,10 +336,22 @@ impl ShowcaseState {
     }
 
     #[must_use]
-    pub fn viewport_settings_snapshot(&self) -> Viewport3DSettingsSnapshot {
+    pub fn viewport_settings_snapshot(&self, host_shadow_res: u32) -> Viewport3DSettingsSnapshot {
+        let shadow_resolution = if !self.shadows_enabled {
+            0
+        } else if host_shadow_res > 0 {
+            host_shadow_res
+        } else {
+            match self.quality_tier {
+                RenderQualityTier::Preview => 1024,
+                RenderQualityTier::Studio => 2048,
+                RenderQualityTier::Ultra => 4096,
+            }
+        };
         Viewport3DSettingsSnapshot {
             quality_tier: self.quality_tier,
             shadows_enabled: self.shadows_enabled,
+            shadow_resolution,
             show_grid: self.viewport.display.show_grid,
             show_aabb: self.viewport.display.show_aabb,
             up_axis: self.viewport.up_axis(),
@@ -347,6 +368,7 @@ impl ShowcaseState {
         self.shortcut_help_open
             || self.nav_confirm.is_open()
             || self.shading_picker_open
+            || self.scene_picker_open
             || (self.is_narrow() && self.inspector_open)
     }
 
@@ -361,6 +383,10 @@ impl ShowcaseState {
         }
         if self.shading_picker_open {
             self.shading_picker_open = false;
+            return true;
+        }
+        if self.scene_picker_open {
+            self.scene_picker_open = false;
             return true;
         }
         if self.is_narrow() && self.inspector_open {
@@ -637,109 +663,112 @@ impl ShowcaseApp {
     }
 
     fn handle_settings_viewport_button(&mut self, state: &mut ShowcaseState, node: u64) -> bool {
-        match node {
-            BTN_SETTINGS_VP_QUALITY_PREVIEW => {
-                state.quality_tier = RenderQualityTier::Preview;
-                state.sync_all_to_host(&self.host);
-                true
-            }
-            BTN_SETTINGS_VP_QUALITY_STUDIO => {
-                state.quality_tier = RenderQualityTier::Studio;
-                state.sync_all_to_host(&self.host);
-                true
-            }
-            BTN_SETTINGS_VP_QUALITY_ULTRA => {
-                state.quality_tier = RenderQualityTier::Ultra;
-                state.sync_all_to_host(&self.host);
-                true
-            }
-            BTN_SETTINGS_VP_SHADOWS => {
-                state.shadows_enabled = !state.shadows_enabled;
-                state.sync_all_to_host(&self.host);
-                true
-            }
-            BTN_SETTINGS_VP_GRID => {
-                let _ = state.viewport.apply_event(&Viewport3DEvent::ToggleGrid);
-                state.sync_all_to_host(&self.host);
-                true
-            }
-            BTN_SETTINGS_VP_AABB => {
-                let _ = state.viewport.apply_event(&Viewport3DEvent::ToggleAabb);
-                state.sync_all_to_host(&self.host);
-                true
-            }
-            BTN_SETTINGS_VP_UP_AXIS => {
-                let next = match state.viewport.up_axis() {
-                    UpAxis::YUp => UpAxis::ZUp,
-                    UpAxis::ZUp => UpAxis::YUp,
-                };
-                state.set_up_axis(next, &self.host);
-                true
-            }
-            BTN_SETTINGS_VP_NAV_STANDARD => {
-                self.switch_nav_preset(state, Viewport3DNavigationPreset::Standard);
-                true
-            }
-            BTN_SETTINGS_VP_NAV_BLENDER => {
-                self.switch_nav_preset(state, Viewport3DNavigationPreset::Blender);
-                true
-            }
-            BTN_SETTINGS_VP_NAV_MAYA => {
-                self.switch_nav_preset(state, Viewport3DNavigationPreset::Maya);
-                true
-            }
-            BTN_SETTINGS_VP_TURNTABLE => {
-                let _ = state
-                    .viewport
-                    .apply_event(&Viewport3DEvent::ToggleTurntable);
-                true
-            }
-            BTN_SETTINGS_VP_DEBUG_INSPECTOR => {
-                state.debug_inspector_open = !state.debug_inspector_open;
-                if state.debug_inspector_open {
-                    state.debug_inspector_panel.sync_from_host(&self.host);
-                }
-                true
-            }
-            BTN_SETTINGS_VP_MIXED_LOOKDEV => {
-                let target = if state.preset == GeometryPreset::MixedStyleLookDev {
-                    GeometryPreset::TorusKnot
-                } else {
-                    GeometryPreset::MixedStyleLookDev
-                };
-                state.load_preset(target, &self.host);
-                true
-            }
-            BTN_SETTINGS_VP_R2_GTAO => {
-                state.lookdev_r2.gtao_enabled = !state.lookdev_r2.gtao_enabled;
-                true
-            }
-            BTN_SETTINGS_VP_R2_HEIGHT_FOG => {
-                state.lookdev_r2.height_fog_enabled = !state.lookdev_r2.height_fog_enabled;
-                true
-            }
-            BTN_SETTINGS_VP_R2_REFRACTION => {
-                state.lookdev_r2.refraction_enabled = !state.lookdev_r2.refraction_enabled;
-                true
-            }
-            BTN_SETTINGS_VP_R2_MOTION_VECTORS => {
-                state.lookdev_r2.motion_vectors_enabled = !state.lookdev_r2.motion_vectors_enabled;
-                true
-            }
-            BTN_SETTINGS_VP_R2_AA_OFF => {
-                state.lookdev_r2.aa_mode = unbound_3d_core::AntiAliasingMode::Off;
-                true
-            }
-            BTN_SETTINGS_VP_R2_AA_FXAA => {
-                state.lookdev_r2.aa_mode = unbound_3d_core::AntiAliasingMode::Fxaa;
-                true
-            }
-            BTN_SETTINGS_VP_R2_AA_SMAA => {
-                state.lookdev_r2.aa_mode = unbound_3d_core::AntiAliasingMode::Smaa;
-                true
-            }
-            _ => false,
+        let quality_ctrl = settings_card_control_key(CARD_SETTINGS_VP_QUALITY);
+        let up_axis_ctrl = settings_card_control_key(CARD_SETTINGS_VP_UP_AXIS);
+        let nav_ctrl = settings_card_control_key(CARD_SETTINGS_VP_NAV_PRESET);
+        let aa_ctrl = settings_card_control_key(CARD_SETTINGS_VP_AA_MODE);
+
+        if node == segmented_slot_node(quality_ctrl, 0) {
+            state.quality_tier = RenderQualityTier::Preview;
+            state.sync_all_to_host(&self.host);
+            return true;
         }
+        if node == segmented_slot_node(quality_ctrl, 1) {
+            state.quality_tier = RenderQualityTier::Studio;
+            state.sync_all_to_host(&self.host);
+            return true;
+        }
+        if node == segmented_slot_node(quality_ctrl, 2) {
+            state.quality_tier = RenderQualityTier::Ultra;
+            state.sync_all_to_host(&self.host);
+            return true;
+        }
+        if node == settings_card_control_key(CARD_SETTINGS_VP_SHADOWS) {
+            state.shadows_enabled = !state.shadows_enabled;
+            state.sync_all_to_host(&self.host);
+            return true;
+        }
+        if node == settings_card_control_key(CARD_SETTINGS_VP_GRID) {
+            let _ = state.viewport.apply_event(&Viewport3DEvent::ToggleGrid);
+            state.sync_all_to_host(&self.host);
+            return true;
+        }
+        if node == settings_card_control_key(CARD_SETTINGS_VP_AABB) {
+            let _ = state.viewport.apply_event(&Viewport3DEvent::ToggleAabb);
+            state.sync_all_to_host(&self.host);
+            return true;
+        }
+        if node == segmented_slot_node(up_axis_ctrl, 0) {
+            state.set_up_axis(UpAxis::YUp, &self.host);
+            return true;
+        }
+        if node == segmented_slot_node(up_axis_ctrl, 1) {
+            state.set_up_axis(UpAxis::ZUp, &self.host);
+            return true;
+        }
+        if node == segmented_slot_node(nav_ctrl, 0) {
+            self.switch_nav_preset(state, Viewport3DNavigationPreset::Standard);
+            return true;
+        }
+        if node == segmented_slot_node(nav_ctrl, 1) {
+            self.switch_nav_preset(state, Viewport3DNavigationPreset::Blender);
+            return true;
+        }
+        if node == segmented_slot_node(nav_ctrl, 2) {
+            self.switch_nav_preset(state, Viewport3DNavigationPreset::Maya);
+            return true;
+        }
+        if node == settings_card_control_key(CARD_SETTINGS_VP_TURNTABLE) {
+            let _ = state
+                .viewport
+                .apply_event(&Viewport3DEvent::ToggleTurntable);
+            return true;
+        }
+        if node == settings_card_control_key(CARD_SETTINGS_VP_DEBUG_INSPECTOR) {
+            state.debug_inspector_open = !state.debug_inspector_open;
+            if state.debug_inspector_open {
+                state.debug_inspector_panel.sync_from_host(&self.host);
+            }
+            return true;
+        }
+        if node == settings_card_control_key(CARD_SETTINGS_VP_MIXED_LOOKDEV) {
+            let target = if state.preset == GeometryPreset::MixedStyleLookDev {
+                GeometryPreset::TorusKnot
+            } else {
+                GeometryPreset::MixedStyleLookDev
+            };
+            state.load_preset(target, &self.host);
+            return true;
+        }
+        if node == settings_card_control_key(CARD_SETTINGS_VP_R2_GTAO) {
+            state.lookdev_r2.gtao_enabled = !state.lookdev_r2.gtao_enabled;
+            return true;
+        }
+        if node == settings_card_control_key(CARD_SETTINGS_VP_R2_HEIGHT_FOG) {
+            state.lookdev_r2.height_fog_enabled = !state.lookdev_r2.height_fog_enabled;
+            return true;
+        }
+        if node == settings_card_control_key(CARD_SETTINGS_VP_R2_REFRACTION) {
+            state.lookdev_r2.refraction_enabled = !state.lookdev_r2.refraction_enabled;
+            return true;
+        }
+        if node == settings_card_control_key(CARD_SETTINGS_VP_R2_MOTION_VECTORS) {
+            state.lookdev_r2.motion_vectors_enabled = !state.lookdev_r2.motion_vectors_enabled;
+            return true;
+        }
+        if node == segmented_slot_node(aa_ctrl, 0) {
+            state.lookdev_r2.aa_mode = unbound_3d_core::AntiAliasingMode::Off;
+            return true;
+        }
+        if node == segmented_slot_node(aa_ctrl, 1) {
+            state.lookdev_r2.aa_mode = unbound_3d_core::AntiAliasingMode::Fxaa;
+            return true;
+        }
+        if node == segmented_slot_node(aa_ctrl, 2) {
+            state.lookdev_r2.aa_mode = unbound_3d_core::AntiAliasingMode::Smaa;
+            return true;
+        }
+        false
     }
 
     fn handle_button_click(&mut self, state: &mut ShowcaseState, node: u64) -> bool {
@@ -757,29 +786,45 @@ impl ShowcaseApp {
         match node {
             BTN_TOP_SHADING_TRIGGER => {
                 state.shading_picker_open = !state.shading_picker_open;
+                if state.shading_picker_open {
+                    state.scene_picker_open = false;
+                }
+                true
+            }
+            BTN_TOP_SCENE_PICKER => {
+                state.scene_picker_open = !state.scene_picker_open;
+                if state.scene_picker_open {
+                    state.shading_picker_open = false;
+                }
                 true
             }
             BTN_TOP_PRESET_TORUS | BTN_PRESET_TORUS => {
+                state.scene_picker_open = false;
                 state.load_preset(GeometryPreset::TorusKnot, &self.host);
                 true
             }
             BTN_TOP_PRESET_SPHERE | BTN_PRESET_SPHERE => {
+                state.scene_picker_open = false;
                 state.load_preset(GeometryPreset::UvSphere, &self.host);
                 true
             }
             BTN_TOP_PRESET_CUBE | BTN_PRESET_CUBE => {
+                state.scene_picker_open = false;
                 state.load_preset(GeometryPreset::BeveledCube, &self.host);
                 true
             }
             BTN_TOP_PRESET_LOOKDEV | BTN_PRESET_LOOKDEV => {
+                state.scene_picker_open = false;
                 state.load_preset(GeometryPreset::LookDevR1, &self.host);
                 true
             }
             BTN_TOP_PRESET_LOOKDEV_R2 | BTN_PRESET_LOOKDEV_R2 => {
+                state.scene_picker_open = false;
                 state.load_preset(GeometryPreset::LookDevR2, &self.host);
                 true
             }
             BTN_TOP_PRESET_MIXED_LOOKDEV | BTN_PRESET_MIXED_LOOKDEV => {
+                state.scene_picker_open = false;
                 state.load_preset(GeometryPreset::MixedStyleLookDev, &self.host);
                 true
             }
@@ -1059,13 +1104,13 @@ impl ShowcaseApp {
     ) {
         let header_desc = RawNodeDesc::container()
             .row()
+            .justify(Justify::SpaceBetween)
+            .align(Align::Center)
             .width(Dim::percent(100.0))
-            .gap(6.0);
+            .gap(8.0);
         col.container(NODE_TITLE, header_desc, |hdr| {
-            hdr.text_primary(NODE_TITLE + 1, strings.top_bar_inspector, 14.0, 600);
-            let close_btn = ButtonDesc::new(Rect::ZERO, "X")
-                .compact()
-                .with_variant(ButtonVariant::Subtle);
+            hdr.text_primary(NODE_TITLE + 1, strings.top_bar_inspector, 15.0, 600);
+            let close_btn = ButtonDesc::icon_btn("").with_shell_icon(FluentIcon::Close);
             hdr.button(BTN_INSPECTOR_CLOSE, close_btn);
         });
 
@@ -1195,279 +1240,350 @@ impl ShowcaseApp {
             }
             InspectorTab::SceneUpdates => {
                 let diag = self.host.diagnostics();
-                col.text_muted(
-                    NODE_DIAG_LINE_1,
-                    strings.fmt_diag_line_1(
-                        state.shading_label(),
-                        diag.last_shadow_resolution,
-                        strings.quality_tier_label(state.quality_tier),
-                    ),
-                    12.0,
-                );
-                col.text_muted(
-                    NODE_DIAG_LINE_2,
-                    strings.fmt_diag_line_2(
-                        diag.rendered_frames,
-                        strings.up_axis_label(state.viewport.up_axis()),
-                        diag.last_vram_bytes / 1024,
-                    ),
-                    12.0,
-                );
+                let card_desc = || {
+                    RawNodeDesc::container()
+                        .column()
+                        .width(Dim::percent(100.0))
+                        .gap(6.0)
+                        .padding(Edges::all(10.0))
+                        .radius(8.0)
+                        .fill_token(u32::from(Token::CARD_BG.raw()))
+                };
+
+                col.container(NODE_INSP_CARD_DIAG, card_desc(), |card| {
+                    card.text_primary(
+                        NODE_INSP_CARD_DIAG + 1,
+                        strings.inspector_section_diagnostics,
+                        12.5,
+                        600,
+                    );
+                    card.text_muted(
+                        NODE_DIAG_LINE_1,
+                        strings.fmt_diag_line_1(
+                            state.shading_label(),
+                            diag.last_shadow_resolution,
+                            strings.quality_tier_label(state.quality_tier),
+                        ),
+                        12.0,
+                    );
+                    card.text_muted(
+                        NODE_DIAG_LINE_2,
+                        strings.fmt_diag_line_2(
+                            diag.rendered_frames,
+                            strings.up_axis_label(state.viewport.up_axis()),
+                            diag.last_vram_bytes / 1024,
+                        ),
+                        12.0,
+                    );
+                });
+
+                col.container(NODE_INSP_CARD_SCENES, card_desc(), |card| {
+                    card.text_primary(
+                        NODE_INSP_CARD_SCENES + 1,
+                        strings.inspector_section_scenes,
+                        12.5,
+                        600,
+                    );
+                    card.row_wrap(NODE_PRESET_ROW, 6.0, |row| {
+                        row.button(
+                            BTN_PRESET_TORUS,
+                            ButtonDesc::toggle_button(
+                                GeometryPreset::TorusKnot.label_for_locale(locale),
+                                state.preset == GeometryPreset::TorusKnot,
+                            )
+                            .compact(),
+                        );
+                        row.button(
+                            BTN_PRESET_SPHERE,
+                            ButtonDesc::toggle_button(
+                                GeometryPreset::UvSphere.label_for_locale(locale),
+                                state.preset == GeometryPreset::UvSphere,
+                            )
+                            .compact(),
+                        );
+                        row.button(
+                            BTN_PRESET_CUBE,
+                            ButtonDesc::toggle_button(
+                                GeometryPreset::BeveledCube.label_for_locale(locale),
+                                state.preset == GeometryPreset::BeveledCube,
+                            )
+                            .compact(),
+                        );
+                        row.button(
+                            BTN_PRESET_LOOKDEV,
+                            ButtonDesc::toggle_button(
+                                GeometryPreset::LookDevR1.label_for_locale(locale),
+                                state.preset == GeometryPreset::LookDevR1,
+                            )
+                            .compact(),
+                        );
+                        row.button(
+                            BTN_PRESET_LOOKDEV_R2,
+                            ButtonDesc::toggle_button(
+                                GeometryPreset::LookDevR2.label_for_locale(locale),
+                                state.preset == GeometryPreset::LookDevR2,
+                            )
+                            .compact(),
+                        );
+                        row.button(
+                            BTN_PRESET_MIXED_LOOKDEV,
+                            ButtonDesc::toggle_button(
+                                GeometryPreset::MixedStyleLookDev.label_for_locale(locale),
+                                state.preset == GeometryPreset::MixedStyleLookDev,
+                            )
+                            .compact(),
+                        );
+                    });
+                });
 
                 let status_style = TextStyle {
                     font_size: 12.0,
                     weight: 400,
                     ..TextStyle::default()
                 };
-                if state.update_ui.phase == UpdateUiPhase::Failed {
-                    col.text_wrap_colored(
-                        NODE_UPDATE_STATUS,
-                        state.update_ui.status_line.as_str(),
-                        status_style.clone(),
-                        Token::ERROR,
-                    );
-                } else {
-                    col.text_muted_wrap(
-                        NODE_UPDATE_STATUS,
-                        state.update_ui.status_line.as_str(),
-                        status_style.clone(),
-                    );
-                }
-                col.row_wrap(NODE_UPDATE_ROW, 6.0, |row| {
-                    if state.update_ui.phase != UpdateUiPhase::Checking {
-                        row.button(
-                            BTN_UPDATE_PRIMARY,
-                            ButtonDesc::new(Rect::ZERO, state.update_ui.primary_label.as_str())
-                                .compact()
-                                .with_variant(ButtonVariant::Primary),
-                        );
-                    }
-                    if let Some(secondary) = &state.update_ui.secondary_label {
-                        row.button(
-                            BTN_UPDATE_SECONDARY,
-                            ButtonDesc::new(Rect::ZERO, secondary.as_str())
-                                .compact()
-                                .with_variant(ButtonVariant::Secondary),
-                        );
-                    }
-                    if let Some(cancel) = &state.update_ui.cancel_label {
-                        row.button(
-                            BTN_UPDATE_CANCEL,
-                            ButtonDesc::new(Rect::ZERO, cancel.as_str())
-                                .compact()
-                                .with_variant(ButtonVariant::Subtle),
-                        );
-                    }
-                });
-
-                col.row_wrap(NODE_PRESET_ROW, 6.0, |row| {
-                    row.button(
-                        BTN_PRESET_TORUS,
-                        ButtonDesc::toggle_button(
-                            GeometryPreset::TorusKnot.label_for_locale(locale),
-                            state.preset == GeometryPreset::TorusKnot,
-                        ),
-                    );
-                    row.button(
-                        BTN_PRESET_SPHERE,
-                        ButtonDesc::toggle_button(
-                            GeometryPreset::UvSphere.label_for_locale(locale),
-                            state.preset == GeometryPreset::UvSphere,
-                        ),
-                    );
-                    row.button(
-                        BTN_PRESET_CUBE,
-                        ButtonDesc::toggle_button(
-                            GeometryPreset::BeveledCube.label_for_locale(locale),
-                            state.preset == GeometryPreset::BeveledCube,
-                        ),
-                    );
-                    row.button(
-                        BTN_PRESET_LOOKDEV,
-                        ButtonDesc::toggle_button(
-                            GeometryPreset::LookDevR1.label_for_locale(locale),
-                            state.preset == GeometryPreset::LookDevR1,
-                        ),
-                    );
-                    row.button(
-                        BTN_PRESET_LOOKDEV_R2,
-                        ButtonDesc::toggle_button(
-                            GeometryPreset::LookDevR2.label_for_locale(locale),
-                            state.preset == GeometryPreset::LookDevR2,
-                        ),
-                    );
-                    row.button(
-                        BTN_PRESET_MIXED_LOOKDEV,
-                        ButtonDesc::toggle_button(
-                            GeometryPreset::MixedStyleLookDev.label_for_locale(locale),
-                            state.preset == GeometryPreset::MixedStyleLookDev,
-                        ),
-                    );
-                });
-
-                col.row_wrap(NODE_SHADING_ROW, 6.0, |row| {
-                    row.button(
-                        BTN_SHADING_PREV,
-                        ButtonDesc::new(Rect::ZERO, strings.btn_prev_mode).compact(),
-                    );
-                    row.button(
-                        BTN_SHADING_NEXT,
-                        ButtonDesc::new(
-                            Rect::ZERO,
-                            strings.fmt_btn_next_mode(state.shading_label()),
-                        )
-                        .compact(),
-                    );
-                    row.button(
-                        BTN_TOGGLE_MATCAP,
-                        ButtonDesc::toggle_button(
-                            strings.btn_matcap_tex,
-                            state.custom_matcap_enabled,
-                        ),
-                    );
-                });
-
                 let shadows_usable = shading_mode_uses_shadows(state.viewport.shading_mode);
-                col.row_wrap(NODE_QUALITY_ROW, 6.0, |row| {
-                    row.button(
-                        BTN_QUALITY_PREVIEW,
-                        ButtonDesc::toggle_button(
-                            strings.quality_preview,
-                            state.quality_tier == RenderQualityTier::Preview,
-                        ),
+                col.container(NODE_INSP_CARD_RENDER, card_desc(), |card| {
+                    card.text_primary(
+                        NODE_INSP_CARD_RENDER + 1,
+                        strings.inspector_section_rendering,
+                        12.5,
+                        600,
                     );
-                    row.button(
-                        BTN_QUALITY_STUDIO,
-                        ButtonDesc::toggle_button(
-                            strings.quality_studio,
-                            state.quality_tier == RenderQualityTier::Studio,
-                        ),
-                    );
-                    row.button(
-                        BTN_QUALITY_ULTRA,
-                        ButtonDesc::toggle_button(
-                            strings.quality_ultra,
-                            state.quality_tier == RenderQualityTier::Ultra,
-                        ),
-                    );
-                    let mut shadow_btn = ButtonDesc::toggle_button(
-                        strings.btn_shadows,
-                        shadows_usable && state.shadows_enabled,
-                    );
-                    if !shadows_usable {
-                        shadow_btn = shadow_btn.with_variant(ButtonVariant::Subtle);
-                    }
-                    row.button(BTN_TOGGLE_SHADOWS, shadow_btn);
-                });
-                if !shadows_usable {
-                    col.text_muted_wrap(
-                        NODE_SHADOWS_HINT,
-                        strings.shadows_unlit_disabled_hint,
-                        status_style,
-                    );
-                }
-
-                col.row_wrap(NODE_RASTER_ROW, 6.0, |row| {
-                    row.button(
-                        BTN_CYCLE_CULL,
-                        ButtonDesc::new(
-                            Rect::ZERO,
-                            strings.fmt_btn_cull_mode(strings.cull_mode_label(state.cull_mode)),
-                        )
-                        .compact(),
-                    );
-                    row.button(
-                        BTN_TOGGLE_FRONT_FACE,
-                        ButtonDesc::new(
-                            Rect::ZERO,
-                            if state.front_face == FrontFace::CounterClockwise {
-                                strings.btn_front_ccw
-                            } else {
-                                strings.btn_front_cw
-                            },
-                        )
-                        .compact(),
-                    );
-                    row.button(
-                        BTN_TOGGLE_UP_AXIS,
-                        ButtonDesc::toggle_button(
-                            match state.viewport.up_axis() {
-                                UpAxis::YUp => strings.btn_axis_y_up,
-                                UpAxis::ZUp => strings.btn_axis_z_up,
-                            },
-                            state.viewport.up_axis() == UpAxis::ZUp,
-                        ),
-                    );
-                });
-
-                col.row_wrap(NODE_AXIS_NAV_ROW, 6.0, |row| {
-                    let preset = state.viewport.navigation.preset;
-                    for (btn_key, target) in [
-                        (BTN_NAV_STANDARD, Viewport3DNavigationPreset::Standard),
-                        (BTN_NAV_BLENDER, Viewport3DNavigationPreset::Blender),
-                        (BTN_NAV_MAYA, Viewport3DNavigationPreset::Maya),
-                    ] {
+                    card.row_wrap(NODE_SHADING_ROW, 6.0, |row| {
                         row.button(
-                            btn_key,
+                            BTN_SHADING_PREV,
+                            ButtonDesc::new(Rect::ZERO, strings.btn_prev_mode).compact(),
+                        );
+                        row.button(
+                            BTN_SHADING_NEXT,
+                            ButtonDesc::new(
+                                Rect::ZERO,
+                                strings.fmt_btn_next_mode(state.shading_label()),
+                            )
+                            .compact(),
+                        );
+                        row.button(
+                            BTN_TOGGLE_MATCAP,
                             ButtonDesc::toggle_button(
-                                strings.nav_preset_label(target),
-                                preset == target,
-                            ),
-                        );
-                    }
-                });
-                if has_custom_nav_params(&state.viewport.navigation) {
-                    col.row_wrap(NODE_NAV_CUSTOM_ROW, 6.0, |row| {
-                        row.text_muted(
-                            NODE_NAV_CUSTOM_ROW + 1,
-                            strings.nav_preset_custom_badge,
-                            12.0,
-                        );
-                        row.button(
-                            BTN_NAV_RESTORE_DEFAULTS,
-                            ButtonDesc::new(Rect::ZERO, strings.nav_restore_preset_defaults)
-                                .compact()
-                                .with_variant(ButtonVariant::Subtle),
+                                strings.btn_matcap_tex,
+                                state.custom_matcap_enabled,
+                            )
+                            .compact(),
                         );
                     });
-                }
 
-                col.row_wrap(NODE_NAV_ADV_ROW, 6.0, |row| {
-                    row.button(
-                        BTN_NAV_INVERT_Y,
-                        ButtonDesc::toggle_button(
-                            strings.nav_advanced_invert_y,
-                            state.viewport.navigation.invert_y,
-                        ),
-                    );
-                    row.button(
-                        BTN_NAV_INERTIA,
-                        ButtonDesc::toggle_button(
-                            strings.nav_advanced_inertia,
-                            state.viewport.navigation.inertia_enabled,
-                        ),
-                    );
-                    row.button(
-                        BTN_NAV_DRS,
-                        ButtonDesc::toggle_button(
-                            strings.nav_advanced_drs,
-                            state.viewport.navigation.adaptive_resolution.enabled,
-                        ),
-                    );
+                    card.row_wrap(NODE_QUALITY_ROW, 6.0, |row| {
+                        row.button(
+                            BTN_QUALITY_PREVIEW,
+                            ButtonDesc::toggle_button(
+                                strings.quality_preview,
+                                state.quality_tier == RenderQualityTier::Preview,
+                            )
+                            .compact(),
+                        );
+                        row.button(
+                            BTN_QUALITY_STUDIO,
+                            ButtonDesc::toggle_button(
+                                strings.quality_studio,
+                                state.quality_tier == RenderQualityTier::Studio,
+                            )
+                            .compact(),
+                        );
+                        row.button(
+                            BTN_QUALITY_ULTRA,
+                            ButtonDesc::toggle_button(
+                                strings.quality_ultra,
+                                state.quality_tier == RenderQualityTier::Ultra,
+                            )
+                            .compact(),
+                        );
+                        let mut shadow_btn = ButtonDesc::toggle_button(
+                            strings.btn_shadows,
+                            shadows_usable && state.shadows_enabled,
+                        )
+                        .compact();
+                        if !shadows_usable {
+                            shadow_btn = shadow_btn.with_variant(ButtonVariant::Subtle);
+                        }
+                        row.button(BTN_TOGGLE_SHADOWS, shadow_btn);
+                    });
+                    if !shadows_usable {
+                        card.text_muted_wrap(
+                            NODE_SHADOWS_HINT,
+                            strings.shadows_unlit_disabled_hint,
+                            status_style.clone(),
+                        );
+                    }
+
+                    card.row_wrap(NODE_RASTER_ROW, 6.0, |row| {
+                        row.button(
+                            BTN_CYCLE_CULL,
+                            ButtonDesc::new(
+                                Rect::ZERO,
+                                strings.fmt_btn_cull_mode(strings.cull_mode_label(state.cull_mode)),
+                            )
+                            .compact(),
+                        );
+                        row.button(
+                            BTN_TOGGLE_FRONT_FACE,
+                            ButtonDesc::new(
+                                Rect::ZERO,
+                                if state.front_face == FrontFace::CounterClockwise {
+                                    strings.btn_front_ccw
+                                } else {
+                                    strings.btn_front_cw
+                                },
+                            )
+                            .compact(),
+                        );
+                        row.button(
+                            BTN_TOGGLE_UP_AXIS,
+                            ButtonDesc::toggle_button(
+                                match state.viewport.up_axis() {
+                                    UpAxis::YUp => strings.btn_axis_y_up,
+                                    UpAxis::ZUp => strings.btn_axis_z_up,
+                                },
+                                state.viewport.up_axis() == UpAxis::ZUp,
+                            )
+                            .compact(),
+                        );
+                    });
                 });
 
-                col.row_wrap(NODE_ANIM_ROW, 6.0, |row| {
-                    row.button(
-                        BTN_TOGGLE_ANIM,
-                        ButtonDesc::toggle_button(strings.btn_vertex_anim, state.animate_vertices),
+                col.container(NODE_INSP_CARD_NAV, card_desc(), |card| {
+                    card.text_primary(
+                        NODE_INSP_CARD_NAV + 1,
+                        strings.inspector_section_navigation,
+                        12.5,
+                        600,
                     );
-                    row.button(
-                        BTN_TOGGLE_TURNTABLE,
-                        ButtonDesc::toggle_button(
-                            strings.btn_turntable,
-                            state.viewport.turntable_enabled,
-                        ),
+                    card.row_wrap(NODE_AXIS_NAV_ROW, 6.0, |row| {
+                        let preset = state.viewport.navigation.preset;
+                        for (btn_key, target) in [
+                            (BTN_NAV_STANDARD, Viewport3DNavigationPreset::Standard),
+                            (BTN_NAV_BLENDER, Viewport3DNavigationPreset::Blender),
+                            (BTN_NAV_MAYA, Viewport3DNavigationPreset::Maya),
+                        ] {
+                            row.button(
+                                btn_key,
+                                ButtonDesc::toggle_button(
+                                    strings.nav_preset_label(target),
+                                    preset == target,
+                                )
+                                .compact(),
+                            );
+                        }
+                    });
+                    if has_custom_nav_params(&state.viewport.navigation) {
+                        card.row_wrap(NODE_NAV_CUSTOM_ROW, 6.0, |row| {
+                            row.text_muted(
+                                NODE_NAV_CUSTOM_ROW + 1,
+                                strings.nav_preset_custom_badge,
+                                12.0,
+                            );
+                            row.button(
+                                BTN_NAV_RESTORE_DEFAULTS,
+                                ButtonDesc::new(Rect::ZERO, strings.nav_restore_preset_defaults)
+                                    .compact()
+                                    .with_variant(ButtonVariant::Subtle),
+                            );
+                        });
+                    }
+
+                    card.row_wrap(NODE_NAV_ADV_ROW, 6.0, |row| {
+                        row.button(
+                            BTN_NAV_INVERT_Y,
+                            ButtonDesc::toggle_button(
+                                strings.nav_advanced_invert_y,
+                                state.viewport.navigation.invert_y,
+                            )
+                            .compact(),
+                        );
+                        row.button(
+                            BTN_NAV_INERTIA,
+                            ButtonDesc::toggle_button(
+                                strings.nav_advanced_inertia,
+                                state.viewport.navigation.inertia_enabled,
+                            )
+                            .compact(),
+                        );
+                        row.button(
+                            BTN_NAV_DRS,
+                            ButtonDesc::toggle_button(
+                                strings.nav_advanced_drs,
+                                state.viewport.navigation.adaptive_resolution.enabled,
+                            )
+                            .compact(),
+                        );
+                    });
+
+                    card.row_wrap(NODE_ANIM_ROW, 6.0, |row| {
+                        row.button(
+                            BTN_TOGGLE_ANIM,
+                            ButtonDesc::toggle_button(
+                                strings.btn_vertex_anim,
+                                state.animate_vertices,
+                            )
+                            .compact(),
+                        );
+                        row.button(
+                            BTN_TOGGLE_TURNTABLE,
+                            ButtonDesc::toggle_button(
+                                strings.btn_turntable,
+                                state.viewport.turntable_enabled,
+                            )
+                            .compact(),
+                        );
+                    });
+                });
+
+                col.container(NODE_INSP_CARD_UPDATES, card_desc(), |card| {
+                    card.text_primary(
+                        NODE_INSP_CARD_UPDATES + 1,
+                        strings.inspector_section_updates,
+                        12.5,
+                        600,
                     );
+                    if state.update_ui.phase == UpdateUiPhase::Failed {
+                        card.text_wrap_colored(
+                            NODE_UPDATE_STATUS,
+                            state.update_ui.status_line.as_str(),
+                            status_style.clone(),
+                            Token::ERROR,
+                        );
+                    } else {
+                        card.text_muted_wrap(
+                            NODE_UPDATE_STATUS,
+                            state.update_ui.status_line.as_str(),
+                            status_style,
+                        );
+                    }
+                    card.row_wrap(NODE_UPDATE_ROW, 6.0, |row| {
+                        if state.update_ui.phase != UpdateUiPhase::Checking {
+                            row.button(
+                                BTN_UPDATE_PRIMARY,
+                                ButtonDesc::new(Rect::ZERO, state.update_ui.primary_label.as_str())
+                                    .compact()
+                                    .with_variant(ButtonVariant::Primary),
+                            );
+                        }
+                        if let Some(secondary) = &state.update_ui.secondary_label {
+                            row.button(
+                                BTN_UPDATE_SECONDARY,
+                                ButtonDesc::new(Rect::ZERO, secondary.as_str())
+                                    .compact()
+                                    .with_variant(ButtonVariant::Secondary),
+                            );
+                        }
+                        if let Some(cancel) = &state.update_ui.cancel_label {
+                            row.button(
+                                BTN_UPDATE_CANCEL,
+                                ButtonDesc::new(Rect::ZERO, cancel.as_str())
+                                    .compact()
+                                    .with_variant(ButtonVariant::Subtle),
+                            );
+                        }
+                    });
                 });
             }
         }
@@ -1560,6 +1676,7 @@ impl Application for ShowcaseApp {
             inspector_open: false,
             inspector_tab: InspectorTab::SceneUpdates,
             shading_picker_open: false,
+            scene_picker_open: false,
             shortcut_help_open: false,
             active_notice: ActiveNoticeState::new(),
             nav_confirm: NavPresetConfirmModel::new(),
@@ -2069,8 +2186,9 @@ impl Application for ShowcaseApp {
                     .settings
                     .view_config(shell.ctx.theme == ThemeKind::Dark);
                 let mut view_state_snapshot = state.settings.controller().view_state().clone();
+                let host_shadow_res = self.host.diagnostics().last_shadow_resolution;
                 let mut hooks = Viewport3DSettingsHooks {
-                    snapshot: state.viewport_settings_snapshot(),
+                    snapshot: state.viewport_settings_snapshot(host_shadow_res),
                     locale,
                 };
                 let body_desc = RawNodeDesc::container()
@@ -2248,9 +2366,24 @@ impl Application for ShowcaseApp {
 
                             if state.debug_inspector_open {
                                 let mut panel_snapshot = state.debug_inspector_panel.clone();
+                                panel_snapshot.labels = strings.debug_inspector_labels();
+                                let layer_names = [
+                                    strings.debug_layer_pbr_colonnade,
+                                    strings.debug_layer_toon_face,
+                                    strings.debug_layer_toon_cloth,
+                                    strings.debug_layer_extra,
+                                ];
+                                for (idx, toggle) in
+                                    panel_snapshot.layer_toggles.iter_mut().enumerate()
+                                {
+                                    if let Some(name) = layer_names.get(idx) {
+                                        toggle.label = String::from(*name);
+                                    }
+                                }
                                 panel_snapshot.sync_from_host(&self.host);
+                                let panel_w = unbound_3d_ui::DEBUG_INSPECTOR_DEFAULT_WIDTH;
                                 let panel_h = panel_snapshot
-                                    .compute_layout(Rect::new(0.0, 0.0, 280.0, 420.0))
+                                    .compute_layout(Rect::new(0.0, 0.0, panel_w, 420.0))
                                     .content_height
                                     .clamp(160.0, 520.0);
                                 mount_custom_3d_widget(
@@ -2261,7 +2394,7 @@ impl Application for ShowcaseApp {
                                         let panel_rect = Rect::new(
                                             emit_ctx.rect.origin.x + 12.0,
                                             emit_ctx.rect.origin.y + 60.0,
-                                            280.0,
+                                            panel_w,
                                             panel_h,
                                         );
                                         let mut desc = panel_snapshot.clone();
@@ -2282,11 +2415,13 @@ impl Application for ShowcaseApp {
                     );
                 });
 
-                let top_bar_x = if is_narrow {
-                    SAFE_MARGIN_PX
-                } else {
-                    (state.last_window_size.x * 0.5 - 260.0).max(SAFE_MARGIN_PX)
-                };
+                let top_bar_x = SAFE_MARGIN_PX;
+                let active_scene_label = format!(
+                    "{}: {} \u{25be}",
+                    strings.top_bar_scene_label,
+                    state.preset.label_for_locale(locale)
+                );
+                let active_shading_label = format!("{} \u{25be}", state.shading_label());
                 ui.floating_surface(
                     NODE_TOP_BAR,
                     FloatingSurfaceDesc::compact_toolbar(Vec2::new(
@@ -2295,71 +2430,18 @@ impl Application for ShowcaseApp {
                     )),
                     |bar| {
                         bar.button(
+                            BTN_TOP_SCENE_PICKER,
+                            ButtonDesc::toggle_button(active_scene_label, state.scene_picker_open)
+                                .compact(),
+                        );
+                        bar.button(
                             BTN_TOP_SHADING_TRIGGER,
                             ButtonDesc::toggle_button(
-                                state.shading_label(),
+                                active_shading_label,
                                 state.shading_picker_open,
                             )
                             .compact(),
                         );
-                        if !is_narrow {
-                            bar.button(
-                                BTN_TOP_PRESET_TORUS,
-                                ButtonDesc::toggle_button(
-                                    GeometryPreset::TorusKnot.label_for_locale(locale),
-                                    state.preset == GeometryPreset::TorusKnot,
-                                )
-                                .compact(),
-                            );
-                            bar.button(
-                                BTN_TOP_PRESET_SPHERE,
-                                ButtonDesc::toggle_button(
-                                    GeometryPreset::UvSphere.label_for_locale(locale),
-                                    state.preset == GeometryPreset::UvSphere,
-                                )
-                                .compact(),
-                            );
-                            bar.button(
-                                BTN_TOP_PRESET_CUBE,
-                                ButtonDesc::toggle_button(
-                                    GeometryPreset::BeveledCube.label_for_locale(locale),
-                                    state.preset == GeometryPreset::BeveledCube,
-                                )
-                                .compact(),
-                            );
-                            bar.button(
-                                BTN_TOP_PRESET_LOOKDEV,
-                                ButtonDesc::toggle_button(
-                                    GeometryPreset::LookDevR1.label_for_locale(locale),
-                                    state.preset == GeometryPreset::LookDevR1,
-                                )
-                                .compact(),
-                            );
-                            bar.button(
-                                BTN_TOP_PRESET_LOOKDEV_R2,
-                                ButtonDesc::toggle_button(
-                                    GeometryPreset::LookDevR2.label_for_locale(locale),
-                                    state.preset == GeometryPreset::LookDevR2,
-                                )
-                                .compact(),
-                            );
-                            bar.button(
-                                BTN_TOP_PRESET_MIXED_LOOKDEV,
-                                ButtonDesc::toggle_button(
-                                    GeometryPreset::MixedStyleLookDev.label_for_locale(locale),
-                                    state.preset == GeometryPreset::MixedStyleLookDev,
-                                )
-                                .compact(),
-                            );
-                            bar.button(
-                                BTN_TOP_DEBUG_INSPECTOR,
-                                ButtonDesc::toggle_button(
-                                    strings.settings_item_debug_inspector,
-                                    state.debug_inspector_open,
-                                )
-                                .compact(),
-                            );
-                        }
                         bar.button(
                             BTN_TOP_RESET_CAM,
                             ButtonDesc::new(Rect::ZERO, strings.tb_reset_camera)
@@ -2386,6 +2468,16 @@ impl Application for ShowcaseApp {
                                     ButtonVariant::Subtle
                                 }),
                         );
+                        if !is_narrow {
+                            bar.button(
+                                BTN_TOP_DEBUG_INSPECTOR,
+                                ButtonDesc::toggle_button(
+                                    strings.top_bar_debug_panel,
+                                    state.debug_inspector_open,
+                                )
+                                .compact(),
+                            );
+                        }
                         bar.button(
                             BTN_TOP_INSPECTOR_TOGGLE,
                             ButtonDesc::toggle_button(
@@ -2407,6 +2499,38 @@ impl Application for ShowcaseApp {
                         }
                     },
                 );
+
+                if state.scene_picker_open {
+                    ui.floating_surface(
+                        NODE_TOP_SCENE_POPUP,
+                        FloatingSurfaceDesc::column(Vec2::new(
+                            top_bar_x,
+                            TITLE_BAR_HEIGHT + SHADING_POPUP_Y_PX,
+                        )),
+                        |pop| {
+                            for (btn_key, preset) in [
+                                (BTN_TOP_PRESET_TORUS, GeometryPreset::TorusKnot),
+                                (BTN_TOP_PRESET_SPHERE, GeometryPreset::UvSphere),
+                                (BTN_TOP_PRESET_CUBE, GeometryPreset::BeveledCube),
+                                (BTN_TOP_PRESET_LOOKDEV, GeometryPreset::LookDevR1),
+                                (BTN_TOP_PRESET_LOOKDEV_R2, GeometryPreset::LookDevR2),
+                                (
+                                    BTN_TOP_PRESET_MIXED_LOOKDEV,
+                                    GeometryPreset::MixedStyleLookDev,
+                                ),
+                            ] {
+                                pop.button(
+                                    btn_key,
+                                    ButtonDesc::toggle_button(
+                                        preset.label_for_locale(locale),
+                                        state.preset == preset,
+                                    )
+                                    .compact(),
+                                );
+                            }
+                        },
+                    );
+                }
 
                 if state.shading_picker_open {
                     ui.floating_surface(

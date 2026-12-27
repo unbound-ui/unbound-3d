@@ -67,12 +67,12 @@ impl GeometryPreset {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::TorusKnot => "TorusKnot",
+            Self::TorusKnot => "Torus Knot",
             Self::UvSphere => "UV Sphere",
-            Self::BeveledCube => "BeveledCube",
-            Self::LookDevR1 => "LookDev Studio",
-            Self::LookDevR2 => "LookDev R2",
-            Self::MixedStyleLookDev => "R3 LookDev",
+            Self::BeveledCube => "Beveled Cube",
+            Self::LookDevR1 => "Studio Stage",
+            Self::LookDevR2 => "Atmosphere Stage",
+            Self::MixedStyleLookDev => "Stylized Gallery",
         }
     }
 

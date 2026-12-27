@@ -2,8 +2,8 @@ include!(concat!(env!("OUT_DIR"), "/i18n_generated.rs"));
 
 use unbound_3d_core::{CullMode, DebugShadingMode, RenderQualityTier, UpAxis};
 use unbound_3d_ui::{
-    LightDirectionPad3DLabels, Viewport3DCameraInspectorLabels, Viewport3DNavigationPreset,
-    Viewport3DStatsOverlayLabels, Viewport3DToolbarLabels,
+    LightDirectionPad3DLabels, Viewport3DCameraInspectorLabels, Viewport3DDebugInspectorLabels,
+    Viewport3DNavigationPreset, Viewport3DStatsOverlayLabels, Viewport3DToolbarLabels,
 };
 use unbound_i18n::Locale;
 
@@ -158,6 +158,25 @@ impl SandboxStrings {
         match axis {
             UpAxis::YUp => self.cam_y_up,
             UpAxis::ZUp => self.cam_z_up,
+        }
+    }
+
+    #[must_use]
+    pub const fn debug_inspector_labels(self) -> Viewport3DDebugInspectorLabels<'static> {
+        Viewport3DDebugInspectorLabels {
+            title: self.debug_panel_title,
+            pass_buffer: self.debug_panel_pass_buffer,
+            beauty: self.debug_panel_beauty,
+            capture: self.debug_panel_capture,
+            layers: self.debug_panel_layers,
+            layers_all: self.debug_panel_layers_all,
+            shader_reload: self.debug_panel_shader_reload,
+            reload_now: self.debug_panel_reload_now,
+            no_diagnostics: self.debug_panel_no_diagnostics,
+            badge_idle: self.debug_panel_badge_idle,
+            badge_compiling: self.debug_panel_badge_compiling,
+            badge_ok: self.debug_panel_badge_ok,
+            badge_error: self.debug_panel_badge_error,
         }
     }
 
@@ -617,6 +636,145 @@ mod tests {
                 assert_ne!(cam.clip_clamp_near_warning, en.cam_clip_clamp_near_warning);
                 assert_ne!(cam.clip_clamp_far_warning, en.cam_clip_clamp_far_warning);
                 assert_ne!(s.cull_mode_label(CullMode::Back), en.cull_mode_back);
+            }
+        }
+    }
+
+    #[test]
+    fn debug_inspector_and_settings_strings_cover_all_seven_locales() {
+        let en = SandboxStrings::for_locale(Locale::EnUs);
+        for locale in Locale::ALL {
+            let s = SandboxStrings::for_locale(locale);
+            let dbg = s.debug_inspector_labels();
+            for value in [
+                dbg.title,
+                dbg.pass_buffer,
+                dbg.beauty,
+                dbg.capture,
+                dbg.layers,
+                dbg.layers_all,
+                dbg.shader_reload,
+                dbg.reload_now,
+                dbg.no_diagnostics,
+                dbg.badge_idle,
+                dbg.badge_compiling,
+                dbg.badge_ok,
+                dbg.badge_error,
+                s.debug_layer_pbr_colonnade,
+                s.debug_layer_toon_face,
+                s.debug_layer_toon_cloth,
+                s.debug_layer_extra,
+                s.settings_sec_rendering,
+                s.settings_sec_viewport,
+                s.settings_sec_camera,
+                s.settings_sec_atmosphere,
+                s.settings_item_anti_aliasing,
+                s.top_bar_scene_label,
+                s.top_bar_debug_panel,
+                s.inspector_section_diagnostics,
+                s.inspector_section_scenes,
+                s.inspector_section_rendering,
+                s.inspector_section_navigation,
+                s.inspector_section_updates,
+            ] {
+                assert!(!value.is_empty(), "empty localized value for {locale:?}");
+            }
+            let tier_desc = s.fmt_settings_desc_quality_tier(2048);
+            assert!(tier_desc.contains("2048"));
+            if locale != Locale::EnUs {
+                assert_ne!(dbg.title, en.debug_panel_title);
+                assert_ne!(dbg.beauty, en.debug_panel_beauty);
+                assert_ne!(dbg.layers, en.debug_panel_layers);
+                assert_ne!(s.settings_sec_rendering, en.settings_sec_rendering);
+                assert_ne!(s.top_bar_scene_label, en.top_bar_scene_label);
+            }
+        }
+    }
+
+    #[test]
+    fn user_visible_copy_contains_zero_internal_codenames() {
+        let forbidden = ["R1", "R2", "R3", "R5", "LookDev", "GTAO", "AABB"];
+        let contains_forbidden = |text: &str| -> Option<&'static str> {
+            let upper = text.to_ascii_uppercase();
+            forbidden
+                .iter()
+                .copied()
+                .find(|token| upper.contains(&token.to_ascii_uppercase()))
+        };
+
+        let default_tb = unbound_3d_ui::Viewport3DToolbarLabels::default();
+        assert_eq!(contains_forbidden(default_tb.aabb), None);
+        let default_dbg = unbound_3d_ui::Viewport3DDebugInspectorLabels::default();
+        assert_eq!(contains_forbidden(default_dbg.title), None);
+
+        for preset in crate::scenes::GeometryPreset::ALL {
+            assert_eq!(
+                contains_forbidden(preset.label()),
+                None,
+                "preset fallback label leaked codename: {}",
+                preset.label()
+            );
+        }
+
+        for locale in Locale::ALL {
+            let s = SandboxStrings::for_locale(locale);
+            let strings_to_check = [
+                s.app_title,
+                s.viewport_alt,
+                s.preset_torus_knot,
+                s.preset_uv_sphere,
+                s.preset_beveled_cube,
+                s.preset_lookdev_r1,
+                s.preset_lookdev_r2,
+                s.preset_mixed_style_lookdev,
+                s.tb_aabb,
+                s.settings_module_viewport_3d,
+                s.settings_module_viewport_3d_desc,
+                s.settings_item_quality_tier,
+                s.settings_item_shadows,
+                s.settings_item_ground_grid,
+                s.settings_item_aabb,
+                s.settings_item_up_axis,
+                s.settings_item_nav_preset,
+                s.settings_item_turntable,
+                s.settings_item_debug_inspector,
+                s.settings_item_mixed_lookdev,
+                s.settings_item_anti_aliasing,
+                s.settings_item_r2_gtao,
+                s.settings_item_r2_height_fog,
+                s.settings_item_r2_refraction,
+                s.settings_item_r2_motion_vectors,
+                s.settings_item_r2_aa_off,
+                s.settings_item_r2_aa_fxaa,
+                s.settings_item_r2_aa_smaa,
+                s.settings_desc_shadows,
+                s.settings_desc_ground_grid,
+                s.settings_desc_aabb,
+                s.settings_desc_up_axis,
+                s.settings_desc_nav_preset,
+                s.settings_desc_turntable,
+                s.settings_desc_debug_inspector,
+                s.settings_desc_mixed_lookdev,
+                s.settings_desc_anti_aliasing,
+                s.settings_desc_r2_gtao,
+                s.settings_desc_r2_height_fog,
+                s.settings_desc_r2_refraction,
+                s.settings_desc_r2_motion_vectors,
+                s.debug_panel_title,
+                s.debug_panel_pass_buffer,
+                s.debug_panel_beauty,
+                s.debug_panel_layers,
+                s.debug_layer_pbr_colonnade,
+                s.debug_layer_toon_face,
+                s.debug_layer_toon_cloth,
+                s.debug_layer_extra,
+            ];
+            for text in strings_to_check {
+                assert_eq!(
+                    contains_forbidden(text),
+                    None,
+                    "codename leaked in {locale:?}: {text}"
+                );
             }
         }
     }
