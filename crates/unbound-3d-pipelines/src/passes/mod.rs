@@ -18,6 +18,8 @@ pub mod hiz_occlusion_cull;
 mod hiz_occlusion_cull_spv;
 pub mod hiz_pyramid;
 mod hiz_pyramid_spv;
+pub mod main_pbr_mdi;
+mod main_pbr_mdi_spv;
 pub mod motion_vectors;
 pub mod reflection_probe;
 pub mod scene_snapshot;
@@ -132,6 +134,13 @@ pub use hiz_occlusion_cull::{
 pub use hiz_pyramid::{
     HIZ_WORKGROUP_SIZE, HiZPyramidConfig, HiZPyramidOutputs, HiZPyramidPart,
     compute_hiz_full_mip_levels, compute_hiz_mip_extents, downsample_hiz_min_cpu,
+};
+pub use main_pbr_mdi::{
+    BINDLESS_PBR_MAT_FLAG_ALPHA_MASK, BINDLESS_PBR_MAT_FLAG_DOUBLE_SIDED,
+    BINDLESS_PBR_MAT_FLAG_UNLIT, BindlessPbrFrameGlobalsGpu, BindlessPbrMaterialGpu,
+    INVALID_MAIN_PBR_MDI_HANDLE, MainPbrMdiBindings, MainPbrMdiConfig, MainPbrMdiOutputs,
+    MainPbrMdiPart, MainPbrMdiPushConstants, MainPbrMdiTarget, main_pbr_mdi_vertex_layout,
+    pbr_bindless_mdi_frag_spv, pbr_bindless_mdi_vert_spv,
 };
 pub use motion_vectors::{
     DynamicMotionDraw, MotionVectorDynamicInstanceGpu, MotionVectorsConfig,
