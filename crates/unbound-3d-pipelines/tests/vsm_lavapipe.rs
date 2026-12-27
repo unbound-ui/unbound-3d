@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use ash::vk;
 use glam::{Mat4, Vec3, Vec4};
 use unbound_3d_pipelines::shadow_cascades::vsm::{
@@ -640,5 +642,544 @@ fn vsm_virtual_page_table_caching_and_dirty_raster_zero_vvl_lavapipe() {
     harness.assert_zero_vvl_errors(
         "vsm_virtual_page_table_caching_and_dirty_raster_zero_vvl_lavapipe",
     );
+    let _ = harness.destroy_device_and_assert_clean();
+}
+
+struct TestSceneBuffers {
+    depth_image: GpuImage,
+    pos_buf: GpuBuffer,
+    model_buf: GpuBuffer,
+    idx_buf: GpuBuffer,
+    geometry: VsmGeometryInput,
+}
+
+impl TestSceneBuffers {
+    fn new(ctx: &DeviceContext, depth_w: u32, depth_h: u32) -> Self {
+        let depth_image = GpuImage::new(
+            ctx,
+            ImageDesc {
+                width: depth_w,
+                height: depth_h,
+                mip_levels: 1,
+                array_layers: 1,
+                samples: vk::SampleCountFlags::TYPE_1,
+                format: vk::Format::R32_SFLOAT,
+                usage: vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                view_type: vk::ImageViewType::TYPE_2D,
+                flags: vk::ImageCreateFlags::empty(),
+                aspect: vk::ImageAspectFlags::COLOR,
+            },
+        )
+        .expect("create synthetic main depth image");
+
+        let positions: [[f32; 4]; 8] = [
+            [-6.0, 0.0, -6.0, 1.0],
+            [6.0, 0.0, -6.0, 1.0],
+            [6.0, 0.0, 6.0, 1.0],
+            [-6.0, 0.0, 6.0, 1.0],
+            [-2.0, 2.0, -2.0, 1.0],
+            [2.0, 2.0, -2.0, 1.0],
+            [2.0, 2.0, 2.0, 1.0],
+            [-2.0, 2.0, 2.0, 1.0],
+        ];
+        let indices: [u32; 12] = [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
+        let models: [[[f32; 4]; 4]; 1] = [Mat4::IDENTITY.to_cols_array_2d()];
+        let host_props =
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+
+        let pos_buf = GpuBuffer::new(
+            ctx,
+            std::mem::size_of_val(&positions) as u64,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            host_props,
+        )
+        .expect("create positions buffer");
+        pos_buf
+            .write_bytes(&ctx.device, bytemuck::cast_slice(&positions))
+            .expect("upload positions");
+
+        let model_buf = GpuBuffer::new(
+            ctx,
+            std::mem::size_of_val(&models) as u64,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            host_props,
+        )
+        .expect("create models buffer");
+        model_buf
+            .write_bytes(&ctx.device, bytemuck::cast_slice(&models))
+            .expect("upload models");
+
+        let idx_buf = GpuBuffer::new(
+            ctx,
+            std::mem::size_of_val(&indices) as u64,
+            vk::BufferUsageFlags::INDEX_BUFFER,
+            host_props,
+        )
+        .expect("create index buffer");
+        idx_buf
+            .write_bytes(&ctx.device, bytemuck::cast_slice(&indices))
+            .expect("upload indices");
+
+        let geometry = VsmGeometryInput {
+            positions_buffer: pos_buf.buffer,
+            positions_size: std::mem::size_of_val(&positions) as u64,
+            models_buffer: model_buf.buffer,
+            models_size: std::mem::size_of_val(&models) as u64,
+            index_buffer: idx_buf.buffer,
+            index_count: indices.len() as u32,
+            index_type: vk::IndexType::UINT32,
+            mesh_instance_count: 1,
+        };
+
+        Self {
+            depth_image,
+            pos_buf,
+            model_buf,
+            idx_buf,
+            geometry,
+        }
+    }
+
+    fn destroy(&mut self, device: &ash::Device) {
+        self.idx_buf.destroy(device);
+        self.model_buf.destroy(device);
+        self.pos_buf.destroy(device);
+        self.depth_image.destroy(device);
+    }
+}
+
+#[test]
+fn vsm_dirty_budget_overflow_does_not_pollute_static_cache_and_recovers_next_frame() {
+    let harness_cfg = VvlHarnessConfig::new("unbound-3d-r8-fix1-vsm-budget-overflow");
+    let Some(harness) = VvlLavapipeHarness::try_new(harness_cfg) else {
+        return;
+    };
+    let ctx = harness.device_context().clone();
+    let command_pool = harness.command_pool();
+
+    let vsm_cfg = VsmPageTableConfig {
+        page_size: 32,
+        page_table_dim: 8,
+        sun_clipmap_levels: 2,
+        max_local_lights: 1,
+        physical_pool_pages_x: 8,
+        physical_pool_pages_y: 8,
+        max_dirty_pages_per_frame: 2,
+        clipmap_base_world_extent: 8.0,
+        clipmap_depth_range: 64.0,
+        reverse_z: false,
+    };
+    let mut vsm = VsmPart::new(&ctx, vsm_cfg).expect("create VsmPart");
+
+    let depth_w = 64_u32;
+    let depth_h = 64_u32;
+    let mut scene = TestSceneBuffers::new(&ctx, depth_w, depth_h);
+
+    let cam_vp = build_camera_view_proj(Vec3::new(-1.0, 5.0, 5.5), Vec3::new(-1.0, 0.0, 0.0), 1.0);
+    let cam_inv_vp = cam_vp.inverse();
+    let depth_pixels = synthesize_ground_depth_f32(depth_w, depth_h, cam_vp, cam_inv_vp, 3.5);
+    upload_depth_image(&ctx, command_pool, &scene.depth_image, true, &depth_pixels);
+
+    let sun_dir = Vec3::new(0.25, -1.0, 0.2).normalize();
+    let local_spot = VsmLocalLightView::spot_light(
+        1,
+        2,
+        Vec3::new(2.5, 6.0, 2.5),
+        Vec3::ZERO,
+        75.0_f32.to_radians(),
+        (0.5, 30.0),
+        false,
+    );
+    let local_lights = [local_spot];
+    let frame_input = VsmFrameInput {
+        camera_inv_view_proj: cam_inv_vp,
+        depth_image_view: scene.depth_image.view,
+        depth_width: depth_w,
+        depth_height: depth_h,
+        sun_direction: sun_dir,
+        sun_focus_center: Vec3::ZERO,
+        local_lights: &local_lights,
+        geometry: scene.geometry,
+        force_invalidate_all: false,
+    };
+
+    vsm.prepare_frame(&ctx.device, &frame_input)
+        .expect("prepare frame 1");
+    submit_one_time(&ctx, command_pool, |cmd| {
+        vsm.record_commands(&ctx.device, cmd, &frame_input);
+        Ok(())
+    })
+    .expect("execute frame 1");
+
+    let stats1 = vsm.read_stats(&ctx.device).expect("read frame 1 stats");
+    assert!(
+        stats1.requested_pages > 2,
+        "test requires more requested pages than budget=2, got {stats1:?}"
+    );
+    assert_eq!(stats1.dirty_pages, 2, "frame 1 must cap dirty pages at 2");
+    assert_eq!(
+        stats1.dropped_pages,
+        stats1.requested_pages - 2,
+        "frame 1 must report exact dropped count: {stats1:?}"
+    );
+    let pt1 = readback_page_table(&ctx, command_pool, vsm.page_table_image());
+    let cached1 = pt1
+        .iter()
+        .filter(|e| e.is_allocated() && e.is_static_cached())
+        .count() as u32;
+    let allocated1 = pt1.iter().filter(|e| e.is_allocated()).count() as u32;
+    assert_eq!(
+        cached1, 2,
+        "dropped pages must NOT be marked STATIC_CACHED: {stats1:?}"
+    );
+    assert_eq!(
+        allocated1, 2,
+        "dropped newly-allocated pages must roll back ALLOCATED: {stats1:?}"
+    );
+
+    vsm.prepare_frame(&ctx.device, &frame_input)
+        .expect("prepare frame 2");
+    submit_one_time(&ctx, command_pool, |cmd| {
+        vsm.record_commands(&ctx.device, cmd, &frame_input);
+        Ok(())
+    })
+    .expect("execute frame 2");
+
+    let stats2 = vsm.read_stats(&ctx.device).expect("read frame 2 stats");
+    assert_eq!(
+        stats2.cached_hit_pages, 2,
+        "frame 2 must reuse the 2 pages rasterized in frame 1: {stats2:?}"
+    );
+    assert!(
+        stats2.dirty_pages > 0 && stats2.dirty_pages <= 2,
+        "frame 2 must retry and rasterize previously dropped pages: {stats2:?}"
+    );
+    let pt2 = readback_page_table(&ctx, command_pool, vsm.page_table_image());
+    let cached2 = pt2
+        .iter()
+        .filter(|e| e.is_allocated() && e.is_static_cached())
+        .count() as u32;
+    assert_eq!(
+        cached2,
+        2 + stats2.dirty_pages,
+        "frame 2 cached page count must grow by newly rasterized pages"
+    );
+
+    let max_iters = stats1.requested_pages.div_ceil(2) + 2;
+    let mut converged = false;
+    for _ in 0..max_iters {
+        vsm.prepare_frame(&ctx.device, &frame_input)
+            .expect("prepare convergence frame");
+        submit_one_time(&ctx, command_pool, |cmd| {
+            vsm.record_commands(&ctx.device, cmd, &frame_input);
+            Ok(())
+        })
+        .expect("execute convergence frame");
+        let stats = vsm.read_stats(&ctx.device).expect("read convergence stats");
+        if stats.dirty_pages == 0
+            && stats.dropped_pages == 0
+            && stats.cached_hit_pages == stats1.requested_pages
+        {
+            converged = true;
+            break;
+        }
+    }
+    assert!(
+        converged,
+        "stationary scene must eventually rasterize all {} pages under budget=2 without permanent cache pollution",
+        stats1.requested_pages
+    );
+
+    // SAFETY: wait for all submitted work before destroying Vulkan resources.
+    unsafe {
+        let _ = ctx.device.device_wait_idle();
+    }
+    vsm.destroy(&ctx.device);
+    scene.destroy(&ctx.device);
+
+    harness.assert_zero_vvl_errors(
+        "vsm_dirty_budget_overflow_does_not_pollute_static_cache_and_recovers_next_frame",
+    );
+    let _ = harness.destroy_device_and_assert_clean();
+}
+
+#[test]
+fn vsm_working_set_pressure_no_duplicate_physical_slots_or_resurrection() {
+    let harness_cfg = VvlHarnessConfig::new("unbound-3d-r8-fix1-vsm-working-set-pressure");
+    let Some(harness) = VvlLavapipeHarness::try_new(harness_cfg) else {
+        return;
+    };
+    let ctx = harness.device_context().clone();
+    let command_pool = harness.command_pool();
+
+    let vsm_cfg = VsmPageTableConfig {
+        page_size: 32,
+        page_table_dim: 8,
+        sun_clipmap_levels: 2,
+        max_local_lights: 1,
+        physical_pool_pages_x: 3,
+        physical_pool_pages_y: 3,
+        max_dirty_pages_per_frame: 64,
+        clipmap_base_world_extent: 8.0,
+        clipmap_depth_range: 64.0,
+        reverse_z: false,
+    };
+    let pool_cap = vsm_cfg.physical_page_capacity() as usize;
+    let mut vsm = VsmPart::new(&ctx, vsm_cfg).expect("create VsmPart");
+
+    let depth_w = 64_u32;
+    let depth_h = 64_u32;
+    let mut scene = TestSceneBuffers::new(&ctx, depth_w, depth_h);
+
+    let sun_dir = Vec3::new(0.25, -1.0, 0.2).normalize();
+    let local_spot = VsmLocalLightView::spot_light(
+        1,
+        2,
+        Vec3::new(2.5, 6.0, 2.5),
+        Vec3::ZERO,
+        75.0_f32.to_radians(),
+        (0.5, 30.0),
+        false,
+    );
+    let local_lights = [local_spot];
+
+    let camera_targets = [
+        Vec3::new(-3.0, 0.0, -2.0),
+        Vec3::new(3.0, 0.0, 2.0),
+        Vec3::new(-2.5, 0.0, 2.5),
+        Vec3::new(2.5, 0.0, -2.5),
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(-3.0, 0.0, -2.0),
+    ];
+
+    let mut total_evicted = 0_u32;
+    for (idx, target) in camera_targets.iter().copied().enumerate() {
+        let eye = target + Vec3::new(0.0, 4.5, 4.5);
+        let cam_vp = build_camera_view_proj(eye, target, 1.0);
+        let cam_inv_vp = cam_vp.inverse();
+        let depth_pixels = synthesize_ground_depth_f32(depth_w, depth_h, cam_vp, cam_inv_vp, 5.5);
+        upload_depth_image(
+            &ctx,
+            command_pool,
+            &scene.depth_image,
+            idx == 0,
+            &depth_pixels,
+        );
+
+        let frame_input = VsmFrameInput {
+            camera_inv_view_proj: cam_inv_vp,
+            depth_image_view: scene.depth_image.view,
+            depth_width: depth_w,
+            depth_height: depth_h,
+            sun_direction: sun_dir,
+            sun_focus_center: Vec3::ZERO,
+            local_lights: &local_lights,
+            geometry: scene.geometry,
+            force_invalidate_all: false,
+        };
+        vsm.prepare_frame(&ctx.device, &frame_input)
+            .expect("prepare pressure frame");
+        submit_one_time(&ctx, command_pool, |cmd| {
+            vsm.record_commands(&ctx.device, cmd, &frame_input);
+            Ok(())
+        })
+        .expect("execute pressure frame");
+
+        let stats = vsm.read_stats(&ctx.device).expect("read pressure stats");
+        total_evicted = total_evicted.saturating_add(stats.evicted_pages);
+        assert_eq!(
+            stats.cached_hit_pages + stats.dirty_pages + stats.dropped_pages,
+            stats.requested_pages,
+            "frame {idx}: page accounting must be exact: {stats:?}"
+        );
+
+        let pt = readback_page_table(&ctx, command_pool, vsm.page_table_image());
+        let mut used_slots: HashSet<(u16, u16)> = HashSet::new();
+        let mut allocated_count = 0_usize;
+        for entry in &pt {
+            assert!(
+                !entry.is_requested(),
+                "frame {idx}: no page may retain stale REQUESTED bit after Pass A+B"
+            );
+            if entry.is_allocated() {
+                allocated_count += 1;
+                let coords = entry.physical_page_coords();
+                assert!(
+                    u32::from(coords.0) < vsm_cfg.physical_pool_pages_x
+                        && u32::from(coords.1) < vsm_cfg.physical_pool_pages_y,
+                    "frame {idx}: physical slot out of bounds: {coords:?}"
+                );
+                assert!(
+                    used_slots.insert(coords),
+                    "frame {idx}: duplicate physical slot mapping detected at {coords:?}"
+                );
+            }
+        }
+        assert!(
+            allocated_count <= pool_cap,
+            "frame {idx}: allocated pages {allocated_count} exceeded pool capacity {pool_cap}"
+        );
+    }
+
+    assert!(
+        total_evicted > 0,
+        "working set pressure test must trigger cold page eviction and slot reuse"
+    );
+
+    // SAFETY: wait for all submitted work before destroying Vulkan resources.
+    unsafe {
+        let _ = ctx.device.device_wait_idle();
+    }
+    vsm.destroy(&ctx.device);
+    scene.destroy(&ctx.device);
+
+    harness.assert_zero_vvl_errors(
+        "vsm_working_set_pressure_no_duplicate_physical_slots_or_resurrection",
+    );
+    let _ = harness.destroy_device_and_assert_clean();
+}
+
+#[test]
+fn vsm_multiframe_in_flight_recording_zero_vvl_lavapipe() {
+    let harness_cfg = VvlHarnessConfig::new("unbound-3d-r8-fix1-vsm-multiframe");
+    let Some(harness) = VvlLavapipeHarness::try_new(harness_cfg) else {
+        return;
+    };
+    let ctx = harness.device_context().clone();
+    let command_pool = harness.command_pool();
+
+    let cache_info = vk::PipelineCacheCreateInfo::default();
+    // SAFETY: cache_info is a valid empty PipelineCacheCreateInfo on ctx.device.
+    let pipeline_cache = unsafe {
+        ctx.device
+            .create_pipeline_cache(&cache_info, None)
+            .expect("create pipeline cache")
+    };
+
+    let vsm_cfg = VsmPageTableConfig {
+        page_size: 32,
+        page_table_dim: 8,
+        sun_clipmap_levels: 2,
+        max_local_lights: 1,
+        physical_pool_pages_x: 8,
+        physical_pool_pages_y: 8,
+        max_dirty_pages_per_frame: 64,
+        clipmap_base_world_extent: 8.0,
+        clipmap_depth_range: 64.0,
+        reverse_z: false,
+    };
+    let mut vsm =
+        VsmPart::with_pipeline_cache(&ctx, vsm_cfg, pipeline_cache).expect("create VsmPart");
+
+    let depth_w = 64_u32;
+    let depth_h = 64_u32;
+    let mut scene = TestSceneBuffers::new(&ctx, depth_w, depth_h);
+
+    let cam_vp = build_camera_view_proj(Vec3::new(0.0, 5.0, 5.5), Vec3::ZERO, 1.0);
+    let cam_inv_vp = cam_vp.inverse();
+    let depth_pixels = synthesize_ground_depth_f32(depth_w, depth_h, cam_vp, cam_inv_vp, 4.0);
+    upload_depth_image(&ctx, command_pool, &scene.depth_image, true, &depth_pixels);
+
+    let local_spot = VsmLocalLightView::spot_light(
+        1,
+        2,
+        Vec3::new(2.5, 6.0, 2.5),
+        Vec3::ZERO,
+        75.0_f32.to_radians(),
+        (0.5, 30.0),
+        false,
+    );
+    let local_lights = [local_spot];
+
+    let alloc_info = vk::CommandBufferAllocateInfo::default()
+        .command_pool(command_pool)
+        .level(vk::CommandBufferLevel::PRIMARY)
+        .command_buffer_count(3);
+    // SAFETY: command_pool is valid on ctx.device.
+    let cmds = unsafe {
+        ctx.device
+            .allocate_command_buffers(&alloc_info)
+            .expect("allocate 3 in-flight command buffers")
+    };
+
+    let fence_info = vk::FenceCreateInfo::default();
+    let mut fences = Vec::with_capacity(3);
+    for _ in 0..3 {
+        // SAFETY: fence_info is valid on ctx.device.
+        let fence = unsafe {
+            ctx.device
+                .create_fence(&fence_info, None)
+                .expect("create fence")
+        };
+        fences.push(fence);
+    }
+
+    let sun_dirs = [
+        Vec3::new(0.25, -1.0, 0.2).normalize(),
+        Vec3::new(0.25, -1.0, 0.2).normalize(),
+        Vec3::new(-0.3, -1.0, 0.25).normalize(),
+    ];
+
+    for frame_idx in 0..3 {
+        let frame_input = VsmFrameInput {
+            camera_inv_view_proj: cam_inv_vp,
+            depth_image_view: scene.depth_image.view,
+            depth_width: depth_w,
+            depth_height: depth_h,
+            sun_direction: sun_dirs[frame_idx],
+            sun_focus_center: Vec3::ZERO,
+            local_lights: &local_lights,
+            geometry: scene.geometry,
+            force_invalidate_all: false,
+        };
+        vsm.prepare_frame(&ctx.device, &frame_input)
+            .expect("prepare in-flight frame");
+
+        let cmd = cmds[frame_idx];
+        let begin_info = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        // SAFETY: cmd is a freshly allocated primary command buffer.
+        unsafe {
+            ctx.device
+                .begin_command_buffer(cmd, &begin_info)
+                .expect("begin cmd");
+        }
+        vsm.record_commands(&ctx.device, cmd, &frame_input);
+        // SAFETY: cmd is in recording state.
+        unsafe {
+            ctx.device.end_command_buffer(cmd).expect("end cmd");
+            let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cmd));
+            ctx.device
+                .queue_submit(ctx.graphics_queue, &[submit], fences[frame_idx])
+                .expect("submit in-flight frame");
+        }
+    }
+
+    // SAFETY: all 3 fences were submitted above and are waited to completion.
+    unsafe {
+        ctx.device
+            .wait_for_fences(&fences, true, u64::MAX)
+            .expect("wait for 3 in-flight frames");
+    }
+
+    let stats = vsm.read_stats(&ctx.device).expect("read final frame stats");
+    assert!(
+        stats.requested_pages > 0,
+        "multiframe in-flight recording must process visible pages: {stats:?}"
+    );
+
+    // SAFETY: all submitted work completed before destroying Vulkan handles.
+    unsafe {
+        let _ = ctx.device.device_wait_idle();
+        for fence in fences {
+            ctx.device.destroy_fence(fence, None);
+        }
+        ctx.device.free_command_buffers(command_pool, &cmds);
+        ctx.device.destroy_pipeline_cache(pipeline_cache, None);
+    }
+    vsm.destroy(&ctx.device);
+    scene.destroy(&ctx.device);
+
+    harness.assert_zero_vvl_errors("vsm_multiframe_in_flight_recording_zero_vvl_lavapipe");
     let _ = harness.destroy_device_and_assert_clean();
 }
