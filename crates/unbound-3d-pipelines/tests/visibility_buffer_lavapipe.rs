@@ -9,8 +9,8 @@ use unbound_3d_pipelines::passes::main_pbr_mdi::{
     BindlessPbrFrameGlobalsGpu, BindlessPbrMaterialGpu, INVALID_MAIN_PBR_MDI_HANDLE,
 };
 use unbound_3d_pipelines::passes::visibility_buffer::{
-    GpuClusterCullCounters, GpuClusterCullParams, GpuClusterCullTask, GpuVisibleClusterMeta,
-    VisibilityBufferBindings, VisibilityBufferConfig, VisibilityBufferPart,
+    ClusterCullPart, GpuClusterCullCounters, GpuClusterCullParams, GpuClusterCullTask,
+    GpuVisibleClusterMeta, VisibilityBufferBindings, VisibilityBufferConfig, VisibilityBufferPart,
     extract_frustum_planes_from_view_proj, pack_meshlet_draw_indices, unpack_visbuf_id,
 };
 use unbound_3d_render::math::camera_view_proj;
@@ -255,7 +255,8 @@ fn visibility_buffer_cluster_cull_and_bindless_deferred_shade_zero_vvl_lavapipe(
         cluster_count >= 4,
         "expected subdivided quad to split into multiple meshlets, got {cluster_count}"
     );
-    let cluster_indices = pack_meshlet_draw_indices(&meshlet_out);
+    let cluster_indices =
+        pack_meshlet_draw_indices(&meshlet_out).expect("pack_meshlet_draw_indices");
     assert_eq!(cluster_indices.len(), meshlet_out.triangle_count() * 3);
 
     let cam = CameraState {
@@ -682,6 +683,63 @@ fn visibility_buffer_cluster_cull_and_bindless_deferred_shade_zero_vvl_lavapipe(
 
     harness.assert_zero_vvl_errors(
         "visibility_buffer_cluster_cull_and_bindless_deferred_shade_zero_vvl_lavapipe",
+    );
+    let _ = harness.destroy_device_and_assert_clean();
+}
+
+#[test]
+fn visibility_buffer_with_shared_pipeline_cache_zero_vvl_lavapipe() {
+    let config = VvlHarnessConfig::new("unbound-3d-r8-fix3-visbuf-pipeline-cache")
+        .with_draw_indirect_count(true)
+        .with_multi_draw_indirect(true)
+        .with_shader_draw_parameters(true);
+    let Some(harness) = VvlLavapipeHarness::try_new(config) else {
+        return;
+    };
+    let ctx = harness.device_context().clone();
+    let mut pool = VulkanBindlessPool::new(ctx.clone(), BindlessPoolConfig::standard())
+        .expect("create VulkanBindlessPool");
+
+    let cache_info = vk::PipelineCacheCreateInfo::default();
+    // SAFETY: cache_info is a valid empty PipelineCacheCreateInfo on ctx.device.
+    let pipeline_cache = unsafe {
+        ctx.device
+            .create_pipeline_cache(&cache_info, None)
+            .expect("create shared pipeline cache")
+    };
+
+    let mut cull_part =
+        ClusterCullPart::with_pipeline_cache(&ctx, pool.descriptor_set_layout(), pipeline_cache)
+            .expect("create ClusterCullPart with shared pipeline cache");
+    let mut visbuf_part = VisibilityBufferPart::with_pipeline_cache(
+        &ctx,
+        &mut pool,
+        VisibilityBufferConfig::standard(32, 32),
+        pipeline_cache,
+    )
+    .expect("create VisibilityBufferPart with shared pipeline cache");
+
+    // SAFETY: pipeline_cache is a valid VkPipelineCache created on ctx.device.
+    let cache_data = unsafe {
+        ctx.device
+            .get_pipeline_cache_data(pipeline_cache)
+            .expect("query shared pipeline cache data")
+    };
+    assert!(
+        !cache_data.is_empty(),
+        "shared pipeline cache should contain serialized header/entries"
+    );
+
+    visbuf_part.destroy(&ctx.device, &mut pool);
+    cull_part.destroy(&ctx.device);
+    // SAFETY: all pipelines created with pipeline_cache have been destroyed.
+    unsafe {
+        ctx.device.destroy_pipeline_cache(pipeline_cache, None);
+    }
+    pool.destroy();
+
+    harness.assert_zero_vvl_errors(
+        "visibility_buffer_with_shared_pipeline_cache_zero_vvl_lavapipe",
     );
     let _ = harness.destroy_device_and_assert_clean();
 }

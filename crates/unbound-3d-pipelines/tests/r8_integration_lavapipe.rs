@@ -274,7 +274,7 @@ fn r8_w2_unified_convergence_full_pipeline_lavapipe_zero_vvl() {
     let cluster_count = meshlets.meshlet_count() as u32;
     assert!(cluster_count >= 1);
 
-    let cluster_indices = pack_meshlet_draw_indices(&meshlets);
+    let cluster_indices = pack_meshlet_draw_indices(&meshlets).expect("pack_meshlet_draw_indices");
     let instance = make_instance(Vec3::new(0.0, 0.0, 0.0));
     let camera = CameraState {
         position: [0.0, 0.0, 3.0],
