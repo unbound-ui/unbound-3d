@@ -4,8 +4,8 @@ use ash::vk;
 use unbound_3d_render::contract::bindless::BindlessBufferHandle;
 use unbound_3d_render::contract::pass_desc::{
     CanvasDesc, CanvasDimension, CanvasExtent, CanvasFormat, CanvasId, CanvasLifetime, CanvasUsage,
-    ColorAttachmentDesc, LoadOp, PassDesc, PassKind, PassQueueHint, PassQueueHintOverride,
-    PassResourceAccess, PassResourceBinding, StoreOp,
+    ColorAttachmentDesc, DepthStencilAttachmentDesc, LoadOp, PassDesc, PassKind, PassQueueHint,
+    PassQueueHintOverride, PassResourceAccess, PassResourceBinding, StoreOp,
 };
 use unbound_3d_render::contract::strategy::StrategyFramePlan;
 use unbound_3d_render::render_graph::aliasing::{
@@ -14,9 +14,10 @@ use unbound_3d_render::render_graph::aliasing::{
     plan_transient_memory_aliasing_by_domain,
 };
 use unbound_3d_render::render_graph::{
-    BufferResourceState, CompiledRenderGraph, PassExecutionStats, PlannedQfotBarrier,
-    QfotResourceKind, QfotRole, RenderGraphBuilder, RenderGraphExecutor, ResourceId, ResourceState,
-    SegmentedSubmitConfig,
+    BufferResourceState, CompiledRenderGraph, CompiledSubmissionSegment, HistoryInitPlacement,
+    PassExecutionStats, PassId, PendingHistoryInitSpec, PlannedQfotBarrier, QfotResourceKind,
+    QfotRole, RenderGraphBuilder, RenderGraphExecutor, ResourceId, ResourceState,
+    SegmentedSubmitConfig, plan_history_init_submission,
 };
 use unbound_3d_render::vk_helpers::{
     AsyncComputeCapabilities, AsyncComputeFallbackReason, AsyncComputeMode, GpuBuffer,
@@ -894,6 +895,471 @@ fn lavapipe_vvl_sync2_async_compute_single_queue_fallback_and_timeline_segments(
     executor.destroy();
     compute_helper.destroy();
     readback_buf.destroy(&ctx.device);
+
+    let (errors, _warnings) = harness.destroy_device_and_assert_clean();
+    assert_eq!(errors, 0);
+}
+
+#[test]
+fn history_init_planner_never_records_into_async_compute_segment() {
+    let seg_async_0 = CompiledSubmissionSegment {
+        segment_index: 0,
+        domain: QueueDomain::AsyncCompute,
+        passes: vec![PassId(0)],
+        signal_value: 1,
+        wait_sync_ids: Vec::new(),
+        signal_sync_ids: vec![0],
+    };
+    let seg_gfx_1 = CompiledSubmissionSegment {
+        segment_index: 1,
+        domain: QueueDomain::Graphics,
+        passes: vec![PassId(1)],
+        signal_value: 1,
+        wait_sync_ids: vec![0],
+        signal_sync_ids: Vec::new(),
+    };
+    let segments = [seg_async_0.clone(), seg_gfx_1.clone()];
+
+    let inits_consumed_by_seg0 = vec![
+        PendingHistoryInitSpec {
+            name: "hist_depth".to_owned(),
+            resource: ResourceId(10),
+            first_consumer_segment: 0,
+            first_consumer_pass: PassId(0),
+            first_consumer_domain: QueueDomain::AsyncCompute,
+            target_state: ResourceState::ComputeShaderRead,
+        },
+        PendingHistoryInitSpec {
+            name: "hist_color".to_owned(),
+            resource: ResourceId(11),
+            first_consumer_segment: 0,
+            first_consumer_pass: PassId(0),
+            first_consumer_domain: QueueDomain::AsyncCompute,
+            target_state: ResourceState::ComputeShaderRead,
+        },
+    ];
+
+    let dedicated_plan =
+        plan_history_init_submission(&segments, &inits_consumed_by_seg0, true, 0, 2);
+    assert_eq!(
+        dedicated_plan.placement,
+        HistoryInitPlacement::DedicatedGraphicsPreSubmit
+    );
+    assert_eq!(dedicated_plan.graphics_timeline_offset, 1);
+    assert_eq!(
+        dedicated_plan.extra_waits.get(&0),
+        Some(&(1, vk::PipelineStageFlags2::COMPUTE_SHADER))
+    );
+    assert_eq!(dedicated_plan.qfot_transfers.len(), 2);
+    for transfer in &dedicated_plan.qfot_transfers {
+        assert_eq!(transfer.src_qf, 0);
+        assert_eq!(transfer.dst_qf, 2);
+        assert_eq!(transfer.first_consumer_pass, PassId(0));
+        assert_eq!(transfer.target_state, ResourceState::ComputeShaderRead);
+    }
+
+    let same_queue_plan =
+        plan_history_init_submission(&segments, &inits_consumed_by_seg0, false, 0, 0);
+    assert_eq!(
+        same_queue_plan.placement,
+        HistoryInitPlacement::DedicatedGraphicsPreSubmit
+    );
+    assert_eq!(same_queue_plan.graphics_timeline_offset, 1);
+    assert_eq!(
+        same_queue_plan.extra_waits.get(&0),
+        Some(&(1, vk::PipelineStageFlags2::COMPUTE_SHADER))
+    );
+    assert!(same_queue_plan.qfot_transfers.is_empty());
+
+    let inits_consumed_by_gfx1 = vec![
+        PendingHistoryInitSpec {
+            name: "hist_depth".to_owned(),
+            resource: ResourceId(10),
+            first_consumer_segment: 1,
+            first_consumer_pass: PassId(1),
+            first_consumer_domain: QueueDomain::Graphics,
+            target_state: ResourceState::FragmentShaderRead,
+        },
+        PendingHistoryInitSpec {
+            name: "hist_color".to_owned(),
+            resource: ResourceId(11),
+            first_consumer_segment: 1,
+            first_consumer_pass: PassId(1),
+            first_consumer_domain: QueueDomain::Graphics,
+            target_state: ResourceState::FragmentShaderRead,
+        },
+    ];
+    let deferred_to_gfx1 =
+        plan_history_init_submission(&segments, &inits_consumed_by_gfx1, true, 0, 2);
+    assert_eq!(
+        deferred_to_gfx1.placement,
+        HistoryInitPlacement::BeforeGraphicsSegment(1)
+    );
+    assert_eq!(deferred_to_gfx1.graphics_timeline_offset, 0);
+    assert!(deferred_to_gfx1.extra_waits.is_empty());
+    assert!(deferred_to_gfx1.qfot_transfers.is_empty());
+
+    let gfx_first_segments = [
+        CompiledSubmissionSegment {
+            segment_index: 0,
+            domain: QueueDomain::Graphics,
+            passes: vec![PassId(0)],
+            signal_value: 1,
+            wait_sync_ids: Vec::new(),
+            signal_sync_ids: Vec::new(),
+        },
+        CompiledSubmissionSegment {
+            segment_index: 1,
+            domain: QueueDomain::AsyncCompute,
+            passes: vec![PassId(1)],
+            signal_value: 1,
+            wait_sync_ids: Vec::new(),
+            signal_sync_ids: Vec::new(),
+        },
+    ];
+    let inits_gfx0_to_async1 = vec![PendingHistoryInitSpec {
+        name: "hist_depth".to_owned(),
+        resource: ResourceId(10),
+        first_consumer_segment: 1,
+        first_consumer_pass: PassId(1),
+        first_consumer_domain: QueueDomain::AsyncCompute,
+        target_state: ResourceState::ComputeShaderRead,
+    }];
+    let gfx0_to_async1 =
+        plan_history_init_submission(&gfx_first_segments, &inits_gfx0_to_async1, true, 0, 2);
+    assert_eq!(
+        gfx0_to_async1.placement,
+        HistoryInitPlacement::BeforeGraphicsSegment(0)
+    );
+    assert_eq!(gfx0_to_async1.graphics_timeline_offset, 0);
+    assert_eq!(
+        gfx0_to_async1.extra_waits.get(&1),
+        Some(&(1, vk::PipelineStageFlags2::COMPUTE_SHADER))
+    );
+    assert_eq!(gfx0_to_async1.qfot_transfers.len(), 1);
+    assert_eq!(gfx0_to_async1.qfot_transfers[0].src_qf, 0);
+    assert_eq!(gfx0_to_async1.qfot_transfers[0].dst_qf, 2);
+
+    let async_only_segments = [seg_async_0];
+    let async_only_plan = plan_history_init_submission(
+        &async_only_segments,
+        &inits_consumed_by_seg0[..1],
+        true,
+        0,
+        2,
+    );
+    assert_eq!(
+        async_only_plan.placement,
+        HistoryInitPlacement::DedicatedGraphicsPreSubmit
+    );
+    assert_eq!(async_only_plan.graphics_timeline_offset, 1);
+    assert_eq!(
+        async_only_plan.extra_waits.get(&0),
+        Some(&(1, vk::PipelineStageFlags2::COMPUTE_SHADER))
+    );
+    assert_eq!(async_only_plan.qfot_transfers.len(), 1);
+}
+
+fn build_async_first_with_history_plan(
+    async_reads_history: bool,
+) -> (StrategyFramePlan, CanvasId, CanvasId, CanvasId) {
+    let hist_depth_id = CanvasId::new(0);
+    let hist_color_id = CanvasId::new(1);
+    let async_out_id = CanvasId::new(2);
+
+    let canvases = vec![
+        CanvasDesc {
+            name: "hist_depth".to_owned(),
+            format: CanvasFormat::D32Float,
+            dimension: CanvasDimension::D2,
+            extent: CanvasExtent::default(),
+            mip_levels: 1,
+            msaa_samples: 1,
+            lifetime: CanvasLifetime::History,
+            usage: CanvasUsage::DEPTH_STENCIL_ATTACHMENT | CanvasUsage::SAMPLED,
+        },
+        CanvasDesc {
+            name: "hist_color".to_owned(),
+            format: CanvasFormat::Rgba8Unorm,
+            dimension: CanvasDimension::D2,
+            extent: CanvasExtent::default(),
+            mip_levels: 1,
+            msaa_samples: 1,
+            lifetime: CanvasLifetime::History,
+            usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::SAMPLED,
+        },
+        make_rgba8_transient(
+            "async_out",
+            CanvasUsage::STORAGE | CanvasUsage::SAMPLED | CanvasUsage::TRANSFER_DST,
+        ),
+    ];
+
+    let mut async_accesses = vec![PassResourceBinding::new(
+        async_out_id,
+        PassResourceAccess::TransferDst,
+    )];
+    let mut gfx_accesses = vec![
+        PassResourceBinding::new(async_out_id, PassResourceAccess::SampledRead),
+        PassResourceBinding::new(hist_depth_id, PassResourceAccess::DepthStencilWrite),
+        PassResourceBinding::new(hist_color_id, PassResourceAccess::ColorAttachmentWrite),
+    ];
+    if async_reads_history {
+        async_accesses.push(PassResourceBinding::new(
+            hist_depth_id,
+            PassResourceAccess::HistoryPreviousRead,
+        ));
+        async_accesses.push(PassResourceBinding::new(
+            hist_color_id,
+            PassResourceAccess::HistoryPreviousRead,
+        ));
+    } else {
+        gfx_accesses.push(PassResourceBinding::new(
+            hist_depth_id,
+            PassResourceAccess::HistoryPreviousRead,
+        ));
+        gfx_accesses.push(PassResourceBinding::new(
+            hist_color_id,
+            PassResourceAccess::HistoryPreviousRead,
+        ));
+    }
+
+    let p_async = PassDesc {
+        name: "c_async_first".to_owned(),
+        kind: PassKind::Compute,
+        accesses: async_accesses,
+        buffer_accesses: Vec::new(),
+        color_attachments: Vec::new(),
+        depth_stencil_attachment: None,
+        side_effect: false,
+        capture_output: false,
+        commands: Vec::new(),
+    };
+
+    let p_graphics = PassDesc {
+        name: "g_update_history".to_owned(),
+        kind: PassKind::Graphics,
+        accesses: gfx_accesses,
+        buffer_accesses: Vec::new(),
+        color_attachments: vec![ColorAttachmentDesc {
+            canvas: hist_color_id,
+            load_op: LoadOp::Clear([0.5, 0.25, 0.75, 1.0]),
+            store_op: StoreOp::Store,
+            resolve_target: None,
+        }],
+        depth_stencil_attachment: Some(DepthStencilAttachmentDesc {
+            canvas: hist_depth_id,
+            depth_load_op: LoadOp::Clear(1.0),
+            depth_store_op: StoreOp::Store,
+            stencil_load_op: LoadOp::DontCare,
+            stencil_store_op: StoreOp::DontCare,
+            read_only: false,
+        }),
+        side_effect: true,
+        capture_output: false,
+        commands: Vec::new(),
+    };
+
+    let plan = StrategyFramePlan {
+        canvases,
+        passes: vec![p_async, p_graphics],
+        pipelines: Vec::new(),
+        output_canvas: hist_color_id,
+        pass_queue_hints: BTreeMap::new(),
+    };
+    (plan, hist_depth_id, hist_color_id, async_out_id)
+}
+
+#[test]
+fn lavapipe_vvl_sync2_async_compute_first_segment_with_depth_and_color_history_init() {
+    let cfg =
+        VvlHarnessConfig::new("r8_fix2_async_first_history_init").with_timeline_semaphore(true);
+    let Some(harness) = VvlLavapipeHarness::try_new(cfg) else {
+        return;
+    };
+
+    let ctx = harness.device_context();
+    assert!(ctx.timeline_semaphore_enabled);
+    let cmd_pool = harness.command_pool();
+    let width = 16_u32;
+    let height = 16_u32;
+
+    let (plan_async_reads, hist_depth_id, hist_color_id, async_out_id) =
+        build_async_first_with_history_plan(true);
+
+    let mut hints = BTreeMap::new();
+    hints.insert("c_async_first".to_owned(), PassQueueHint::AsyncCompute);
+    let mut initial_hist = BTreeMap::new();
+    initial_hist.insert("hist_depth".to_owned(), ResourceState::TransferDst);
+    initial_hist.insert("hist_color".to_owned(), ResourceState::TransferDst);
+    let compiled_preview = CompiledRenderGraph::from_strategy_plan_with_queue_hints(
+        &plan_async_reads,
+        width,
+        height,
+        &initial_hist,
+        &BTreeMap::new(),
+        &hints,
+    )
+    .expect("compile async-first history plan");
+    assert_eq!(compiled_preview.submission_segments().len(), 2);
+    assert_eq!(
+        compiled_preview.submission_segments()[0].domain,
+        QueueDomain::AsyncCompute
+    );
+    assert_eq!(
+        compiled_preview.submission_segments()[1].domain,
+        QueueDomain::Graphics
+    );
+
+    let mut executor = RenderGraphExecutor::new(ctx.clone());
+    executor.set_pass_queue_hint("c_async_first", PassQueueHint::AsyncCompute);
+
+    let seg_cfg = SegmentedSubmitConfig {
+        enable_async_compute: true,
+        force_same_queue_timeline_segments: true,
+    };
+
+    let frame1 = executor
+        .execute_plan_segmented(
+            cmd_pool,
+            None,
+            &plan_async_reads,
+            width,
+            height,
+            &[],
+            &BTreeMap::new(),
+            &[],
+            seg_cfg,
+            |pass_ctx| {
+                if pass_ctx.pass_name == "c_async_first" {
+                    assert!(pass_ctx.history_previous(hist_depth_id).is_some());
+                    assert!(pass_ctx.history_previous(hist_color_id).is_some());
+                    let out = pass_ctx.canvas(async_out_id).expect("async_out canvas");
+                    let clear_val = vk::ClearColorValue {
+                        float32: [0.1, 0.2, 0.3, 1.0],
+                    };
+                    let range = vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    };
+                    // SAFETY: Clearing transient color image in TRANSFER_DST_OPTIMAL layout.
+                    unsafe {
+                        pass_ctx.device.cmd_clear_color_image(
+                            pass_ctx.cmd,
+                            out.image,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            &clear_val,
+                            std::slice::from_ref(&range),
+                        );
+                    }
+                }
+                Ok(PassExecutionStats::default())
+            },
+        )
+        .expect("frame 1 async-first with depth+color history init must succeed");
+    harness.assert_zero_vvl_errors("frame 1 async-first depth+color history pre-init");
+    assert!(frame1.used_timeline_semaphore);
+    assert_eq!(frame1.submitted_segment_count, 3);
+    assert_eq!(frame1.final_graphics_timeline_value, 2);
+    assert_eq!(frame1.final_compute_timeline_value, 1);
+    assert!(frame1.cross_queue_sync_count >= 2);
+
+    let frame2 = executor
+        .execute_plan_segmented(
+            cmd_pool,
+            None,
+            &plan_async_reads,
+            width,
+            height,
+            &[],
+            &BTreeMap::new(),
+            &[],
+            seg_cfg,
+            |pass_ctx| {
+                if pass_ctx.pass_name == "c_async_first" {
+                    let out = pass_ctx.canvas(async_out_id).expect("async_out canvas");
+                    let clear_val = vk::ClearColorValue {
+                        float32: [0.2, 0.3, 0.4, 1.0],
+                    };
+                    let range = vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    };
+                    // SAFETY: Clearing transient color image in TRANSFER_DST_OPTIMAL layout.
+                    unsafe {
+                        pass_ctx.device.cmd_clear_color_image(
+                            pass_ctx.cmd,
+                            out.image,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            &clear_val,
+                            std::slice::from_ref(&range),
+                        );
+                    }
+                }
+                Ok(PassExecutionStats::default())
+            },
+        )
+        .expect("frame 2 steady-state history reuse must succeed");
+    harness.assert_zero_vvl_errors("frame 2 steady-state async-first history reuse");
+    assert!(frame2.used_timeline_semaphore);
+    assert_eq!(frame2.submitted_segment_count, 2);
+    assert_eq!(frame2.final_graphics_timeline_value, 1);
+    assert_eq!(frame2.final_compute_timeline_value, 1);
+    executor.destroy();
+
+    let (plan_gfx_reads, _, _, async_out_id_b) = build_async_first_with_history_plan(false);
+    let mut executor_b = RenderGraphExecutor::new(ctx.clone());
+    executor_b.set_pass_queue_hint("c_async_first", PassQueueHint::AsyncCompute);
+    let deferred_report = executor_b
+        .execute_plan_segmented(
+            cmd_pool,
+            None,
+            &plan_gfx_reads,
+            width,
+            height,
+            &[],
+            &BTreeMap::new(),
+            &[],
+            seg_cfg,
+            |pass_ctx| {
+                if pass_ctx.pass_name == "c_async_first" {
+                    let out = pass_ctx.canvas(async_out_id_b).expect("async_out canvas");
+                    let clear_val = vk::ClearColorValue {
+                        float32: [0.4, 0.5, 0.6, 1.0],
+                    };
+                    let range = vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    };
+                    // SAFETY: Clearing transient color image in TRANSFER_DST_OPTIMAL layout.
+                    unsafe {
+                        pass_ctx.device.cmd_clear_color_image(
+                            pass_ctx.cmd,
+                            out.image,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            &clear_val,
+                            std::slice::from_ref(&range),
+                        );
+                    }
+                }
+                Ok(PassExecutionStats::default())
+            },
+        )
+        .expect("deferred history init to first graphics segment must succeed");
+    harness.assert_zero_vvl_errors("deferred history init to first graphics segment");
+    assert!(deferred_report.used_timeline_semaphore);
+    assert_eq!(deferred_report.submitted_segment_count, 2);
+    assert_eq!(deferred_report.final_graphics_timeline_value, 1);
+    assert_eq!(deferred_report.final_compute_timeline_value, 1);
+    executor_b.destroy();
 
     let (errors, _warnings) = harness.destroy_device_and_assert_clean();
     assert_eq!(errors, 0);

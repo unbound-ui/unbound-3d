@@ -45,7 +45,9 @@ pub use capture::{
     PassCaptureTarget, PendingCaptureReadback, canvas_capture_format_info,
 };
 pub use executor::{
-    PassExecutionContext, RenderGraphExecutor, SegmentedSubmitConfig, SegmentedSubmitReport,
+    HistoryInitPlacement, HistoryInitQfotTransfer, HistoryInitSegmentPlan, PassExecutionContext,
+    PendingHistoryInitSpec, RenderGraphExecutor, SegmentedSubmitConfig, SegmentedSubmitReport,
+    plan_history_init_submission,
 };
 pub use inspection::{
     InspectablePassEntry, PassChannelRemap, PassInspectionTarget, is_canvas_live_inspectable,
