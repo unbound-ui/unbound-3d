@@ -450,13 +450,18 @@ pub(crate) struct DebugInspectBlitRenderer {
     pipeline_layout: vk::PipelineLayout,
     descriptor_pool: vk::DescriptorPool,
     descriptor_set: vk::DescriptorSet,
+    pipeline_cache: vk::PipelineCache,
+    owns_pipeline_cache: bool,
     pipelines: BTreeMap<(vk::Format, bool), vk::Pipeline>,
     scratch_copy: Option<ScratchCopyImage>,
     destroyed: bool,
 }
 
 impl DebugInspectBlitRenderer {
-    pub(crate) fn new(device: &ash::Device) -> RenderResult<Self> {
+    pub(crate) fn new(
+        device: &ash::Device,
+        external_pipeline_cache: Option<vk::PipelineCache>,
+    ) -> RenderResult<Self> {
         let create_module = |words: &[u32]| -> RenderResult<vk::ShaderModule> {
             let info = vk::ShaderModuleCreateInfo::default().code(words);
             Ok(unsafe { device.create_shader_module(&info, None)? })
@@ -599,6 +604,27 @@ impl DebugInspectBlitRenderer {
             ));
         };
 
+        let (pipeline_cache, owns_pipeline_cache) = match external_pipeline_cache {
+            Some(cache) if cache != vk::PipelineCache::null() => (cache, false),
+            _ => match unsafe {
+                device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
+            } {
+                Ok(cache) => (cache, true),
+                Err(err) => {
+                    unsafe {
+                        device.destroy_descriptor_pool(descriptor_pool, None);
+                        device.destroy_pipeline_layout(pipeline_layout, None);
+                        device.destroy_descriptor_set_layout(descriptor_set_layout, None);
+                        device.destroy_sampler(sampler, None);
+                        device.destroy_shader_module(frag_2d_array_module, None);
+                        device.destroy_shader_module(frag_2d_module, None);
+                        device.destroy_shader_module(vert_module, None);
+                    }
+                    return Err(err.into());
+                }
+            },
+        };
+
         Ok(Self {
             vert_module,
             frag_2d_module,
@@ -608,6 +634,8 @@ impl DebugInspectBlitRenderer {
             pipeline_layout,
             descriptor_pool,
             descriptor_set,
+            pipeline_cache,
+            owns_pipeline_cache,
             pipelines: BTreeMap::new(),
             scratch_copy: None,
             destroyed: false,
@@ -1042,7 +1070,7 @@ impl DebugInspectBlitRenderer {
         let pipelines = unsafe {
             device
                 .create_graphics_pipelines(
-                    vk::PipelineCache::null(),
+                    self.pipeline_cache,
                     std::slice::from_ref(&create_info),
                     None,
                 )
@@ -1067,6 +1095,10 @@ impl DebugInspectBlitRenderer {
         }
         for pipeline in std::mem::take(&mut self.pipelines).into_values() {
             unsafe { device.destroy_pipeline(pipeline, None) };
+        }
+        if self.owns_pipeline_cache && self.pipeline_cache != vk::PipelineCache::null() {
+            unsafe { device.destroy_pipeline_cache(self.pipeline_cache, None) };
+            self.pipeline_cache = vk::PipelineCache::null();
         }
         unsafe {
             device.destroy_descriptor_pool(self.descriptor_pool, None);

@@ -2741,7 +2741,11 @@ impl CompiledRenderGraph {
 
         for pass in &plan.passes {
             let mut pb = builder.add_pass_with_kind(pass.name.clone(), pass.kind);
-            if let Some(&hint) = pass_queue_hints.get(&pass.name) {
+            if let Some(hint) = pass_queue_hints
+                .get(&pass.name)
+                .copied()
+                .or_else(|| plan.pass_queue_hints.get(&pass.name).copied())
+            {
                 pb = pb.queue_hint(hint);
             }
             let mut recorded_pairs: Vec<(ResourceId, ResourceState)> = Vec::new();

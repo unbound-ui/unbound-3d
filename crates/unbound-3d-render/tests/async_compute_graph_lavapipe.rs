@@ -715,6 +715,7 @@ fn build_async_compute_strategy_plan() -> (StrategyFramePlan, CanvasId, CanvasId
         passes: vec![p_seed, p_async, p_readback],
         pipelines: Vec::new(),
         output_canvas: out_id,
+        pass_queue_hints: BTreeMap::new(),
     };
     (plan, src_id, bias_id, out_id)
 }

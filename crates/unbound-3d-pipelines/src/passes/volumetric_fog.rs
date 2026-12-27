@@ -7,10 +7,10 @@ use unbound_3d_render::{
     BlendState, CanvasDesc, CanvasDimension, CanvasExtent, CanvasFormat, CanvasId, CanvasLifetime,
     CanvasUsage, ColorAttachmentDesc, ComputePipelineDesc, DepthState, DispatchComputeCommand,
     DrawCommand, DrawPrimitive, GraphicsPipelineDesc, HistoryResetReason, LoadOp, PassCommand,
-    PassDesc, PassKind, PassResourceAccess, PassResourceBinding, PolygonMode, PrimitiveTopology,
-    RenderError, RenderResult, ShaderBindingDesc, ShaderBindingKind, ShaderModuleDesc,
-    ShaderPipelineDesc, ShaderPipelineHandle, ShaderReflectionDesc, ShaderStage, StencilState,
-    StoreOp, StrategyFramePlan, VertexInputLayout,
+    PassDesc, PassKind, PassQueueHint, PassResourceAccess, PassResourceBinding, PolygonMode,
+    PrimitiveTopology, RenderError, RenderResult, ShaderBindingDesc, ShaderBindingKind,
+    ShaderModuleDesc, ShaderPipelineDesc, ShaderPipelineHandle, ShaderReflectionDesc, ShaderStage,
+    StencilState, StoreOp, StrategyFramePlan, VertexInputLayout,
 };
 
 use crate::passes::ddgi::{
@@ -1146,6 +1146,10 @@ impl VolumetricFogPart {
                 group_count: inject_groups,
             })],
         });
+        plan.set_pass_queue_hint(
+            self.config.inject_pass_name.clone(),
+            PassQueueHint::AsyncCompute,
+        );
 
         let mut integrate_pc = inputs.integrate_push_constants;
         integrate_pc.grid_w = grid_w;

@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use ash::vk;
 use unbound_3d_core::PbrVertex;
@@ -20,7 +21,7 @@ use crate::render_graph::PassExecutionStats;
 use crate::render_graph::capture::{CapturedFrameReport, PassCaptureTarget};
 use crate::render_graph::executor::{PassExecutionContext, RenderGraphExecutor};
 use crate::shader_pipeline::{
-    ShaderPipelineCache, build_pipeline_layout, default_push_constant_stages,
+    ShaderPipelineCache, build_pipeline_layout, cache_store, default_push_constant_stages,
     shader_binding_kind_to_vk,
 };
 use crate::vk_helpers::{GpuBuffer, ImageSubresourceBarrierDesc, cmd_transition_image_subresource};
@@ -56,9 +57,29 @@ pub struct OffscreenGraphSession {
 impl OffscreenGraphSession {
     pub fn new() -> RenderResult<Self> {
         let headless = HeadlessDevice::new()?;
+        let pipeline_cache = ShaderPipelineCache::new(&headless.device_context().device)?;
+        Self::init_with_pipeline_cache(headless, pipeline_cache)
+    }
+
+    pub fn new_with_persisted_pipeline_cache(bytes: &[u8]) -> RenderResult<Self> {
+        let headless = HeadlessDevice::new()?;
+        let pipeline_cache =
+            ShaderPipelineCache::new_with_persisted_bytes(headless.device_context(), bytes)?;
+        Self::init_with_pipeline_cache(headless, pipeline_cache)
+    }
+
+    pub fn new_with_pipeline_cache_path(path: &Path) -> RenderResult<Self> {
+        let persisted_bytes = std::fs::read(path).unwrap_or_default();
+        Self::new_with_persisted_pipeline_cache(&persisted_bytes)
+    }
+
+    fn init_with_pipeline_cache(
+        headless: HeadlessDevice,
+        pipeline_cache: ShaderPipelineCache,
+    ) -> RenderResult<Self> {
         let ctx = headless.device_context().clone();
-        let executor = RenderGraphExecutor::new(ctx.clone());
-        let pipeline_cache = ShaderPipelineCache::new(&ctx.device)?;
+        let mut executor = RenderGraphExecutor::new(ctx.clone());
+        executor.set_pipeline_cache(pipeline_cache.vk_pipeline_cache());
 
         let sampler_info = vk::SamplerCreateInfo::default()
             .mag_filter(vk::Filter::LINEAR)
@@ -80,6 +101,40 @@ impl OffscreenGraphSession {
             meshes: BTreeMap::new(),
             resource_table: SimpleDrawResourceTable::new(),
         })
+    }
+
+    #[must_use]
+    pub const fn pipeline_cache_load_outcome(&self) -> cache_store::PipelineCacheLoadOutcome {
+        self.pipeline_cache.load_outcome()
+    }
+
+    #[must_use]
+    pub const fn pipeline_cache(&self) -> &ShaderPipelineCache {
+        &self.pipeline_cache
+    }
+
+    pub fn export_pipeline_cache_bytes(&self) -> RenderResult<Vec<u8>> {
+        self.pipeline_cache
+            .export_persisted_bytes(self.headless.device_context())
+    }
+
+    pub fn save_pipeline_cache_to_path(&self, path: &Path) -> RenderResult<()> {
+        let bytes = self.export_pipeline_cache_bytes()?;
+        cache_store::save_pipeline_cache_atomic(path, &bytes).map_err(|err| {
+            RenderError::InvalidInput(format!(
+                "failed to save pipeline cache to {}: {err}",
+                path.display()
+            ))
+        })
+    }
+
+    #[must_use]
+    pub const fn executor(&self) -> &RenderGraphExecutor {
+        &self.executor
+    }
+
+    pub fn executor_mut(&mut self) -> &mut RenderGraphExecutor {
+        &mut self.executor
     }
 
     #[must_use]

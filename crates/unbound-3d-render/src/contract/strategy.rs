@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use glam::Mat4 as GlamMat4;
 use serde::{Deserialize, Serialize};
@@ -7,7 +7,7 @@ use unbound_3d_core::CameraState;
 use crate::contract::bindless::FrameGeneration;
 use crate::contract::pass_desc::{
     CanvasDesc, CanvasFormat, CanvasId, CanvasLifetime, CanvasUsage, PassCommand, PassDesc,
-    PassKind, PassResourceAccess,
+    PassKind, PassQueueHint, PassResourceAccess,
 };
 use crate::contract::shader_pipeline::{ShaderPipelineDesc, ShaderPipelineHandle};
 use crate::error::{RenderError, RenderResult};
@@ -194,6 +194,8 @@ pub struct StrategyFramePlan {
     pub pipelines: Vec<ShaderPipelineDesc>,
     pub passes: Vec<PassDesc>,
     pub output_canvas: CanvasId,
+    #[serde(default)]
+    pub pass_queue_hints: BTreeMap<String, PassQueueHint>,
 }
 
 impl StrategyFramePlan {
@@ -204,7 +206,20 @@ impl StrategyFramePlan {
             pipelines: Vec::new(),
             passes: Vec::new(),
             output_canvas: CanvasId::new(0),
+            pass_queue_hints: BTreeMap::new(),
         }
+    }
+
+    pub fn set_pass_queue_hint(&mut self, pass_name: impl Into<String>, hint: PassQueueHint) {
+        self.pass_queue_hints.insert(pass_name.into(), hint);
+    }
+
+    #[must_use]
+    pub fn pass_queue_hint(&self, pass_name: &str) -> PassQueueHint {
+        self.pass_queue_hints
+            .get(pass_name)
+            .copied()
+            .unwrap_or(PassQueueHint::Auto)
     }
 
     pub fn add_canvas(&mut self, desc: CanvasDesc) -> CanvasId {

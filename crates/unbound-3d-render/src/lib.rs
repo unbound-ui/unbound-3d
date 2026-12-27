@@ -45,11 +45,11 @@ pub use contract::{
     DepthStencilAttachmentDesc, DispatchComputeCommand, DispatchComputeIndirectCommand,
     DrawCommand, DrawPrimitive, DrawSortMode, FrameGeneration, GraphicsPipelineDesc,
     HistoryResetReason, LoadOp, MaterialHandle, OutputColorContract, PassBufferAccess,
-    PassBufferBinding, PassCommand, PassDesc, PassKind, PassResourceAccess, PassResourceBinding,
-    PolygonMode, PrimitiveTopology, RenderLayerMask, RenderStrategy, ShaderBindingDesc,
-    ShaderBindingKind, ShaderModuleDesc, ShaderPipelineCacheKey, ShaderPipelineDesc,
-    ShaderPipelineHandle, ShaderReflectionDesc, ShaderStage, StencilFaceState, StencilOp,
-    StencilState, StoreOp, StrategyFrameInput, StrategyFramePlan, VertexAttributeDesc,
+    PassBufferBinding, PassCommand, PassDesc, PassKind, PassQueueHint, PassQueueHintOverride,
+    PassResourceAccess, PassResourceBinding, PolygonMode, PrimitiveTopology, RenderLayerMask,
+    RenderStrategy, ShaderBindingDesc, ShaderBindingKind, ShaderModuleDesc, ShaderPipelineCacheKey,
+    ShaderPipelineDesc, ShaderPipelineHandle, ShaderReflectionDesc, ShaderStage, StencilFaceState,
+    StencilOp, StencilState, StoreOp, StrategyFrameInput, StrategyFramePlan, VertexAttributeDesc,
     VertexAttributeFormat, VertexBindingDesc, VertexInputLayout, full_mip_chain_levels,
 };
 pub use debug_draw::{DEFAULT_DEBUG_LAYER, DebugWireframeQueue};
@@ -100,7 +100,7 @@ pub use render_graph::{
 };
 pub use shader_pipeline::{
     CompiledPipelineInfo, SPIRV_MAGIC_NUMBER, ShaderPipelineCache, ShaderPipelineCacheStats,
-    blend_factor_to_vk, blend_op_to_vk, blend_state_to_vk, build_pipeline_layout,
+    blend_factor_to_vk, blend_op_to_vk, blend_state_to_vk, build_pipeline_layout, cache_store,
     canvas_format_to_vk, color_write_mask_to_vk, compare_op_to_vk, cull_mode_to_vk,
     depth_stencil_state_to_vk, front_face_to_vk, msaa_samples_to_vk, polygon_mode_to_vk,
     primitive_topology_to_vk, shader_binding_kind_to_vk, shader_stage_to_vk, stencil_face_to_vk,

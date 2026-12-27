@@ -7,10 +7,10 @@ use serde::{Deserialize, Serialize};
 use unbound_3d_render::{
     BindlessBufferHandle, BindlessStorageImage2dHandle, BindlessTextureHandle, CanvasId,
     ComputePipelineDesc, DeviceContext, DispatchComputeCommand, DispatchComputeIndirectCommand,
-    PassBufferAccess, PassBufferBinding, PassCommand, PassDesc, PassKind, PassResourceAccess,
-    PassResourceBinding, RenderError, RenderResult, ShaderBindingDesc, ShaderBindingKind,
-    ShaderModuleDesc, ShaderPipelineDesc, ShaderPipelineHandle, ShaderReflectionDesc, ShaderStage,
-    StrategyFramePlan, VulkanBindlessPool,
+    PassBufferAccess, PassBufferBinding, PassCommand, PassDesc, PassKind, PassQueueHint,
+    PassResourceAccess, PassResourceBinding, RenderError, RenderResult, ShaderBindingDesc,
+    ShaderBindingKind, ShaderModuleDesc, ShaderPipelineDesc, ShaderPipelineHandle,
+    ShaderReflectionDesc, ShaderStage, StrategyFramePlan, VulkanBindlessPool,
 };
 
 use crate::passes::ddgi_bvh::DdgiBvhFrameHandles;
@@ -1748,6 +1748,14 @@ impl DdgiPart {
                     },
                 )],
             });
+        }
+
+        plan.set_pass_queue_hint(clear_name.clone(), PassQueueHint::AsyncCompute);
+        plan.set_pass_queue_hint(classify_name.clone(), PassQueueHint::AsyncCompute);
+        plan.set_pass_queue_hint(trace_name.clone(), PassQueueHint::AsyncCompute);
+        plan.set_pass_queue_hint(update_name.clone(), PassQueueHint::AsyncCompute);
+        if relocate_pipe.is_some() {
+            plan.set_pass_queue_hint(relocate_name.clone(), PassQueueHint::AsyncCompute);
         }
 
         Ok(DdgiOutputs {

@@ -612,7 +612,7 @@ fn host_bridge_exports_serializable_render_diagnostics_snapshot() {
     }
 
     let snap = controller.render_diagnostics();
-    assert_eq!(snap.executed_pass_count, 3);
+    assert!(snap.executed_pass_count >= 3);
     assert_eq!(snap.culled_pass_count, 0);
     assert!(snap.shadow_resolution >= 1024);
     assert_eq!(snap.hdr_extent, Some((64, 64)));
@@ -621,6 +621,9 @@ fn host_bridge_exports_serializable_render_diagnostics_snapshot() {
     assert!(snap.triangles >= 3);
     assert!(snap.vram_bytes > 0);
     assert_eq!(snap.culling.total_instances, 1);
+    assert!(snap.find_pass("shadow_depth").is_some());
+    assert!(snap.find_pass("main_hdr_pbr").is_some());
+    assert!(snap.find_pass("tonemap").is_some());
 
     let json = serde_json::to_string(&snap).expect("host render diagnostics must serialize");
     let decoded: unbound_3d_host::RenderDiagnosticsSnapshot =

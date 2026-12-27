@@ -619,8 +619,9 @@ pub struct CustomStrategyRunner {
 
 impl CustomStrategyRunner {
     pub fn new(ctx: DeviceContext) -> RenderResult<Self> {
-        let executor = RenderGraphExecutor::new(ctx.clone());
+        let mut executor = RenderGraphExecutor::new(ctx.clone());
         let pipeline_cache = ShaderPipelineCache::new(&ctx.device)?;
+        executor.set_pipeline_cache(pipeline_cache.vk_pipeline_cache());
 
         let sampler_info = vk::SamplerCreateInfo::default()
             .mag_filter(vk::Filter::NEAREST)
@@ -1289,7 +1290,7 @@ impl CustomStrategyRunner {
 
         let res = unsafe {
             self.ctx.device.create_graphics_pipelines(
-                vk::PipelineCache::null(),
+                self.pipeline_cache.vk_pipeline_cache(),
                 std::slice::from_ref(&pipe_info),
                 None,
             )

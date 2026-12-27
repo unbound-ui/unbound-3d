@@ -36,6 +36,7 @@ use crate::passes::hiz_occlusion_cull::{
     MdiBatchMeta, MdiCompactionBufferSet,
 };
 use crate::passes::hiz_pyramid::{HiZPyramidConfig, HiZPyramidPart};
+use crate::passes::main_pbr_mdi::{MainPbrMdiBindings, MainPbrMdiPart};
 use crate::passes::motion_vectors::{
     DynamicMotionDraw, MotionVectorsConfig, MotionVectorsFrameParams, MotionVectorsPart,
 };
@@ -425,6 +426,14 @@ impl MainPbrPassInjection {
         self
     }
 
+    pub fn from_main_pbr_mdi(
+        part: &MainPbrMdiPart,
+        bindings: &MainPbrMdiBindings,
+        batches: &[MdiBatchMeta],
+    ) -> RenderResult<Option<Self>> {
+        part.build_injection(bindings, batches)
+    }
+
     pub fn validate(&self) -> RenderResult<()> {
         for (idx, pipe) in self.pipelines.iter().enumerate() {
             if !matches!(pipe, ShaderPipelineDesc::Graphics(_)) {
@@ -592,6 +601,18 @@ impl DefaultPbrStrategy {
 
     pub fn clear_main_pbr_injection(&mut self) {
         self.main_pbr_injection = None;
+    }
+
+    pub fn set_main_pbr_mdi(
+        &mut self,
+        part: &MainPbrMdiPart,
+        bindings: &MainPbrMdiBindings,
+        batches: &[MdiBatchMeta],
+    ) -> RenderResult<bool> {
+        let injection = part.build_injection(bindings, batches)?;
+        let active = injection.is_some();
+        self.set_main_pbr_injection(injection)?;
+        Ok(active)
     }
 
     #[must_use]

@@ -737,7 +737,7 @@ fn pbr_renderer_direct_legacy_and_render_graph_unified_backend_parity_on_lavapip
     let mut renderer = HeadlessPbrRenderer::new().expect("headless PBR renderer must init");
     assert_eq!(
         renderer.renderer().execution_backend(),
-        PbrExecutionBackend::DirectLegacy
+        PbrExecutionBackend::RenderGraphUnified
     );
     renderer
         .upload_mesh(build_parity_quad_mesh())
@@ -1107,4 +1107,285 @@ fn pbr_renderer_unified_backend_executes_with_main_pbr_injection_buffer_barriers
         .bindless_pool_mut()
         .destroy_storage_buffer(indirect_buf)
         .expect("destroy bindless buffer");
+}
+
+#[test]
+fn r7_w2_default_pbr_strategy_wires_main_pbr_mdi_part_and_async_compute_hints() {
+    use std::collections::BTreeMap;
+
+    use bytemuck::Zeroable;
+    use unbound_3d_pipelines::passes::ddgi::DdgiPassConfig;
+    use unbound_3d_pipelines::passes::main_pbr_mdi::{
+        MainPbrMdiBindings, MainPbrMdiConfig, MainPbrMdiPart,
+    };
+    use unbound_3d_pipelines::passes::volumetric_cloud::{
+        VolumetricCloudAtmosphereInput, VolumetricCloudBindlessHandles, VolumetricCloudConfig,
+        VolumetricCloudFrameInput, VolumetricCloudNoiseHandles,
+        VolumetricCloudShadowBindlessHandles, VolumetricCloudShadowConfig,
+    };
+    use unbound_3d_pipelines::passes::volumetric_fog::{
+        FogMode, VolumetricFogCompositePushConstants, VolumetricFogConfig,
+        VolumetricFogInjectPushConstants, VolumetricFogIntegratePushConstants, VolumetricFogTier,
+    };
+    use unbound_3d_pipelines::{
+        MdiBatchMeta, MdiCompactionBufferSet, R5DdgiRuntime, R5VolumetricCloudRuntime,
+        R5VolumetricFogRuntime, R6VolumetricCloudShadowRuntime,
+    };
+    use unbound_3d_render::{
+        BindlessSamplerHandle, BindlessStorageImage2dHandle, BindlessTexture3dHandle,
+        BindlessTextureHandle, CompiledRenderGraph, HistoryResetReason, MeshId, PassQueueHint,
+        ShaderPipelineHandle,
+    };
+
+    let mut strategy = DefaultPbrStrategy::new();
+    let mdi_part = MainPbrMdiPart::new(MainPbrMdiConfig::standard()).expect("valid MainPbrMdiPart");
+    let mdi_bindings = MainPbrMdiBindings {
+        mdi: MdiCompactionBufferSet {
+            params_buf: BindlessBufferHandle::new(1),
+            instances_buf: BindlessBufferHandle::new(2),
+            templates_buf: BindlessBufferHandle::new(3),
+            buckets_buf: BindlessBufferHandle::new(4),
+            indirect_cmds_buf: BindlessBufferHandle::new(5),
+            batch_counters_buf: BindlessBufferHandle::new(6),
+            visible_meta_buf: Some(BindlessBufferHandle::new(7)),
+            visibility_bitset_buf: None,
+            frustum_bitset_buf: None,
+        },
+        instance_data_buf: BindlessBufferHandle::new(16),
+        frame_globals_buf: BindlessBufferHandle::new(17),
+        material_buf: BindlessBufferHandle::new(18),
+        material_count: 8,
+        default_material_slot: 0,
+    };
+    let mdi_batches = [MdiBatchMeta {
+        mesh_id: MeshId::new(1),
+        pipeline: ShaderPipelineHandle::new(0),
+        cmd_offset: 0,
+        max_draws: 16,
+        counter_index: 0,
+    }];
+    let wired = strategy
+        .set_main_pbr_mdi(&mdi_part, &mdi_bindings, &mdi_batches)
+        .expect("wire MainPbrMdiPart into DefaultPbrStrategy");
+    assert!(
+        wired,
+        "MainPbrMdiPart must produce active MainPbrPassInjection"
+    );
+
+    let ddgi_cfg = DdgiPassConfig {
+        enabled: true,
+        ..DdgiPassConfig::default()
+    };
+    let ddgi_rt = R5DdgiRuntime {
+        cascade_idx: 0,
+        irradiance_atlas_extent: (16, 16),
+        visibility_atlas_extent: (16, 16),
+        probe_meta_buf: BindlessBufferHandle::new(20),
+        ray_payload_buf: BindlessBufferHandle::new(21),
+        active_list_buf: BindlessBufferHandle::new(22),
+        trace_args_buf: BindlessBufferHandle::new(23),
+        update_args_buf: BindlessBufferHandle::new(24),
+        shared_secondary_ddgi: false,
+    };
+    strategy
+        .set_r5_ddgi(Some(ddgi_cfg), Some(ddgi_rt))
+        .expect("wire DDGI runtime");
+
+    let noise = VolumetricCloudNoiseHandles {
+        shape_noise_3d: BindlessTexture3dHandle::new(51),
+        detail_noise_3d: BindlessTexture3dHandle::new(52),
+        weather_map_2d: BindlessTextureHandle::new(53),
+        repeat_sampler: BindlessSamplerHandle::new(54),
+        clamp_sampler: BindlessSamplerHandle::new(57),
+    };
+    let cloud_cfg = VolumetricCloudConfig::lavapipe_ci();
+    let cloud_rt = R5VolumetricCloudRuntime {
+        frame: VolumetricCloudFrameInput {
+            inv_view_proj: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            prev_view_proj: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            camera_position: [0.0, 2.0, 6.0],
+            near_plane: 0.1,
+            far_plane: 120.0,
+            elapsed_time_sec: 1.0,
+            frame_index: 0,
+            history_flags: 0,
+            history_reset: HistoryResetReason::NONE,
+            atmosphere: VolumetricCloudAtmosphereInput::default(),
+        },
+        bindless: VolumetricCloudBindlessHandles {
+            uniform_buffer: BindlessBufferHandle::new(50),
+            noise,
+            prev_history_tex: BindlessTextureHandle::new(56),
+            out_history_rw: BindlessStorageImage2dHandle::new(58),
+            depth_tex: BindlessTextureHandle::new(55),
+        },
+    };
+    strategy
+        .set_r5_volumetric_cloud(Some(cloud_cfg), Some(cloud_rt))
+        .expect("wire volumetric cloud");
+
+    let shadow_cfg = VolumetricCloudShadowConfig::lavapipe_ci();
+    let shadow_rt = R6VolumetricCloudShadowRuntime {
+        shadow_handles: VolumetricCloudShadowBindlessHandles {
+            uniform_buffer: BindlessBufferHandle::new(60),
+            noise,
+            out_shadow_rw: BindlessStorageImage2dHandle::new(61),
+        },
+        shadow_world_center: [0.0, 0.0, 0.0],
+        shadow_tex_handle: Some(BindlessTextureHandle::new(62)),
+        linear_sampler_handle: Some(BindlessSamplerHandle::new(57)),
+        consumer_buf_handle: Some(BindlessBufferHandle::new(63)),
+        intensity_override: None,
+    };
+    strategy
+        .set_r6_volumetric_cloud_shadow(Some(shadow_cfg), Some(shadow_rt))
+        .expect("wire volumetric cloud shadow");
+
+    let mut fog_cfg = VolumetricFogConfig::for_tier(VolumetricFogTier::LavapipeCi);
+    fog_cfg.fog_mode = FogMode::VolumetricOnly;
+    let fog_rt = R5VolumetricFogRuntime {
+        inject_push_constants: VolumetricFogInjectPushConstants::zeroed(),
+        integrate_push_constants: VolumetricFogIntegratePushConstants::zeroed(),
+        composite_push_constants: VolumetricFogCompositePushConstants::zeroed(),
+        history_reset: HistoryResetReason::NONE,
+        frame_index: 0,
+        dt: 1.0 / 60.0,
+    };
+    strategy
+        .set_r5_volumetric_fog(Some(fog_cfg), Some(fog_rt))
+        .expect("wire volumetric fog");
+
+    let input = StrategyFrameInput::new(320, 180);
+    let plan = strategy
+        .build_frame_plan(&input)
+        .expect("build converged R7 W2 frame plan");
+    plan.validate().expect("converged plan must validate");
+
+    let main_pass = plan
+        .passes
+        .iter()
+        .find(|p| p.name == "main_hdr_pbr")
+        .expect("main_hdr_pbr pass must exist");
+    assert_eq!(main_pass.commands.len(), 1);
+    assert!(matches!(
+        &main_pass.commands[0],
+        PassCommand::Draw(draw) if matches!(draw.primitive, DrawPrimitive::IndirectCount { .. })
+    ));
+    assert!(main_pass.buffer_accesses.iter().any(|b| {
+        b.buffer == mdi_bindings.mdi.indirect_cmds_buf
+            && b.access == PassBufferAccess::IndirectCommandRead
+    }));
+
+    for expected_async in [
+        "ddgi_c0_clear_args",
+        "ddgi_c0_classify",
+        "ddgi_c0_trace_shade",
+        "ddgi_c0_atlas_update",
+        "volumetric_cloud_shadow",
+        "volumetric_fog_inject",
+    ] {
+        assert_eq!(
+            plan.pass_queue_hint(expected_async),
+            PassQueueHint::AsyncCompute,
+            "heavy compute pass '{expected_async}' must carry AsyncCompute queue hint"
+        );
+    }
+
+    let mut external_initial = BTreeMap::new();
+    for (idx, canvas) in plan.canvases.iter().enumerate() {
+        if canvas.name == "ddgi_irradiance_prev" || canvas.name == "ddgi_visibility_prev" {
+            external_initial.insert(
+                unbound_3d_render::CanvasId::new(idx as u32),
+                unbound_3d_render::ResourceState::ComputeShaderRead,
+            );
+        }
+    }
+    let compiled = CompiledRenderGraph::from_strategy_plan_with_inspection(
+        &plan,
+        320,
+        180,
+        &BTreeMap::new(),
+        &external_initial,
+        None,
+    )
+    .expect("compile converged StrategyFramePlan with AsyncCompute hints");
+    assert!(
+        compiled.has_async_compute_passes(),
+        "compiled graph must preserve AsyncCompute queue hints"
+    );
+}
+
+#[test]
+fn r7_w2_pipeline_cache_persistence_roundtrip_for_pbr_renderer_and_offscreen_session_on_lavapipe() {
+    use unbound_3d_render::OffscreenGraphSession;
+    use unbound_3d_render::cache_store::{PipelineCacheInvalidateReason, PipelineCacheLoadOutcome};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "unbound3d_r7_w2_cache_roundtrip_{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&tmp_dir).expect("create temp cache dir");
+    let pbr_cache_path = tmp_dir.join("pbr_renderer.vkcache");
+    let graph_cache_path = tmp_dir.join("offscreen_graph.vkcache");
+    let _ = std::fs::remove_file(&pbr_cache_path);
+    let _ = std::fs::remove_file(&graph_cache_path);
+
+    let headless = HeadlessPbrRenderer::new().expect("headless PBR renderer must init");
+    assert_eq!(
+        headless.renderer().execution_backend(),
+        PbrExecutionBackend::RenderGraphUnified
+    );
+    let exported_pbr = headless
+        .renderer()
+        .export_pipeline_cache_bytes()
+        .expect("export PbrRenderer persisted pipeline cache bytes");
+    assert!(!exported_pbr.is_empty());
+    headless
+        .renderer()
+        .save_pipeline_cache_to_path(&pbr_cache_path)
+        .expect("atomically save PbrRenderer pipeline cache");
+    let saved_bytes = std::fs::read(&pbr_cache_path).expect("read saved PbrRenderer cache");
+    assert_eq!(saved_bytes, exported_pbr);
+
+    let session_cold = OffscreenGraphSession::new_with_pipeline_cache_path(&graph_cache_path)
+        .expect("cold OffscreenGraphSession with pipeline cache path");
+    assert_eq!(
+        session_cold.pipeline_cache_load_outcome(),
+        PipelineCacheLoadOutcome::Rebuilt(PipelineCacheInvalidateReason::EmptyInput)
+    );
+    session_cold
+        .save_pipeline_cache_to_path(&graph_cache_path)
+        .expect("atomically save OffscreenGraphSession pipeline cache");
+    drop(session_cold);
+
+    let session_warm = OffscreenGraphSession::new_with_pipeline_cache_path(&graph_cache_path)
+        .expect("warm OffscreenGraphSession with pipeline cache path");
+    assert_eq!(
+        session_warm.pipeline_cache_load_outcome(),
+        PipelineCacheLoadOutcome::Loaded
+    );
+    drop(session_warm);
+
+    let session_from_pbr = OffscreenGraphSession::new_with_persisted_pipeline_cache(&exported_pbr)
+        .expect("OffscreenGraphSession loading PbrRenderer persisted cache");
+    assert_eq!(
+        session_from_pbr.pipeline_cache_load_outcome(),
+        PipelineCacheLoadOutcome::Loaded
+    );
+    drop(session_from_pbr);
+    drop(headless);
+
+    let _ = std::fs::remove_file(&pbr_cache_path);
+    let _ = std::fs::remove_file(&graph_cache_path);
+    let _ = std::fs::remove_dir(&tmp_dir);
 }

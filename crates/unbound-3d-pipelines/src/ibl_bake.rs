@@ -7,7 +7,7 @@ use unbound_3d_render::vk_helpers::{
 };
 use unbound_3d_render::{
     BindlessBufferHandle, BindlessCubemapHandle, BindlessSamplerDesc, BindlessSamplerHandle,
-    BindlessTextureHandle, RenderError, RenderResult, VulkanBindlessPool,
+    BindlessTextureHandle, RenderError, RenderResult, ShaderPipelineCache, VulkanBindlessPool,
 };
 
 use crate::hdri::{HdriImage, decode_hdri_bytes};
@@ -244,6 +244,7 @@ impl BakedIblEnvironment {
 }
 
 struct IblBakePipelines {
+    pipeline_cache: ShaderPipelineCache,
     brdf_set_layout: vk::DescriptorSetLayout,
     brdf_pipeline_layout: vk::PipelineLayout,
     brdf_pipeline: vk::Pipeline,
@@ -268,6 +269,8 @@ struct IblBakePipelines {
 impl IblBakePipelines {
     fn new(ctx: &DeviceContext) -> RenderResult<Self> {
         let device = &ctx.device;
+        let pipeline_cache = ShaderPipelineCache::new(device)?;
+        let vk_cache = pipeline_cache.vk_pipeline_cache();
 
         let brdf_bindings = [vk::DescriptorSetLayoutBinding::default()
             .binding(0)
@@ -277,6 +280,7 @@ impl IblBakePipelines {
         let brdf_set_layout = create_desc_set_layout(device, &brdf_bindings)?;
         let (brdf_pipeline_layout, brdf_pipeline) = create_compute_pipeline(
             device,
+            vk_cache,
             brdf_set_layout,
             core::mem::size_of::<BrdfLutPushConstants>() as u32,
             IBL_BRDF_LUT_COMP_SPV,
@@ -302,6 +306,7 @@ impl IblBakePipelines {
         let equirect_set_layout = create_desc_set_layout(device, &equirect_bindings)?;
         let (equirect_pipeline_layout, equirect_pipeline) = create_compute_pipeline(
             device,
+            vk_cache,
             equirect_set_layout,
             core::mem::size_of::<EquirectToCubePushConstants>() as u32,
             IBL_EQUIRECT_TO_CUBE_COMP_SPV,
@@ -327,6 +332,7 @@ impl IblBakePipelines {
         let sh9_set_layout = create_desc_set_layout(device, &sh9_bindings)?;
         let (sh9_pipeline_layout, sh9_pipeline) = create_compute_pipeline(
             device,
+            vk_cache,
             sh9_set_layout,
             core::mem::size_of::<Sh9ReducePushConstants>() as u32,
             IBL_SH9_REDUCE_COMP_SPV,
@@ -335,6 +341,7 @@ impl IblBakePipelines {
         let prefilter_set_layout = create_desc_set_layout(device, &equirect_bindings)?;
         let (prefilter_pipeline_layout, prefilter_pipeline) = create_compute_pipeline(
             device,
+            vk_cache,
             prefilter_set_layout,
             core::mem::size_of::<PrefilterPushConstants>() as u32,
             IBL_PREFILTER_SPECULAR_COMP_SPV,
@@ -392,6 +399,7 @@ impl IblBakePipelines {
         };
 
         Ok(Self {
+            pipeline_cache,
             brdf_set_layout,
             brdf_pipeline_layout,
             brdf_pipeline,
@@ -432,6 +440,7 @@ impl IblBakePipelines {
             device.destroy_pipeline_layout(self.brdf_pipeline_layout, None);
             device.destroy_descriptor_set_layout(self.brdf_set_layout, None);
         }
+        self.pipeline_cache.destroy(device);
     }
 }
 
@@ -1552,6 +1561,7 @@ fn create_desc_set_layout(
 
 fn create_compute_pipeline(
     device: &ash::Device,
+    pipeline_cache: vk::PipelineCache,
     set_layout: vk::DescriptorSetLayout,
     push_constant_size: u32,
     spv_bytes: &[u8],
@@ -1579,18 +1589,17 @@ fn create_compute_pipeline(
     let create_info = vk::ComputePipelineCreateInfo::default()
         .stage(stage)
         .layout(pipeline_layout);
-    let pipeline = match unsafe {
-        device.create_compute_pipelines(vk::PipelineCache::null(), &[create_info], None)
-    } {
-        Ok(pipes) => pipes[0],
-        Err((_, err)) => {
-            unsafe {
-                device.destroy_shader_module(module, None);
-                device.destroy_pipeline_layout(pipeline_layout, None);
+    let pipeline =
+        match unsafe { device.create_compute_pipelines(pipeline_cache, &[create_info], None) } {
+            Ok(pipes) => pipes[0],
+            Err((_, err)) => {
+                unsafe {
+                    device.destroy_shader_module(module, None);
+                    device.destroy_pipeline_layout(pipeline_layout, None);
+                }
+                return Err(err.into());
             }
-            return Err(err.into());
-        }
-    };
+        };
     unsafe { device.destroy_shader_module(module, None) };
     Ok((pipeline_layout, pipeline))
 }
