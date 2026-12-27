@@ -8,6 +8,7 @@ pub mod lod;
 pub mod material;
 pub mod math;
 pub mod mesh;
+pub mod meshlet;
 pub mod render_layer;
 pub mod scene_graph;
 pub mod skinning;
@@ -52,6 +53,12 @@ pub use math::{
     vec4_to_array,
 };
 pub use mesh::{Aabb, MeshData, MeshSanitizeReport, SimpleMeshUpload, Submesh};
+pub use meshlet::{
+    DEFAULT_MESHLET_MAX_TRIANGLES, DEFAULT_MESHLET_MAX_VERTICES, DEGENERATE_CONE_CUTOFF,
+    GpuMeshletBounds, GpuMeshletDesc, MAX_MESHLET_MAX_TRIANGLES, MAX_MESHLET_MAX_VERTICES,
+    MIN_MESHLET_MAX_TRIANGLES, MIN_MESHLET_MAX_VERTICES, MeshletBuildConfig, MeshletBuildError,
+    MeshletBuildOutput, build_meshlets,
+};
 pub use render_layer::RenderLayerMask;
 pub use scene_graph::{LocalTransform, NodeId, SceneGraph, SceneGraphError};
 pub use skinning::{
