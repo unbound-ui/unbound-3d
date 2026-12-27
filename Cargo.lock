@@ -2796,6 +2796,7 @@ dependencies = [
  "glam",
  "serde",
  "serde_json",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2810,6 +2811,7 @@ dependencies = [
  "unbound-app",
  "unbound-gpu",
  "unbound-ui",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2824,6 +2826,7 @@ dependencies = [
  "serde_json",
  "unbound-3d-core",
  "unbound-3d-render",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2837,6 +2840,7 @@ dependencies = [
  "serde_json",
  "unbound-3d-core",
  "unbound-3d-render",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2863,6 +2867,7 @@ dependencies = [
  "unbound-updater-core",
  "unbound-updater-ui",
  "unbound-widgets",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2880,6 +2885,7 @@ dependencies = [
  "unbound-text",
  "unbound-theme",
  "unbound-widgets",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -3999,6 +4005,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "workspace-hack"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "bytemuck",
+ "half",
+ "hashbrown",
+ "memchr",
+ "miniz_oxide 0.8.9",
+ "proc-macro2",
+ "quote",
+ "serde",
+ "serde_core",
+ "simd-adler32",
+ "smallvec",
+ "syn 2.0.119",
+ "syn 3.0.10",
+ "unbound-text",
 ]
 
 [[package]]

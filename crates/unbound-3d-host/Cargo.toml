@@ -13,6 +13,7 @@ unbound-3d-render = { path = "../unbound-3d-render" }
 unbound-app.workspace = true
 unbound-gpu.workspace = true
 unbound-ui.workspace = true
+workspace-hack = { version = "0.1", path = "../workspace-hack" }
 
 [dev-dependencies]
 serde_json.workspace = true

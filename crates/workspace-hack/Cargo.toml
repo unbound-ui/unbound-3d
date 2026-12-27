@@ -1,0 +1,49 @@
+[package]
+name = "workspace-hack"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+### BEGIN HAKARI SECTION
+[dependencies]
+ash = { version = "0.38" }
+bytemuck = { version = "1", default-features = false, features = ["aarch64_simd", "derive", "extern_crate_alloc", "min_const_generics", "wasm_simd"] }
+half = { version = "2", features = ["bytemuck"] }
+hashbrown = { version = "0.17", default-features = false, features = ["default-hasher"] }
+memchr = { version = "2" }
+miniz_oxide = { version = "0.8", features = ["simd"] }
+serde = { version = "1", features = ["alloc", "derive"] }
+serde_core = { version = "1", default-features = false, features = ["alloc", "result", "std"] }
+simd-adler32 = { version = "0.3" }
+smallvec = { version = "1", default-features = false, features = ["const_new"] }
+unbound-text = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "6b304c4165bca4c04e77fb2356f9612d319e4a67", features = ["backend-swash"] }
+
+[build-dependencies]
+hashbrown = { version = "0.17", default-features = false, features = ["default-hasher"] }
+memchr = { version = "2" }
+proc-macro2 = { version = "1" }
+quote = { version = "1" }
+serde = { version = "1", features = ["alloc", "derive"] }
+serde_core = { version = "1", default-features = false, features = ["alloc", "result", "std"] }
+syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
+syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["extra-traits", "full", "visit-mut"] }
+
+[target.x86_64-pc-windows-msvc.build-dependencies]
+syn-f595c2ba2a3f28df = { package = "syn", version = "2", default-features = false, features = ["visit"] }
+
+[target.x86_64-unknown-linux-gnu.dependencies]
+proc-macro2 = { version = "1" }
+quote = { version = "1" }
+smallvec = { version = "1", default-features = false, features = ["union"] }
+syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
+
+[target.x86_64-unknown-linux-gnu.build-dependencies]
+syn-f595c2ba2a3f28df = { package = "syn", version = "2", default-features = false, features = ["visit"] }
+
+### END HAKARI SECTION
+
+[lints]
+workspace = true
