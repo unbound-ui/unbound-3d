@@ -3469,9 +3469,9 @@ impl PbrRenderer {
                 let orig_depth_written_elsewhere = plan.passes.iter().any(|p| {
                     p.name != "main_hdr_pbr"
                         && p.name != "sky_atmosphere"
-                        && p.accesses.iter().any(|b| {
-                            b.canvas == orig_depth_id && b.access.is_write()
-                        })
+                        && p.accesses
+                            .iter()
+                            .any(|b| b.canvas == orig_depth_id && b.access.is_write())
                 });
                 if !orig_depth_written_elsewhere {
                     for pass in &mut plan.passes {
