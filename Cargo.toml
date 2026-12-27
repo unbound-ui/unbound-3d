@@ -6,6 +6,7 @@ members = [
     "crates/unbound-3d-pipelines",
     "crates/unbound-3d-host",
     "crates/unbound-3d-ui",
+    "crates/workspace-hack",
     "apps/sandbox",
 ]
 
@@ -48,3 +49,39 @@ debug = 0
 
 [workspace.lints.clippy]
 missing_safety_doc = "allow"
+
+[workspace.lints.cargo]
+unused_dependencies = "allow"
+
+[profile.dev]
+debug = "line-tables-only"
+opt-level = 0
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = 0
+
+[profile.release]
+opt-level = 1
+lto = "off"
+codegen-units = 32
+incremental = true
+debug = 0
+panic = "unwind"
+strip = false
+
+[profile.release.package."*"]
+opt-level = 3
+
+[profile.rel-diag]
+inherits = "release"
+debug = "line-tables-only"
+
+[profile.dist]
+inherits = "release"
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+incremental = false
+debug = "line-tables-only"
+strip = false

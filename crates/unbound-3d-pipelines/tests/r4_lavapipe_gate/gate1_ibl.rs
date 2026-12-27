@@ -147,7 +147,6 @@ pub fn run_gate1_ibl(dev: &ValidatedLavapipeDevice) -> Gate1IblMetrics {
         .expect("create PbrRenderer for Gate 1");
     let mut nan_inf_count = 0_usize;
 
-    // 1. White furnace energy conservation across r in {0.04, 0.25, 0.50, 0.85, 1.00}.
     let exr_white =
         encode_exr_f16_bytes(64, 32, &vec![[1.0_f32, 1.0, 1.0]; 64 * 32]).expect("encode EXR");
     renderer
@@ -178,7 +177,6 @@ pub fn run_gate1_ibl(dev: &ValidatedLavapipeDevice) -> Gate1IblMetrics {
             let pixels = render_hdr_linear(dev, &mut renderer, &input);
             nan_inf_count += count_non_finite_rgba(&pixels);
 
-            // Sample center 8x8 ROI.
             let mut roi_sum = 0.0_f64;
             let mut roi_cnt = 0_usize;
             for y in 12..20 {
@@ -206,7 +204,6 @@ pub fn run_gate1_ibl(dev: &ValidatedLavapipeDevice) -> Gate1IblMetrics {
         white_furnace_means.insert(format!("{roughness:.2}"), mean);
     }
 
-    // 2. Prefilter mip variance monotonicity across 5 roughness levels on a high-contrast HDRI.
     let (hw, hh) = (64_usize, 32_usize);
     let mut high_contrast = vec![[0.05_f32, 0.05, 0.08, 1.0]; hw * hh];
     for y in 0..(hh / 5) {
@@ -276,7 +273,6 @@ pub fn run_gate1_ibl(dev: &ValidatedLavapipeDevice) -> Gate1IblMetrics {
         );
     }
 
-    // 3. Hot-swap 3 cycles of HDRI and verify zero leaks / UAF.
     let warm_hdr = encode_hdr_bytes(32, 16, &vec![[2.0_f32, 0.6, 0.2]; 32 * 16]);
     let cool_exr =
         encode_exr_f16_bytes(32, 16, &vec![[0.2_f32, 0.8, 1.8]; 32 * 16]).expect("cool EXR");

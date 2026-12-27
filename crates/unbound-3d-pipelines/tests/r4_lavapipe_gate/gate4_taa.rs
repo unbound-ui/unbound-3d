@@ -511,7 +511,6 @@ pub fn run_gate4_taa() -> Gate4TaaMetrics {
     let (w, h) = (320_u32, 180_u32);
     let mut nan_inf_count = 0_usize;
 
-    // 1. Halton(2,3) N-frame convergence at 320x180.
     let mut inspector =
         IntermediateCaptureInspector::new().expect("create inspector for TAA convergence");
     let (verts, indices) = tilted_quad_mesh(1.35);
@@ -628,7 +627,6 @@ pub fn run_gate4_taa() -> Gate4TaaMetrics {
     );
     drop(inspector);
 
-    // 2. CAMERA_CUT reset prevents ghosting from old view.
     let mut cut_inspector =
         IntermediateCaptureInspector::new().expect("create inspector for CAMERA_CUT");
     let mut cut_taa_cfg = TaaPassConfig::standard();
@@ -678,7 +676,6 @@ pub fn run_gate4_taa() -> Gate4TaaMetrics {
     );
     drop(cut_inspector);
 
-    // 3. ReactiveMask suppresses ghosting compared to unmasked control on a bright stripe.
     let mut r_insp = IntermediateCaptureInspector::new().expect("reactive inspector");
     let mut r_cfg = TaaPassConfig::standard();
     r_cfg.history_mip_levels = 1;
@@ -724,7 +721,6 @@ pub fn run_gate4_taa() -> Gate4TaaMetrics {
     );
     drop(r_insp);
 
-    // 4. Verify DefaultPbrStrategy under AntiAliasingMode::Taa skips FXAA/SMAA passes.
     let mut default_pbr = DefaultPbrStrategy::new();
     let aa_cfg = AntiAliasingConfig {
         mode: AntiAliasingMode::Taa,

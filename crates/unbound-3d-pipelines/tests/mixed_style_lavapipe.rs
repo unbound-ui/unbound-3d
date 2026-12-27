@@ -432,7 +432,6 @@ fn toon_entry_shaders_compile_and_pass_spirv_val() {
 
 #[test]
 fn mixed_style_strategy_wires_gi_probes_hiz_ssr_and_session_history_validity() {
-    // 1. Default MixedStyleStrategy must skip Hi-Z / SSR and allocate zero History canvases.
     let mut default_strategy =
         MixedStyleStrategy::new().expect("default MixedStyleStrategy must init");
     let base_input = StrategyFrameInput::new(320, 180);
@@ -456,7 +455,6 @@ fn mixed_style_strategy_wires_gi_probes_hiz_ssr_and_session_history_validity() {
     assert!(base_topo.ssr_trace_pass_name.is_none());
     assert!(base_topo.ssr_composite_pass_name.is_none());
 
-    // 2. Enabling GI probe bindings + Hi-Z + SSR must attach passes and validate cleanly.
     let cfg = MixedStyleConfig {
         gi_probe_bindings: GiProbeBindings {
             reflection_probe_buffer: 3,
@@ -499,7 +497,6 @@ fn mixed_style_strategy_wires_gi_probes_hiz_ssr_and_session_history_validity() {
         Some("ssr_composite")
     );
 
-    // 3. Verify OffscreenGraphSession exposes executor.is_history_valid() transitions.
     let mut session = OffscreenGraphSession::new().expect("offscreen graph session must init");
     assert!(
         !session.is_history_valid(),

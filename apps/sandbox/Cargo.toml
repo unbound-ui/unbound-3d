@@ -37,6 +37,7 @@ unbound-theme.workspace = true
 unbound-ui.workspace = true
 unbound-updater-ui.workspace = true
 unbound-widgets.workspace = true
+workspace-hack = { version = "0.1", path = "../../crates/workspace-hack" }
 
 [build-dependencies]
 unbound-i18n-codegen.workspace = true

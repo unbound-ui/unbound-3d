@@ -14,6 +14,7 @@ serde.workspace = true
 serde_json.workspace = true
 unbound-3d-core = { path = "../unbound-3d-core" }
 unbound-3d-render = { path = "../unbound-3d-render" }
+workspace-hack = { version = "0.1", path = "../workspace-hack" }
 
 [build-dependencies]
 serde_json.workspace = true

@@ -41,20 +41,20 @@ fn directional_colored_faces(size: u32) -> ProbeCaptureFaces {
         let az = dir.z.abs();
         if ax >= ay && ax >= az {
             if dir.x >= 0.0 {
-                [1.0, 0.1, 0.1] // +X red
+                [1.0, 0.1, 0.1]
             } else {
-                [0.1, 1.0, 1.0] // -X cyan
+                [0.1, 1.0, 1.0]
             }
         } else if ay >= ax && ay >= az {
             if dir.y >= 0.0 {
-                [0.1, 1.0, 0.1] // +Y green
+                [0.1, 1.0, 0.1]
             } else {
-                [1.0, 0.1, 1.0] // -Y magenta
+                [1.0, 0.1, 1.0]
             }
         } else if dir.z >= 0.0 {
-            [0.1, 0.1, 1.0] // +Z blue
+            [0.1, 0.1, 1.0]
         } else {
-            [1.0, 1.0, 0.1] // -Z yellow
+            [1.0, 1.0, 0.1]
         }
     })
     .expect("construct directional colored faces")
@@ -68,7 +68,6 @@ fn build_side_by_side_pbr_toon_mesh() -> MeshData {
         occlusion_strength: 1.0,
         ..PbrMaterial::default()
     };
-    // Matte high-roughness partner material paired with ToonMaterial contract check.
     let toon_mat = PbrMaterial {
         base_color: [0.95, 0.95, 0.95, 1.0],
         metallic: 0.0,
@@ -269,7 +268,6 @@ pub fn run_gate2_probes(dev: &ValidatedLavapipeDevice) -> Gate2ProbesMetrics {
     let ctx = dev.ctx.clone();
     let mut nan_inf_count = 0_usize;
 
-    // 1. Reflection Probes: OBB Box Projection parallax delta + Top-2 priority fallback.
     let mut bindless = VulkanBindlessPool::new(ctx.clone(), BindlessPoolConfig::standard())
         .expect("create bindless pool for Gate 2");
     let mut probe_pool =
@@ -306,8 +304,6 @@ pub fn run_gate2_probes(dev: &ValidatedLavapipeDevice) -> Gate2ProbesMetrics {
         .expect("sync box-on SSBO");
 
     let sky_blue = [0.0_f32, 0.0, 1.0];
-    // Off-center query: without box projection (0.6, 0, -0.8) hits -Z (yellow);
-    // with box projection from (3.5, 0, 2.0) it intersects +X wall (red) first.
     let parallax_query = [ProbeEvalQueryGpu::new_full(
         [3.5, 0.0, 2.0],
         [0.6, 0.0, -0.8],
@@ -324,7 +320,6 @@ pub fn run_gate2_probes(dev: &ValidatedLavapipeDevice) -> Gate2ProbesMetrics {
         )
         .expect("evaluate box_projection=true");
 
-    // Toggle box_projection = false and compare parallax shift.
     probe_pool
         .update_desc(
             box_on_id,
@@ -366,7 +361,6 @@ pub fn run_gate2_probes(dev: &ValidatedLavapipeDevice) -> Gate2ProbesMetrics {
         "OBB box projection should shift off-center reflection color significantly, delta={obb_parallax_delta}"
     );
 
-    // 2. Top-2 overlapping priority & disable fallback to secondary probe / sky IBL.
     probe_pool
         .remove(&mut bindless, box_on_id)
         .expect("remove box-on probe");
@@ -462,7 +456,6 @@ pub fn run_gate2_probes(dev: &ValidatedLavapipeDevice) -> Gate2ProbesMetrics {
     let sky_fallback_outside =
         out_active[1].final_ibl_w_probe[2] > 0.95 && out_active[1].final_ibl_w_probe[3] == 0.0;
 
-    // Disable primary probe -> must smoothly fall back to secondary green probe.
     probe_pool
         .update_desc(
             primary_id,
@@ -508,7 +501,6 @@ pub fn run_gate2_probes(dev: &ValidatedLavapipeDevice) -> Gate2ProbesMetrics {
         .expect("destroy reflection probe pool");
     bindless.destroy();
 
-    // 3. SH9 3D Grid trilinear continuity across 17 sample points + GPU upload into PbrRenderer.
     let sh9_input = Sh9VolumeDescInput {
         aabb_min: [-2.0, -2.0, -2.0],
         aabb_max: [2.0, 2.0, 2.0],
@@ -562,7 +554,6 @@ pub fn run_gate2_probes(dev: &ValidatedLavapipeDevice) -> Gate2ProbesMetrics {
         "SH9 3D grid trilinear max luminance jump too large: {sh9_trilinear_max_step}"
     );
 
-    // 4. Co-screen PBR + Toon sharing unbound/gi.slang with bound SH9 volume in PbrRenderer.
     let mut renderer = PbrRenderer::new(ctx.clone(), vk::Format::R8G8B8A8_UNORM)
         .expect("create PbrRenderer for Gate 2");
     let studio = HdriImage::uniform(32, 16, [0.8, 0.85, 0.9]);
@@ -584,7 +575,6 @@ pub fn run_gate2_probes(dev: &ValidatedLavapipeDevice) -> Gate2ProbesMetrics {
     let pixels = render_hdr_linear_320x180(dev, &mut renderer);
     nan_inf_count += count_non_finite_rgba(&pixels);
 
-    // Left half (x=80, y=90) is PBR; right half (x=240, y=90) is Toon-flagged.
     let pbr_px = pixels[90 * 320 + 80];
     let toon_px = pixels[90 * 320 + 240];
     let pbr_luma = 0.2126 * pbr_px[0] + 0.7152 * pbr_px[1] + 0.0722 * pbr_px[2];
