@@ -6,7 +6,7 @@ use ash::vk;
 use crate::contract::bindless::BindlessBufferHandle;
 use crate::contract::pass_desc::{
     CanvasDimension, CanvasFormat, CanvasId, CanvasLifetime, HistoryResetReason, LoadOp, PassDesc,
-    PassKind, PassResourceAccess, StoreOp,
+    PassKind, PassQueueHint, PassResourceAccess, StoreOp,
 };
 use crate::contract::strategy::StrategyFramePlan;
 use crate::diagnostics::{CullingDiagnostics, RenderDiagnosticsSnapshot};
@@ -24,11 +24,41 @@ use crate::render_graph::inspection::{
     is_canvas_live_inspectable,
 };
 use crate::render_graph::{
-    CompiledRenderGraph, PassExecutionStats, PassId, RenderGraphError, ResourceId, ResourceState,
+    CompiledRenderGraph, PassExecutionStats, PassId, PlannedQfotBarrier, QueueDomain,
+    RenderGraphError, ResourceId, ResourceState,
 };
 use crate::vk_helpers::{
-    DeviceContext, GpuBuffer, ImageBarrierDesc, cmd_transition_image, submit_one_time,
+    AsyncComputeDiagnostics, DeviceContext, GpuBuffer, ImageBarrierDesc, cmd_transition_image,
+    submit_one_time,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SegmentedSubmitConfig {
+    pub enable_async_compute: bool,
+    pub force_same_queue_timeline_segments: bool,
+}
+
+impl Default for SegmentedSubmitConfig {
+    fn default() -> Self {
+        Self {
+            enable_async_compute: true,
+            force_same_queue_timeline_segments: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SegmentedSubmitReport {
+    pub diagnostics: RenderDiagnosticsSnapshot,
+    pub async_compute_diagnostics: AsyncComputeDiagnostics,
+    pub submitted_segment_count: usize,
+    pub cross_queue_sync_count: usize,
+    pub qfot_barrier_pair_count: usize,
+    pub folded_same_queue_barriers: usize,
+    pub used_timeline_semaphore: bool,
+    pub final_graphics_timeline_value: u64,
+    pub final_compute_timeline_value: u64,
+}
 
 pub struct PassExecutionContext<'a> {
     pub device: &'a ash::Device,
@@ -86,6 +116,7 @@ pub struct RenderGraphExecutor {
     frame_count: u64,
     active_inspection: Option<PassInspectionTarget>,
     inspect_blit: Option<DebugInspectBlitRenderer>,
+    pass_queue_hints: BTreeMap<String, PassQueueHint>,
 }
 
 impl RenderGraphExecutor {
@@ -101,7 +132,28 @@ impl RenderGraphExecutor {
             frame_count: 0,
             active_inspection: None,
             inspect_blit: None,
+            pass_queue_hints: BTreeMap::new(),
         }
+    }
+
+    pub fn set_pass_queue_hint(&mut self, pass_name: impl Into<String>, hint: PassQueueHint) {
+        self.pass_queue_hints.insert(pass_name.into(), hint);
+    }
+
+    pub fn set_pass_queue_hints(&mut self, hints: BTreeMap<String, PassQueueHint>) {
+        self.pass_queue_hints = hints;
+    }
+
+    pub fn clear_pass_queue_hints(&mut self) {
+        self.pass_queue_hints.clear();
+    }
+
+    #[must_use]
+    pub const fn async_compute_diagnostics(
+        &self,
+        requested_enabled: bool,
+    ) -> AsyncComputeDiagnostics {
+        self.ctx.resolve_async_compute_mode(requested_enabled)
     }
 
     #[must_use]
@@ -247,13 +299,15 @@ impl RenderGraphExecutor {
         inspected_canvas: Option<CanvasId>,
     ) -> Result<CompiledRenderGraph, RenderGraphError> {
         let history_states = self.canvas_pool.history_prev_states();
-        CompiledRenderGraph::from_strategy_plan_with_inspection(
+        CompiledRenderGraph::from_strategy_plan_with_external_canvases_and_queue_hints(
             plan,
             viewport_width,
             viewport_height,
             &history_states,
             external_initial_states,
+            &BTreeSet::new(),
             inspected_canvas,
+            &self.pass_queue_hints,
         )
     }
 
@@ -562,15 +616,17 @@ impl RenderGraphExecutor {
             .retain_history_pairs(&self.ctx.device, &active_history_names);
 
         let history_states = self.canvas_pool.history_prev_states();
-        let compiled = CompiledRenderGraph::from_strategy_plan_with_external_canvases(
-            plan,
-            viewport_width,
-            viewport_height,
-            &history_states,
-            external_initial_states,
-            &external_canvas_ids,
-            inspected_canvas_id,
-        )?;
+        let compiled =
+            CompiledRenderGraph::from_strategy_plan_with_external_canvases_and_queue_hints(
+                plan,
+                viewport_width,
+                viewport_height,
+                &history_states,
+                external_initial_states,
+                &external_canvas_ids,
+                inspected_canvas_id,
+                &self.pass_queue_hints,
+            )?;
         if let Some(ref insp) = planned_inspection
             && !compiled.is_pass_executed(insp.pass_id)
         {
@@ -933,6 +989,30 @@ impl RenderGraphExecutor {
                 );
             }
 
+            for acquire in compiled.qfot_acquire_barriers_for_pass(pass_id) {
+                let release = compiled
+                    .qfot_release_by_pair_id(acquire.pair_id)
+                    .unwrap_or(*acquire);
+                if let Some(resolved) = resource_map.get(&acquire.resource)
+                    && let Some(img_barrier) = PlannedQfotBarrier::fold_same_queue_image_barrier2(
+                        release,
+                        *acquire,
+                        resolved.image,
+                        resolved.mip_levels.max(1),
+                        resolved.array_layers,
+                        false,
+                    )
+                {
+                    image_barriers.push(img_barrier);
+                } else if let Some(&vk_buf) = resource_to_vk_buffer.get(&acquire.resource)
+                    && let Some(buf_barrier) = PlannedQfotBarrier::fold_same_queue_buffer_barrier2(
+                        release, *acquire, vk_buf, false,
+                    )
+                {
+                    buffer_barriers.push(buf_barrier);
+                }
+            }
+
             if !memory_barriers.is_empty()
                 || !buffer_barriers.is_empty()
                 || !image_barriers.is_empty()
@@ -1163,6 +1243,590 @@ impl RenderGraphExecutor {
         Ok((snapshot, ordered_pending))
     }
 
+    #[expect(clippy::too_many_arguments)]
+    pub fn execute_plan_segmented<F>(
+        &mut self,
+        graphics_command_pool: vk::CommandPool,
+        compute_command_pool: Option<vk::CommandPool>,
+        plan: &StrategyFramePlan,
+        viewport_width: u32,
+        viewport_height: u32,
+        external_bindings: &[(CanvasId, ResolvedCanvas)],
+        external_initial_states: &BTreeMap<CanvasId, ResourceState>,
+        buffer_bindings: &[(BindlessBufferHandle, vk::Buffer)],
+        config: SegmentedSubmitConfig,
+        mut record_pass: F,
+    ) -> RenderResult<SegmentedSubmitReport>
+    where
+        F: FnMut(&mut PassExecutionContext<'_>) -> RenderResult<PassExecutionStats>,
+    {
+        if viewport_width == 0 || viewport_height == 0 {
+            return Err(RenderError::InvalidInput(format!(
+                "render graph viewport dimensions must be non-zero, got {viewport_width}x{viewport_height}"
+            )));
+        }
+
+        let frame_start = Instant::now();
+        plan.validate()?;
+        let async_diag = self
+            .ctx
+            .resolve_async_compute_mode(config.enable_async_compute);
+
+        self.canvas_pool
+            .sync_viewport(viewport_width, viewport_height);
+
+        let mut external_map: BTreeMap<CanvasId, ResolvedCanvas> = BTreeMap::new();
+        for &(canvas_id, resolved) in external_bindings {
+            if (canvas_id.raw() as usize) >= plan.canvases.len() {
+                return Err(RenderError::InvalidInput(format!(
+                    "external binding references out-of-bounds canvas {} (plan has {} canvases)",
+                    canvas_id.raw(),
+                    plan.canvases.len()
+                )));
+            }
+            if resolved.image == vk::Image::null() {
+                let name = &plan.canvases[canvas_id.raw() as usize].name;
+                return Err(RenderError::InvalidInput(format!(
+                    "external binding for canvas {} ('{name}') has null vk::Image",
+                    canvas_id.raw()
+                )));
+            }
+            if external_map.insert(canvas_id, resolved).is_some() {
+                let name = &plan.canvases[canvas_id.raw() as usize].name;
+                return Err(RenderError::InvalidInput(format!(
+                    "duplicate external binding for canvas {} ('{name}')",
+                    canvas_id.raw()
+                )));
+            }
+        }
+        for (&canvas_id, &state) in external_initial_states {
+            let Some(desc) = plan.canvases.get(canvas_id.raw() as usize) else {
+                return Err(RenderGraphError::InvalidExternalInitialState {
+                    canvas: canvas_id,
+                    resource: None,
+                    state,
+                    reason: format!(
+                        "canvas id {} is out of bounds (plan has {} canvases)",
+                        canvas_id.raw(),
+                        plan.canvases.len()
+                    ),
+                }
+                .into());
+            };
+            if !external_map.contains_key(&canvas_id) {
+                return Err(RenderGraphError::InvalidExternalInitialState {
+                    canvas: canvas_id,
+                    resource: Some(desc.name.clone()),
+                    state,
+                    reason: "external_initial_states entry has no matching external_bindings image"
+                        .to_owned(),
+                }
+                .into());
+            }
+        }
+        let external_canvas_ids: BTreeSet<CanvasId> = external_map.keys().copied().collect();
+
+        let mut history_resolved: BTreeMap<CanvasId, (ResolvedCanvas, ResolvedCanvas)> =
+            BTreeMap::new();
+        let mut active_history_names: Vec<&str> = Vec::new();
+        for (idx, desc) in plan.canvases.iter().enumerate() {
+            let canvas_id = CanvasId::new(idx as u32);
+            if desc.lifetime != CanvasLifetime::History || external_map.contains_key(&canvas_id) {
+                continue;
+            }
+            active_history_names.push(desc.name.as_str());
+            let spec = CanvasResourceSpec::from_desc(
+                canvas_id,
+                desc.clone(),
+                viewport_width,
+                viewport_height,
+                false,
+            );
+            let key = spec.alias_compatibility_key();
+            let usage = canvas_usage_to_vk(desc.usage);
+            let pair = self
+                .canvas_pool
+                .ensure_history_canvas(&self.ctx, &desc.name, key, usage)?;
+            history_resolved.insert(canvas_id, pair);
+        }
+        self.canvas_pool
+            .retain_history_pairs(&self.ctx.device, &active_history_names);
+
+        let history_states = self.canvas_pool.history_prev_states();
+        let compiled =
+            CompiledRenderGraph::from_strategy_plan_with_external_canvases_and_queue_hints(
+                plan,
+                viewport_width,
+                viewport_height,
+                &history_states,
+                external_initial_states,
+                &external_canvas_ids,
+                None,
+                &self.pass_queue_hints,
+            )?;
+
+        let mut slot_specs: BTreeMap<u32, (TransientSlotKey, vk::ImageUsageFlags, u32, u32)> =
+            BTreeMap::new();
+        let mut slot_members: BTreeMap<u32, Vec<ResourceId>> = BTreeMap::new();
+        let mut res_to_slot: BTreeMap<ResourceId, u32> = BTreeMap::new();
+        for res_idx in 0..compiled.resource_count() {
+            let res_id = ResourceId(res_idx as u32);
+            let Some(spec) = compiled.canvas_spec(res_id) else {
+                continue;
+            };
+            if spec.is_history || spec.is_history_prev || external_map.contains_key(&spec.canvas_id)
+            {
+                continue;
+            }
+            let Some(slot_id) = compiled.alias_slot_of(res_id) else {
+                continue;
+            };
+            let (first_pass, last_pass) = compiled.resource_lifetime(res_id).unwrap_or((0, 0));
+            let key = spec.alias_compatibility_key();
+            let usage = canvas_usage_to_vk(spec.desc.usage);
+            slot_specs
+                .entry(slot_id)
+                .and_modify(|(_, acc_usage, acc_first, acc_last)| {
+                    *acc_usage |= usage;
+                    *acc_first = (*acc_first).min(first_pass);
+                    *acc_last = (*acc_last).max(last_pass);
+                })
+                .or_insert((key, usage, first_pass, last_pass));
+            slot_members.entry(slot_id).or_default().push(res_id);
+            res_to_slot.insert(res_id, slot_id);
+        }
+
+        let slot_requests: Vec<TransientSlotAllocationRequest> = slot_specs
+            .into_iter()
+            .map(
+                |(slot_id, (key, usage, first_pass, last_pass))| TransientSlotAllocationRequest {
+                    slot_id,
+                    key,
+                    usage,
+                    first_pass,
+                    last_pass,
+                },
+            )
+            .collect();
+        let slot_resolved = self
+            .canvas_pool
+            .sync_aliased_transient_slots(&self.ctx, &slot_requests)?;
+        let unaliased_transient_vram_bytes: u64 = slot_members
+            .iter()
+            .map(|(&slot_id, members)| {
+                let slot_bytes = self
+                    .canvas_pool
+                    .transient_slot_vram_bytes(slot_id)
+                    .unwrap_or(0);
+                slot_bytes.saturating_mul(members.len() as u64)
+            })
+            .sum();
+
+        let mut resource_map: BTreeMap<ResourceId, ResolvedCanvas> = BTreeMap::new();
+        let mut canvas_map: BTreeMap<CanvasId, ResolvedCanvas> = BTreeMap::new();
+        let mut history_prev_map: BTreeMap<CanvasId, ResolvedCanvas> = BTreeMap::new();
+        let mut canvas_mip_views: BTreeMap<(CanvasId, u32), vk::ImageView> = BTreeMap::new();
+        let mut pending_history_inits: Vec<String> = Vec::new();
+
+        for res_idx in 0..compiled.resource_count() {
+            let res_id = ResourceId(res_idx as u32);
+            let Some(spec) = compiled.canvas_spec(res_id) else {
+                continue;
+            };
+            if let Some(&ext) = external_map.get(&spec.canvas_id) {
+                resource_map.insert(res_id, ext);
+                if spec.is_history_prev {
+                    history_prev_map.insert(spec.canvas_id, ext);
+                } else {
+                    canvas_map.insert(spec.canvas_id, ext);
+                }
+                continue;
+            }
+            if spec.is_history {
+                if let Some(&(curr, prev)) = history_resolved.get(&spec.canvas_id) {
+                    if spec.is_history_prev {
+                        if compiled.is_resource_used_in_execution(res_id) {
+                            pending_history_inits.push(spec.desc.name.clone());
+                        }
+                        resource_map.insert(res_id, prev);
+                        history_prev_map.insert(spec.canvas_id, prev);
+                    } else {
+                        resource_map.insert(res_id, curr);
+                        canvas_map.insert(spec.canvas_id, curr);
+                        if curr.mip_levels > 1 {
+                            for mip in 0..curr.mip_levels {
+                                if let Some(view) = self
+                                    .canvas_pool
+                                    .history_current_mip_view(&spec.desc.name, mip)
+                                {
+                                    canvas_mip_views.insert((spec.canvas_id, mip), view);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if let Some(slot_id) = compiled.alias_slot_of(res_id)
+                && let Some(&resolved) = slot_resolved.get(&slot_id)
+            {
+                resource_map.insert(res_id, resolved);
+                canvas_map.insert(spec.canvas_id, resolved);
+                if resolved.mip_levels > 1 {
+                    for mip in 0..resolved.mip_levels {
+                        if let Some(view) = self.canvas_pool.transient_mip_view(slot_id, mip) {
+                            canvas_mip_views.insert((spec.canvas_id, mip), view);
+                        }
+                    }
+                }
+            }
+        }
+
+        let buffer_map: BTreeMap<BindlessBufferHandle, vk::Buffer> =
+            buffer_bindings.iter().copied().collect();
+        let mut resource_to_vk_buffer: BTreeMap<ResourceId, vk::Buffer> = BTreeMap::new();
+        for (&handle, &vk_buf) in &buffer_map {
+            if let Some(res_id) = compiled.bindless_buffer_resource_id(handle) {
+                resource_to_vk_buffer.insert(res_id, vk_buf);
+            }
+        }
+
+        let use_dedicated_async = async_diag.async_compute_active && compute_command_pool.is_some();
+        let segments = compiled.submission_segments();
+        let use_timeline_segments = self.ctx.timeline_semaphore_enabled
+            && (use_dedicated_async
+                || (config.force_same_queue_timeline_segments && !segments.is_empty()));
+
+        let mut pass_stats = Vec::with_capacity(compiled.execution_order().len());
+        let mut folded_same_queue_barriers = 0_usize;
+        let mut submitted_segment_count = 0_usize;
+        let mut final_graphics_timeline_value = 0_u64;
+        let mut final_compute_timeline_value = 0_u64;
+
+        let qfot_pair_count = compiled.qfot_barriers().len() / 2;
+        let cross_queue_sync_count = compiled.cross_queue_sync_points().len();
+
+        if !use_timeline_segments {
+            let ctx = self.ctx.clone();
+            let exec_res = submit_one_time(&ctx, graphics_command_pool, |cmd| {
+                for hist_name in &pending_history_inits {
+                    self.canvas_pool.ensure_history_previous_initialized(
+                        &self.ctx.device,
+                        cmd,
+                        hist_name,
+                    )?;
+                }
+                for (exec_idx, &pass_id) in compiled.execution_order().iter().enumerate() {
+                    let folded = record_single_pass_with_barriers(
+                        &self.ctx.device,
+                        cmd,
+                        plan,
+                        &compiled,
+                        pass_id,
+                        exec_idx as u32,
+                        viewport_width,
+                        viewport_height,
+                        &resource_map,
+                        &canvas_map,
+                        &history_prev_map,
+                        &canvas_mip_views,
+                        &buffer_map,
+                        &resource_to_vk_buffer,
+                        &slot_members,
+                        &res_to_slot,
+                        self.canvas_pool.transient_aliasing_plan(),
+                        false,
+                        false,
+                        self.ctx.graphics_queue_family,
+                        self.ctx.graphics_queue_family,
+                        &mut record_pass,
+                        &mut pass_stats,
+                    )?;
+                    folded_same_queue_barriers += folded;
+                }
+                Ok(())
+            });
+            exec_res?;
+            submitted_segment_count = 1;
+        } else {
+            let mut timeline_type = vk::SemaphoreTypeCreateInfo::default()
+                .semaphore_type(vk::SemaphoreType::TIMELINE)
+                .initial_value(0);
+            let sem_info = vk::SemaphoreCreateInfo::default().push_next(&mut timeline_type);
+            // SAFETY: Creating Vulkan 1.2 timeline semaphores on logical device with timelineSemaphore enabled.
+            let graphics_timeline = unsafe { self.ctx.device.create_semaphore(&sem_info, None)? };
+            // SAFETY: Creating second Vulkan 1.2 timeline semaphore for compute queue domain.
+            let compute_timeline =
+                match unsafe { self.ctx.device.create_semaphore(&sem_info, None) } {
+                    Ok(sem) => sem,
+                    Err(err) => {
+                        // SAFETY: Destroying already-created graphics timeline semaphore on error.
+                        unsafe { self.ctx.device.destroy_semaphore(graphics_timeline, None) };
+                        return Err(err.into());
+                    }
+                };
+
+            let (compute_queue, compute_qf) = self.ctx.effective_compute_queue();
+            let graphics_qf = self.ctx.graphics_queue_family;
+            let mut allocated_cmds: Vec<(vk::CommandPool, vk::CommandBuffer)> =
+                Vec::with_capacity(segments.len());
+            let mut exec_idx_cursor = 0_u32;
+
+            let mut run_segments = || -> RenderResult<()> {
+                for (seg_idx, segment) in segments.iter().enumerate() {
+                    let (target_queue, target_pool) =
+                        if use_dedicated_async && segment.domain == QueueDomain::AsyncCompute {
+                            (
+                                compute_queue,
+                                compute_command_pool.unwrap_or(graphics_command_pool),
+                            )
+                        } else {
+                            (self.ctx.graphics_queue, graphics_command_pool)
+                        };
+
+                    let alloc_info = vk::CommandBufferAllocateInfo::default()
+                        .command_pool(target_pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1);
+                    // SAFETY: Allocating primary command buffer from valid command pool.
+                    let cmd = unsafe { self.ctx.device.allocate_command_buffers(&alloc_info)?[0] };
+                    allocated_cmds.push((target_pool, cmd));
+
+                    let begin_info = vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+                    // SAFETY: Beginning freshly allocated primary command buffer.
+                    unsafe { self.ctx.device.begin_command_buffer(cmd, &begin_info)? };
+
+                    if seg_idx == 0 {
+                        for hist_name in &pending_history_inits {
+                            self.canvas_pool.ensure_history_previous_initialized(
+                                &self.ctx.device,
+                                cmd,
+                                hist_name,
+                            )?;
+                        }
+                    }
+
+                    let mut record_err: Option<RenderError> = None;
+                    for &pass_id in &segment.passes {
+                        match record_single_pass_with_barriers(
+                            &self.ctx.device,
+                            cmd,
+                            plan,
+                            &compiled,
+                            pass_id,
+                            exec_idx_cursor,
+                            viewport_width,
+                            viewport_height,
+                            &resource_map,
+                            &canvas_map,
+                            &history_prev_map,
+                            &canvas_mip_views,
+                            &buffer_map,
+                            &resource_to_vk_buffer,
+                            &slot_members,
+                            &res_to_slot,
+                            self.canvas_pool.transient_aliasing_plan(),
+                            use_dedicated_async,
+                            true,
+                            graphics_qf,
+                            compute_qf,
+                            &mut record_pass,
+                            &mut pass_stats,
+                        ) {
+                            Ok(folded) => {
+                                folded_same_queue_barriers += folded;
+                                exec_idx_cursor += 1;
+                            }
+                            Err(err) => {
+                                record_err = Some(err);
+                                break;
+                            }
+                        }
+                    }
+
+                    // SAFETY: Ending command buffer recording before checking errors or submitting.
+                    let end_res = unsafe { self.ctx.device.end_command_buffer(cmd) };
+                    if let Some(err) = record_err {
+                        return Err(err);
+                    }
+                    end_res?;
+
+                    let mut wait_map: BTreeMap<(QueueDomain, u64), vk::PipelineStageFlags2> =
+                        BTreeMap::new();
+                    for &sync_id in &segment.wait_sync_ids {
+                        if let Some(sync_pt) =
+                            compiled.cross_queue_sync_points().get(sync_id as usize)
+                        {
+                            let stage = if sync_pt.wait_stage.is_empty() {
+                                vk::PipelineStageFlags2::ALL_COMMANDS
+                            } else {
+                                sync_pt.wait_stage
+                            };
+                            wait_map
+                                .entry((sync_pt.signal_domain, sync_pt.signal_value))
+                                .and_modify(|s| *s |= stage)
+                                .or_insert(stage);
+                        }
+                    }
+
+                    let wait_sem_infos: Vec<vk::SemaphoreSubmitInfo<'_>> = wait_map
+                        .into_iter()
+                        .map(|((domain, val), stage)| {
+                            let sem = match domain {
+                                QueueDomain::Graphics => graphics_timeline,
+                                QueueDomain::AsyncCompute => compute_timeline,
+                            };
+                            vk::SemaphoreSubmitInfo::default()
+                                .semaphore(sem)
+                                .value(val)
+                                .stage_mask(stage)
+                        })
+                        .collect();
+
+                    let signal_sem = match segment.domain {
+                        QueueDomain::Graphics => {
+                            final_graphics_timeline_value =
+                                final_graphics_timeline_value.max(segment.signal_value);
+                            graphics_timeline
+                        }
+                        QueueDomain::AsyncCompute => {
+                            final_compute_timeline_value =
+                                final_compute_timeline_value.max(segment.signal_value);
+                            compute_timeline
+                        }
+                    };
+                    let signal_sem_info = vk::SemaphoreSubmitInfo::default()
+                        .semaphore(signal_sem)
+                        .value(segment.signal_value)
+                        .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
+
+                    let cmd_info = vk::CommandBufferSubmitInfo::default().command_buffer(cmd);
+                    let submit_info = vk::SubmitInfo2::default()
+                        .wait_semaphore_infos(&wait_sem_infos)
+                        .command_buffer_infos(std::slice::from_ref(&cmd_info))
+                        .signal_semaphore_infos(std::slice::from_ref(&signal_sem_info));
+
+                    // SAFETY: Submitting recorded command buffer with valid timeline semaphores on target queue.
+                    unsafe {
+                        self.ctx.device.queue_submit2(
+                            target_queue,
+                            std::slice::from_ref(&submit_info),
+                            vk::Fence::null(),
+                        )?;
+                    }
+                    submitted_segment_count += 1;
+                }
+
+                let mut wait_sems = Vec::with_capacity(2);
+                let mut wait_vals = Vec::with_capacity(2);
+                if final_graphics_timeline_value > 0 {
+                    wait_sems.push(graphics_timeline);
+                    wait_vals.push(final_graphics_timeline_value);
+                }
+                if final_compute_timeline_value > 0 {
+                    wait_sems.push(compute_timeline);
+                    wait_vals.push(final_compute_timeline_value);
+                }
+                if !wait_sems.is_empty() {
+                    let wait_info = vk::SemaphoreWaitInfo::default()
+                        .semaphores(&wait_sems)
+                        .values(&wait_vals);
+                    // SAFETY: Waiting for all submitted timeline semaphore values to complete on GPU.
+                    unsafe { self.ctx.device.wait_semaphores(&wait_info, u64::MAX)? };
+                }
+                Ok(())
+            };
+
+            let run_res = run_segments();
+            if run_res.is_err() {
+                // SAFETY: Ensuring GPU work is idle before freeing command buffers and semaphores on error.
+                let _ = unsafe { self.ctx.device.device_wait_idle() };
+            }
+            for (pool, cmd) in allocated_cmds {
+                // SAFETY: Command buffers have completed execution or device is idle.
+                unsafe { self.ctx.device.free_command_buffers(pool, &[cmd]) };
+            }
+            // SAFETY: Timeline semaphores are no longer in use after wait_semaphores / device_wait_idle.
+            unsafe {
+                self.ctx.device.destroy_semaphore(compute_timeline, None);
+                self.ctx.device.destroy_semaphore(graphics_timeline, None);
+            }
+            run_res?;
+        }
+
+        for res_idx in 0..compiled.resource_count() {
+            let res_id = ResourceId(res_idx as u32);
+            let Some(spec) = compiled.canvas_spec(res_id) else {
+                continue;
+            };
+            if spec.is_history
+                && spec.is_history_prev
+                && !external_map.contains_key(&spec.canvas_id)
+                && compiled.is_resource_used_in_execution(res_id)
+            {
+                self.canvas_pool.update_history_previous_state(
+                    &spec.desc.name,
+                    compiled.final_state_of(res_id),
+                );
+            }
+        }
+        for res_idx in 0..compiled.resource_count() {
+            let res_id = ResourceId(res_idx as u32);
+            let Some(spec) = compiled.canvas_spec(res_id) else {
+                continue;
+            };
+            if spec.is_history
+                && !spec.is_history_prev
+                && !external_map.contains_key(&spec.canvas_id)
+                && compiled.is_resource_written_in_execution(res_id)
+            {
+                self.canvas_pool
+                    .commit_history_frame(&spec.desc.name, compiled.final_state_of(res_id));
+            }
+        }
+
+        let max_msaa = plan
+            .canvases
+            .iter()
+            .map(|c| u32::from(c.msaa_samples))
+            .max()
+            .unwrap_or(1);
+        let total_us = frame_start.elapsed().as_micros() as u64;
+        let snapshot = compiled.build_diagnostics_snapshot(
+            &pass_stats,
+            self.canvas_pool.vram_bytes(),
+            0,
+            Some((viewport_width, viewport_height)),
+            Some((viewport_width, viewport_height)),
+            max_msaa,
+            CullingDiagnostics::default(),
+            total_us,
+        );
+        let mut final_states = BTreeMap::new();
+        for idx in 0..plan.canvases.len() {
+            let canvas_id = CanvasId::new(idx as u32);
+            if let Some(state) = compiled.final_state_of_canvas(canvas_id) {
+                final_states.insert(canvas_id, state);
+            }
+        }
+        self.last_canvas_final_states = final_states;
+        self.last_compiled_aliasing_plan = compiled.memory_aliasing_plan().clone();
+        self.last_unaliased_transient_vram_bytes = unaliased_transient_vram_bytes;
+        self.last_diagnostics = snapshot.clone();
+        self.frame_count = self.frame_count.saturating_add(1);
+
+        Ok(SegmentedSubmitReport {
+            diagnostics: snapshot,
+            async_compute_diagnostics: async_diag,
+            submitted_segment_count,
+            cross_queue_sync_count,
+            qfot_barrier_pair_count: qfot_pair_count,
+            folded_same_queue_barriers,
+            used_timeline_semaphore: use_timeline_segments,
+            final_graphics_timeline_value,
+            final_compute_timeline_value,
+        })
+    }
+
     pub fn destroy(&mut self) {
         if let Some(mut blit) = self.inspect_blit.take() {
             blit.destroy(&self.ctx.device);
@@ -1175,6 +1839,390 @@ impl Drop for RenderGraphExecutor {
     fn drop(&mut self) {
         self.destroy();
     }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn record_single_pass_with_barriers<F>(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    plan: &StrategyFramePlan,
+    compiled: &CompiledRenderGraph,
+    pass_id: PassId,
+    exec_idx: u32,
+    viewport_width: u32,
+    viewport_height: u32,
+    resource_map: &BTreeMap<ResourceId, ResolvedCanvas>,
+    canvas_map: &BTreeMap<CanvasId, ResolvedCanvas>,
+    history_prev_map: &BTreeMap<CanvasId, ResolvedCanvas>,
+    canvas_mip_views: &BTreeMap<(CanvasId, u32), vk::ImageView>,
+    buffer_map: &BTreeMap<BindlessBufferHandle, vk::Buffer>,
+    resource_to_vk_buffer: &BTreeMap<ResourceId, vk::Buffer>,
+    slot_members: &BTreeMap<u32, Vec<ResourceId>>,
+    res_to_slot: &BTreeMap<ResourceId, u32>,
+    transient_aliasing_plan: &MemoryAliasingPlan,
+    use_dedicated_async_qfot: bool,
+    after_timeline_wait: bool,
+    graphics_queue_family: u32,
+    compute_queue_family: u32,
+    record_pass: &mut F,
+    pass_stats: &mut Vec<(PassId, PassExecutionStats)>,
+) -> RenderResult<usize>
+where
+    F: FnMut(&mut PassExecutionContext<'_>) -> RenderResult<PassExecutionStats>,
+{
+    let pass_desc = plan.passes.get(pass_id.0 as usize);
+    let pass_kind = compiled.pass_kind(pass_id);
+    let pass_name = compiled.pass_name(pass_id).unwrap_or("<unknown>");
+
+    if let Some(desc) = pass_desc {
+        for binding in &desc.buffer_accesses {
+            let Some(&vk_buf) = buffer_map.get(&binding.buffer) else {
+                return Err(RenderError::InvalidInput(format!(
+                    "pass '{pass_name}' buffer_accesses references unbound buffer {}",
+                    binding.buffer
+                )));
+            };
+            if vk_buf == vk::Buffer::null() {
+                return Err(RenderError::InvalidInput(format!(
+                    "pass '{pass_name}' buffer_accesses buffer {} resolved to null vk::Buffer",
+                    binding.buffer
+                )));
+            }
+        }
+    }
+
+    let planned = compiled.barriers_for_pass(pass_id);
+    let planned_alias = compiled.alias_barriers_for_pass(pass_id);
+    let planned_buffers = compiled.buffer_barriers_for_pass(pass_id);
+    let planned_qfot_acquire = compiled.qfot_acquire_barriers_for_pass(pass_id);
+    let planned_qfot_release = compiled.qfot_release_barriers_for_pass(pass_id);
+
+    let mut memory_barriers: Vec<vk::MemoryBarrier2<'_>> = Vec::with_capacity(planned_alias.len());
+    let mut alias_sync_by_res: BTreeMap<ResourceId, (vk::PipelineStageFlags2, vk::AccessFlags2)> =
+        BTreeMap::new();
+    for alias_b in planned_alias {
+        memory_barriers.push(alias_b.to_vk_memory_barrier2());
+        alias_sync_by_res
+            .entry(alias_b.acquired_resource)
+            .and_modify(|(s, a)| {
+                *s |= alias_b.src_stage;
+                *a |= alias_b.src_access;
+            })
+            .or_insert((alias_b.src_stage, alias_b.src_access));
+    }
+
+    for alloc in &transient_aliasing_plan.allocations {
+        if alloc.first_pass != exec_idx || alloc.aliased_predecessors.is_empty() {
+            continue;
+        }
+        let acquired_slot_id = alloc.resource.0;
+        let mut src_stage = vk::PipelineStageFlags2::empty();
+        let mut src_access = vk::AccessFlags2::empty();
+        for prev_slot_res in &alloc.aliased_predecessors {
+            if let Some(prev_members) = slot_members.get(&prev_slot_res.0) {
+                for &prev_res in prev_members {
+                    let prev_final = compiled.final_state_of(prev_res);
+                    if prev_final != ResourceState::Undefined {
+                        let (_, st, ac) = prev_final.to_vk_sync();
+                        src_stage |= st;
+                        if prev_final.is_write() {
+                            src_access |= ac;
+                        }
+                    }
+                }
+            }
+        }
+        if src_stage.is_empty() {
+            continue;
+        }
+        let mut dst_stage = vk::PipelineStageFlags2::empty();
+        let mut dst_access = vk::AccessFlags2::empty();
+        for barrier in planned {
+            if res_to_slot.get(&barrier.resource) == Some(&acquired_slot_id) {
+                let (_, st, ac) = barrier.new_state.to_vk_sync();
+                dst_stage |= st;
+                dst_access |= ac;
+                alias_sync_by_res
+                    .entry(barrier.resource)
+                    .and_modify(|(s, a)| {
+                        *s |= src_stage;
+                        *a |= src_access;
+                    })
+                    .or_insert((src_stage, src_access));
+            }
+        }
+        if !dst_stage.is_empty() {
+            memory_barriers.push(
+                vk::MemoryBarrier2::default()
+                    .src_stage_mask(src_stage)
+                    .src_access_mask(src_access)
+                    .dst_stage_mask(dst_stage)
+                    .dst_access_mask(dst_access),
+            );
+        }
+    }
+
+    let mut image_barriers: Vec<vk::ImageMemoryBarrier2<'_>> =
+        Vec::with_capacity(planned.len() + planned_qfot_acquire.len());
+    for barrier in planned {
+        let Some(resolved) = resource_map.get(&barrier.resource) else {
+            let res_name = compiled
+                .resource_name(barrier.resource)
+                .unwrap_or("<unknown>");
+            return Err(RenderGraphError::MissingImageBinding {
+                pass: pass_name.to_owned(),
+                resource: res_name.to_owned(),
+            }
+            .into());
+        };
+        if resolved.image == vk::Image::null() {
+            let res_name = compiled
+                .resource_name(barrier.resource)
+                .unwrap_or("<unknown>");
+            return Err(RenderGraphError::MissingImageBinding {
+                pass: pass_name.to_owned(),
+                resource: res_name.to_owned(),
+            }
+            .into());
+        }
+        let desc = barrier.to_image_barrier_desc_with_subresource(
+            resolved.image,
+            resolved.mip_levels.max(1),
+            resolved.array_layers,
+        );
+        let mut src_stage = desc.src_stage;
+        let mut src_access = desc.src_access;
+        if desc.old_layout == vk::ImageLayout::UNDEFINED
+            && let Some(&(merged_stage, merged_access)) = alias_sync_by_res.get(&barrier.resource)
+        {
+            src_stage = if src_stage == vk::PipelineStageFlags2::TOP_OF_PIPE {
+                merged_stage
+            } else {
+                src_stage | merged_stage
+            };
+            src_access |= merged_access;
+        }
+        image_barriers.push(
+            vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(src_stage)
+                .src_access_mask(src_access)
+                .dst_stage_mask(desc.dst_stage)
+                .dst_access_mask(desc.dst_access)
+                .old_layout(desc.old_layout)
+                .new_layout(desc.new_layout)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(desc.image)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: desc.aspect,
+                    base_mip_level: 0,
+                    level_count: desc.mip_levels.max(1),
+                    base_array_layer: 0,
+                    layer_count: desc.array_layers.max(1),
+                }),
+        );
+    }
+
+    let mut buffer_barriers: Vec<vk::BufferMemoryBarrier2<'_>> =
+        Vec::with_capacity(planned_buffers.len() + planned_qfot_acquire.len());
+    for barrier in planned_buffers {
+        let Some(&vk_buf) = resource_to_vk_buffer.get(&barrier.resource) else {
+            let res_name = compiled
+                .resource_name(barrier.resource)
+                .unwrap_or("<unknown>");
+            return Err(RenderGraphError::MissingBufferBinding {
+                pass: pass_name.to_owned(),
+                resource: res_name.to_owned(),
+            }
+            .into());
+        };
+        if vk_buf == vk::Buffer::null() {
+            let res_name = compiled
+                .resource_name(barrier.resource)
+                .unwrap_or("<unknown>");
+            return Err(RenderGraphError::MissingBufferBinding {
+                pass: pass_name.to_owned(),
+                resource: res_name.to_owned(),
+            }
+            .into());
+        }
+        let desc = barrier.to_buffer_barrier_desc(vk_buf);
+        buffer_barriers.push(
+            vk::BufferMemoryBarrier2::default()
+                .src_stage_mask(desc.src_stage)
+                .src_access_mask(desc.src_access)
+                .dst_stage_mask(desc.dst_stage)
+                .dst_access_mask(desc.dst_access)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .buffer(desc.buffer)
+                .offset(desc.offset)
+                .size(desc.size),
+        );
+    }
+
+    let domain_qf = |domain: QueueDomain| match domain {
+        QueueDomain::Graphics => graphics_queue_family,
+        QueueDomain::AsyncCompute => compute_queue_family,
+    };
+    let mut folded_count = 0_usize;
+
+    for acquire in planned_qfot_acquire {
+        let src_qf = domain_qf(acquire.src_domain);
+        let dst_qf = domain_qf(acquire.dst_domain);
+        if use_dedicated_async_qfot && src_qf != dst_qf {
+            if let Some(resolved) = resource_map.get(&acquire.resource)
+                && let Some(img_b) = acquire.to_vk_image_barrier2(
+                    resolved.image,
+                    resolved.mip_levels.max(1),
+                    resolved.array_layers,
+                    src_qf,
+                    dst_qf,
+                )
+            {
+                image_barriers.push(img_b);
+            } else if let Some(&vk_buf) = resource_to_vk_buffer.get(&acquire.resource)
+                && let Some(buf_b) = acquire.to_vk_buffer_barrier2(vk_buf, src_qf, dst_qf)
+            {
+                buffer_barriers.push(buf_b);
+            }
+        } else {
+            let release = compiled
+                .qfot_release_by_pair_id(acquire.pair_id)
+                .unwrap_or(*acquire);
+            if let Some(resolved) = resource_map.get(&acquire.resource)
+                && let Some(img_b) = PlannedQfotBarrier::fold_same_queue_image_barrier2(
+                    release,
+                    *acquire,
+                    resolved.image,
+                    resolved.mip_levels.max(1),
+                    resolved.array_layers,
+                    after_timeline_wait,
+                )
+            {
+                image_barriers.push(img_b);
+                folded_count += 1;
+            } else if let Some(&vk_buf) = resource_to_vk_buffer.get(&acquire.resource)
+                && let Some(buf_b) = PlannedQfotBarrier::fold_same_queue_buffer_barrier2(
+                    release,
+                    *acquire,
+                    vk_buf,
+                    after_timeline_wait,
+                )
+            {
+                buffer_barriers.push(buf_b);
+                folded_count += 1;
+            }
+        }
+    }
+
+    if !memory_barriers.is_empty() || !buffer_barriers.is_empty() || !image_barriers.is_empty() {
+        let dep_info = vk::DependencyInfo::default()
+            .memory_barriers(&memory_barriers)
+            .buffer_memory_barriers(&buffer_barriers)
+            .image_memory_barriers(&image_barriers);
+        // SAFETY: Recording validated Synchronization2 barriers into active command buffer.
+        unsafe {
+            device.cmd_pipeline_barrier2(cmd, &dep_info);
+        }
+    }
+
+    let pass_start = Instant::now();
+    let pass_result = if pass_kind == PassKind::Graphics
+        && let Some(desc) = pass_desc
+        && (!desc.color_attachments.is_empty() || desc.depth_stencil_attachment.is_some())
+    {
+        match begin_dynamic_rendering_for_pass(
+            device,
+            cmd,
+            desc,
+            canvas_map,
+            (viewport_width, viewport_height),
+            None,
+        ) {
+            Ok(render_extent) => {
+                let mut ctx = PassExecutionContext {
+                    device,
+                    cmd,
+                    pass_id,
+                    pass_name,
+                    pass_kind,
+                    pass_desc: Some(desc),
+                    viewport_extent: render_extent,
+                    canvas_map,
+                    history_prev_map,
+                    resource_map,
+                    canvas_mip_views,
+                };
+                let res = record_pass(&mut ctx);
+                // SAFETY: Matching cmd_begin_rendering on the same command buffer.
+                unsafe {
+                    device.cmd_end_rendering(cmd);
+                }
+                res
+            }
+            Err(err) => Err(err),
+        }
+    } else {
+        let mut ctx = PassExecutionContext {
+            device,
+            cmd,
+            pass_id,
+            pass_name,
+            pass_kind,
+            pass_desc,
+            viewport_extent: (viewport_width, viewport_height),
+            canvas_map,
+            history_prev_map,
+            resource_map,
+            canvas_mip_views,
+        };
+        record_pass(&mut ctx)
+    };
+
+    let mut stats = pass_result?;
+    if stats.cpu_record_time_us == 0 {
+        stats.cpu_record_time_us = pass_start.elapsed().as_micros() as u64;
+    }
+    pass_stats.push((pass_id, stats));
+
+    if use_dedicated_async_qfot && !planned_qfot_release.is_empty() {
+        let mut release_images: Vec<vk::ImageMemoryBarrier2<'_>> = Vec::new();
+        let mut release_buffers: Vec<vk::BufferMemoryBarrier2<'_>> = Vec::new();
+        for release in planned_qfot_release {
+            let src_qf = domain_qf(release.src_domain);
+            let dst_qf = domain_qf(release.dst_domain);
+            if src_qf == dst_qf {
+                continue;
+            }
+            if let Some(resolved) = resource_map.get(&release.resource)
+                && let Some(img_b) = release.to_vk_image_barrier2(
+                    resolved.image,
+                    resolved.mip_levels.max(1),
+                    resolved.array_layers,
+                    src_qf,
+                    dst_qf,
+                )
+            {
+                release_images.push(img_b);
+            } else if let Some(&vk_buf) = resource_to_vk_buffer.get(&release.resource)
+                && let Some(buf_b) = release.to_vk_buffer_barrier2(vk_buf, src_qf, dst_qf)
+            {
+                release_buffers.push(buf_b);
+            }
+        }
+        if !release_images.is_empty() || !release_buffers.is_empty() {
+            let dep_info = vk::DependencyInfo::default()
+                .buffer_memory_barriers(&release_buffers)
+                .image_memory_barriers(&release_images);
+            // SAFETY: Recording QFOT release barriers after producer pass on source queue family.
+            unsafe {
+                device.cmd_pipeline_barrier2(cmd, &dep_info);
+            }
+        }
+    }
+
+    Ok(folded_count)
 }
 
 fn map_load_op<T>(op: LoadOp<T>) -> vk::AttachmentLoadOp {
