@@ -1,6 +1,6 @@
 ---
 id: 2026-12-27-ui-refactor-i18n-and-unbound-ui-3794a91
-kind: ui-refactor
+kind: breaking
 crates:
   - unbound-3d-ui
   - unbound-3d-sandbox
