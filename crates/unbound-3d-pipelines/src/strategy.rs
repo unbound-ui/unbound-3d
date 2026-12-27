@@ -6,14 +6,14 @@ use unbound_3d_core::{
 use unbound_3d_render::contract::strategy::ViewportRole;
 use unbound_3d_render::math::camera_view_and_proj;
 use unbound_3d_render::{
-    BindlessBufferHandle, CanvasDesc, CanvasDimension, CanvasExtent, CanvasFormat, CanvasLifetime,
-    CanvasUsage, ColorAttachmentDesc, DepthStencilAttachmentDesc, HistoryResetReason, LoadOp,
-    OutputColorContract, PassBufferAccess, PassBufferBinding, PassDesc, PassKind,
-    PassResourceAccess, PassResourceBinding, RenderError, RenderResult, RenderStrategy, StoreOp,
-    StrategyFrameInput, StrategyFramePlan,
+    BindlessBufferHandle, BindlessSamplerHandle, BindlessTextureHandle, CanvasDesc,
+    CanvasDimension, CanvasExtent, CanvasFormat, CanvasLifetime, CanvasUsage, ColorAttachmentDesc,
+    DepthStencilAttachmentDesc, HistoryResetReason, LoadOp, OutputColorContract, PassBufferAccess,
+    PassBufferBinding, PassDesc, PassKind, PassResourceAccess, PassResourceBinding, RenderError,
+    RenderResult, RenderStrategy, StoreOp, StrategyFrameInput, StrategyFramePlan,
 };
 
-use crate::ibl_bake::GiProbeBindings;
+use crate::ibl_bake::{EnvironmentConstants, GiProbeBindings};
 use crate::passes::anti_aliasing::{AntiAliasingPart, AntiAliasingPassConfig};
 use crate::passes::bloom_tonemap::{BloomTonemapConfig, BloomTonemapPart, MAX_BLOOM_MIP_LEVELS};
 use crate::passes::csm_shadow::{CsmPcfKernel, CsmShadowConfig, CsmShadowPart};
@@ -49,14 +49,17 @@ use crate::passes::transparent_refraction::{
     TransparentRefractionPart,
 };
 use crate::passes::volumetric_cloud::{
-    VolumetricCloudAtmosphereInput, VolumetricCloudBindlessHandles, VolumetricCloudConfig,
-    VolumetricCloudFrameInput, VolumetricCloudInputs, VolumetricCloudPart,
-    VolumetricCloudShadowBindlessHandles, VolumetricCloudShadowConfig,
+    VOLUMETRIC_CLOUD_SHADOW_INVALID_HANDLE, VolumetricCloudAtmosphereInput,
+    VolumetricCloudBindlessHandles, VolumetricCloudConfig, VolumetricCloudFrameInput,
+    VolumetricCloudInputs, VolumetricCloudPart, VolumetricCloudShadowBindlessHandles,
+    VolumetricCloudShadowConfig, VolumetricCloudShadowConsumerUniform,
+    VolumetricCloudShadowProjection,
 };
 use crate::passes::volumetric_fog::{
-    FogMode, VOLUMETRIC_FOG_FLAG_USE_DDGI, VolumetricFogCompositePushConstants,
-    VolumetricFogConfig, VolumetricFogInjectPushConstants, VolumetricFogInputs,
-    VolumetricFogIntegratePushConstants, VolumetricFogPart,
+    FogMode, VOLUMETRIC_FOG_FLAG_USE_DDGI, VOLUMETRIC_FOG_INVALID_HANDLE,
+    VolumetricFogCompositePushConstants, VolumetricFogConfig, VolumetricFogInjectPushConstants,
+    VolumetricFogInputs, VolumetricFogIntegratePushConstants, VolumetricFogPart,
+    VolumetricFogUniform,
 };
 
 pub const DEFAULT_PBR_STRATEGY_NAME: &str = "default_pbr";
@@ -228,6 +231,10 @@ impl R6HiZMdiRuntime {
 pub struct R6VolumetricCloudShadowRuntime {
     pub shadow_handles: VolumetricCloudShadowBindlessHandles,
     pub shadow_world_center: [f32; 3],
+    pub consumer_buf_handle: Option<BindlessBufferHandle>,
+    pub shadow_tex_handle: Option<BindlessTextureHandle>,
+    pub linear_sampler_handle: Option<BindlessSamplerHandle>,
+    pub intensity_override: Option<f32>,
 }
 
 impl R6VolumetricCloudShadowRuntime {
@@ -239,6 +246,86 @@ impl R6VolumetricCloudShadowRuntime {
         Self {
             shadow_handles,
             shadow_world_center,
+            consumer_buf_handle: None,
+            shadow_tex_handle: None,
+            linear_sampler_handle: None,
+            intensity_override: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_consumer_bindings(
+        mut self,
+        consumer_buf_handle: BindlessBufferHandle,
+        shadow_tex_handle: BindlessTextureHandle,
+    ) -> Self {
+        self.consumer_buf_handle = Some(consumer_buf_handle);
+        self.shadow_tex_handle = Some(shadow_tex_handle);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_linear_sampler(
+        mut self,
+        linear_sampler_handle: BindlessSamplerHandle,
+    ) -> Self {
+        self.linear_sampler_handle = Some(linear_sampler_handle);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_intensity_override(mut self, intensity: f32) -> Self {
+        self.intensity_override = Some(intensity);
+        self
+    }
+
+    pub fn validate(&self) -> RenderResult<()> {
+        if let Some(buf) = self.consumer_buf_handle
+            && !buf.is_valid()
+        {
+            return Err(RenderError::InvalidInput(
+                "R6VolumetricCloudShadowRuntime consumer_buf_handle must be valid".to_owned(),
+            ));
+        }
+        if let Some(tex) = self.shadow_tex_handle
+            && !tex.is_valid()
+        {
+            return Err(RenderError::InvalidInput(
+                "R6VolumetricCloudShadowRuntime shadow_tex_handle must be valid".to_owned(),
+            ));
+        }
+        if let Some(sampler) = self.linear_sampler_handle
+            && !sampler.is_valid()
+        {
+            return Err(RenderError::InvalidInput(
+                "R6VolumetricCloudShadowRuntime linear_sampler_handle must be valid".to_owned(),
+            ));
+        }
+        if let Some(intensity) = self.intensity_override
+            && (!intensity.is_finite() || !(0.0..=1.0).contains(&intensity))
+        {
+            return Err(RenderError::InvalidInput(format!(
+                "R6VolumetricCloudShadowRuntime intensity_override must be in [0.0, 1.0], got {intensity}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct R6CloudShadowFrameBinding {
+    pub consumer_uniform: VolumetricCloudShadowConsumerUniform,
+    pub consumer_buf_handle: Option<BindlessBufferHandle>,
+    pub projection: VolumetricCloudShadowProjection,
+}
+
+impl R6CloudShadowFrameBinding {
+    #[must_use]
+    pub const fn active_consumer_buf_handle(&self) -> Option<BindlessBufferHandle> {
+        if self.consumer_uniform.is_enabled() {
+            self.consumer_buf_handle
+        } else {
+            None
         }
     }
 }
@@ -295,6 +382,7 @@ pub struct DefaultPbrStrategy {
     r5_compute_vfx_runtime: Option<R5ComputeVfxRuntime>,
     r6_hiz_mdi_runtime: Option<R6HiZMdiRuntime>,
     r6_cloud_shadow_runtime: Option<R6VolumetricCloudShadowRuntime>,
+    r6_last_cloud_shadow_binding: Option<R6CloudShadowFrameBinding>,
     r6_ddgi_relocation: Option<DdgiProbeRelocationConfig>,
     r6_volumetric_fog_ddgi_coupling_buf: Option<BindlessBufferHandle>,
     last_extent: Option<(u32, u32)>,
@@ -338,6 +426,7 @@ impl DefaultPbrStrategy {
             r5_compute_vfx_runtime: None,
             r6_hiz_mdi_runtime: None,
             r6_cloud_shadow_runtime: None,
+            r6_last_cloud_shadow_binding: None,
             r6_ddgi_relocation: None,
             r6_volumetric_fog_ddgi_coupling_buf: None,
             last_extent: None,
@@ -469,9 +558,76 @@ impl DefaultPbrStrategy {
         if let Some(cfg) = &config {
             cfg.validate()?;
         }
+        if let Some(rt) = &runtime {
+            rt.validate()?;
+        }
         self.r5.volumetric_cloud_shadow = config;
         self.r6_cloud_shadow_runtime = runtime;
+        self.r6_last_cloud_shadow_binding = None;
         Ok(())
+    }
+
+    #[must_use]
+    pub const fn last_cloud_shadow_binding(&self) -> Option<R6CloudShadowFrameBinding> {
+        self.r6_last_cloud_shadow_binding
+    }
+
+    #[must_use]
+    pub fn active_cloud_shadow_consumer_buf(&self) -> Option<BindlessBufferHandle> {
+        self.r6_last_cloud_shadow_binding
+            .and_then(|binding| binding.active_consumer_buf_handle())
+            .filter(|h| h.is_valid())
+    }
+
+    #[must_use]
+    pub fn build_volumetric_fog_uniform(
+        &self,
+        camera_near: f32,
+        scatter_tex_handle: u32,
+        history_prev_handle: u32,
+        noise_tex_handle: u32,
+    ) -> Option<VolumetricFogUniform> {
+        let vf_cfg = self.r5.volumetric_fog.as_ref()?;
+        if let Some(cs_buf) = self.active_cloud_shadow_consumer_buf() {
+            Some(vf_cfg.build_uniform_with_cloud_shadow(
+                camera_near,
+                scatter_tex_handle,
+                history_prev_handle,
+                noise_tex_handle,
+                cs_buf.raw(),
+            ))
+        } else {
+            Some(vf_cfg.build_uniform(
+                camera_near,
+                scatter_tex_handle,
+                history_prev_handle,
+                noise_tex_handle,
+            ))
+        }
+    }
+
+    #[must_use]
+    pub fn apply_cloud_shadow_to_volumetric_fog_uniform(
+        &self,
+        uniform: VolumetricFogUniform,
+    ) -> VolumetricFogUniform {
+        match self.active_cloud_shadow_consumer_buf() {
+            Some(cs_buf) => uniform.with_cloud_shadow_binding_buf(cs_buf.raw()),
+            None => uniform.with_cloud_shadow_binding_buf(VOLUMETRIC_FOG_INVALID_HANDLE),
+        }
+    }
+
+    #[must_use]
+    pub fn apply_cloud_shadow_to_environment(
+        &self,
+        env: EnvironmentConstants,
+    ) -> EnvironmentConstants {
+        match self.active_cloud_shadow_consumer_buf() {
+            Some(cs_buf) => {
+                VolumetricCloudShadowConsumerUniform::apply_to_environment(env, cs_buf.raw())
+            }
+            None => VolumetricCloudShadowConsumerUniform::clear_from_environment(env),
+        }
     }
 
     pub fn set_r6_ddgi_relocation(
@@ -919,6 +1075,7 @@ impl RenderStrategy for DefaultPbrStrategy {
 
     fn on_detach(&mut self) {
         self.last_extent = None;
+        self.r6_last_cloud_shadow_binding = None;
         self.detach_count = self.detach_count.saturating_add(1);
     }
 
@@ -1349,7 +1506,9 @@ impl RenderStrategy for DefaultPbrStrategy {
             None
         };
 
+        self.r6_last_cloud_shadow_binding = None;
         let mut cloud_shadow_canvas = None;
+        let mut cloud_shadow_consumer_buf = None;
         if volumetric_cloud_shadow_enabled
             && let Some(cloud_cfg) = &self.r5.volumetric_cloud
             && let Some(shadow_cfg) = &self.r5.volumetric_cloud_shadow
@@ -1371,6 +1530,41 @@ impl RenderStrategy for DefaultPbrStrategy {
                 sun_dir,
                 shadow_rt.shadow_handles,
             )? {
+                let intensity = shadow_rt
+                    .intensity_override
+                    .unwrap_or_else(|| shadow_cfg.shadow_strength.clamp(0.0, 1.0));
+                let linear_sampler = shadow_rt
+                    .linear_sampler_handle
+                    .unwrap_or(shadow_rt.shadow_handles.noise.clamp_sampler);
+                let consumer_uniform = if let Some(shadow_tex) = shadow_rt.shadow_tex_handle
+                    && shadow_tex.is_valid()
+                    && linear_sampler.is_valid()
+                {
+                    VolumetricCloudShadowConsumerUniform::from_shadow_outputs(
+                        &shadow_out,
+                        shadow_tex,
+                        linear_sampler,
+                        intensity,
+                    )?
+                } else {
+                    VolumetricCloudShadowConsumerUniform::new(
+                        shadow_out.projection,
+                        VOLUMETRIC_CLOUD_SHADOW_INVALID_HANDLE,
+                        linear_sampler.raw(),
+                        0.0,
+                    )?
+                };
+                let active_buf = if consumer_uniform.is_enabled() {
+                    shadow_rt.consumer_buf_handle.filter(|h| h.is_valid())
+                } else {
+                    None
+                };
+                cloud_shadow_consumer_buf = active_buf;
+                self.r6_last_cloud_shadow_binding = Some(R6CloudShadowFrameBinding {
+                    consumer_uniform,
+                    consumer_buf_handle: active_buf,
+                    projection: shadow_out.projection,
+                });
                 cloud_shadow_canvas = Some(shadow_out.shadow_canvas);
             }
         }
@@ -1450,11 +1644,18 @@ impl RenderStrategy for DefaultPbrStrategy {
             || compute_vfx_enabled
             || hiz_enabled
             || reuse_prepass_depth;
+        let mut main_buffer_accesses = decal_fragment_buffer_accesses;
+        if let Some(cs_buf) = cloud_shadow_consumer_buf {
+            main_buffer_accesses.push(PassBufferBinding::whole(
+                cs_buf,
+                PassBufferAccess::ShaderRead,
+            ));
+        }
         plan.add_pass(PassDesc {
             name: "main_hdr_pbr".to_owned(),
             kind: PassKind::Graphics,
             accesses: main_accesses,
-            buffer_accesses: decal_fragment_buffer_accesses,
+            buffer_accesses: main_buffer_accesses,
             color_attachments: main_color_attachments,
             depth_stencil_attachment: Some(DepthStencilAttachmentDesc {
                 canvas: hdr_depth_id,
@@ -1667,6 +1868,12 @@ impl RenderStrategy for DefaultPbrStrategy {
                             PassResourceAccess::SampledRead,
                         ));
                     }
+                    if let Some(cs_buf) = cloud_shadow_consumer_buf {
+                        inject_pass.buffer_accesses.push(PassBufferBinding::whole(
+                            cs_buf,
+                            PassBufferAccess::ShaderRead,
+                        ));
+                    }
                     if let (Some(ddgi_irr), Some(buf)) = (ddgi_irradiance_canvas, ddgi_coupling_buf)
                     {
                         inject_pass.accesses.push(PassResourceBinding::new(
@@ -1798,5 +2005,301 @@ impl RenderStrategy for DefaultPbrStrategy {
 
         plan.validate()?;
         Ok(plan)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bytemuck::Zeroable;
+    use unbound_3d_render::{BindlessStorageImage2dHandle, BindlessTexture3dHandle, CanvasFormat};
+
+    use super::*;
+    use crate::passes::volumetric_cloud::{
+        ENVIRONMENT_FLAG_CLOUD_SHADOW, VolumetricCloudNoiseHandles,
+    };
+    use crate::passes::volumetric_fog::{VOLUMETRIC_FOG_FLAG_USE_CLOUD_SHADOW, VolumetricFogTier};
+
+    fn sample_frame_input(role: ViewportRole) -> StrategyFrameInput {
+        let mut input = StrategyFrameInput::new(320, 180);
+        input.output_format = CanvasFormat::Rgba8Unorm;
+        input.viewport_role = role;
+        input
+    }
+
+    fn sample_cloud_noise_handles() -> VolumetricCloudNoiseHandles {
+        VolumetricCloudNoiseHandles {
+            shape_noise_3d: BindlessTexture3dHandle::new(51),
+            detail_noise_3d: BindlessTexture3dHandle::new(52),
+            weather_map_2d: BindlessTextureHandle::new(53),
+            repeat_sampler: BindlessSamplerHandle::new(54),
+            clamp_sampler: BindlessSamplerHandle::new(57),
+        }
+    }
+
+    fn configure_cloud_and_fog(
+        strategy: &mut DefaultPbrStrategy,
+        shadow_cfg: Option<VolumetricCloudShadowConfig>,
+        shadow_rt: Option<R6VolumetricCloudShadowRuntime>,
+    ) {
+        let noise = sample_cloud_noise_handles();
+        let cloud_cfg = VolumetricCloudConfig::lavapipe_ci();
+        let cloud_rt = R5VolumetricCloudRuntime {
+            frame: VolumetricCloudFrameInput {
+                inv_view_proj: IDENTITY_MAT4,
+                prev_view_proj: IDENTITY_MAT4,
+                camera_position: [0.0, 2.0, 6.0],
+                near_plane: 0.1,
+                far_plane: 120.0,
+                elapsed_time_sec: 1.0,
+                frame_index: 0,
+                history_flags: 0,
+                history_reset: HistoryResetReason::NONE,
+                atmosphere: VolumetricCloudAtmosphereInput::default(),
+            },
+            bindless: VolumetricCloudBindlessHandles {
+                uniform_buffer: BindlessBufferHandle::new(50),
+                noise,
+                prev_history_tex: BindlessTextureHandle::new(56),
+                out_history_rw: BindlessStorageImage2dHandle::new(58),
+                depth_tex: BindlessTextureHandle::new(55),
+            },
+        };
+        strategy
+            .set_r5_volumetric_cloud(Some(cloud_cfg), Some(cloud_rt))
+            .expect("valid volumetric cloud");
+
+        let mut fog_cfg = VolumetricFogConfig::for_tier(VolumetricFogTier::LavapipeCi);
+        fog_cfg.fog_mode = FogMode::VolumetricOnly;
+        let fog_rt = R5VolumetricFogRuntime {
+            inject_push_constants: VolumetricFogInjectPushConstants::zeroed(),
+            integrate_push_constants: VolumetricFogIntegratePushConstants::zeroed(),
+            composite_push_constants: VolumetricFogCompositePushConstants::zeroed(),
+            history_reset: HistoryResetReason::NONE,
+            frame_index: 0,
+            dt: 1.0 / 60.0,
+        };
+        strategy
+            .set_r5_volumetric_fog(Some(fog_cfg), Some(fog_rt))
+            .expect("valid volumetric fog");
+
+        strategy
+            .set_r6_volumetric_cloud_shadow(shadow_cfg, shadow_rt)
+            .expect("valid cloud shadow config");
+    }
+
+    #[test]
+    fn cloud_shadow_disabled_by_default_keeps_zero_overhead_and_compat() {
+        let mut strategy = DefaultPbrStrategy::new();
+        configure_cloud_and_fog(&mut strategy, None, None);
+
+        let plan = strategy
+            .build_frame_plan(&sample_frame_input(ViewportRole::Primary))
+            .expect("build frame plan without cloud shadow");
+
+        assert!(strategy.last_cloud_shadow_binding().is_none());
+        assert!(strategy.active_cloud_shadow_consumer_buf().is_none());
+
+        let fog_ubo = strategy
+            .build_volumetric_fog_uniform(0.1, 10, 11, 12)
+            .expect("fog uniform built");
+        assert!(!fog_ubo.uses_cloud_shadow());
+        assert_eq!(
+            fog_ubo.cloud_shadow_binding_buf_handle(),
+            VOLUMETRIC_FOG_INVALID_HANDLE
+        );
+        assert_eq!(
+            fog_ubo.handle_and_flags[3] & VOLUMETRIC_FOG_FLAG_USE_CLOUD_SHADOW,
+            0
+        );
+
+        let pre_bound_env = VolumetricCloudShadowConsumerUniform::apply_to_environment(
+            EnvironmentConstants::zeroed(),
+            99,
+        );
+        let env = strategy.apply_cloud_shadow_to_environment(pre_bound_env);
+        assert_eq!(env.flags & ENVIRONMENT_FLAG_CLOUD_SHADOW, 0);
+        assert_eq!(env._pad0, 0);
+
+        let main_pass = plan
+            .passes
+            .iter()
+            .find(|p| p.name == "main_hdr_pbr")
+            .expect("main_hdr_pbr pass");
+        assert!(main_pass.buffer_accesses.is_empty());
+
+        let inject_pass = plan
+            .passes
+            .iter()
+            .find(|p| p.name == "volumetric_fog_inject")
+            .expect("volumetric_fog_inject pass");
+        assert!(inject_pass.buffer_accesses.is_empty());
+    }
+
+    #[test]
+    fn cloud_shadow_enabled_auto_wires_fog_and_main_pbr_bindings() {
+        let mut strategy = DefaultPbrStrategy::new();
+        let noise = sample_cloud_noise_handles();
+        let consumer_buf = BindlessBufferHandle::new(201);
+        let shadow_tex = BindlessTextureHandle::new(202);
+        let custom_sampler = BindlessSamplerHandle::new(203);
+        let shadow_cfg = VolumetricCloudShadowConfig::lavapipe_ci();
+        let shadow_rt = R6VolumetricCloudShadowRuntime::new(
+            VolumetricCloudShadowBindlessHandles {
+                uniform_buffer: BindlessBufferHandle::new(150),
+                noise,
+                out_shadow_rw: BindlessStorageImage2dHandle::new(151),
+            },
+            [12.0, 0.0, -8.0],
+        )
+        .with_consumer_bindings(consumer_buf, shadow_tex)
+        .with_linear_sampler(custom_sampler)
+        .with_intensity_override(0.75);
+
+        configure_cloud_and_fog(&mut strategy, Some(shadow_cfg), Some(shadow_rt));
+
+        let plan = strategy
+            .build_frame_plan(&sample_frame_input(ViewportRole::Primary))
+            .expect("build frame plan with cloud shadow");
+
+        let binding = strategy
+            .last_cloud_shadow_binding()
+            .expect("cloud shadow frame binding produced");
+        assert!(binding.consumer_uniform.is_enabled());
+        assert_eq!(binding.consumer_uniform.shadow_tex_handle, shadow_tex.raw());
+        assert_eq!(
+            binding.consumer_uniform.linear_sampler_handle,
+            custom_sampler.raw()
+        );
+        assert!((binding.consumer_uniform.intensity - 0.75).abs() < 1e-6);
+        assert_eq!(binding.consumer_uniform.projection, binding.projection);
+        assert_eq!(
+            strategy.active_cloud_shadow_consumer_buf(),
+            Some(consumer_buf)
+        );
+
+        let fog_ubo = strategy
+            .build_volumetric_fog_uniform(0.1, 10, 11, 12)
+            .expect("fog uniform built");
+        assert!(fog_ubo.uses_cloud_shadow());
+        assert_eq!(
+            fog_ubo.cloud_shadow_binding_buf_handle(),
+            consumer_buf.raw()
+        );
+        assert_ne!(
+            fog_ubo.handle_and_flags[3] & VOLUMETRIC_FOG_FLAG_USE_CLOUD_SHADOW,
+            0
+        );
+
+        let patched_fog = strategy.apply_cloud_shadow_to_volumetric_fog_uniform(
+            VolumetricFogConfig::for_tier(VolumetricFogTier::LavapipeCi)
+                .build_uniform(0.1, 10, 11, 12),
+        );
+        assert!(patched_fog.uses_cloud_shadow());
+        assert_eq!(
+            patched_fog.cloud_shadow_binding_buf_handle(),
+            consumer_buf.raw()
+        );
+
+        let env = strategy.apply_cloud_shadow_to_environment(EnvironmentConstants::zeroed());
+        assert_ne!(env.flags & ENVIRONMENT_FLAG_CLOUD_SHADOW, 0);
+        assert_eq!(env._pad0, consumer_buf.raw());
+
+        let main_pass = plan
+            .passes
+            .iter()
+            .find(|p| p.name == "main_hdr_pbr")
+            .expect("main_hdr_pbr pass");
+        assert!(
+            main_pass
+                .buffer_accesses
+                .iter()
+                .any(|b| { b.buffer == consumer_buf && b.access == PassBufferAccess::ShaderRead })
+        );
+
+        let inject_pass = plan
+            .passes
+            .iter()
+            .find(|p| p.name == "volumetric_fog_inject")
+            .expect("volumetric_fog_inject pass");
+        assert!(
+            inject_pass
+                .buffer_accesses
+                .iter()
+                .any(|b| { b.buffer == consumer_buf && b.access == PassBufferAccess::ShaderRead })
+        );
+
+        let secondary_plan = strategy
+            .build_frame_plan(&sample_frame_input(ViewportRole::Secondary))
+            .expect("secondary viewport plan");
+        assert!(strategy.last_cloud_shadow_binding().is_none());
+        assert!(strategy.active_cloud_shadow_consumer_buf().is_none());
+        let cleared_env = strategy.apply_cloud_shadow_to_environment(env);
+        assert_eq!(cleared_env.flags & ENVIRONMENT_FLAG_CLOUD_SHADOW, 0);
+        assert_eq!(cleared_env._pad0, 0);
+        let cleared_fog = strategy.apply_cloud_shadow_to_volumetric_fog_uniform(fog_ubo);
+        assert!(!cleared_fog.uses_cloud_shadow());
+        let secondary_main = secondary_plan
+            .passes
+            .iter()
+            .find(|p| p.name == "main_hdr_pbr")
+            .expect("secondary main_hdr_pbr pass");
+        assert!(secondary_main.buffer_accesses.is_empty());
+
+        let _ = strategy
+            .build_frame_plan(&sample_frame_input(ViewportRole::Primary))
+            .expect("rebuild primary plan");
+        assert!(strategy.active_cloud_shadow_consumer_buf().is_some());
+        strategy.on_detach();
+        assert!(strategy.last_cloud_shadow_binding().is_none());
+    }
+
+    #[test]
+    fn cloud_shadow_runtime_validation_rejects_invalid_handles_and_intensity() {
+        let mut strategy = DefaultPbrStrategy::new();
+        let base_rt = R6VolumetricCloudShadowRuntime::new(
+            VolumetricCloudShadowBindlessHandles {
+                uniform_buffer: BindlessBufferHandle::new(150),
+                noise: sample_cloud_noise_handles(),
+                out_shadow_rw: BindlessStorageImage2dHandle::new(151),
+            },
+            [0.0, 0.0, 0.0],
+        );
+        let cfg = Some(VolumetricCloudShadowConfig::lavapipe_ci());
+
+        assert!(
+            strategy
+                .set_r6_volumetric_cloud_shadow(
+                    cfg.clone(),
+                    Some(base_rt.with_consumer_bindings(
+                        BindlessBufferHandle::INVALID,
+                        BindlessTextureHandle::new(10),
+                    )),
+                )
+                .is_err()
+        );
+        assert!(
+            strategy
+                .set_r6_volumetric_cloud_shadow(
+                    cfg.clone(),
+                    Some(base_rt.with_consumer_bindings(
+                        BindlessBufferHandle::new(10),
+                        BindlessTextureHandle::INVALID,
+                    )),
+                )
+                .is_err()
+        );
+        assert!(
+            strategy
+                .set_r6_volumetric_cloud_shadow(
+                    cfg.clone(),
+                    Some(base_rt.with_linear_sampler(BindlessSamplerHandle::INVALID)),
+                )
+                .is_err()
+        );
+        assert!(
+            strategy
+                .set_r6_volumetric_cloud_shadow(cfg, Some(base_rt.with_intensity_override(1.5)))
+                .is_err()
+        );
     }
 }
