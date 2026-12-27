@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use ash::vk;
 use ash::vk::Handle;
@@ -6,19 +7,22 @@ use unbound_3d_render::contract::strategy::ViewportRole;
 use unbound_3d_render::render_graph::{InspectablePassEntry, PassInspectionTarget};
 use unbound_3d_render::vk_helpers::{GpuImage, ImageBarrierDesc, ImageDesc, cmd_transition_image};
 use unbound_3d_render::{
-    CanvasDimension, CanvasFormat, CanvasLifetime, CanvasUsage, CapturedCanvas,
-    CompiledPipelineInfo, CompiledRenderGraph, CullingDiagnostics, DeviceContext,
+    AsyncComputeDiagnostics, CanvasDimension, CanvasFormat, CanvasLifetime, CanvasUsage,
+    CapturedCanvas, CompiledPipelineInfo, CompiledRenderGraph, CullingDiagnostics, DeviceContext,
     HistoryResetReason, LoadOp, OutputColorContract, PassCaptureTarget, PassCommand, PassDesc,
     PassExecutionContext, PassExecutionStats, PassKind, PassResourceAccess, PendingCaptureReadback,
-    RenderDiagnosticsSnapshot, RenderError, RenderGraphExecutor, RenderPassDiagnostics,
-    RenderPassStatus, RenderResourceDiagnostics, RenderResult, RenderStrategy, ShaderBindingDesc,
-    ShaderBindingKind, ShaderModuleDesc, ShaderPipelineCache, ShaderPipelineCacheKey,
-    ShaderPipelineDesc, ShaderPipelineHandle, SimpleDrawResourceTable, StrategyFramePlan,
-    build_pipeline_layout, record_dispatch_compute, record_draw_command, shader_binding_kind_to_vk,
+    PipelineCacheLoadOutcome, RenderDiagnosticsSnapshot, RenderError, RenderGraphExecutor,
+    RenderPassDiagnostics, RenderPassStatus, RenderResourceDiagnostics, RenderResult,
+    RenderStrategy, ShaderBindingDesc, ShaderBindingKind, ShaderModuleDesc, ShaderPipelineCache,
+    ShaderPipelineCacheKey, ShaderPipelineDesc, ShaderPipelineHandle, SimpleDrawResourceTable,
+    StrategyFramePlan, build_pipeline_layout, cache_store, record_dispatch_compute,
+    record_draw_command, shader_binding_kind_to_vk,
 };
 use unbound_gpu::ViewportId;
 
-pub use unbound_3d_pipelines::{DEFAULT_PBR_STRATEGY_NAME, DefaultPbrStrategy};
+pub use unbound_3d_pipelines::{
+    DEFAULT_PBR_STRATEGY_NAME, DefaultPbrStrategy, PbrExecutionBackend,
+};
 
 use crate::shared_world_state::{ExternalCanvasBinding, SharedWorldStatePool};
 use crate::{MAX_HOST_VIEWPORT_DIMENSION, sanitize_render_scale};
@@ -619,8 +623,20 @@ pub struct CustomStrategyRunner {
 
 impl CustomStrategyRunner {
     pub fn new(ctx: DeviceContext) -> RenderResult<Self> {
+        Self::new_with_pipeline_cache_path(ctx, None)
+    }
+
+    pub fn new_with_pipeline_cache_path(
+        ctx: DeviceContext,
+        cache_path: Option<&Path>,
+    ) -> RenderResult<Self> {
         let mut executor = RenderGraphExecutor::new(ctx.clone());
-        let pipeline_cache = ShaderPipelineCache::new(&ctx.device)?;
+        let pipeline_cache = if let Some(path) = cache_path {
+            let bytes = std::fs::read(path).unwrap_or_default();
+            ShaderPipelineCache::new_with_persisted_bytes(&ctx, &bytes)?
+        } else {
+            ShaderPipelineCache::new(&ctx.device)?
+        };
         executor.set_pipeline_cache(pipeline_cache.vk_pipeline_cache());
 
         let sampler_info = vk::SamplerCreateInfo::default()
@@ -749,6 +765,26 @@ impl CustomStrategyRunner {
     #[must_use]
     pub fn vram_bytes(&self) -> u64 {
         self.executor.vram_bytes()
+    }
+
+    #[must_use]
+    pub const fn pipeline_cache_load_outcome(&self) -> PipelineCacheLoadOutcome {
+        self.pipeline_cache.load_outcome()
+    }
+
+    pub fn save_pipeline_cache_to_path(&self, path: &Path) -> RenderResult<()> {
+        let bytes = self.pipeline_cache.export_persisted_bytes(&self.ctx)?;
+        cache_store::save_pipeline_cache_atomic(path, &bytes).map_err(|err| {
+            RenderError::InvalidInput(format!(
+                "failed to save pipeline cache to {}: {err}",
+                path.display()
+            ))
+        })
+    }
+
+    #[must_use]
+    pub const fn async_compute_diagnostics(&self) -> AsyncComputeDiagnostics {
+        self.executor.async_compute_diagnostics(true)
     }
 
     pub(crate) fn clear_last_output(&mut self) {
@@ -1776,4 +1812,34 @@ fn apply_shader_overrides_checked(
         Some(warnings.join("; "))
     };
     (updated_desc, applied, warning)
+}
+
+impl crate::Viewport3DHostController {
+    pub fn set_pipeline_cache_path(&self, path: Option<PathBuf>) {
+        crate::lock_state(&self.state).pipeline_cache_path = path;
+    }
+
+    #[must_use]
+    pub fn pipeline_cache_path(&self) -> Option<PathBuf> {
+        crate::lock_state(&self.state).pipeline_cache_path.clone()
+    }
+
+    pub fn set_pbr_execution_backend(&self, backend: PbrExecutionBackend) {
+        crate::lock_state(&self.state).pbr_execution_backend = backend;
+    }
+
+    #[must_use]
+    pub fn pbr_execution_backend(&self) -> PbrExecutionBackend {
+        crate::lock_state(&self.state).pbr_execution_backend
+    }
+
+    #[must_use]
+    pub fn async_compute_diagnostics(&self) -> Option<AsyncComputeDiagnostics> {
+        crate::lock_state(&self.state).last_async_compute_diagnostics
+    }
+
+    #[must_use]
+    pub fn pipeline_cache_load_outcome(&self) -> Option<PipelineCacheLoadOutcome> {
+        crate::lock_state(&self.state).last_pipeline_cache_load_outcome
+    }
 }

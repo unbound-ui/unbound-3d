@@ -5,6 +5,7 @@ pub mod debug_draw;
 pub mod diagnostics;
 pub mod draw_primitives;
 pub mod error;
+pub mod frame_ring;
 pub mod headless;
 pub mod helpers;
 pub mod instancing;
@@ -66,6 +67,11 @@ pub use draw_primitives::{
     validate_push_constant_slice,
 };
 pub use error::{RenderError, RenderResult};
+pub use frame_ring::{
+    DEFAULT_FRAMES_IN_FLIGHT, DeferredResourceRetireQueue, FrameInFlightConfig, FrameInFlightRing,
+    FrameSlotTicket, MAX_FRAMES_IN_FLIGHT, MIN_FRAMES_IN_FLIGHT, StagingAllocation,
+    StagingRingAllocator,
+};
 pub use headless::HeadlessDevice;
 pub use helpers::{GroundGridConfig, LineVertex, UpAxis};
 pub use instancing::{
@@ -94,9 +100,16 @@ pub use render_graph::{
     CanvasPool, CanvasResourceSpec, CapturedCanvas, CapturedCanvasSummary, CapturedFrameReport,
     CapturedFrameSummary, CompiledRenderGraph, OffscreenGraphSession, PassBuilder,
     PassCaptureTarget, PassExecutionContext, PassExecutionStats, PassId, PendingCaptureReadback,
-    PlannedBarrier, RenderGraphBuilder, RenderGraphError, RenderGraphExecutor, ResolvedCanvas,
-    ResourceId, ResourceState, TransientSlotKey, canvas_capture_format_info, canvas_format_aspect,
+    PlannedBarrier, PlannedQfotBarrier, QueueDomain, RenderGraphBuilder, RenderGraphError,
+    RenderGraphExecutor, ResolvedCanvas, ResourceId, ResourceState, SegmentedSubmitConfig,
+    SegmentedSubmitReport, TransientSlotKey, canvas_capture_format_info, canvas_format_aspect,
     canvas_msaa_to_vk, canvas_usage_to_vk,
+};
+pub use shader_pipeline::cache_store::{
+    PIPELINE_CACHE_FORMAT_VERSION, PIPELINE_CACHE_HEADER_SIZE, PIPELINE_CACHE_MAGIC,
+    PipelineCacheHeader, PipelineCacheInvalidateReason, PipelineCacheLoadOutcome,
+    PipelineCacheLoadResult, encode_persisted_pipeline_cache, load_pipeline_cache_validated,
+    save_pipeline_cache_atomic, validate_persisted_pipeline_cache,
 };
 pub use shader_pipeline::{
     CompiledPipelineInfo, SPIRV_MAGIC_NUMBER, ShaderPipelineCache, ShaderPipelineCacheStats,
@@ -120,8 +133,8 @@ pub use shader_toolchain::{
 pub use skinning::{DEFAULT_SKIN_RING_LEN, SkinningPalettePool, skin_vertex_input_descriptions};
 pub use texture::{TextureRgba8, TextureStore};
 pub use vk_helpers::{
-    BufferBarrierDesc, DdgiBackendDiagnostics, DdgiFallbackReason, DdgiTraceBackend, DeviceContext,
-    ImageBarrierDesc, ImageSubresourceBarrierDesc, RayQueryCapabilities,
-    cmd_pipeline_buffer_barriers, cmd_transition_image_subresource, probe_ray_query_capabilities,
-    resolve_ddgi_trace_backend_from_caps, resolve_msaa_sample_count,
+    AsyncComputeDiagnostics, BufferBarrierDesc, DdgiBackendDiagnostics, DdgiFallbackReason,
+    DdgiTraceBackend, DeviceContext, ImageBarrierDesc, ImageSubresourceBarrierDesc,
+    RayQueryCapabilities, cmd_pipeline_buffer_barriers, cmd_transition_image_subresource,
+    probe_ray_query_capabilities, resolve_ddgi_trace_backend_from_caps, resolve_msaa_sample_count,
 };

@@ -5,8 +5,7 @@ use ash::vk;
 use crate::bindless::{BindlessDeviceCapabilities, probe_bindless_capabilities};
 use crate::error::{RenderError, RenderResult};
 
-#[path = "frame_ring.rs"]
-pub mod frame_ring;
+pub use crate::frame_ring;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RayQueryCapabilities {

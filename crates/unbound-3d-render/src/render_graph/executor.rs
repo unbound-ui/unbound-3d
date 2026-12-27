@@ -11,6 +11,10 @@ use crate::contract::pass_desc::{
 use crate::contract::strategy::StrategyFramePlan;
 use crate::diagnostics::{CullingDiagnostics, RenderDiagnosticsSnapshot};
 use crate::error::{RenderError, RenderResult};
+use crate::frame_ring::{
+    FrameInFlightConfig, FrameInFlightRing, FrameSlotTicket, StagingAllocation,
+    StagingRingAllocator,
+};
 use crate::render_graph::aliasing::MemoryAliasingPlan;
 use crate::render_graph::canvas_pool::{
     CanvasPool, CanvasResourceSpec, ResolvedCanvas, TransientSlotAllocationRequest,
@@ -118,6 +122,9 @@ pub struct RenderGraphExecutor {
     inspect_blit: Option<DebugInspectBlitRenderer>,
     pipeline_cache: Option<vk::PipelineCache>,
     pass_queue_hints: BTreeMap<String, PassQueueHint>,
+    frame_ring: Option<FrameInFlightRing>,
+    staging_ring: Option<StagingRingAllocator>,
+    last_frame_ticket: Option<FrameSlotTicket>,
 }
 
 impl RenderGraphExecutor {
@@ -135,6 +142,9 @@ impl RenderGraphExecutor {
             inspect_blit: None,
             pipeline_cache: None,
             pass_queue_hints: BTreeMap::new(),
+            frame_ring: None,
+            staging_ring: None,
+            last_frame_ticket: None,
         }
     }
 
@@ -160,6 +170,85 @@ impl RenderGraphExecutor {
 
     pub fn clear_pass_queue_hints(&mut self) {
         self.pass_queue_hints.clear();
+    }
+
+    pub fn init_frame_ring(&mut self, config: FrameInFlightConfig) -> RenderResult<()> {
+        let ring = FrameInFlightRing::new(&self.ctx, config)?;
+        if let Some(mut old) = self.frame_ring.replace(ring) {
+            old.destroy(&self.ctx.device);
+        }
+        self.last_frame_ticket = None;
+        Ok(())
+    }
+
+    pub fn init_staging_ring(&mut self, capacity: vk::DeviceSize) -> RenderResult<()> {
+        let ring = StagingRingAllocator::new(&self.ctx, capacity)?;
+        if let Some(mut old) = self.staging_ring.replace(ring) {
+            old.destroy(&self.ctx.device);
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn frame_ring(&self) -> Option<&FrameInFlightRing> {
+        self.frame_ring.as_ref()
+    }
+
+    pub fn frame_ring_mut(&mut self) -> Option<&mut FrameInFlightRing> {
+        self.frame_ring.as_mut()
+    }
+
+    #[must_use]
+    pub fn staging_ring(&self) -> Option<&StagingRingAllocator> {
+        self.staging_ring.as_ref()
+    }
+
+    pub fn staging_ring_mut(&mut self) -> Option<&mut StagingRingAllocator> {
+        self.staging_ring.as_mut()
+    }
+
+    #[must_use]
+    pub const fn last_frame_ticket(&self) -> Option<FrameSlotTicket> {
+        self.last_frame_ticket
+    }
+
+    pub fn begin_frame_in_flight(&mut self, timeout_ns: u64) -> RenderResult<FrameSlotTicket> {
+        let ring = self.frame_ring.as_mut().ok_or_else(|| {
+            RenderError::InvalidInput("FrameInFlightRing has not been initialized".to_owned())
+        })?;
+        let ticket = ring.begin_frame(&self.ctx.device, timeout_ns)?;
+        if let Some(staging) = self.staging_ring.as_mut() {
+            let _ = staging.reclaim_up_to(ticket.completed_value);
+        }
+        self.last_frame_ticket = Some(ticket);
+        Ok(ticket)
+    }
+
+    pub fn allocate_frame_staging(
+        &mut self,
+        data: &[u8],
+        align: vk::DeviceSize,
+    ) -> RenderResult<StagingAllocation> {
+        let timeline_value = self
+            .last_frame_ticket
+            .map_or(1, |ticket| ticket.signal_value.max(1));
+        let staging = self.staging_ring.as_mut().ok_or_else(|| {
+            RenderError::InvalidInput("StagingRingAllocator has not been initialized".to_owned())
+        })?;
+        staging.allocate_and_write(&self.ctx.device, data, align, timeline_value)
+    }
+
+    pub fn reclaim_staging_up_to(&mut self, completed_timeline: u64) -> vk::DeviceSize {
+        self.staging_ring
+            .as_mut()
+            .map_or(0, |ring| ring.reclaim_up_to(completed_timeline))
+    }
+
+    pub fn wait_frame_ring_idle(&self, timeout_ns: u64) -> RenderResult<u64> {
+        let ring = self.frame_ring.as_ref().ok_or_else(|| {
+            RenderError::InvalidInput("FrameInFlightRing has not been initialized".to_owned())
+        })?;
+        ring.wait_idle(&self.ctx.device, timeout_ns)
     }
 
     #[must_use]
@@ -1842,6 +1931,13 @@ impl RenderGraphExecutor {
     }
 
     pub fn destroy(&mut self) {
+        if let Some(mut staging) = self.staging_ring.take() {
+            staging.destroy(&self.ctx.device);
+        }
+        if let Some(mut ring) = self.frame_ring.take() {
+            ring.destroy(&self.ctx.device);
+        }
+        self.last_frame_ticket = None;
         if let Some(mut blit) = self.inspect_blit.take() {
             blit.destroy(&self.ctx.device);
         }

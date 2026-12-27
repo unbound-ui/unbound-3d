@@ -8,10 +8,18 @@ use unbound_3d_render::vk_helpers::{
     BufferBarrierDesc, DeviceContext, GpuBuffer, GpuImage, ImageBarrierDesc, ImageDesc,
     cmd_pipeline_buffer_barriers, cmd_transition_image, cmd_transition_images, submit_one_time,
 };
+use unbound_3d_render::{
+    CanvasDesc, CanvasDimension, CanvasExtent, CanvasFormat, CanvasId, CanvasLifetime, CanvasUsage,
+    DepthStencilAttachmentDesc, LoadOp, PassDesc, PassKind, PassQueueHint, PassResourceAccess,
+    PassResourceBinding, StoreOp, StrategyFramePlan,
+};
 
 #[path = "vsm_spv.rs"]
 mod vsm_spv;
 
+pub const PASS_NAME_VSM_MARK_PAGES: &str = "vsm_mark_pages";
+pub const PASS_NAME_VSM_PAGE_ALLOC: &str = "vsm_page_alloc";
+pub const PASS_NAME_VSM_RASTER: &str = "vsm_raster";
 pub const VSM_MAX_PAGE_TABLE_DIM: u32 = 1024;
 pub const VSM_MAX_LAYERS: u32 = 4095;
 pub const VSM_MAX_POOL_AXIS_PAGES: u32 = 4095;
@@ -588,6 +596,14 @@ struct RasterPush {
     _pad0: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VsmPlanIds {
+    pub physical_pool_canvas: CanvasId,
+    pub mark_pages_pass: usize,
+    pub page_alloc_pass: usize,
+    pub raster_pass: usize,
+}
+
 pub struct VsmPart {
     config: VsmPageTableConfig,
     physical_pool: VsmPhysicalPagePool,
@@ -619,6 +635,85 @@ pub struct VsmPart {
 }
 
 impl VsmPart {
+    pub fn attach_to_plan(
+        plan: &mut StrategyFramePlan,
+        config: &VsmPageTableConfig,
+    ) -> Result<VsmPlanIds, VsmError> {
+        config.validate()?;
+        let atlas_w = config.atlas_width().max(1);
+        let atlas_h = config.atlas_height().max(1);
+        let physical_pool_canvas = plan.add_canvas(CanvasDesc {
+            name: "vsm_physical_pool".to_owned(),
+            format: CanvasFormat::D32Float,
+            dimension: CanvasDimension::D2,
+            extent: CanvasExtent::Absolute {
+                width: atlas_w,
+                height: atlas_h,
+            },
+            msaa_samples: 1,
+            mip_levels: 1,
+            lifetime: CanvasLifetime::History,
+            usage: CanvasUsage::DEPTH_STENCIL_ATTACHMENT | CanvasUsage::SAMPLED,
+        });
+
+        let mark_pages_pass = plan.passes.len();
+        plan.add_pass(PassDesc {
+            name: PASS_NAME_VSM_MARK_PAGES.to_owned(),
+            kind: PassKind::Compute,
+            accesses: Vec::new(),
+            buffer_accesses: Vec::new(),
+            color_attachments: Vec::new(),
+            depth_stencil_attachment: None,
+            side_effect: true,
+            capture_output: false,
+            commands: Vec::new(),
+        });
+        plan.set_pass_queue_hint(PASS_NAME_VSM_MARK_PAGES, PassQueueHint::AsyncCompute);
+
+        let page_alloc_pass = plan.passes.len();
+        plan.add_pass(PassDesc {
+            name: PASS_NAME_VSM_PAGE_ALLOC.to_owned(),
+            kind: PassKind::Compute,
+            accesses: Vec::new(),
+            buffer_accesses: Vec::new(),
+            color_attachments: Vec::new(),
+            depth_stencil_attachment: None,
+            side_effect: true,
+            capture_output: false,
+            commands: Vec::new(),
+        });
+
+        let raster_pass = plan.passes.len();
+        plan.add_pass(PassDesc {
+            name: PASS_NAME_VSM_RASTER.to_owned(),
+            kind: PassKind::Graphics,
+            accesses: vec![PassResourceBinding {
+                canvas: physical_pool_canvas,
+                access: PassResourceAccess::DepthStencilWrite,
+            }],
+            buffer_accesses: Vec::new(),
+            color_attachments: Vec::new(),
+            depth_stencil_attachment: Some(DepthStencilAttachmentDesc {
+                canvas: physical_pool_canvas,
+                depth_load_op: LoadOp::Clear(if config.reverse_z { 0.0 } else { 1.0 }),
+                depth_store_op: StoreOp::Store,
+                stencil_load_op: LoadOp::DontCare,
+                stencil_store_op: StoreOp::DontCare,
+                read_only: false,
+            }),
+            side_effect: false,
+            capture_output: false,
+            commands: Vec::new(),
+        });
+
+        Ok(VsmPlanIds {
+            physical_pool_canvas,
+            mark_pages_pass,
+            page_alloc_pass,
+            raster_pass,
+        })
+    }
+
     pub fn new(ctx: &DeviceContext, config: VsmPageTableConfig) -> Result<Self, VsmError> {
         config.validate()?;
         let device = &ctx.device;

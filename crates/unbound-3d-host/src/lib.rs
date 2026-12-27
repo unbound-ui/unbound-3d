@@ -23,6 +23,7 @@ use unbound_3d_core::{
     CameraProjection, CameraState, CullMode, DebugShadingMode, EnvironmentSource,
     FrameVertexUpdate, FrontFace, LightingConfig, MeshData, OrbitCamera, RenderQualityTier, UpAxis,
 };
+pub use unbound_3d_pipelines::PbrExecutionBackend;
 use unbound_3d_pipelines::{PbrRenderer, RenderPassInput};
 pub use unbound_3d_render::contract::strategy::ViewportRole;
 use unbound_3d_render::math::camera_view_and_proj;
@@ -33,13 +34,14 @@ pub use unbound_3d_render::shader_toolchain::{
     ShaderDependencyGraph, ShaderEntryReloadStatus, ShaderHotReloadStatus, ShaderReloadErrorSummary,
 };
 pub use unbound_3d_render::{
-    BindlessBufferHandle, BindlessResourcePool, BindlessSamplerHandle, BindlessTextureHandle,
-    CapturedCanvas, CapturedCanvasSummary, CullingDiagnostics, FrameGeneration, MaterialHandle,
-    MeshId, OutputColorContract, PassCaptureTarget, RenderDiagnosticsSnapshot, RenderLayerMask,
-    RenderPassDiagnostics, RenderPassStatus, RenderResourceDiagnostics, RenderResult,
-    RenderStrategy, SceneInstance, ShaderDiagnostic, ShaderHotReloader, ShaderModuleDesc,
-    ShaderReloadEvent, ShaderReloadPolicy, ShaderStage, ShaderToolchainError, ShaderWatchSpec,
-    SlangOptimizationLevel, SlangcToolchain, StrategyFrameInput, StrategyFramePlan,
+    AsyncComputeDiagnostics, BindlessBufferHandle, BindlessResourcePool, BindlessSamplerHandle,
+    BindlessTextureHandle, CapturedCanvas, CapturedCanvasSummary, CullingDiagnostics,
+    FrameGeneration, MaterialHandle, MeshId, OutputColorContract, PassCaptureTarget,
+    PipelineCacheLoadOutcome, RenderDiagnosticsSnapshot, RenderLayerMask, RenderPassDiagnostics,
+    RenderPassStatus, RenderResourceDiagnostics, RenderResult, RenderStrategy, SceneInstance,
+    ShaderDiagnostic, ShaderHotReloader, ShaderModuleDesc, ShaderReloadEvent, ShaderReloadPolicy,
+    ShaderStage, ShaderToolchainError, ShaderWatchSpec, SlangOptimizationLevel, SlangcToolchain,
+    StrategyFrameInput, StrategyFramePlan,
 };
 use unbound_3d_render::{
     CanvasFormat, DeviceContext, HistoryResetReason, RenderError, TextureRgba8,
@@ -376,7 +378,7 @@ pub struct HostSceneSnapshot {
     pub active_pass_inspection: Option<PassInspectionTarget>,
 }
 
-struct HostSceneState {
+pub(crate) struct HostSceneState {
     mesh: Option<MeshData>,
     mesh_revision: u64,
     latest_vertex_update: Option<Arc<FrameVertexUpdate>>,
@@ -420,6 +422,10 @@ struct HostSceneState {
     scene_domain_id: u64,
     routing_revision: u64,
     scene_reset_revision: u64,
+    pub(crate) pipeline_cache_path: Option<PathBuf>,
+    pub(crate) pbr_execution_backend: PbrExecutionBackend,
+    pub(crate) last_async_compute_diagnostics: Option<AsyncComputeDiagnostics>,
+    pub(crate) last_pipeline_cache_load_outcome: Option<PipelineCacheLoadOutcome>,
     diagnostics: HostDiagnosticsSnapshot,
     last_render_diagnostics: RenderDiagnosticsSnapshot,
     last_error: Option<String>,
@@ -452,7 +458,9 @@ fn filter_instances_by_layer_mask(
     }
 }
 
-fn lock_state(state: &Mutex<HostSceneState>) -> std::sync::MutexGuard<'_, HostSceneState> {
+pub(crate) fn lock_state(
+    state: &Mutex<HostSceneState>,
+) -> std::sync::MutexGuard<'_, HostSceneState> {
     state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -504,6 +512,10 @@ impl Default for HostSceneState {
             scene_domain_id: 0,
             routing_revision: 0,
             scene_reset_revision: 0,
+            pipeline_cache_path: None,
+            pbr_execution_backend: PbrExecutionBackend::RenderGraphUnified,
+            last_async_compute_diagnostics: None,
+            last_pipeline_cache_load_outcome: None,
             diagnostics: HostDiagnosticsSnapshot::default(),
             last_render_diagnostics: RenderDiagnosticsSnapshot::default(),
             last_error: None,
@@ -518,7 +530,7 @@ pub struct Viewport3DHostController {
     asset_pool: SharedHostAssetPool,
     world_state_pool: SharedWorldStatePool,
     owns_private_asset_pool: bool,
-    state: Arc<Mutex<HostSceneState>>,
+    pub(crate) state: Arc<Mutex<HostSceneState>>,
 }
 
 impl core::fmt::Debug for Viewport3DHostController {
@@ -1347,18 +1359,39 @@ impl CustomViewportPass for Unbound3DViewportPass {
             )
         };
 
-        let mut renderer = match PbrRenderer::new_with_submit(
-            renderer_ctx,
-            ViewportColorSpace::SrgbEncodedUnorm8.vk_format(),
-            &mut |record| {
-                dev.with_single_time_cmd(|_device, cmd| {
-                    record(cmd);
-                    Ok(())
-                })
-                .map_err(map_gpu_to_render_error)
-            },
-        ) {
-            Ok(r) => r,
+        let (pipeline_cache_path, initial_backend) = {
+            let state = lock_state(&self.state);
+            (
+                state.pipeline_cache_path.clone(),
+                state.pbr_execution_backend,
+            )
+        };
+        let mut submit_attach = |record: &mut dyn FnMut(vk::CommandBuffer)| {
+            dev.with_single_time_cmd(|_device, cmd| {
+                record(cmd);
+                Ok(())
+            })
+            .map_err(map_gpu_to_render_error)
+        };
+        let renderer_result = if let Some(ref cache_path) = pipeline_cache_path {
+            PbrRenderer::new_with_submit_and_pipeline_cache_path(
+                renderer_ctx,
+                ViewportColorSpace::SrgbEncodedUnorm8.vk_format(),
+                cache_path,
+                &mut submit_attach,
+            )
+        } else {
+            PbrRenderer::new_with_submit(
+                renderer_ctx,
+                ViewportColorSpace::SrgbEncodedUnorm8.vk_format(),
+                &mut submit_attach,
+            )
+        };
+        let mut renderer = match renderer_result {
+            Ok(mut r) => {
+                r.set_execution_backend(initial_backend);
+                r
+            }
             Err(err) => {
                 let _ = self
                     .asset_pool
@@ -1460,7 +1493,10 @@ impl CustomViewportPass for Unbound3DViewportPass {
             }
         }
 
-        let custom_runner = match CustomStrategyRunner::new(ctx.clone()) {
+        let custom_runner = match CustomStrategyRunner::new_with_pipeline_cache_path(
+            ctx.clone(),
+            pipeline_cache_path.as_deref(),
+        ) {
             Ok(runner) => runner,
             Err(err) => {
                 renderer.destroy();
@@ -1471,6 +1507,8 @@ impl CustomViewportPass for Unbound3DViewportPass {
             }
         };
 
+        let renderer_cache_outcome = renderer.pipeline_cache_load_outcome();
+        let renderer_async_diag = renderer.async_compute_diagnostics();
         let vram = renderer.vram_bytes()
             + self.transient_canvases.vram_bytes()
             + custom_runner.vram_bytes();
@@ -1493,6 +1531,8 @@ impl CustomViewportPass for Unbound3DViewportPass {
         self.synced_scene_reset_revision = state.scene_reset_revision;
         self.last_effective_role = Some(registered_role);
         self.last_scene_domain_id = Some(state.scene_domain_id);
+        state.last_pipeline_cache_load_outcome = Some(renderer_cache_outcome);
+        state.last_async_compute_diagnostics = Some(renderer_async_diag);
         state.diagnostics.attach_count = state.diagnostics.attach_count.saturating_add(1);
         state.diagnostics.last_vram_bytes = vram;
         state.diagnostics.shared_vram_bytes = shared_vram;
@@ -1501,16 +1541,37 @@ impl CustomViewportPass for Unbound3DViewportPass {
     }
 
     fn on_detach(&mut self, _dev: &ViewportDeviceContext<'_>) {
+        let cache_flush_path = lock_state(&self.state).pipeline_cache_path.clone();
+        let mut cache_flush_error: Option<String> = None;
+        let mut flushed_via_renderer = false;
+        if let Some(mut renderer) = self.renderer.take() {
+            if let Some(ref path) = cache_flush_path {
+                flushed_via_renderer = true;
+                if let Err(err) = renderer.save_pipeline_cache_to_path(path) {
+                    cache_flush_error = Some(format!(
+                        "failed to flush pipeline cache to {}: {err}",
+                        path.display()
+                    ));
+                }
+            }
+            renderer.destroy();
+        }
         let mut drained_captures = Vec::new();
         if let Some(mut runner) = self.custom_runner.take() {
+            if !flushed_via_renderer
+                && let Some(ref path) = cache_flush_path
+                && let Err(err) = runner.save_pipeline_cache_to_path(path)
+            {
+                cache_flush_error = Some(format!(
+                    "failed to flush custom runner pipeline cache to {}: {err}",
+                    path.display()
+                ));
+            }
             drained_captures = runner.drain_all_captures_idle();
             runner.destroy();
         }
         if let Some(ref device_ctx) = self.device_ctx {
             self.transient_canvases.destroy(&device_ctx.device);
-        }
-        if let Some(mut renderer) = self.renderer.take() {
-            renderer.destroy();
         }
         self.device_ctx = None;
         let remaining_shared_vram = if let Some(device_raw) = self.attached_device_raw.take() {
@@ -1560,6 +1621,9 @@ impl CustomViewportPass for Unbound3DViewportPass {
         state.diagnostics.detach_count = state.diagnostics.detach_count.saturating_add(1);
         state.diagnostics.last_vram_bytes = 0;
         state.diagnostics.shared_vram_bytes = remaining_shared_vram;
+        if let Some(err) = cache_flush_error {
+            state.last_error = Some(err);
+        }
         state.last_render_diagnostics = RenderDiagnosticsSnapshot::default();
     }
 
@@ -2009,9 +2073,13 @@ impl CustomViewportPass for Unbound3DViewportPass {
             frame_error = Some(format!("default pbr strategy plan failed: {err}"));
         }
 
+        let desired_backend = lock_state(&self.state).pbr_execution_backend;
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
+        if renderer.execution_backend() != desired_backend {
+            renderer.set_execution_backend(desired_backend);
+        }
         renderer.set_frame_generation(ctx.frame.frame_index, ctx.frame.completed_generation);
 
         let (
