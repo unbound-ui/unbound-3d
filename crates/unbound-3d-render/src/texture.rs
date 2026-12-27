@@ -4,6 +4,7 @@ use ash::vk;
 use unbound_3d_core::{TextureSlot, WrapMode};
 
 use crate::error::{RenderError, RenderResult};
+use crate::frame_ring::{StagingAllocation, StagingRingAllocator};
 use crate::helpers::generate_default_matcap_rgba8;
 use crate::vk_helpers::{
     DeviceContext, GpuBuffer, GpuImage, ImageBarrierDesc, ImageDesc, cmd_transition_image,
@@ -147,6 +148,45 @@ impl TextureStore {
         Ok((staging, old))
     }
 
+    pub fn upload_rgba8_with_staging_ring(
+        &mut self,
+        ctx: &DeviceContext,
+        cmd: vk::CommandBuffer,
+        staging_ring: &mut StagingRingAllocator,
+        timeline_value: u64,
+        texture_id: u32,
+        tex: &TextureRgba8,
+    ) -> RenderResult<(StagingAllocation, Option<GpuImage>)> {
+        let allocation =
+            staging_ring.allocate_and_write(&ctx.device, &tex.pixels, 16, timeline_value)?;
+        let gpu_img = GpuImage::new(
+            ctx,
+            ImageDesc {
+                width: tex.width,
+                height: tex.height,
+                mip_levels: 1,
+                array_layers: 1,
+                samples: vk::SampleCountFlags::TYPE_1,
+                format: vk::Format::R8G8B8A8_UNORM,
+                usage: vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
+                view_type: vk::ImageViewType::TYPE_2D,
+                flags: vk::ImageCreateFlags::empty(),
+                aspect: vk::ImageAspectFlags::COLOR,
+            },
+        )?;
+        record_rgba8_upload_at_offset(
+            &ctx.device,
+            cmd,
+            allocation.buffer,
+            allocation.offset,
+            gpu_img.image,
+            tex.width,
+            tex.height,
+        );
+        let old = self.textures.insert(texture_id, gpu_img);
+        Ok((allocation, old))
+    }
+
     #[must_use]
     pub fn resolve_slot(
         &self,
@@ -226,6 +266,18 @@ fn record_rgba8_upload(
     width: u32,
     height: u32,
 ) {
+    record_rgba8_upload_at_offset(device, cmd, staging, 0, image, width, height);
+}
+
+fn record_rgba8_upload_at_offset(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    staging: vk::Buffer,
+    buffer_offset: vk::DeviceSize,
+    image: vk::Image,
+    width: u32,
+    height: u32,
+) {
     cmd_transition_image(
         device,
         cmd,
@@ -243,7 +295,7 @@ fn record_rgba8_upload(
         },
     );
     let region = vk::BufferImageCopy::default()
-        .buffer_offset(0)
+        .buffer_offset(buffer_offset)
         .image_subresource(vk::ImageSubresourceLayers {
             aspect_mask: vk::ImageAspectFlags::COLOR,
             mip_level: 0,

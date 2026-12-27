@@ -10,6 +10,7 @@ use crate::contract::{
     BindlessTextureHandle, FrameGeneration, MaterialHandle,
 };
 use crate::error::{RenderError, RenderResult};
+use crate::frame_ring::{StagingAllocation, StagingRingAllocator};
 use crate::texture::TextureRgba8;
 use crate::vk_helpers::{
     DeviceContext, GpuBuffer, GpuImage, ImageBarrierDesc, ImageDesc, cmd_transition_image,
@@ -1210,6 +1211,61 @@ impl VulkanBindlessPool {
         Ok(BindlessTextureHandle::new(slot))
     }
 
+    pub fn upload_texture_rgba8_with_staging_ring(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        staging_ring: &mut StagingRingAllocator,
+        timeline_value: u64,
+        tex: &TextureRgba8,
+    ) -> RenderResult<(BindlessTextureHandle, StagingAllocation)> {
+        let mip_slices = [tex.pixels.as_slice()];
+        self.upload_texture_2d_with_staging_ring(
+            cmd,
+            staging_ring,
+            timeline_value,
+            &BindlessTextureUploadDesc {
+                width: tex.width,
+                height: tex.height,
+                format: vk::Format::R8G8B8A8_UNORM,
+                mip_data: &mip_slices,
+            },
+        )
+    }
+
+    pub fn upload_texture_2d_with_staging_ring(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        staging_ring: &mut StagingRingAllocator,
+        timeline_value: u64,
+        desc: &BindlessTextureUploadDesc<'_>,
+    ) -> RenderResult<(BindlessTextureHandle, StagingAllocation)> {
+        self.ensure_not_destroyed()?;
+        let Some(slot) = self.texture_slots.allocate() else {
+            return Err(RenderError::InvalidInput(format!(
+                "bindless texture pool exhausted (capacity={})",
+                self.config.max_textures
+            )));
+        };
+
+        let (gpu_image, allocation) = match upload_2d_image_for_bindless_with_staging_ring(
+            &self.ctx,
+            cmd,
+            staging_ring,
+            timeline_value,
+            desc,
+        ) {
+            Ok(res) => res,
+            Err(err) => {
+                self.rollback_texture_slot(slot);
+                return Err(err);
+            }
+        };
+
+        self.write_texture_descriptor(slot, gpu_image.view);
+        self.store_texture_slot(slot, TextureSlotEntry::Owned(gpu_image));
+        Ok((BindlessTextureHandle::new(slot), allocation))
+    }
+
     pub fn register_external_texture_2d(
         &mut self,
         view: vk::ImageView,
@@ -2227,6 +2283,148 @@ fn bindless_upload_format_bpp(format: vk::Format) -> RenderResult<usize> {
             "unsupported bindless 2D texture upload format: {other:?}"
         ))),
     }
+}
+
+fn upload_2d_image_for_bindless_with_staging_ring(
+    ctx: &DeviceContext,
+    cmd: vk::CommandBuffer,
+    staging_ring: &mut StagingRingAllocator,
+    timeline_value: u64,
+    desc: &BindlessTextureUploadDesc<'_>,
+) -> RenderResult<(GpuImage, StagingAllocation)> {
+    if desc.width == 0 || desc.height == 0 {
+        return Err(RenderError::InvalidInput(format!(
+            "bindless 2D texture dimensions must be non-zero, got {}x{}",
+            desc.width, desc.height
+        )));
+    }
+    if desc.mip_data.is_empty() {
+        return Err(RenderError::InvalidInput(
+            "bindless 2D texture mip_data must contain at least mip level 0".to_owned(),
+        ));
+    }
+    let bpp = bindless_upload_format_bpp(desc.format)?;
+    let max_mips = 32_u32 - desc.width.max(desc.height).leading_zeros();
+    let mip_levels = u32::try_from(desc.mip_data.len()).map_err(|_| {
+        RenderError::InvalidInput("bindless 2D texture mip_data length overflow".to_owned())
+    })?;
+    if mip_levels > max_mips {
+        return Err(RenderError::InvalidInput(format!(
+            "bindless 2D texture mip count ({mip_levels}) exceeds full pyramid ({max_mips}) for {}x{}",
+            desc.width, desc.height
+        )));
+    }
+
+    let mut total_bytes: usize = 0;
+    let mut mip_offsets = Vec::with_capacity(desc.mip_data.len());
+    for (mip, bytes) in desc.mip_data.iter().enumerate() {
+        let mip_u32 = mip as u32;
+        let mip_w = (desc.width >> mip_u32).max(1);
+        let mip_h = (desc.height >> mip_u32).max(1);
+        let expected_len = (mip_w as usize)
+            .checked_mul(mip_h as usize)
+            .and_then(|px| px.checked_mul(bpp))
+            .ok_or_else(|| {
+                RenderError::InvalidInput("bindless 2D texture mip byte size overflow".to_owned())
+            })?;
+        if bytes.len() != expected_len {
+            return Err(RenderError::InvalidInput(format!(
+                "bindless 2D texture mip {mip_u32} ({mip_w}x{mip_h}, {:?}) expected {expected_len} bytes, got {}",
+                desc.format,
+                bytes.len()
+            )));
+        }
+        mip_offsets.push((mip_u32, mip_w, mip_h, total_bytes as vk::DeviceSize));
+        total_bytes = total_bytes.checked_add(expected_len).ok_or_else(|| {
+            RenderError::InvalidInput("bindless 2D texture total staging bytes overflow".to_owned())
+        })?;
+    }
+
+    let mut packed = Vec::with_capacity(total_bytes);
+    for bytes in desc.mip_data {
+        packed.extend_from_slice(bytes);
+    }
+    let allocation = staging_ring.allocate_and_write(&ctx.device, &packed, 16, timeline_value)?;
+
+    let image = GpuImage::new(
+        ctx,
+        ImageDesc {
+            width: desc.width,
+            height: desc.height,
+            mip_levels,
+            array_layers: 1,
+            samples: vk::SampleCountFlags::TYPE_1,
+            format: desc.format,
+            usage: vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
+            view_type: vk::ImageViewType::TYPE_2D,
+            flags: vk::ImageCreateFlags::empty(),
+            aspect: vk::ImageAspectFlags::COLOR,
+        },
+    )?;
+
+    let regions: Vec<vk::BufferImageCopy> = mip_offsets
+        .into_iter()
+        .map(|(mip_u32, mip_w, mip_h, rel_offset)| {
+            vk::BufferImageCopy::default()
+                .buffer_offset(allocation.offset + rel_offset)
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: mip_u32,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_extent(vk::Extent3D {
+                    width: mip_w,
+                    height: mip_h,
+                    depth: 1,
+                })
+        })
+        .collect();
+
+    cmd_transition_image(
+        &ctx.device,
+        cmd,
+        ImageBarrierDesc {
+            image: image.image,
+            aspect: vk::ImageAspectFlags::COLOR,
+            src_stage: vk::PipelineStageFlags2::TOP_OF_PIPE,
+            src_access: vk::AccessFlags2::NONE,
+            dst_stage: vk::PipelineStageFlags2::COPY,
+            dst_access: vk::AccessFlags2::TRANSFER_WRITE,
+            old_layout: vk::ImageLayout::UNDEFINED,
+            new_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            mip_levels,
+            array_layers: 1,
+        },
+    );
+    unsafe {
+        ctx.device.cmd_copy_buffer_to_image(
+            cmd,
+            allocation.buffer,
+            image.image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &regions,
+        );
+    }
+    cmd_transition_image(
+        &ctx.device,
+        cmd,
+        ImageBarrierDesc {
+            image: image.image,
+            aspect: vk::ImageAspectFlags::COLOR,
+            src_stage: vk::PipelineStageFlags2::COPY,
+            src_access: vk::AccessFlags2::TRANSFER_WRITE,
+            dst_stage: vk::PipelineStageFlags2::FRAGMENT_SHADER
+                | vk::PipelineStageFlags2::COMPUTE_SHADER,
+            dst_access: vk::AccessFlags2::SHADER_SAMPLED_READ,
+            old_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            mip_levels,
+            array_layers: 1,
+        },
+    );
+
+    Ok((image, allocation))
 }
 
 fn upload_2d_image_for_bindless<F>(
