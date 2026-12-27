@@ -12,7 +12,8 @@ use ash::vk;
 
 use crate::contract::bindless::BindlessBufferHandle;
 use crate::contract::pass_desc::{
-    CanvasId, CanvasLifetime, CanvasUsage, PassBufferAccess, PassKind, PassResourceAccess,
+    CanvasId, CanvasLifetime, CanvasUsage, PassBufferAccess, PassKind, PassQueueHint,
+    PassResourceAccess,
 };
 use crate::contract::strategy::StrategyFramePlan;
 use crate::diagnostics::{
@@ -23,12 +24,16 @@ use crate::error::RenderResult;
 use crate::vk_helpers::{BufferBarrierDesc, ImageBarrierDesc, cmd_transition_images};
 
 pub use aliasing::{
-    AliasedAllocation, AliasedHeapPlan, DEFAULT_BUFFER_MEMORY_POOL_KEY,
+    ASYNC_COMPUTE_MEMORY_POOL_KEY_STRIDE, AliasedAllocation, AliasedHeapPlan,
+    CROSS_QUEUE_MEMORY_POOL_KEY_STRIDE, DEFAULT_BUFFER_MEMORY_POOL_KEY,
     DEFAULT_IMAGE_MEMORY_POOL_KEY, DEFAULT_TRANSIENT_BUFFER_ALIGNMENT,
-    DEFAULT_TRANSIENT_IMAGE_ALIGNMENT, MemoryAliasingInput, MemoryAliasingPlan,
-    MemoryAliasingStats, PlannedAliasBarrier, TransientResourceKind, TransientResourceLifetime,
-    align_up, byte_ranges_overlap, canvas_format_bytes_per_pixel,
-    estimate_canvas_memory_requirements, lifetimes_overlap, plan_transient_memory_aliasing,
+    DEFAULT_TRANSIENT_IMAGE_ALIGNMENT, DomainAliasingInput, MemoryAliasingInput,
+    MemoryAliasingPlan, MemoryAliasingStats, PlannedAliasBarrier, QueueDomain,
+    TransientResourceKind, TransientResourceLifetime, align_up, byte_ranges_overlap,
+    canvas_format_bytes_per_pixel, domain_from_memory_pool_key,
+    estimate_canvas_memory_requirements, lifetimes_overlap, memory_pool_key_for_cross_queue,
+    memory_pool_key_for_domain, plan_transient_memory_aliasing,
+    plan_transient_memory_aliasing_by_domain,
 };
 pub use canvas_pool::{
     CanvasPool, CanvasResourceSpec, ResolvedCanvas, TransientSlotAllocationRequest,
@@ -39,7 +44,9 @@ pub use capture::{
     CapturedCanvas, CapturedCanvasSummary, CapturedFrameReport, CapturedFrameSummary,
     PassCaptureTarget, PendingCaptureReadback, canvas_capture_format_info,
 };
-pub use executor::{PassExecutionContext, RenderGraphExecutor};
+pub use executor::{
+    PassExecutionContext, RenderGraphExecutor, SegmentedSubmitConfig, SegmentedSubmitReport,
+};
 pub use inspection::{
     InspectablePassEntry, PassChannelRemap, PassInspectionTarget, is_canvas_live_inspectable,
     recommend_remap_for_canvas, supported_remaps_for_canvas,
@@ -753,9 +760,243 @@ struct BufferAccess {
 struct PassDecl {
     name: String,
     kind: PassKind,
+    queue_hint: PassQueueHint,
     accesses: Vec<ResourceAccess>,
     buffer_accesses: Vec<BufferAccess>,
     side_effect: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum QfotRole {
+    Release,
+    Acquire,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QfotResourceKind {
+    Image {
+        aspect: vk::ImageAspectFlags,
+        old_state: ResourceState,
+        new_state: ResourceState,
+    },
+    Buffer {
+        bindless_handle: Option<BindlessBufferHandle>,
+        old_state: BufferResourceState,
+        new_state: BufferResourceState,
+        offset_bytes: u64,
+        size_bytes: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlannedQfotBarrier {
+    pub pair_id: u32,
+    pub role: QfotRole,
+    pub sync_id: u32,
+    pub pass_id: PassId,
+    pub resource: ResourceId,
+    pub src_domain: QueueDomain,
+    pub dst_domain: QueueDomain,
+    pub kind: QfotResourceKind,
+    pub src_stage: vk::PipelineStageFlags2,
+    pub src_access: vk::AccessFlags2,
+    pub dst_stage: vk::PipelineStageFlags2,
+    pub dst_access: vk::AccessFlags2,
+}
+
+impl PlannedQfotBarrier {
+    #[must_use]
+    pub fn to_vk_image_barrier2(
+        self,
+        image: vk::Image,
+        mip_levels: u32,
+        array_layers: u32,
+        src_queue_family: u32,
+        dst_queue_family: u32,
+    ) -> Option<vk::ImageMemoryBarrier2<'static>> {
+        let QfotResourceKind::Image {
+            aspect,
+            old_state,
+            new_state,
+        } = self.kind
+        else {
+            return None;
+        };
+        let (old_layout, _, _) = old_state.to_vk_sync();
+        let (new_layout, _, _) = new_state.to_vk_sync();
+        let (src_qf, dst_qf) = if src_queue_family == dst_queue_family {
+            (vk::QUEUE_FAMILY_IGNORED, vk::QUEUE_FAMILY_IGNORED)
+        } else {
+            (src_queue_family, dst_queue_family)
+        };
+        Some(
+            vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(self.src_stage)
+                .src_access_mask(self.src_access)
+                .dst_stage_mask(self.dst_stage)
+                .dst_access_mask(self.dst_access)
+                .old_layout(old_layout)
+                .new_layout(new_layout)
+                .src_queue_family_index(src_qf)
+                .dst_queue_family_index(dst_qf)
+                .image(image)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: aspect,
+                    base_mip_level: 0,
+                    level_count: mip_levels.max(1),
+                    base_array_layer: 0,
+                    layer_count: array_layers.max(1),
+                }),
+        )
+    }
+
+    #[must_use]
+    pub fn to_vk_buffer_barrier2(
+        self,
+        buffer: vk::Buffer,
+        src_queue_family: u32,
+        dst_queue_family: u32,
+    ) -> Option<vk::BufferMemoryBarrier2<'static>> {
+        let QfotResourceKind::Buffer {
+            offset_bytes,
+            size_bytes,
+            ..
+        } = self.kind
+        else {
+            return None;
+        };
+        let (src_qf, dst_qf) = if src_queue_family == dst_queue_family {
+            (vk::QUEUE_FAMILY_IGNORED, vk::QUEUE_FAMILY_IGNORED)
+        } else {
+            (src_queue_family, dst_queue_family)
+        };
+        let size = if size_bytes == 0 {
+            vk::WHOLE_SIZE
+        } else {
+            size_bytes
+        };
+        Some(
+            vk::BufferMemoryBarrier2::default()
+                .src_stage_mask(self.src_stage)
+                .src_access_mask(self.src_access)
+                .dst_stage_mask(self.dst_stage)
+                .dst_access_mask(self.dst_access)
+                .src_queue_family_index(src_qf)
+                .dst_queue_family_index(dst_qf)
+                .buffer(buffer)
+                .offset(offset_bytes)
+                .size(size),
+        )
+    }
+
+    #[must_use]
+    pub fn fold_same_queue_image_barrier2(
+        release: Self,
+        acquire: Self,
+        image: vk::Image,
+        mip_levels: u32,
+        array_layers: u32,
+        after_timeline_wait: bool,
+    ) -> Option<vk::ImageMemoryBarrier2<'static>> {
+        let QfotResourceKind::Image {
+            aspect,
+            old_state,
+            new_state,
+        } = acquire.kind
+        else {
+            return None;
+        };
+        let (old_layout, _, _) = old_state.to_vk_sync();
+        let (new_layout, _, _) = new_state.to_vk_sync();
+        let (src_stage, src_access) = if after_timeline_wait {
+            (acquire.dst_stage, vk::AccessFlags2::NONE)
+        } else {
+            (release.src_stage, release.src_access)
+        };
+        Some(
+            vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(src_stage)
+                .src_access_mask(src_access)
+                .dst_stage_mask(acquire.dst_stage)
+                .dst_access_mask(acquire.dst_access)
+                .old_layout(old_layout)
+                .new_layout(new_layout)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: aspect,
+                    base_mip_level: 0,
+                    level_count: mip_levels.max(1),
+                    base_array_layer: 0,
+                    layer_count: array_layers.max(1),
+                }),
+        )
+    }
+
+    #[must_use]
+    pub fn fold_same_queue_buffer_barrier2(
+        release: Self,
+        acquire: Self,
+        buffer: vk::Buffer,
+        after_timeline_wait: bool,
+    ) -> Option<vk::BufferMemoryBarrier2<'static>> {
+        let QfotResourceKind::Buffer {
+            offset_bytes,
+            size_bytes,
+            ..
+        } = acquire.kind
+        else {
+            return None;
+        };
+        let (src_stage, src_access) = if after_timeline_wait {
+            (acquire.dst_stage, vk::AccessFlags2::NONE)
+        } else {
+            (release.src_stage, release.src_access)
+        };
+        let size = if size_bytes == 0 {
+            vk::WHOLE_SIZE
+        } else {
+            size_bytes
+        };
+        Some(
+            vk::BufferMemoryBarrier2::default()
+                .src_stage_mask(src_stage)
+                .src_access_mask(src_access)
+                .dst_stage_mask(acquire.dst_stage)
+                .dst_access_mask(acquire.dst_access)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .buffer(buffer)
+                .offset(offset_bytes)
+                .size(size),
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CrossQueueSyncPoint {
+    pub sync_id: u32,
+    pub signal_domain: QueueDomain,
+    pub wait_domain: QueueDomain,
+    pub signal_segment: u32,
+    pub wait_segment: u32,
+    pub signal_pass: PassId,
+    pub wait_pass: PassId,
+    pub signal_value: u64,
+    pub signal_stage: vk::PipelineStageFlags2,
+    pub wait_stage: vk::PipelineStageFlags2,
+    pub resource: ResourceId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledSubmissionSegment {
+    pub segment_index: u32,
+    pub domain: QueueDomain,
+    pub passes: Vec<PassId>,
+    pub signal_value: u64,
+    pub wait_sync_ids: Vec<u32>,
+    pub signal_sync_ids: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1078,6 +1319,7 @@ impl RenderGraphBuilder {
             decl: PassDecl {
                 name: name.into(),
                 kind,
+                queue_hint: PassQueueHint::Auto,
                 accesses: Vec::new(),
                 buffer_accesses: Vec::new(),
                 side_effect: false,
@@ -1443,12 +1685,77 @@ impl RenderGraphBuilder {
             .filter(|&pass_idx| active[pass_idx])
             .collect();
 
+        let pass_domains: Vec<QueueDomain> = self
+            .passes
+            .iter()
+            .map(|pass| {
+                if pass.queue_hint.prefers_async_compute(pass.kind) {
+                    QueueDomain::AsyncCompute
+                } else {
+                    QueueDomain::Graphics
+                }
+            })
+            .collect();
+
+        let mut submission_segments: Vec<CompiledSubmissionSegment> = Vec::new();
+        let mut pass_segment_index: Vec<Option<u32>> = vec![None; pass_count];
+        let mut next_graphics_signal = 0_u64;
+        let mut next_compute_signal = 0_u64;
+        for &pass_idx in &active_order {
+            let domain = pass_domains[pass_idx];
+            let append_to_last = submission_segments
+                .last()
+                .is_some_and(|seg| seg.domain == domain);
+            let seg_idx = if append_to_last {
+                let idx = (submission_segments.len() - 1) as u32;
+                submission_segments[idx as usize]
+                    .passes
+                    .push(PassId(pass_idx as u32));
+                idx
+            } else {
+                let idx = submission_segments.len() as u32;
+                let signal_value = match domain {
+                    QueueDomain::Graphics => {
+                        next_graphics_signal += 1;
+                        next_graphics_signal
+                    }
+                    QueueDomain::AsyncCompute => {
+                        next_compute_signal += 1;
+                        next_compute_signal
+                    }
+                };
+                submission_segments.push(CompiledSubmissionSegment {
+                    segment_index: idx,
+                    domain,
+                    passes: vec![PassId(pass_idx as u32)],
+                    signal_value,
+                    wait_sync_ids: Vec::new(),
+                    signal_sync_ids: Vec::new(),
+                });
+                idx
+            };
+            pass_segment_index[pass_idx] = Some(seg_idx);
+        }
+
+        let mut res_last_domain: Vec<Option<QueueDomain>> = vec![None; res_count];
+        let mut res_last_pass_id: Vec<Option<PassId>> = vec![None; res_count];
+        let mut res_domains_used: Vec<BTreeSet<QueueDomain>> = vec![BTreeSet::new(); res_count];
+        let mut cross_queue_syncs: Vec<CrossQueueSyncPoint> = Vec::new();
+        let mut qfot_barriers: Vec<PlannedQfotBarrier> = Vec::new();
+        let mut pass_qfot_release_barriers: Vec<Vec<PlannedQfotBarrier>> =
+            vec![Vec::new(); pass_count];
+        let mut pass_qfot_acquire_barriers: Vec<Vec<PlannedQfotBarrier>> =
+            vec![Vec::new(); pass_count];
+        let mut next_qfot_pair_id = 0_u32;
+
         for (order_pos, &pass_idx) in active_order.iter().enumerate() {
             let exec_idx = execution_order.len() as u32;
             execution_order.push(PassId(pass_idx as u32));
             exec_pos_of_pass[pass_idx] = Some(exec_idx);
 
             let pass = &self.passes[pass_idx];
+            let pass_domain = pass_domains[pass_idx];
+            let cur_seg_idx = pass_segment_index[pass_idx].unwrap_or(0);
             let mut processed_in_pass = BTreeSet::new();
             for acc in &pass.accesses {
                 let res_idx = acc.resource.0 as usize;
@@ -1477,9 +1784,16 @@ impl RenderGraphBuilder {
                     });
                 }
 
+                let prev_domain = res_last_domain[res_idx];
+                let prev_pass_id = res_last_pass_id[res_idx];
+                let is_cross_queue = prev_domain.is_some_and(|d| d != pass_domain);
+
                 let effective_state = if !acc.is_write && acc.state.is_read_only() {
                     let mut merged_state = acc.state;
                     for &future_pass_idx in &active_order[order_pos + 1..] {
+                        if pass_domains[future_pass_idx] != pass_domain {
+                            break;
+                        }
                         let future_pass = &self.passes[future_pass_idx];
                         let Some(future_acc) = future_pass
                             .accesses
@@ -1497,7 +1811,81 @@ impl RenderGraphBuilder {
                         }
                     }
 
-                    if !prev_state.covers_readonly(merged_state) {
+                    if is_cross_queue
+                        && let (Some(src_domain), Some(src_pass_id)) = (prev_domain, prev_pass_id)
+                    {
+                        let src_seg_idx = pass_segment_index[src_pass_id.0 as usize].unwrap_or(0);
+                        let signal_value = submission_segments[src_seg_idx as usize].signal_value;
+                        let (_, raw_src_stage, raw_src_access) = prev_state.to_vk_sync();
+                        let src_access = if prev_state.is_write() {
+                            raw_src_access
+                        } else {
+                            vk::AccessFlags2::NONE
+                        };
+                        let (_, dst_stage, dst_access) = merged_state.to_vk_sync();
+                        let sync_id = cross_queue_syncs.len() as u32;
+                        cross_queue_syncs.push(CrossQueueSyncPoint {
+                            sync_id,
+                            signal_domain: src_domain,
+                            wait_domain: pass_domain,
+                            signal_segment: src_seg_idx,
+                            wait_segment: cur_seg_idx,
+                            signal_pass: src_pass_id,
+                            wait_pass: PassId(pass_idx as u32),
+                            signal_value,
+                            signal_stage: raw_src_stage,
+                            wait_stage: dst_stage,
+                            resource: acc.resource,
+                        });
+                        submission_segments[src_seg_idx as usize]
+                            .signal_sync_ids
+                            .push(sync_id);
+                        submission_segments[cur_seg_idx as usize]
+                            .wait_sync_ids
+                            .push(sync_id);
+                        if !res_decl.external_barriers {
+                            let pair_id = next_qfot_pair_id;
+                            next_qfot_pair_id += 1;
+                            let kind = QfotResourceKind::Image {
+                                aspect: *aspect,
+                                old_state: prev_state,
+                                new_state: merged_state,
+                            };
+                            let release = PlannedQfotBarrier {
+                                pair_id,
+                                role: QfotRole::Release,
+                                sync_id,
+                                pass_id: src_pass_id,
+                                resource: acc.resource,
+                                src_domain,
+                                dst_domain: pass_domain,
+                                kind,
+                                src_stage: raw_src_stage,
+                                src_access,
+                                dst_stage: vk::PipelineStageFlags2::NONE,
+                                dst_access: vk::AccessFlags2::NONE,
+                            };
+                            let acquire = PlannedQfotBarrier {
+                                pair_id,
+                                role: QfotRole::Acquire,
+                                sync_id,
+                                pass_id: PassId(pass_idx as u32),
+                                resource: acc.resource,
+                                src_domain,
+                                dst_domain: pass_domain,
+                                kind,
+                                src_stage: vk::PipelineStageFlags2::NONE,
+                                src_access: vk::AccessFlags2::NONE,
+                                dst_stage,
+                                dst_access,
+                            };
+                            pass_qfot_release_barriers[src_pass_id.0 as usize].push(release);
+                            pass_qfot_acquire_barriers[pass_idx].push(acquire);
+                            qfot_barriers.push(release);
+                            qfot_barriers.push(acquire);
+                        }
+                        current_states[res_idx] = merged_state;
+                    } else if !prev_state.covers_readonly(merged_state) {
                         if !res_decl.external_barriers {
                             pass_barriers[pass_idx].push(PlannedBarrier {
                                 resource: acc.resource,
@@ -1510,7 +1898,80 @@ impl RenderGraphBuilder {
                     }
                     merged_state
                 } else {
-                    if !res_decl.external_barriers
+                    if is_cross_queue
+                        && let (Some(src_domain), Some(src_pass_id)) = (prev_domain, prev_pass_id)
+                    {
+                        let src_seg_idx = pass_segment_index[src_pass_id.0 as usize].unwrap_or(0);
+                        let signal_value = submission_segments[src_seg_idx as usize].signal_value;
+                        let (_, raw_src_stage, raw_src_access) = prev_state.to_vk_sync();
+                        let src_access = if prev_state.is_write() {
+                            raw_src_access
+                        } else {
+                            vk::AccessFlags2::NONE
+                        };
+                        let (_, dst_stage, dst_access) = acc.state.to_vk_sync();
+                        let sync_id = cross_queue_syncs.len() as u32;
+                        cross_queue_syncs.push(CrossQueueSyncPoint {
+                            sync_id,
+                            signal_domain: src_domain,
+                            wait_domain: pass_domain,
+                            signal_segment: src_seg_idx,
+                            wait_segment: cur_seg_idx,
+                            signal_pass: src_pass_id,
+                            wait_pass: PassId(pass_idx as u32),
+                            signal_value,
+                            signal_stage: raw_src_stage,
+                            wait_stage: dst_stage,
+                            resource: acc.resource,
+                        });
+                        submission_segments[src_seg_idx as usize]
+                            .signal_sync_ids
+                            .push(sync_id);
+                        submission_segments[cur_seg_idx as usize]
+                            .wait_sync_ids
+                            .push(sync_id);
+                        if !res_decl.external_barriers {
+                            let pair_id = next_qfot_pair_id;
+                            next_qfot_pair_id += 1;
+                            let kind = QfotResourceKind::Image {
+                                aspect: *aspect,
+                                old_state: prev_state,
+                                new_state: acc.state,
+                            };
+                            let release = PlannedQfotBarrier {
+                                pair_id,
+                                role: QfotRole::Release,
+                                sync_id,
+                                pass_id: src_pass_id,
+                                resource: acc.resource,
+                                src_domain,
+                                dst_domain: pass_domain,
+                                kind,
+                                src_stage: raw_src_stage,
+                                src_access,
+                                dst_stage: vk::PipelineStageFlags2::NONE,
+                                dst_access: vk::AccessFlags2::NONE,
+                            };
+                            let acquire = PlannedQfotBarrier {
+                                pair_id,
+                                role: QfotRole::Acquire,
+                                sync_id,
+                                pass_id: PassId(pass_idx as u32),
+                                resource: acc.resource,
+                                src_domain,
+                                dst_domain: pass_domain,
+                                kind,
+                                src_stage: vk::PipelineStageFlags2::NONE,
+                                src_access: vk::AccessFlags2::NONE,
+                                dst_stage,
+                                dst_access,
+                            };
+                            pass_qfot_release_barriers[src_pass_id.0 as usize].push(release);
+                            pass_qfot_acquire_barriers[pass_idx].push(acquire);
+                            qfot_barriers.push(release);
+                            qfot_barriers.push(acquire);
+                        }
+                    } else if !res_decl.external_barriers
                         && (prev_state != acc.state || (prev_state.is_write() && acc.is_write))
                     {
                         pass_barriers[pass_idx].push(PlannedBarrier {
@@ -1526,6 +1987,10 @@ impl RenderGraphBuilder {
                     }
                     acc.state
                 };
+
+                res_domains_used[res_idx].insert(pass_domain);
+                res_last_domain[res_idx] = Some(pass_domain);
+                res_last_pass_id[res_idx] = Some(PassId(pass_idx as u32));
 
                 let (_, eff_stage, eff_access) = effective_state.to_vk_sync();
                 if res_first_pass[res_idx].is_none() {
@@ -1562,30 +2027,110 @@ impl RenderGraphBuilder {
                     });
                 }
 
+                let prev_domain = res_last_domain[res_idx];
+                let prev_pass_id = res_last_pass_id[res_idx];
+                let is_cross_queue = prev_domain.is_some_and(|d| d != pass_domain);
+
                 let (dst_stage, dst_access) = acc.state.to_vk_sync();
-                let needs_barrier =
-                    tracker.has_synced_access && (tracker.was_write || acc.is_write);
-                if needs_barrier && !res_decl.external_barriers {
+                if is_cross_queue
+                    && let (Some(src_domain), Some(src_pass_id)) = (prev_domain, prev_pass_id)
+                {
+                    let src_seg_idx = pass_segment_index[src_pass_id.0 as usize].unwrap_or(0);
+                    let signal_value = submission_segments[src_seg_idx as usize].signal_value;
                     let src_access = if tracker.was_write {
                         tracker.access
                     } else {
                         vk::AccessFlags2::NONE
                     };
-                    pass_buffer_barriers[pass_idx].push(PlannedBufferBarrier {
+                    let sync_id = cross_queue_syncs.len() as u32;
+                    cross_queue_syncs.push(CrossQueueSyncPoint {
+                        sync_id,
+                        signal_domain: src_domain,
+                        wait_domain: pass_domain,
+                        signal_segment: src_seg_idx,
+                        wait_segment: cur_seg_idx,
+                        signal_pass: src_pass_id,
+                        wait_pass: PassId(pass_idx as u32),
+                        signal_value,
+                        signal_stage: tracker.stage,
+                        wait_stage: dst_stage,
                         resource: acc.resource,
-                        bindless_handle: *bindless_handle,
-                        old_state: tracker.state,
-                        new_state: acc.state,
-                        src_stage: tracker.stage,
-                        src_access,
-                        dst_stage,
-                        dst_access,
-                        offset_bytes: acc.offset_bytes,
-                        size_bytes: acc.size_bytes,
                     });
+                    submission_segments[src_seg_idx as usize]
+                        .signal_sync_ids
+                        .push(sync_id);
+                    submission_segments[cur_seg_idx as usize]
+                        .wait_sync_ids
+                        .push(sync_id);
+                    if !res_decl.external_barriers {
+                        let pair_id = next_qfot_pair_id;
+                        next_qfot_pair_id += 1;
+                        let kind = QfotResourceKind::Buffer {
+                            bindless_handle: *bindless_handle,
+                            old_state: tracker.state,
+                            new_state: acc.state,
+                            offset_bytes: acc.offset_bytes,
+                            size_bytes: acc.size_bytes,
+                        };
+                        let release = PlannedQfotBarrier {
+                            pair_id,
+                            role: QfotRole::Release,
+                            sync_id,
+                            pass_id: src_pass_id,
+                            resource: acc.resource,
+                            src_domain,
+                            dst_domain: pass_domain,
+                            kind,
+                            src_stage: tracker.stage,
+                            src_access,
+                            dst_stage: vk::PipelineStageFlags2::NONE,
+                            dst_access: vk::AccessFlags2::NONE,
+                        };
+                        let acquire = PlannedQfotBarrier {
+                            pair_id,
+                            role: QfotRole::Acquire,
+                            sync_id,
+                            pass_id: PassId(pass_idx as u32),
+                            resource: acc.resource,
+                            src_domain,
+                            dst_domain: pass_domain,
+                            kind,
+                            src_stage: vk::PipelineStageFlags2::NONE,
+                            src_access: vk::AccessFlags2::NONE,
+                            dst_stage,
+                            dst_access,
+                        };
+                        pass_qfot_release_barriers[src_pass_id.0 as usize].push(release);
+                        pass_qfot_acquire_barriers[pass_idx].push(acquire);
+                        qfot_barriers.push(release);
+                        qfot_barriers.push(acquire);
+                    }
+                } else {
+                    let needs_barrier =
+                        tracker.has_synced_access && (tracker.was_write || acc.is_write);
+                    if needs_barrier && !res_decl.external_barriers {
+                        let src_access = if tracker.was_write {
+                            tracker.access
+                        } else {
+                            vk::AccessFlags2::NONE
+                        };
+                        pass_buffer_barriers[pass_idx].push(PlannedBufferBarrier {
+                            resource: acc.resource,
+                            bindless_handle: *bindless_handle,
+                            old_state: tracker.state,
+                            new_state: acc.state,
+                            src_stage: tracker.stage,
+                            src_access,
+                            dst_stage,
+                            dst_access,
+                            offset_bytes: acc.offset_bytes,
+                            size_bytes: acc.size_bytes,
+                        });
+                    }
                 }
 
-                if acc.is_write || tracker.was_write || !tracker.has_synced_access {
+                if acc.is_write || tracker.was_write || !tracker.has_synced_access || is_cross_queue
+                {
                     buffer_trackers[res_idx] = BufferTracker {
                         state: acc.state,
                         stage: dst_stage,
@@ -1599,6 +2144,10 @@ impl RenderGraphBuilder {
                     buffer_trackers[res_idx].state =
                         merge_readonly_buffer_state(tracker.state, acc.state);
                 }
+
+                res_domains_used[res_idx].insert(pass_domain);
+                res_last_domain[res_idx] = Some(pass_domain);
+                res_last_pass_id[res_idx] = Some(PassId(pass_idx as u32));
 
                 if acc.is_write {
                     res_written[res_idx] = true;
@@ -1635,7 +2184,8 @@ impl RenderGraphBuilder {
         }
         active_transient_images.sort_unstable();
 
-        let mut alias_slots: Vec<(AliasCompatKey, Vec<(u32, u32)>)> = Vec::new();
+        type AliasSlotEntry = (AliasCompatKey, QueueDomain, bool, Vec<(u32, u32)>);
+        let mut alias_slots: Vec<AliasSlotEntry> = Vec::new();
         let mut slot_member_counts: Vec<usize> = Vec::new();
         let mut res_alias_slot: Vec<Option<u32>> = vec![None; res_count];
 
@@ -1651,10 +2201,19 @@ impl RenderGraphBuilder {
                 ResourceKind::Image { aspect, .. } => AliasCompatKey::LegacyAspect(*aspect),
                 ResourceKind::Buffer { .. } => continue,
             };
+            let is_cross_queue = res_domains_used[res_idx].len() > 1;
+            let domain = res_domains_used[res_idx]
+                .iter()
+                .next()
+                .copied()
+                .unwrap_or(QueueDomain::Graphics);
 
             let mut assigned = None;
-            for (slot_idx, (slot_compat, intervals)) in alias_slots.iter_mut().enumerate() {
-                if *slot_compat != compat {
+            for (slot_idx, (slot_compat, slot_domain, slot_cross, intervals)) in
+                alias_slots.iter_mut().enumerate()
+            {
+                if *slot_compat != compat || *slot_domain != domain || *slot_cross != is_cross_queue
+                {
                     continue;
                 }
                 let disjoint = intervals.iter().all(|&(fa, la)| la < first || last < fa);
@@ -1670,7 +2229,7 @@ impl RenderGraphBuilder {
                 Some(id) => id,
                 None => {
                     let id = alias_slots.len() as u32;
-                    alias_slots.push((compat, vec![(first, last)]));
+                    alias_slots.push((compat, domain, is_cross_queue, vec![(first, last)]));
                     slot_member_counts.push(1);
                     id
                 }
@@ -1686,7 +2245,7 @@ impl RenderGraphBuilder {
             let (Some(first), Some(last)) = (res_first_pass[i], res_last_pass[i]) else {
                 continue;
             };
-            let (size_bytes, alignment_bytes, memory_pool_key) = match &self.resources[i].kind {
+            let (size_bytes, alignment_bytes, base_pool_key) = match &self.resources[i].kind {
                 ResourceKind::Image {
                     canvas_spec: Some(spec),
                     ..
@@ -1710,6 +2269,16 @@ impl RenderGraphBuilder {
                     (*alignment_bytes).max(DEFAULT_TRANSIENT_BUFFER_ALIGNMENT),
                     DEFAULT_BUFFER_MEMORY_POOL_KEY,
                 ),
+            };
+            let memory_pool_key = if res_domains_used[i].len() > 1 {
+                memory_pool_key_for_cross_queue(base_pool_key)
+            } else {
+                let domain = res_domains_used[i]
+                    .iter()
+                    .next()
+                    .copied()
+                    .unwrap_or(QueueDomain::Graphics);
+                memory_pool_key_for_domain(base_pool_key, domain)
             };
             aliasing_inputs.push(MemoryAliasingInput {
                 resource: ResourceId(i as u32),
@@ -1778,6 +2347,12 @@ impl RenderGraphBuilder {
             passes: self.passes,
             execution_order,
             exec_pos_of_pass,
+            pass_domains,
+            submission_segments,
+            cross_queue_syncs,
+            qfot_barriers,
+            pass_qfot_release_barriers,
+            pass_qfot_acquire_barriers,
             pass_barriers,
             pass_buffer_barriers,
             pass_alias_barriers,
@@ -1920,6 +2495,11 @@ impl PassBuilder<'_> {
         self
     }
 
+    pub fn queue_hint(mut self, hint: PassQueueHint) -> Self {
+        self.decl.queue_hint = hint;
+        self
+    }
+
     pub fn build(self) -> PassId {
         let id = PassId(self.graph.passes.len() as u32);
         self.graph.passes.push(self.decl);
@@ -1933,6 +2513,12 @@ pub struct CompiledRenderGraph {
     passes: Vec<PassDecl>,
     execution_order: Vec<PassId>,
     exec_pos_of_pass: Vec<Option<u32>>,
+    pass_domains: Vec<QueueDomain>,
+    submission_segments: Vec<CompiledSubmissionSegment>,
+    cross_queue_syncs: Vec<CrossQueueSyncPoint>,
+    qfot_barriers: Vec<PlannedQfotBarrier>,
+    pass_qfot_release_barriers: Vec<Vec<PlannedQfotBarrier>>,
+    pass_qfot_acquire_barriers: Vec<Vec<PlannedQfotBarrier>>,
     pass_barriers: Vec<Vec<PlannedBarrier>>,
     pass_buffer_barriers: Vec<Vec<PlannedBufferBarrier>>,
     pass_alias_barriers: Vec<Vec<PlannedAliasBarrier>>,
@@ -1985,6 +2571,26 @@ impl CompiledRenderGraph {
         )
     }
 
+    pub fn from_strategy_plan_with_queue_hints(
+        plan: &StrategyFramePlan,
+        viewport_width: u32,
+        viewport_height: u32,
+        history_prev_states: &BTreeMap<String, ResourceState>,
+        external_initial_states: &BTreeMap<CanvasId, ResourceState>,
+        pass_queue_hints: &BTreeMap<String, PassQueueHint>,
+    ) -> Result<Self, RenderGraphError> {
+        Self::from_strategy_plan_with_external_canvases_and_queue_hints(
+            plan,
+            viewport_width,
+            viewport_height,
+            history_prev_states,
+            external_initial_states,
+            &BTreeSet::new(),
+            None,
+            pass_queue_hints,
+        )
+    }
+
     pub(crate) fn from_strategy_plan_with_external_canvases(
         plan: &StrategyFramePlan,
         viewport_width: u32,
@@ -1993,6 +2599,29 @@ impl CompiledRenderGraph {
         external_initial_states: &BTreeMap<CanvasId, ResourceState>,
         external_canvases: &BTreeSet<CanvasId>,
         inspected_canvas: Option<CanvasId>,
+    ) -> Result<Self, RenderGraphError> {
+        Self::from_strategy_plan_with_external_canvases_and_queue_hints(
+            plan,
+            viewport_width,
+            viewport_height,
+            history_prev_states,
+            external_initial_states,
+            external_canvases,
+            inspected_canvas,
+            &BTreeMap::new(),
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn from_strategy_plan_with_external_canvases_and_queue_hints(
+        plan: &StrategyFramePlan,
+        viewport_width: u32,
+        viewport_height: u32,
+        history_prev_states: &BTreeMap<String, ResourceState>,
+        external_initial_states: &BTreeMap<CanvasId, ResourceState>,
+        external_canvases: &BTreeSet<CanvasId>,
+        inspected_canvas: Option<CanvasId>,
+        pass_queue_hints: &BTreeMap<String, PassQueueHint>,
     ) -> Result<Self, RenderGraphError> {
         plan.validate()
             .map_err(|err| RenderGraphError::InvalidStrategyPlan(err.to_string()))?;
@@ -2112,6 +2741,9 @@ impl CompiledRenderGraph {
 
         for pass in &plan.passes {
             let mut pb = builder.add_pass_with_kind(pass.name.clone(), pass.kind);
+            if let Some(&hint) = pass_queue_hints.get(&pass.name) {
+                pb = pb.queue_hint(hint);
+            }
             let mut recorded_pairs: Vec<(ResourceId, ResourceState)> = Vec::new();
             let mut recorded_buffers: BTreeMap<ResourceId, (BufferResourceState, u64, u64)> =
                 BTreeMap::new();
@@ -2289,6 +2921,58 @@ impl CompiledRenderGraph {
         self.passes
             .get(pass.0 as usize)
             .map_or(PassKind::Graphics, |p| p.kind)
+    }
+
+    #[must_use]
+    pub fn pass_queue_domain(&self, pass: PassId) -> QueueDomain {
+        self.pass_domains
+            .get(pass.0 as usize)
+            .copied()
+            .unwrap_or(QueueDomain::Graphics)
+    }
+
+    #[must_use]
+    pub fn submission_segments(&self) -> &[CompiledSubmissionSegment] {
+        &self.submission_segments
+    }
+
+    #[must_use]
+    pub fn cross_queue_sync_points(&self) -> &[CrossQueueSyncPoint] {
+        &self.cross_queue_syncs
+    }
+
+    #[must_use]
+    pub fn qfot_barriers(&self) -> &[PlannedQfotBarrier] {
+        &self.qfot_barriers
+    }
+
+    #[must_use]
+    pub fn qfot_release_barriers_for_pass(&self, pass: PassId) -> &[PlannedQfotBarrier] {
+        self.pass_qfot_release_barriers
+            .get(pass.0 as usize)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    #[must_use]
+    pub fn qfot_acquire_barriers_for_pass(&self, pass: PassId) -> &[PlannedQfotBarrier] {
+        self.pass_qfot_acquire_barriers
+            .get(pass.0 as usize)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    #[must_use]
+    pub fn qfot_release_by_pair_id(&self, pair_id: u32) -> Option<PlannedQfotBarrier> {
+        self.qfot_barriers
+            .iter()
+            .copied()
+            .find(|b| b.pair_id == pair_id && b.role == QfotRole::Release)
+    }
+
+    #[must_use]
+    pub fn has_async_compute_passes(&self) -> bool {
+        self.execution_order
+            .iter()
+            .any(|&pass_id| self.pass_queue_domain(pass_id) == QueueDomain::AsyncCompute)
     }
 
     #[must_use]

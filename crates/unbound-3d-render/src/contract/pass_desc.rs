@@ -435,6 +435,38 @@ pub enum PassKind {
     Compute,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum PassQueueHint {
+    #[default]
+    Auto,
+    Graphics,
+    AsyncCompute,
+}
+
+impl PassQueueHint {
+    #[inline]
+    #[must_use]
+    pub const fn resolve_for_kind(self, kind: PassKind) -> Self {
+        match kind {
+            PassKind::Graphics => Self::Graphics,
+            PassKind::Compute => self,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn prefers_async_compute(self, kind: PassKind) -> bool {
+        matches!((kind, self), (PassKind::Compute, Self::AsyncCompute))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct PassQueueHintOverride {
+    pub pass_name: String,
+    #[serde(default)]
+    pub queue_hint: PassQueueHint,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum LoadOp<T> {
     Load,
@@ -789,6 +821,20 @@ pub struct PassDesc {
     pub side_effect: bool,
     pub capture_output: bool,
     pub commands: Vec<PassCommand>,
+}
+
+impl PassDesc {
+    #[inline]
+    #[must_use]
+    pub const fn default_queue_hint(&self) -> PassQueueHint {
+        PassQueueHint::Auto
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn resolve_queue_hint(&self, hint: PassQueueHint) -> PassQueueHint {
+        hint.resolve_for_kind(self.kind)
+    }
 }
 
 #[cfg(test)]

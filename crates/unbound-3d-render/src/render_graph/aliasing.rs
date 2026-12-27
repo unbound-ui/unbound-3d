@@ -11,6 +11,70 @@ pub const DEFAULT_TRANSIENT_IMAGE_ALIGNMENT: u64 = 65_536;
 pub const DEFAULT_TRANSIENT_BUFFER_ALIGNMENT: u64 = 256;
 pub const DEFAULT_IMAGE_MEMORY_POOL_KEY: u32 = 0;
 pub const DEFAULT_BUFFER_MEMORY_POOL_KEY: u32 = 1;
+pub const ASYNC_COMPUTE_MEMORY_POOL_KEY_STRIDE: u32 = 1 << 16;
+pub const CROSS_QUEUE_MEMORY_POOL_KEY_STRIDE: u32 = 2 << 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum QueueDomain {
+    #[default]
+    Graphics,
+    AsyncCompute,
+}
+
+#[inline]
+#[must_use]
+pub const fn memory_pool_key_for_domain(base_pool_key: u32, domain: QueueDomain) -> u32 {
+    match domain {
+        QueueDomain::Graphics => base_pool_key,
+        QueueDomain::AsyncCompute => {
+            base_pool_key.wrapping_add(ASYNC_COMPUTE_MEMORY_POOL_KEY_STRIDE)
+        }
+    }
+}
+
+#[inline]
+#[must_use]
+pub const fn memory_pool_key_for_cross_queue(base_pool_key: u32) -> u32 {
+    base_pool_key.wrapping_add(CROSS_QUEUE_MEMORY_POOL_KEY_STRIDE)
+}
+
+#[inline]
+#[must_use]
+pub const fn domain_from_memory_pool_key(memory_pool_key: u32) -> Option<QueueDomain> {
+    if memory_pool_key >= CROSS_QUEUE_MEMORY_POOL_KEY_STRIDE {
+        None
+    } else if memory_pool_key >= ASYNC_COMPUTE_MEMORY_POOL_KEY_STRIDE {
+        Some(QueueDomain::AsyncCompute)
+    } else {
+        Some(QueueDomain::Graphics)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DomainAliasingInput {
+    pub input: MemoryAliasingInput,
+    pub domain: QueueDomain,
+    pub is_cross_queue: bool,
+}
+
+#[must_use]
+pub fn plan_transient_memory_aliasing_by_domain(
+    inputs: &[DomainAliasingInput],
+) -> MemoryAliasingPlan {
+    let remapped: Vec<MemoryAliasingInput> = inputs
+        .iter()
+        .map(|entry| {
+            let mut item = entry.input.clone();
+            item.memory_pool_key = if entry.is_cross_queue {
+                memory_pool_key_for_cross_queue(item.memory_pool_key)
+            } else {
+                memory_pool_key_for_domain(item.memory_pool_key, entry.domain)
+            };
+            item
+        })
+        .collect();
+    plan_transient_memory_aliasing(&remapped)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TransientResourceKind {
