@@ -53,8 +53,28 @@ pub use passes::hiz_occlusion_cull::{
     MdiCompactionBufferSet, MdiCompactionParamsGpu, MdiCompactionPlan, MdiCpuCompactionBatch,
     MdiCpuCompactionResult, build_mdi_compaction_plan, evaluate_mdi_compaction_cpu,
 };
+pub use passes::main_pbr_mdi::{
+    BINDLESS_PBR_MAT_FLAG_ALPHA_MASK, BINDLESS_PBR_MAT_FLAG_DOUBLE_SIDED,
+    BINDLESS_PBR_MAT_FLAG_UNLIT, BindlessPbrFrameGlobalsGpu, BindlessPbrMaterialGpu,
+    INVALID_MAIN_PBR_MDI_HANDLE, MainPbrMdiBindings, MainPbrMdiConfig, MainPbrMdiOutputs,
+    MainPbrMdiPart, MainPbrMdiPushConstants, MainPbrMdiTarget, main_pbr_mdi_vertex_layout,
+    pbr_bindless_mdi_frag_spv, pbr_bindless_mdi_vert_spv,
+};
 pub use passes::sky_atmosphere::{
     SkyAtmosphereCouplingParams, evaluate_sky_coupling, evaluate_sky_transmittance,
+};
+pub use passes::visibility_buffer::{
+    CLUSTER_CULL_WORKGROUP_SIZE, CLUSTER_TASK_FLAG_DISABLE_BACKFACE_CULL, ClusterCullPart,
+    ClusterCullPushConstants, DecodedVisbufId, GpuClusterCullCounters, GpuClusterCullParams,
+    GpuClusterCullTask, GpuVisibleClusterMeta, INVALID_VISBUF_HANDLE, PASS_NAME_CLUSTER_CULL,
+    PASS_NAME_VISBUF_SHADE, PASS_NAME_VISBUF_WRITE, VISBUF_CLUSTER_ID_MASK, VISBUF_INDEX_TRI_MASK,
+    VISBUF_INDEX_TRI_SHIFT, VISBUF_INDEX_VERTEX_MASK, VISBUF_INSTANCE_ID_MASK,
+    VISBUF_MATERIAL_SLOT_MASK, VISBUF_PRIMITIVE_ID_MASK, VISBUF_SHADE_WORKGROUP_SIZE,
+    VISBUF_VALID_BIT, VisbufShadePushConstants, VisbufWritePushConstants, VisibilityBufferBindings,
+    VisibilityBufferConfig, VisibilityBufferOutputs, VisibilityBufferPart, VisibilityBufferPlanIds,
+    cluster_cull_comp_spv, extract_frustum_planes_from_view_proj, pack_meshlet_draw_indices,
+    pack_visbuf_id, unpack_visbuf_id, visbuf_shade_comp_spv, visbuf_write_frag_spv,
+    visbuf_write_vert_spv,
 };
 pub use passes::volumetric_cloud::{
     VolumetricCloudShadowBindlessHandles, VolumetricCloudShadowConfig,
@@ -90,19 +110,27 @@ pub use passes::{
 };
 pub use pipeline::{PbrPipelineKey, PbrPipelineVariant, resolve_pbr_pipeline_key};
 pub use renderer::{
-    FrameUniform, HelperLinesKey, MaterialUniform, PbrPushConstants, PbrRenderer, RenderPassInput,
-    TonemapPushConstants, build_main_viewport_and_scissor, build_standard_viewport_and_scissor,
-    compute_light_view_proj, compute_shadow_normal_bias, resolve_hdr_extent, sanitize_clear_color,
+    FrameUniform, HelperLinesKey, MaterialUniform, PbrExecutionBackend, PbrPushConstants,
+    PbrRenderer, RenderPassInput, TonemapPushConstants, build_main_viewport_and_scissor,
+    build_standard_viewport_and_scissor, compute_light_view_proj, compute_shadow_normal_bias,
+    resolve_hdr_extent, sanitize_clear_color,
 };
 pub use sh9::GpuSh9Probe;
+pub use shadow_cascades::vsm::{
+    self, PASS_NAME_VSM_MARK_PAGES, PASS_NAME_VSM_PAGE_ALLOC, PASS_NAME_VSM_RASTER,
+    VSM_MAX_ATLAS_EXTENT, VSM_MAX_LAYERS, VSM_MAX_PAGE_TABLE_DIM, VSM_MAX_POOL_AXIS_PAGES,
+    VsmClipmapLevel, VsmDirtyPageTask, VsmError, VsmFrameInput, VsmFrameStats, VsmGeometryInput,
+    VsmLocalLightView, VsmPageEntry, VsmPageTableConfig, VsmPart, VsmPhysicalPagePool, VsmPlanIds,
+};
 pub use shadow_cascades::{
     CsmCameraInput, CsmCascadeSet, CsmConfig, MAX_SHADOW_CASCADES, ShadowCascade,
     compute_practical_splits,
 };
 pub use strategy::{
-    DEFAULT_PBR_STRATEGY_NAME, DefaultPbrConfig, DefaultPbrStrategy, R5AssemblyConfig,
-    R5ComputeVfxRuntime, R5DdgiRuntime, R5HiZCullRuntime, R5VolumetricCloudRuntime,
-    R5VolumetricFogRuntime, R6HiZMdiRuntime, R6VolumetricCloudShadowRuntime,
+    DEFAULT_PBR_STRATEGY_NAME, DefaultPbrConfig, DefaultPbrStrategy, PbrGeometryPath,
+    PbrShadowPath, R5AssemblyConfig, R5ComputeVfxRuntime, R5DdgiRuntime, R5HiZCullRuntime,
+    R5VolumetricCloudRuntime, R5VolumetricFogRuntime, R6HiZMdiRuntime,
+    R6VolumetricCloudShadowRuntime,
 };
 pub use unbound_3d_core::{
     GpuDirectionalLight, GpuLightBuffer, GpuLightBufferHeader, GpuPointLight, GpuSpotLight,

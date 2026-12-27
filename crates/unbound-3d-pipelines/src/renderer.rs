@@ -58,11 +58,13 @@ use crate::passes::height_fog::HeightFogPassConfig;
 use crate::passes::sky_atmosphere::{
     SkyAtmosphereConfig, SkyAtmosphereCouplingParams, SkyAtmospherePart,
 };
+use crate::passes::visibility_buffer::VisibilityBufferPart;
 use crate::pipeline::{
     PbrPipelineSet, TonemapPipelineKey, build_shadow_pipeline, build_skinned_shadow_pipeline,
     build_tonemap_pipeline,
 };
-use crate::strategy::{DefaultPbrConfig, DefaultPbrStrategy};
+use crate::shadow_cascades::vsm::VsmPart;
+use crate::strategy::{DefaultPbrConfig, DefaultPbrStrategy, PbrGeometryPath, PbrShadowPath};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum PbrExecutionBackend {
@@ -1003,6 +1005,8 @@ pub struct PbrRenderer {
     execution_backend: PbrExecutionBackend,
     unified_strategy: DefaultPbrStrategy,
     unified_executor: Option<RenderGraphExecutor>,
+    visibility_buffer_part: Option<VisibilityBufferPart>,
+    vsm_part: Option<VsmPart>,
     pending_graph_frame: Option<PendingGraphFrame>,
     last_diagnostics: RenderDiagnosticsSnapshot,
     destroyed: bool,
@@ -1099,6 +1103,19 @@ impl PbrRenderer {
             Some(persisted_bytes),
             &mut |_c, record| submit(record),
         )
+    }
+
+    pub fn new_with_submit_and_pipeline_cache_path<F>(
+        ctx: DeviceContext,
+        output_format: vk::Format,
+        path: &Path,
+        submit: &mut F,
+    ) -> RenderResult<Self>
+    where
+        F: FnMut(&mut dyn FnMut(vk::CommandBuffer)) -> RenderResult<()>,
+    {
+        let persisted_bytes = std::fs::read(path).unwrap_or_default();
+        Self::new_with_submit_and_pipeline_cache(ctx, output_format, &persisted_bytes, submit)
     }
 
     fn new_internal<F>(
@@ -1685,6 +1702,8 @@ impl PbrRenderer {
             execution_backend: PbrExecutionBackend::RenderGraphUnified,
             unified_strategy: DefaultPbrStrategy::new(),
             unified_executor: Some(unified_executor),
+            visibility_buffer_part: None,
+            vsm_part: None,
             pending_graph_frame: None,
             last_diagnostics: RenderDiagnosticsSnapshot::default(),
             destroyed: false,
@@ -1717,6 +1736,66 @@ impl PbrRenderer {
 
     pub fn set_execution_backend(&mut self, backend: PbrExecutionBackend) {
         self.execution_backend = backend;
+    }
+
+    #[must_use]
+    pub fn async_compute_diagnostics(&self) -> unbound_3d_render::AsyncComputeDiagnostics {
+        if let Some(executor) = self.unified_executor.as_ref() {
+            executor.async_compute_diagnostics(true)
+        } else {
+            self.ctx.resolve_async_compute_mode(true)
+        }
+    }
+
+    #[must_use]
+    pub const fn geometry_path(&self) -> PbrGeometryPath {
+        self.unified_strategy.geometry_path()
+    }
+
+    pub fn set_geometry_path(&mut self, path: PbrGeometryPath) {
+        self.unified_strategy.set_geometry_path(path);
+    }
+
+    #[must_use]
+    pub const fn shadow_path(&self) -> PbrShadowPath {
+        self.unified_strategy.shadow_path()
+    }
+
+    pub fn set_shadow_path(&mut self, path: PbrShadowPath) {
+        self.unified_strategy.set_shadow_path(path);
+    }
+
+    pub fn attach_visibility_buffer_part(&mut self, part: VisibilityBufferPart) {
+        if let Some(mut old) = self.visibility_buffer_part.replace(part) {
+            old.destroy(&self.ctx.device, &mut self.bindless_pool);
+        }
+        self.unified_strategy
+            .set_geometry_path(PbrGeometryPath::VisibilityBuffer);
+    }
+
+    #[must_use]
+    pub fn visibility_buffer_part(&self) -> Option<&VisibilityBufferPart> {
+        self.visibility_buffer_part.as_ref()
+    }
+
+    pub fn visibility_buffer_part_mut(&mut self) -> Option<&mut VisibilityBufferPart> {
+        self.visibility_buffer_part.as_mut()
+    }
+
+    pub fn attach_vsm_part(&mut self, part: VsmPart) {
+        if let Some(mut old) = self.vsm_part.replace(part) {
+            old.destroy(&self.ctx.device);
+        }
+        self.unified_strategy.set_shadow_path(PbrShadowPath::Vsm);
+    }
+
+    #[must_use]
+    pub fn vsm_part(&self) -> Option<&VsmPart> {
+        self.vsm_part.as_ref()
+    }
+
+    pub fn vsm_part_mut(&mut self) -> Option<&mut VsmPart> {
+        self.vsm_part.as_mut()
     }
 
     #[must_use]
@@ -3099,6 +3178,12 @@ impl PbrRenderer {
         }
         self.destroyed = true;
         self.pending_graph_frame = None;
+        if let Some(mut visbuf) = self.visibility_buffer_part.take() {
+            visbuf.destroy(&self.ctx.device, &mut self.bindless_pool);
+        }
+        if let Some(mut vsm) = self.vsm_part.take() {
+            vsm.destroy(&self.ctx.device);
+        }
         if let Some(mut executor) = self.unified_executor.take() {
             executor.destroy();
         }

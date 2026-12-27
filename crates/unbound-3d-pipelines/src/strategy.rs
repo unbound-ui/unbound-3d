@@ -50,6 +50,7 @@ use crate::passes::transparent_refraction::{
     TransparentHeightFogHook, TransparentRefractionConfig, TransparentRefractionMaterialParams,
     TransparentRefractionPart,
 };
+use crate::passes::visibility_buffer::{VisibilityBufferConfig, VisibilityBufferPart};
 use crate::passes::volumetric_cloud::{
     VOLUMETRIC_CLOUD_SHADOW_INVALID_HANDLE, VolumetricCloudAtmosphereInput,
     VolumetricCloudBindlessHandles, VolumetricCloudConfig, VolumetricCloudFrameInput,
@@ -63,6 +64,7 @@ use crate::passes::volumetric_fog::{
     VolumetricFogInputs, VolumetricFogIntegratePushConstants, VolumetricFogPart,
     VolumetricFogUniform,
 };
+use crate::shadow_cascades::vsm::{VsmPageTableConfig, VsmPart};
 
 pub const DEFAULT_PBR_STRATEGY_NAME: &str = "default_pbr";
 
@@ -84,6 +86,20 @@ fn mul_mat4_col_major(a: [[f32; 4]; 4], b: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
         }
     }
     out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PbrGeometryPath {
+    #[default]
+    ClassicMainPbr,
+    VisibilityBuffer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PbrShadowPath {
+    #[default]
+    Csm,
+    Vsm,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -502,6 +518,10 @@ pub struct DefaultPbrStrategy {
     r6_last_cloud_shadow_binding: Option<R6CloudShadowFrameBinding>,
     r6_ddgi_relocation: Option<DdgiProbeRelocationConfig>,
     r6_volumetric_fog_ddgi_coupling_buf: Option<BindlessBufferHandle>,
+    geometry_path: PbrGeometryPath,
+    shadow_path: PbrShadowPath,
+    r8_visibility_buffer_config: Option<VisibilityBufferConfig>,
+    r8_vsm_config: Option<VsmPageTableConfig>,
     last_extent: Option<(u32, u32)>,
     detach_count: u64,
 }
@@ -548,6 +568,10 @@ impl DefaultPbrStrategy {
             r6_last_cloud_shadow_binding: None,
             r6_ddgi_relocation: None,
             r6_volumetric_fog_ddgi_coupling_buf: None,
+            geometry_path: PbrGeometryPath::ClassicMainPbr,
+            shadow_path: PbrShadowPath::Csm,
+            r8_visibility_buffer_config: None,
+            r8_vsm_config: None,
             last_extent: None,
             detach_count: 0,
         }
@@ -613,6 +637,56 @@ impl DefaultPbrStrategy {
         let active = injection.is_some();
         self.set_main_pbr_injection(injection)?;
         Ok(active)
+    }
+
+    #[must_use]
+    pub const fn geometry_path(&self) -> PbrGeometryPath {
+        self.geometry_path
+    }
+
+    pub fn set_geometry_path(&mut self, path: PbrGeometryPath) {
+        self.geometry_path = path;
+    }
+
+    #[must_use]
+    pub const fn shadow_path(&self) -> PbrShadowPath {
+        self.shadow_path
+    }
+
+    pub fn set_shadow_path(&mut self, path: PbrShadowPath) {
+        self.shadow_path = path;
+    }
+
+    #[must_use]
+    pub const fn r8_visibility_buffer_config(&self) -> Option<&VisibilityBufferConfig> {
+        self.r8_visibility_buffer_config.as_ref()
+    }
+
+    pub fn set_r8_visibility_buffer(
+        &mut self,
+        config: Option<VisibilityBufferConfig>,
+    ) -> RenderResult<()> {
+        if let Some(ref cfg) = config {
+            cfg.validate()?;
+            self.geometry_path = PbrGeometryPath::VisibilityBuffer;
+        }
+        self.r8_visibility_buffer_config = config;
+        Ok(())
+    }
+
+    #[must_use]
+    pub const fn r8_vsm_config(&self) -> Option<&VsmPageTableConfig> {
+        self.r8_vsm_config.as_ref()
+    }
+
+    pub fn set_r8_vsm(&mut self, config: Option<VsmPageTableConfig>) -> RenderResult<()> {
+        if let Some(ref cfg) = config {
+            cfg.validate()
+                .map_err(|err| RenderError::InvalidInput(err.to_string()))?;
+            self.shadow_path = PbrShadowPath::Vsm;
+        }
+        self.r8_vsm_config = config;
+        Ok(())
     }
 
     #[must_use]
@@ -1340,19 +1414,33 @@ impl RenderStrategy for DefaultPbrStrategy {
 
         let shadow_res = self.config.effective_shadow_resolution();
         let csm_shadow_canvases = if shadow_res > 0 {
-            let mut effective_csm = self.csm_config.clone();
-            effective_csm.resolution = shadow_res;
-            effective_csm.cascade_count = self.effective_csm_cascade_count().max(1);
-            effective_csm.pcf_kernel = match self.config.quality_tier {
-                RenderQualityTier::Ultra => CsmPcfKernel::Pcf5x5,
-                RenderQualityTier::Preview | RenderQualityTier::Studio => {
-                    self.csm_config.pcf_kernel
+            match self.shadow_path {
+                PbrShadowPath::Csm => {
+                    let mut effective_csm = self.csm_config.clone();
+                    effective_csm.resolution = shadow_res;
+                    effective_csm.cascade_count = self.effective_csm_cascade_count().max(1);
+                    effective_csm.pcf_kernel = match self.config.quality_tier {
+                        RenderQualityTier::Ultra => CsmPcfKernel::Pcf5x5,
+                        RenderQualityTier::Preview | RenderQualityTier::Studio => {
+                            self.csm_config.pcf_kernel
+                        }
+                    };
+                    let csm_part = CsmShadowPart::new(effective_csm)?;
+                    let csm_outputs = csm_part.attach_with_aspect(
+                        &mut plan,
+                        &input.camera,
+                        aspect,
+                        IDENTITY_MAT4,
+                    )?;
+                    csm_outputs.shadow_canvases
                 }
-            };
-            let csm_part = CsmShadowPart::new(effective_csm)?;
-            let csm_outputs =
-                csm_part.attach_with_aspect(&mut plan, &input.camera, aspect, IDENTITY_MAT4)?;
-            csm_outputs.shadow_canvases
+                PbrShadowPath::Vsm => {
+                    let vsm_cfg = self.r8_vsm_config.unwrap_or_default();
+                    let vsm_ids = VsmPart::attach_to_plan(&mut plan, &vsm_cfg)
+                        .map_err(|err| RenderError::InvalidInput(err.to_string()))?;
+                    vec![vsm_ids.physical_pool_canvas]
+                }
+            }
         } else {
             Vec::new()
         };
@@ -1865,40 +1953,56 @@ impl RenderStrategy for DefaultPbrStrategy {
             main_side_effect = injection.side_effect;
             main_capture_output = injection.capture_output;
         }
-        plan.add_pass(PassDesc {
-            name: "main_hdr_pbr".to_owned(),
-            kind: PassKind::Graphics,
-            accesses: main_accesses,
-            buffer_accesses: main_buffer_accesses,
-            color_attachments: main_color_attachments,
-            depth_stencil_attachment: Some(DepthStencilAttachmentDesc {
-                canvas: hdr_depth_id,
-                depth_load_op: if reuse_prepass_depth {
-                    LoadOp::Load
-                } else {
-                    LoadOp::Clear(0.0)
-                },
-                depth_store_op: if keep_hdr_depth {
-                    StoreOp::Store
-                } else {
-                    StoreOp::DontCare
-                },
-                stencil_load_op: if reuse_prepass_depth && stencil_enabled {
-                    LoadOp::Load
-                } else {
-                    LoadOp::DontCare
-                },
-                stencil_store_op: if keep_hdr_depth && stencil_enabled {
-                    StoreOp::Store
-                } else {
-                    StoreOp::DontCare
-                },
-                read_only: main_depth_read_only,
-            }),
-            side_effect: main_side_effect,
-            capture_output: main_capture_output,
-            commands: main_commands,
-        });
+        if self.geometry_path == PbrGeometryPath::VisibilityBuffer {
+            if let Some(hdr_canvas) = plan.canvases.get_mut(hdr_color_id.raw() as usize) {
+                hdr_canvas.usage = hdr_canvas.usage | CanvasUsage::STORAGE;
+            }
+            let visbuf_cfg = self.r8_visibility_buffer_config.clone().unwrap_or_else(|| {
+                VisibilityBufferConfig::standard(viewport_width, viewport_height)
+            });
+            let _ = VisibilityBufferPart::attach_to_plan(
+                &mut plan,
+                hdr_color_id,
+                hdr_depth_id,
+                &csm_shadow_canvases,
+                &visbuf_cfg,
+            )?;
+        } else {
+            plan.add_pass(PassDesc {
+                name: "main_hdr_pbr".to_owned(),
+                kind: PassKind::Graphics,
+                accesses: main_accesses,
+                buffer_accesses: main_buffer_accesses,
+                color_attachments: main_color_attachments,
+                depth_stencil_attachment: Some(DepthStencilAttachmentDesc {
+                    canvas: hdr_depth_id,
+                    depth_load_op: if reuse_prepass_depth {
+                        LoadOp::Load
+                    } else {
+                        LoadOp::Clear(0.0)
+                    },
+                    depth_store_op: if keep_hdr_depth {
+                        StoreOp::Store
+                    } else {
+                        StoreOp::DontCare
+                    },
+                    stencil_load_op: if reuse_prepass_depth && stencil_enabled {
+                        LoadOp::Load
+                    } else {
+                        LoadOp::DontCare
+                    },
+                    stencil_store_op: if keep_hdr_depth && stencil_enabled {
+                        StoreOp::Store
+                    } else {
+                        StoreOp::DontCare
+                    },
+                    read_only: main_depth_read_only,
+                }),
+                side_effect: main_side_effect,
+                capture_output: main_capture_output,
+                commands: main_commands,
+            });
+        }
 
         let hiz_out = if let Some(hiz) = two_pass_hiz_out {
             Some(hiz)

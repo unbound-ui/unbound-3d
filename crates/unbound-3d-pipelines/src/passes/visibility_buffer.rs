@@ -5,8 +5,11 @@ use bytemuck::{Pod, Zeroable};
 use unbound_3d_core::{CullMode, FrontFace, MeshletBuildOutput};
 use unbound_3d_render::vk_helpers::{GpuImage, ImageDesc};
 use unbound_3d_render::{
-    BindlessBufferHandle, BindlessStorageImage2dHandle, BindlessTextureHandle, DeviceContext,
-    RenderError, RenderResult, VulkanBindlessPool,
+    BindlessBufferHandle, BindlessStorageImage2dHandle, BindlessTextureHandle, CanvasDesc,
+    CanvasDimension, CanvasExtent, CanvasFormat, CanvasId, CanvasLifetime, CanvasUsage,
+    ColorAttachmentDesc, DepthStencilAttachmentDesc, DeviceContext, LoadOp, PassDesc, PassKind,
+    PassQueueHint, PassResourceAccess, PassResourceBinding, RenderError, RenderResult, StoreOp,
+    StrategyFramePlan, VulkanBindlessPool,
 };
 
 use super::hiz_occlusion_cull::DrawIndexedIndirectCommand;
@@ -14,6 +17,9 @@ use super::visibility_buffer_spv::{
     CLUSTER_CULL_COMP_SPV, VISBUF_SHADE_COMP_SPV, VISBUF_WRITE_FRAG_SPV, VISBUF_WRITE_VERT_SPV,
 };
 
+pub const PASS_NAME_CLUSTER_CULL: &str = "cluster_cull";
+pub const PASS_NAME_VISBUF_WRITE: &str = "visbuf_write";
+pub const PASS_NAME_VISBUF_SHADE: &str = "visbuf_shade";
 pub const CLUSTER_CULL_WORKGROUP_SIZE: u32 = 64;
 pub const VISBUF_SHADE_WORKGROUP_SIZE: u32 = 8;
 pub const INVALID_VISBUF_HANDLE: u32 = u32::MAX;
@@ -695,6 +701,14 @@ impl ClusterCullPart {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VisibilityBufferPlanIds {
+    pub visbuf_canvas: CanvasId,
+    pub cluster_cull_pass: usize,
+    pub visbuf_write_pass: usize,
+    pub visbuf_shade_pass: usize,
+}
+
 pub struct VisibilityBufferPart {
     config: VisibilityBufferConfig,
     cull_part: ClusterCullPart,
@@ -707,6 +721,115 @@ pub struct VisibilityBufferPart {
 }
 
 impl VisibilityBufferPart {
+    pub fn attach_to_plan(
+        plan: &mut StrategyFramePlan,
+        hdr_color_id: CanvasId,
+        hdr_depth_id: CanvasId,
+        shadow_canvases: &[CanvasId],
+        config: &VisibilityBufferConfig,
+    ) -> RenderResult<VisibilityBufferPlanIds> {
+        config.validate()?;
+        let visbuf_canvas = plan.add_canvas(CanvasDesc {
+            name: "visbuf_id".to_owned(),
+            format: CanvasFormat::Rg32Float,
+            dimension: CanvasDimension::D2,
+            extent: CanvasExtent::FULL_VIEWPORT,
+            msaa_samples: 1,
+            mip_levels: 1,
+            lifetime: CanvasLifetime::Transient,
+            usage: CanvasUsage::COLOR_ATTACHMENT | CanvasUsage::SAMPLED | CanvasUsage::STORAGE,
+        });
+
+        let cluster_cull_pass = plan.passes.len();
+        plan.add_pass(PassDesc {
+            name: PASS_NAME_CLUSTER_CULL.to_owned(),
+            kind: PassKind::Compute,
+            accesses: Vec::new(),
+            buffer_accesses: Vec::new(),
+            color_attachments: Vec::new(),
+            depth_stencil_attachment: None,
+            side_effect: true,
+            capture_output: false,
+            commands: Vec::new(),
+        });
+        plan.set_pass_queue_hint(PASS_NAME_CLUSTER_CULL, PassQueueHint::AsyncCompute);
+
+        let visbuf_write_pass = plan.passes.len();
+        plan.add_pass(PassDesc {
+            name: PASS_NAME_VISBUF_WRITE.to_owned(),
+            kind: PassKind::Graphics,
+            accesses: vec![
+                PassResourceBinding {
+                    canvas: visbuf_canvas,
+                    access: PassResourceAccess::ColorAttachmentWrite,
+                },
+                PassResourceBinding {
+                    canvas: hdr_depth_id,
+                    access: PassResourceAccess::DepthStencilWrite,
+                },
+            ],
+            buffer_accesses: Vec::new(),
+            color_attachments: vec![ColorAttachmentDesc {
+                canvas: visbuf_canvas,
+                load_op: LoadOp::Clear([0.0, 0.0, 0.0, 0.0]),
+                store_op: StoreOp::Store,
+                resolve_target: None,
+            }],
+            depth_stencil_attachment: Some(DepthStencilAttachmentDesc {
+                canvas: hdr_depth_id,
+                depth_load_op: LoadOp::Clear(0.0),
+                depth_store_op: StoreOp::Store,
+                stencil_load_op: LoadOp::DontCare,
+                stencil_store_op: StoreOp::DontCare,
+                read_only: false,
+            }),
+            side_effect: false,
+            capture_output: false,
+            commands: Vec::new(),
+        });
+
+        let mut shade_accesses = vec![
+            PassResourceBinding {
+                canvas: visbuf_canvas,
+                access: PassResourceAccess::SampledRead,
+            },
+            PassResourceBinding {
+                canvas: hdr_depth_id,
+                access: PassResourceAccess::SampledRead,
+            },
+        ];
+        for &shadow_id in shadow_canvases {
+            shade_accesses.push(PassResourceBinding {
+                canvas: shadow_id,
+                access: PassResourceAccess::SampledRead,
+            });
+        }
+        shade_accesses.push(PassResourceBinding {
+            canvas: hdr_color_id,
+            access: PassResourceAccess::StorageWrite,
+        });
+
+        let visbuf_shade_pass = plan.passes.len();
+        plan.add_pass(PassDesc {
+            name: PASS_NAME_VISBUF_SHADE.to_owned(),
+            kind: PassKind::Compute,
+            accesses: shade_accesses,
+            buffer_accesses: Vec::new(),
+            color_attachments: Vec::new(),
+            depth_stencil_attachment: None,
+            side_effect: false,
+            capture_output: false,
+            commands: Vec::new(),
+        });
+
+        Ok(VisibilityBufferPlanIds {
+            visbuf_canvas,
+            cluster_cull_pass,
+            visbuf_write_pass,
+            visbuf_shade_pass,
+        })
+    }
+
     pub fn create(
         ctx: &DeviceContext,
         pool: &mut VulkanBindlessPool,
