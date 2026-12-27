@@ -135,10 +135,7 @@ impl ResourceState {
             Self::ColorAttachmentWrite => (
                 vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                 vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                vk::AccessFlags2::from_raw(
-                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE.as_raw()
-                        | vk::AccessFlags2::COLOR_ATTACHMENT_READ.as_raw(),
-                ),
+                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
             ),
             Self::FragmentShaderRead => (
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
@@ -1030,7 +1027,13 @@ impl PlannedBarrier {
         array_layers: u32,
     ) -> ImageBarrierDesc {
         let (old_layout, base_src_stage, base_src_access) = self.old_state.to_vk_sync();
-        let (new_layout, dst_stage, dst_access) = self.new_state.to_vk_sync();
+        let (new_layout, dst_stage, base_dst_access) = self.new_state.to_vk_sync();
+        let dst_access = match self.new_state {
+            ResourceState::ColorAttachmentWrite => vk::AccessFlags2::from_raw(
+                base_dst_access.as_raw() | vk::AccessFlags2::COLOR_ATTACHMENT_READ.as_raw(),
+            ),
+            _ => base_dst_access,
+        };
         let src_access = if self.old_state.is_write() {
             base_src_access
         } else {

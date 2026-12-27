@@ -3470,15 +3470,7 @@ impl PbrRenderer {
                     p.name != "main_hdr_pbr"
                         && p.name != "sky_atmosphere"
                         && p.accesses.iter().any(|b| {
-                            b.canvas == orig_depth_id
-                                && matches!(
-                                    b.access,
-                                    PassResourceAccess::DepthStencilWrite
-                                        | PassResourceAccess::ColorAttachmentWrite
-                                        | PassResourceAccess::ComputeStorageWrite
-                                        | PassResourceAccess::ComputeStorageReadWrite
-                                        | PassResourceAccess::TransferWrite
-                                )
+                            b.canvas == orig_depth_id && b.access.is_write()
                         })
                 });
                 if !orig_depth_written_elsewhere {
