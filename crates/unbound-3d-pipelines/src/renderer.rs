@@ -3360,13 +3360,24 @@ impl PbrRenderer {
                 .iter()
                 .find(|p| p.name == "main_hdr_pbr")
                 .and_then(|p| p.depth_stencil_attachment.as_ref().map(|ds| ds.canvas));
-            if let Some(depth_id) = main_depth_id
-                && let Some(depth_desc) = plan.canvases.get_mut(depth_id.raw() as usize)
-                && depth_desc.format == CanvasFormat::D32Float
+            let hdr_msaa_depth_id = if let Some(depth_id) = main_depth_id
+                && plan
+                    .canvases
+                    .get(depth_id.raw() as usize)
+                    .is_some_and(|d| d.format == CanvasFormat::D32Float)
             {
-                depth_desc.msaa_samples = msaa_count;
+                let msaa_depth_id = plan.add_canvas(CanvasDesc {
+                    name: "hdr_msaa_depth".to_owned(),
+                    format: CanvasFormat::D32Float,
+                    dimension: CanvasDimension::D2,
+                    extent: CanvasExtent::FULL_VIEWPORT,
+                    msaa_samples: msaa_count,
+                    mip_levels: 1,
+                    lifetime: CanvasLifetime::Transient,
+                    usage: CanvasUsage::DEPTH_STENCIL_ATTACHMENT,
+                });
                 external_bindings.push((
-                    depth_id,
+                    msaa_depth_id,
                     ResolvedCanvas {
                         image: hdr_depth_image,
                         view: hdr_depth_view,
@@ -3378,7 +3389,10 @@ impl PbrRenderer {
                         aspect: vk::ImageAspectFlags::DEPTH,
                     },
                 ));
-            }
+                Some((depth_id, msaa_depth_id))
+            } else {
+                None
+            };
 
             if let Some(main_pass) = plan.passes.iter_mut().find(|p| p.name == "main_hdr_pbr") {
                 if let Some(att) = main_pass
@@ -3395,11 +3409,26 @@ impl PbrRenderer {
                         att.resolve_target = Some(hdr_color_id);
                     }
                 }
+                if sky_pass_in_plan {
+                    main_pass.accesses.retain(|b| b.canvas != hdr_color_id);
+                }
                 if !main_pass.accesses.iter().any(|b| b.canvas == hdr_msaa_id) {
                     main_pass.accesses.push(PassResourceBinding::new(
                         hdr_msaa_id,
                         PassResourceAccess::ColorAttachmentWrite,
                     ));
+                }
+                if let Some((orig_depth_id, msaa_depth_id)) = hdr_msaa_depth_id {
+                    if let Some(ds) = &mut main_pass.depth_stencil_attachment
+                        && ds.canvas == orig_depth_id
+                    {
+                        ds.canvas = msaa_depth_id;
+                    }
+                    for binding in &mut main_pass.accesses {
+                        if binding.canvas == orig_depth_id {
+                            binding.canvas = msaa_depth_id;
+                        }
+                    }
                 }
             }
 
@@ -3421,6 +3450,51 @@ impl PbrRenderer {
                         hdr_msaa_id,
                         PassResourceAccess::ColorAttachmentWrite,
                     ));
+                }
+                if let Some((orig_depth_id, msaa_depth_id)) = hdr_msaa_depth_id {
+                    if let Some(ds) = &mut sky_pass.depth_stencil_attachment
+                        && ds.canvas == orig_depth_id
+                    {
+                        ds.canvas = msaa_depth_id;
+                    }
+                    for binding in &mut sky_pass.accesses {
+                        if binding.canvas == orig_depth_id {
+                            binding.canvas = msaa_depth_id;
+                        }
+                    }
+                }
+            }
+
+            if let Some((orig_depth_id, _)) = hdr_msaa_depth_id {
+                let orig_depth_written_elsewhere = plan.passes.iter().any(|p| {
+                    p.name != "main_hdr_pbr"
+                        && p.name != "sky_atmosphere"
+                        && p.accesses.iter().any(|b| {
+                            b.canvas == orig_depth_id
+                                && matches!(
+                                    b.access,
+                                    PassResourceAccess::DepthStencilWrite
+                                        | PassResourceAccess::ColorAttachmentWrite
+                                        | PassResourceAccess::ComputeStorageWrite
+                                        | PassResourceAccess::ComputeStorageReadWrite
+                                        | PassResourceAccess::TransferWrite
+                                )
+                        })
+                });
+                if !orig_depth_written_elsewhere {
+                    for pass in &mut plan.passes {
+                        if pass.name == "main_hdr_pbr" || pass.name == "sky_atmosphere" {
+                            continue;
+                        }
+                        if pass
+                            .depth_stencil_attachment
+                            .as_ref()
+                            .is_some_and(|ds| ds.canvas == orig_depth_id)
+                        {
+                            pass.depth_stencil_attachment = None;
+                        }
+                        pass.accesses.retain(|b| b.canvas != orig_depth_id);
+                    }
                 }
             }
         }

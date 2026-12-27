@@ -135,7 +135,10 @@ impl ResourceState {
             Self::ColorAttachmentWrite => (
                 vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                 vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                vk::AccessFlags2::from_raw(
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE.as_raw()
+                        | vk::AccessFlags2::COLOR_ATTACHMENT_READ.as_raw(),
+                ),
             ),
             Self::FragmentShaderRead => (
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
