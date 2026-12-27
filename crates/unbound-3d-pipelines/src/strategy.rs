@@ -1260,7 +1260,7 @@ impl RenderStrategy for DefaultPbrStrategy {
                 lifetime: CanvasLifetime::History,
                 usage: CanvasUsage::STORAGE | CanvasUsage::SAMPLED | CanvasUsage::TRANSFER_SRC,
             });
-            let _ddgi_out = ddgi_part.attach(
+            let _ddgi_out = ddgi_part.attach_with_relocation(
                 &mut plan,
                 rt.cascade_idx,
                 true,
@@ -1273,6 +1273,7 @@ impl RenderStrategy for DefaultPbrStrategy {
                 rt.active_list_buf,
                 rt.trace_args_buf,
                 rt.update_args_buf,
+                self.r6_ddgi_relocation.unwrap_or_default(),
             )?;
             ddgi_irradiance_canvas = Some(irr_curr);
         } else if ddgi_shared_read && let Some(rt) = &self.r5_ddgi_runtime {
