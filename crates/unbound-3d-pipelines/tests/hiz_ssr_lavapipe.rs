@@ -825,7 +825,7 @@ fn ssr_mirror_floor_hiz_and_linear_binary_reflect_bright_block_with_energy_conse
         );
 
         let mut reflected_floor_pixels = 0_u32;
-        for y in 0..(height / 2) {
+        for y in (height / 2)..height {
             for x in (width / 4)..(3 * width / 4) {
                 let idx = (y * width + x) as usize;
                 let s = scene[idx];

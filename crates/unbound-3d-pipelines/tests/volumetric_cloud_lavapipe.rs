@@ -2399,10 +2399,10 @@ fn pbr_fragment_cloud_shadow_consumption_modulates_direct_sun_and_zero_vvl() {
             color: [1.0, 1.0, 1.0],
         },
         TestVertex {
-            pos: [12.0, 0.0, -12.0],
+            pos: [-12.0, 0.0, 12.0],
             normal: [0.0, 1.0, 0.0],
             tangent: [1.0, 0.0, 0.0, 1.0],
-            uv0: [1.0, 0.0],
+            uv0: [0.0, 1.0],
             color: [1.0, 1.0, 1.0],
         },
         TestVertex {
@@ -2427,10 +2427,10 @@ fn pbr_fragment_cloud_shadow_consumption_modulates_direct_sun_and_zero_vvl() {
             color: [1.0, 1.0, 1.0],
         },
         TestVertex {
-            pos: [-12.0, 0.0, 12.0],
+            pos: [12.0, 0.0, -12.0],
             normal: [0.0, 1.0, 0.0],
             tangent: [1.0, 0.0, 0.0, 1.0],
-            uv0: [0.0, 1.0],
+            uv0: [1.0, 0.0],
             color: [1.0, 1.0, 1.0],
         },
     ];

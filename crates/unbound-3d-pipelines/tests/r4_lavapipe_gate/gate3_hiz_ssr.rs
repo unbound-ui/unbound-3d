@@ -810,7 +810,7 @@ pub fn run_gate3_hiz_ssr() -> Gate3HizSsrMetrics {
         let mut floor_roi_hits = 0_u32;
         let mut color_delta_sum = 0.0_f64;
 
-        for y in 0..(height / 2) {
+        for y in (height / 2)..height {
             for x in (width / 4)..(3 * width / 4) {
                 let idx = (y * width + x) as usize;
                 let s = scene[idx];

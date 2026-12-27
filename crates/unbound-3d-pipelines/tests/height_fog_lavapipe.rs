@@ -363,8 +363,8 @@ fn lavapipe_altitude_falloff_low_heavier_than_high() {
 
     let (_in_bytes, fog_bytes) = execute_fog_frame(scene, fog, camera, sun_dir, width, height);
 
-    let low_px = sample_rgba16f(&fog_bytes, width, width / 2, 8);
-    let high_px = sample_rgba16f(&fog_bytes, width, width / 2, height - 9);
+    let low_px = sample_rgba16f(&fog_bytes, width, width / 2, height - 9);
+    let high_px = sample_rgba16f(&fog_bytes, width, width / 2, 8);
     assert!(
         low_px[0] > high_px[0] * 1.8,
         "low-altitude fog ({low_px:?}) must be significantly denser than high-altitude ({high_px:?})"

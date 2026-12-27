@@ -341,8 +341,8 @@ fn mixed_style_lavapipe_zero_duplication_occlusion_and_toon_reception_weights() 
             && stats.mean_rgba[2].is_finite()
     );
 
-    let face_rgb = region_mean_rgb(&final_cap.raw_bytes, width, height, 0.54, 0.62, 0.56, 0.66);
-    let cloth_rgb = region_mean_rgb(&final_cap.raw_bytes, width, height, 0.54, 0.62, 0.34, 0.44);
+    let face_rgb = region_mean_rgb(&final_cap.raw_bytes, width, height, 0.54, 0.62, 0.34, 0.44);
+    let cloth_rgb = region_mean_rgb(&final_cap.raw_bytes, width, height, 0.54, 0.62, 0.56, 0.66);
     let face_luma = luma(face_rgb);
     let cloth_luma = luma(cloth_rgb);
     assert!(
