@@ -1005,6 +1005,13 @@ impl CanvasPool {
         ))
     }
 
+    #[must_use]
+    pub fn needs_history_previous_init(&self, name: &str) -> bool {
+        self.history_pairs
+            .get(name)
+            .is_some_and(|pair| !pair.previous().initialized)
+    }
+
     pub fn ensure_history_previous_initialized(
         &mut self,
         device: &ash::Device,

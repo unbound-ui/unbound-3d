@@ -28,8 +28,8 @@ use crate::render_graph::inspection::{
     is_canvas_live_inspectable,
 };
 use crate::render_graph::{
-    CompiledRenderGraph, PassExecutionStats, PassId, PlannedQfotBarrier, QueueDomain,
-    RenderGraphError, ResourceId, ResourceState,
+    CompiledRenderGraph, CompiledSubmissionSegment, PassExecutionStats, PassId, PlannedQfotBarrier,
+    QueueDomain, RenderGraphError, ResourceId, ResourceState,
 };
 use crate::vk_helpers::{
     AsyncComputeDiagnostics, DeviceContext, GpuBuffer, ImageBarrierDesc, cmd_transition_image,
@@ -62,6 +62,123 @@ pub struct SegmentedSubmitReport {
     pub used_timeline_semaphore: bool,
     pub final_graphics_timeline_value: u64,
     pub final_compute_timeline_value: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryInitPlacement {
+    None,
+    BeforeGraphicsSegment(usize),
+    DedicatedGraphicsPreSubmit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingHistoryInitSpec {
+    pub name: String,
+    pub resource: ResourceId,
+    pub first_consumer_segment: usize,
+    pub first_consumer_pass: PassId,
+    pub first_consumer_domain: QueueDomain,
+    pub target_state: ResourceState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HistoryInitQfotTransfer {
+    pub resource: ResourceId,
+    pub first_consumer_pass: PassId,
+    pub target_state: ResourceState,
+    pub src_qf: u32,
+    pub dst_qf: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryInitSegmentPlan {
+    pub placement: HistoryInitPlacement,
+    pub graphics_timeline_offset: u64,
+    pub extra_waits: BTreeMap<usize, (u64, vk::PipelineStageFlags2)>,
+    pub qfot_transfers: Vec<HistoryInitQfotTransfer>,
+}
+
+#[must_use]
+pub fn plan_history_init_submission(
+    segments: &[CompiledSubmissionSegment],
+    pending_inits: &[PendingHistoryInitSpec],
+    use_dedicated_async: bool,
+    graphics_qf: u32,
+    compute_qf: u32,
+) -> HistoryInitSegmentPlan {
+    if pending_inits.is_empty() || segments.is_empty() {
+        return HistoryInitSegmentPlan {
+            placement: HistoryInitPlacement::None,
+            graphics_timeline_offset: 0,
+            extra_waits: BTreeMap::new(),
+            qfot_transfers: Vec::new(),
+        };
+    }
+
+    let first_graphics_seg = segments
+        .iter()
+        .position(|seg| seg.domain == QueueDomain::Graphics);
+
+    let needs_pre_init_submit = match first_graphics_seg {
+        None => true,
+        Some(first_gfx) => pending_inits
+            .iter()
+            .any(|init| init.first_consumer_segment < first_gfx),
+    };
+
+    let (placement, graphics_timeline_offset, init_graphics_signal_value) = if needs_pre_init_submit
+    {
+        (
+            HistoryInitPlacement::DedicatedGraphicsPreSubmit,
+            1_u64,
+            1_u64,
+        )
+    } else {
+        let first_gfx = first_graphics_seg.unwrap_or(0);
+        (
+            HistoryInitPlacement::BeforeGraphicsSegment(first_gfx),
+            0_u64,
+            segments[first_gfx].signal_value,
+        )
+    };
+
+    let mut extra_waits: BTreeMap<usize, (u64, vk::PipelineStageFlags2)> = BTreeMap::new();
+    let mut qfot_transfers: Vec<HistoryInitQfotTransfer> = Vec::new();
+    let emit_qfot = use_dedicated_async && graphics_qf != compute_qf;
+
+    for init in pending_inits {
+        if init.first_consumer_domain == QueueDomain::AsyncCompute {
+            let (_, raw_stage, _) = init.target_state.to_vk_sync();
+            let wait_stage = if raw_stage.is_empty() {
+                vk::PipelineStageFlags2::ALL_COMMANDS
+            } else {
+                raw_stage
+            };
+            extra_waits
+                .entry(init.first_consumer_segment)
+                .and_modify(|(val, stage)| {
+                    *val = (*val).max(init_graphics_signal_value);
+                    *stage |= wait_stage;
+                })
+                .or_insert((init_graphics_signal_value, wait_stage));
+            if emit_qfot {
+                qfot_transfers.push(HistoryInitQfotTransfer {
+                    resource: init.resource,
+                    first_consumer_pass: init.first_consumer_pass,
+                    target_state: init.target_state,
+                    src_qf: graphics_qf,
+                    dst_qf: compute_qf,
+                });
+            }
+        }
+    }
+
+    HistoryInitSegmentPlan {
+        placement,
+        graphics_timeline_offset,
+        extra_waits,
+        qfot_transfers,
+    }
 }
 
 pub struct PassExecutionContext<'a> {
@@ -1529,7 +1646,7 @@ impl RenderGraphExecutor {
         let mut canvas_map: BTreeMap<CanvasId, ResolvedCanvas> = BTreeMap::new();
         let mut history_prev_map: BTreeMap<CanvasId, ResolvedCanvas> = BTreeMap::new();
         let mut canvas_mip_views: BTreeMap<(CanvasId, u32), vk::ImageView> = BTreeMap::new();
-        let mut pending_history_inits: Vec<String> = Vec::new();
+        let mut pending_history_inits: Vec<PendingHistoryInitSpec> = Vec::new();
 
         for res_idx in 0..compiled.resource_count() {
             let res_id = ResourceId(res_idx as u32);
@@ -1548,8 +1665,17 @@ impl RenderGraphExecutor {
             if spec.is_history {
                 if let Some(&(curr, prev)) = history_resolved.get(&spec.canvas_id) {
                     if spec.is_history_prev {
-                        if compiled.is_resource_used_in_execution(res_id) {
-                            pending_history_inits.push(spec.desc.name.clone());
+                        if compiled.is_resource_used_in_execution(res_id)
+                            && self
+                                .canvas_pool
+                                .needs_history_previous_init(&spec.desc.name)
+                            && let Some(init_spec) = build_pending_history_init_spec(
+                                &compiled,
+                                spec.desc.name.clone(),
+                                res_id,
+                            )
+                        {
+                            pending_history_inits.push(init_spec);
                         }
                         resource_map.insert(res_id, prev);
                         history_prev_map.insert(spec.canvas_id, prev);
@@ -1604,17 +1730,19 @@ impl RenderGraphExecutor {
         let mut final_graphics_timeline_value = 0_u64;
         let mut final_compute_timeline_value = 0_u64;
 
-        let qfot_pair_count = compiled.qfot_barriers().len() / 2;
-        let cross_queue_sync_count = compiled.cross_queue_sync_points().len();
+        let mut qfot_pair_count = compiled.qfot_barriers().len() / 2;
+        let mut cross_queue_sync_count = compiled.cross_queue_sync_points().len();
+        let empty_history_qfot: BTreeMap<(PassId, ResourceId), HistoryInitQfotTransfer> =
+            BTreeMap::new();
 
         if !use_timeline_segments {
             let ctx = self.ctx.clone();
             let exec_res = submit_one_time(&ctx, graphics_command_pool, |cmd| {
-                for hist_name in &pending_history_inits {
+                for init in &pending_history_inits {
                     self.canvas_pool.ensure_history_previous_initialized(
                         &self.ctx.device,
                         cmd,
-                        hist_name,
+                        &init.name,
                     )?;
                 }
                 for (exec_idx, &pass_id) in compiled.execution_order().iter().enumerate() {
@@ -1640,6 +1768,7 @@ impl RenderGraphExecutor {
                         false,
                         self.ctx.graphics_queue_family,
                         self.ctx.graphics_queue_family,
+                        &empty_history_qfot,
                         &mut record_pass,
                         &mut pass_stats,
                     )?;
@@ -1669,11 +1798,84 @@ impl RenderGraphExecutor {
 
             let (compute_queue, compute_qf) = self.ctx.effective_compute_queue();
             let graphics_qf = self.ctx.graphics_queue_family;
-            let mut allocated_cmds: Vec<(vk::CommandPool, vk::CommandBuffer)> =
-                Vec::with_capacity(segments.len());
+            let history_init_plan = plan_history_init_submission(
+                segments,
+                &pending_history_inits,
+                use_dedicated_async,
+                graphics_qf,
+                compute_qf,
+            );
+            let history_qfot_acquires: BTreeMap<(PassId, ResourceId), HistoryInitQfotTransfer> =
+                history_init_plan
+                    .qfot_transfers
+                    .iter()
+                    .copied()
+                    .map(|transfer| ((transfer.first_consumer_pass, transfer.resource), transfer))
+                    .collect();
+            let graphics_timeline_offset = history_init_plan.graphics_timeline_offset;
+            cross_queue_sync_count += history_init_plan.extra_waits.len();
+            qfot_pair_count += history_init_plan.qfot_transfers.len();
+
+            let mut allocated_cmds: Vec<(vk::CommandPool, vk::CommandBuffer)> = Vec::with_capacity(
+                segments.len()
+                    + usize::from(
+                        history_init_plan.placement
+                            == HistoryInitPlacement::DedicatedGraphicsPreSubmit,
+                    ),
+            );
             let mut exec_idx_cursor = 0_u32;
 
             let mut run_segments = || -> RenderResult<()> {
+                if history_init_plan.placement == HistoryInitPlacement::DedicatedGraphicsPreSubmit {
+                    let alloc_info = vk::CommandBufferAllocateInfo::default()
+                        .command_pool(graphics_command_pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1);
+                    // SAFETY: Allocating primary command buffer from valid graphics command pool for history pre-initialization.
+                    let pre_cmd =
+                        unsafe { self.ctx.device.allocate_command_buffers(&alloc_info)?[0] };
+                    allocated_cmds.push((graphics_command_pool, pre_cmd));
+
+                    let begin_info = vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+                    // SAFETY: Beginning freshly allocated graphics pre-init command buffer.
+                    unsafe { self.ctx.device.begin_command_buffer(pre_cmd, &begin_info)? };
+
+                    let init_res = record_history_inits_and_qfot_releases(
+                        &self.ctx.device,
+                        &mut self.canvas_pool,
+                        pre_cmd,
+                        &pending_history_inits,
+                        &history_init_plan.qfot_transfers,
+                        &resource_map,
+                    );
+                    // SAFETY: Ending graphics pre-init command buffer before error check or submit.
+                    let end_res = unsafe { self.ctx.device.end_command_buffer(pre_cmd) };
+                    init_res?;
+                    end_res?;
+
+                    let pre_signal_val = 1_u64;
+                    final_graphics_timeline_value =
+                        final_graphics_timeline_value.max(pre_signal_val);
+                    let signal_sem_info = vk::SemaphoreSubmitInfo::default()
+                        .semaphore(graphics_timeline)
+                        .value(pre_signal_val)
+                        .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
+                    let cmd_info = vk::CommandBufferSubmitInfo::default().command_buffer(pre_cmd);
+                    let submit_info = vk::SubmitInfo2::default()
+                        .command_buffer_infos(std::slice::from_ref(&cmd_info))
+                        .signal_semaphore_infos(std::slice::from_ref(&signal_sem_info));
+                    // SAFETY: Submitting graphics history pre-init command buffer with timeline signal.
+                    unsafe {
+                        self.ctx.device.queue_submit2(
+                            self.ctx.graphics_queue,
+                            std::slice::from_ref(&submit_info),
+                            vk::Fence::null(),
+                        )?;
+                    }
+                    submitted_segment_count += 1;
+                }
+
                 for (seg_idx, segment) in segments.iter().enumerate() {
                     let (target_queue, target_pool) =
                         if use_dedicated_async && segment.domain == QueueDomain::AsyncCompute {
@@ -1698,50 +1900,57 @@ impl RenderGraphExecutor {
                     // SAFETY: Beginning freshly allocated primary command buffer.
                     unsafe { self.ctx.device.begin_command_buffer(cmd, &begin_info)? };
 
-                    if seg_idx == 0 {
-                        for hist_name in &pending_history_inits {
-                            self.canvas_pool.ensure_history_previous_initialized(
-                                &self.ctx.device,
-                                cmd,
-                                hist_name,
-                            )?;
-                        }
+                    let mut record_err: Option<RenderError> = None;
+                    if history_init_plan.placement
+                        == HistoryInitPlacement::BeforeGraphicsSegment(seg_idx)
+                        && let Err(err) = record_history_inits_and_qfot_releases(
+                            &self.ctx.device,
+                            &mut self.canvas_pool,
+                            cmd,
+                            &pending_history_inits,
+                            &history_init_plan.qfot_transfers,
+                            &resource_map,
+                        )
+                    {
+                        record_err = Some(err);
                     }
 
-                    let mut record_err: Option<RenderError> = None;
-                    for &pass_id in &segment.passes {
-                        match record_single_pass_with_barriers(
-                            &self.ctx.device,
-                            cmd,
-                            plan,
-                            &compiled,
-                            pass_id,
-                            exec_idx_cursor,
-                            viewport_width,
-                            viewport_height,
-                            &resource_map,
-                            &canvas_map,
-                            &history_prev_map,
-                            &canvas_mip_views,
-                            &buffer_map,
-                            &resource_to_vk_buffer,
-                            &slot_members,
-                            &res_to_slot,
-                            self.canvas_pool.transient_aliasing_plan(),
-                            use_dedicated_async,
-                            true,
-                            graphics_qf,
-                            compute_qf,
-                            &mut record_pass,
-                            &mut pass_stats,
-                        ) {
-                            Ok(folded) => {
-                                folded_same_queue_barriers += folded;
-                                exec_idx_cursor += 1;
-                            }
-                            Err(err) => {
-                                record_err = Some(err);
-                                break;
+                    if record_err.is_none() {
+                        for &pass_id in &segment.passes {
+                            match record_single_pass_with_barriers(
+                                &self.ctx.device,
+                                cmd,
+                                plan,
+                                &compiled,
+                                pass_id,
+                                exec_idx_cursor,
+                                viewport_width,
+                                viewport_height,
+                                &resource_map,
+                                &canvas_map,
+                                &history_prev_map,
+                                &canvas_mip_views,
+                                &buffer_map,
+                                &resource_to_vk_buffer,
+                                &slot_members,
+                                &res_to_slot,
+                                self.canvas_pool.transient_aliasing_plan(),
+                                use_dedicated_async,
+                                true,
+                                graphics_qf,
+                                compute_qf,
+                                &history_qfot_acquires,
+                                &mut record_pass,
+                                &mut pass_stats,
+                            ) {
+                                Ok(folded) => {
+                                    folded_same_queue_barriers += folded;
+                                    exec_idx_cursor += 1;
+                                }
+                                Err(err) => {
+                                    record_err = Some(err);
+                                    break;
+                                }
                             }
                         }
                     }
@@ -1764,11 +1973,30 @@ impl RenderGraphExecutor {
                             } else {
                                 sync_pt.wait_stage
                             };
+                            let adjusted_val = match sync_pt.signal_domain {
+                                QueueDomain::Graphics => {
+                                    sync_pt.signal_value + graphics_timeline_offset
+                                }
+                                QueueDomain::AsyncCompute => sync_pt.signal_value,
+                            };
                             wait_map
-                                .entry((sync_pt.signal_domain, sync_pt.signal_value))
+                                .entry((sync_pt.signal_domain, adjusted_val))
                                 .and_modify(|s| *s |= stage)
                                 .or_insert(stage);
                         }
+                    }
+                    if let Some(&(wait_val, extra_stage)) =
+                        history_init_plan.extra_waits.get(&seg_idx)
+                    {
+                        let stage = if extra_stage.is_empty() {
+                            vk::PipelineStageFlags2::ALL_COMMANDS
+                        } else {
+                            extra_stage
+                        };
+                        wait_map
+                            .entry((QueueDomain::Graphics, wait_val))
+                            .and_modify(|s| *s |= stage)
+                            .or_insert(stage);
                     }
 
                     let wait_sem_infos: Vec<vk::SemaphoreSubmitInfo<'_>> = wait_map
@@ -1785,21 +2013,21 @@ impl RenderGraphExecutor {
                         })
                         .collect();
 
-                    let signal_sem = match segment.domain {
+                    let (signal_sem, signal_val) = match segment.domain {
                         QueueDomain::Graphics => {
-                            final_graphics_timeline_value =
-                                final_graphics_timeline_value.max(segment.signal_value);
-                            graphics_timeline
+                            let val = segment.signal_value + graphics_timeline_offset;
+                            final_graphics_timeline_value = final_graphics_timeline_value.max(val);
+                            (graphics_timeline, val)
                         }
                         QueueDomain::AsyncCompute => {
-                            final_compute_timeline_value =
-                                final_compute_timeline_value.max(segment.signal_value);
-                            compute_timeline
+                            let val = segment.signal_value;
+                            final_compute_timeline_value = final_compute_timeline_value.max(val);
+                            (compute_timeline, val)
                         }
                     };
                     let signal_sem_info = vk::SemaphoreSubmitInfo::default()
                         .semaphore(signal_sem)
-                        .value(segment.signal_value)
+                        .value(signal_val)
                         .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
 
                     let cmd_info = vk::CommandBufferSubmitInfo::default().command_buffer(cmd);
@@ -1951,6 +2179,82 @@ impl Drop for RenderGraphExecutor {
     }
 }
 
+fn build_pending_history_init_spec(
+    compiled: &CompiledRenderGraph,
+    name: String,
+    res_id: ResourceId,
+) -> Option<PendingHistoryInitSpec> {
+    let (first_exec_idx, _) = compiled.resource_lifetime(res_id)?;
+    let first_pass = *compiled.execution_order().get(first_exec_idx as usize)?;
+    let first_consumer_domain = compiled.pass_queue_domain(first_pass);
+    let first_consumer_segment = compiled
+        .submission_segments()
+        .iter()
+        .position(|seg| seg.passes.contains(&first_pass))?;
+    let target_state = compiled
+        .barriers_for_pass(first_pass)
+        .iter()
+        .find(|barrier| barrier.resource == res_id)
+        .map_or(ResourceState::TransferDst, |barrier| barrier.new_state);
+    Some(PendingHistoryInitSpec {
+        name,
+        resource: res_id,
+        first_consumer_segment,
+        first_consumer_pass: first_pass,
+        first_consumer_domain,
+        target_state,
+    })
+}
+
+fn record_history_inits_and_qfot_releases(
+    device: &ash::Device,
+    canvas_pool: &mut CanvasPool,
+    cmd: vk::CommandBuffer,
+    pending_history_inits: &[PendingHistoryInitSpec],
+    qfot_transfers: &[HistoryInitQfotTransfer],
+    resource_map: &BTreeMap<ResourceId, ResolvedCanvas>,
+) -> RenderResult<()> {
+    for init in pending_history_inits {
+        canvas_pool.ensure_history_previous_initialized(device, cmd, &init.name)?;
+    }
+    if !qfot_transfers.is_empty() {
+        let mut release_barriers: Vec<vk::ImageMemoryBarrier2<'_>> =
+            Vec::with_capacity(qfot_transfers.len());
+        for transfer in qfot_transfers {
+            if let Some(resolved) = resource_map.get(&transfer.resource) {
+                let (new_layout, _, _) = transfer.target_state.to_vk_sync();
+                release_barriers.push(
+                    vk::ImageMemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::CLEAR)
+                        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::NONE)
+                        .dst_access_mask(vk::AccessFlags2::NONE)
+                        .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                        .new_layout(new_layout)
+                        .src_queue_family_index(transfer.src_qf)
+                        .dst_queue_family_index(transfer.dst_qf)
+                        .image(resolved.image)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: resolved.aspect,
+                            base_mip_level: 0,
+                            level_count: resolved.mip_levels.max(1),
+                            base_array_layer: 0,
+                            layer_count: resolved.array_layers.max(1),
+                        }),
+                );
+            }
+        }
+        if !release_barriers.is_empty() {
+            let dep_info = vk::DependencyInfo::default().image_memory_barriers(&release_barriers);
+            // SAFETY: Recording QFOT release barriers after history clear on graphics queue family.
+            unsafe {
+                device.cmd_pipeline_barrier2(cmd, &dep_info);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[expect(clippy::too_many_arguments)]
 fn record_single_pass_with_barriers<F>(
     device: &ash::Device,
@@ -1974,6 +2278,7 @@ fn record_single_pass_with_barriers<F>(
     after_timeline_wait: bool,
     graphics_queue_family: u32,
     compute_queue_family: u32,
+    history_qfot_acquires: &BTreeMap<(PassId, ResourceId), HistoryInitQfotTransfer>,
     record_pass: &mut F,
     pass_stats: &mut Vec<(PassId, PassExecutionStats)>,
 ) -> RenderResult<usize>
@@ -2072,8 +2377,10 @@ where
         }
     }
 
-    let mut image_barriers: Vec<vk::ImageMemoryBarrier2<'_>> =
-        Vec::with_capacity(planned.len() + planned_qfot_acquire.len());
+    let mut image_barriers: Vec<vk::ImageMemoryBarrier2<'_>> = Vec::with_capacity(
+        planned.len() + planned_qfot_acquire.len() + history_qfot_acquires.len(),
+    );
+    let mut consumed_history_qfot: BTreeSet<ResourceId> = BTreeSet::new();
     for barrier in planned {
         let Some(resolved) = resource_map.get(&barrier.resource) else {
             let res_name = compiled
@@ -2094,6 +2401,30 @@ where
                 resource: res_name.to_owned(),
             }
             .into());
+        }
+        if let Some(transfer) = history_qfot_acquires.get(&(pass_id, barrier.resource)) {
+            let (new_layout, dst_stage, dst_access) = transfer.target_state.to_vk_sync();
+            image_barriers.push(
+                vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::NONE)
+                    .src_access_mask(vk::AccessFlags2::NONE)
+                    .dst_stage_mask(dst_stage)
+                    .dst_access_mask(dst_access)
+                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .new_layout(new_layout)
+                    .src_queue_family_index(transfer.src_qf)
+                    .dst_queue_family_index(transfer.dst_qf)
+                    .image(resolved.image)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: resolved.aspect,
+                        base_mip_level: 0,
+                        level_count: resolved.mip_levels.max(1),
+                        base_array_layer: 0,
+                        layer_count: resolved.array_layers.max(1),
+                    }),
+            );
+            consumed_history_qfot.insert(barrier.resource);
+            continue;
         }
         let desc = barrier.to_image_barrier_desc_with_subresource(
             resolved.image,
@@ -2131,6 +2462,33 @@ where
                     layer_count: desc.array_layers.max(1),
                 }),
         );
+    }
+    for (&(target_pass, res_id), transfer) in history_qfot_acquires {
+        if target_pass != pass_id || consumed_history_qfot.contains(&res_id) {
+            continue;
+        }
+        if let Some(resolved) = resource_map.get(&res_id) {
+            let (new_layout, dst_stage, dst_access) = transfer.target_state.to_vk_sync();
+            image_barriers.push(
+                vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::NONE)
+                    .src_access_mask(vk::AccessFlags2::NONE)
+                    .dst_stage_mask(dst_stage)
+                    .dst_access_mask(dst_access)
+                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .new_layout(new_layout)
+                    .src_queue_family_index(transfer.src_qf)
+                    .dst_queue_family_index(transfer.dst_qf)
+                    .image(resolved.image)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: resolved.aspect,
+                        base_mip_level: 0,
+                        level_count: resolved.mip_levels.max(1),
+                        base_array_layer: 0,
+                        layer_count: resolved.array_layers.max(1),
+                    }),
+            );
+        }
     }
 
     let mut buffer_barriers: Vec<vk::BufferMemoryBarrier2<'_>> =
