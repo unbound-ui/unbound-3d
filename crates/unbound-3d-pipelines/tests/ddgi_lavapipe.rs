@@ -204,16 +204,16 @@ fn ddgi_relocate_shader_responds_to_config_params_on_lavapipe() {
         GpuBuffer::new(&ctx, (ray_count * 16) as u64, storage_usage, host_props).expect("ray buf");
 
     let vol_handle = bindless
-        .register_external_storage_buffer(vol_buf.buffer, 0)
+        .register_external_storage_buffer(vol_buf.buffer, vol_buf.size)
         .expect("reg vol");
     let meta_handle = bindless
-        .register_external_storage_buffer(meta_buf.buffer, 0)
+        .register_external_storage_buffer(meta_buf.buffer, meta_buf.size)
         .expect("reg meta");
     let active_handle = bindless
-        .register_external_storage_buffer(active_buf.buffer, 0)
+        .register_external_storage_buffer(active_buf.buffer, active_buf.size)
         .expect("reg active");
     let ray_handle = bindless
-        .register_external_storage_buffer(ray_buf.buffer, 0)
+        .register_external_storage_buffer(ray_buf.buffer, ray_buf.size)
         .expect("reg ray");
 
     let run_once = |initial_meta: DdgiProbeMetadata,
