@@ -1,8 +1,15 @@
-# 2026-12-27 R8-W1-D Virtual Shadow Maps (VSM) Pass Part
-
-## 背景与目标
-
-在 `unbound-3d-pipelines` 新增 100% 标准 Vulkan 1.3 Compute + Graphics 的 Virtual Shadow Maps（VSM）虚拟页表、物理页池 2D Atlas 与脏页按需光栅化 Pass Part，支持太阳 Clipmap 与局部光虚拟页表布局、静态页缓存复用与增量脏页光栅化，并兼容 Linux Mesa Lavapipe + VVL Synchronization2 零报错运行。
+---
+id: 2026-12-27-r8-w1d-virtual-shadow-maps
+kind: new-system
+crates:
+  - unbound-3d-pipelines
+summary: 在 unbound-3d-pipelines 新增 100% 标准 Vulkan 1.3 Compute + Graphics 的 Virtual Shadow Maps（VSM）虚拟页表、物理页池 2D Atlas 与脏页按需光栅化 Pass Part（shadow_cascades::vsm），兼容 Linux Mesa Lavapipe + VVL Sync2 零报错运行。
+verification:
+  - cargo fmt --all -- --check
+  - cargo clippy -p unbound-3d-pipelines --all-targets -- -D warnings
+  - cargo test -p unbound-3d-pipelines --lib shadow_cascades::vsm
+  - UNBOUND_TEST_GPU=cpu UNBOUND_REQUIRE_VVL=1 cargo test -p unbound-3d-pipelines --test vsm_lavapipe
+---
 
 ## 变更摘要
 
