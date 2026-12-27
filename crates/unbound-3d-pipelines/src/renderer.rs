@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use ash::vk;
@@ -25,17 +25,20 @@ use unbound_3d_render::math::{
 };
 use unbound_3d_render::mesh_gpu::GpuMesh;
 use unbound_3d_render::render_graph::{
-    CompiledRenderGraph, PassExecutionStats, PassId, RenderGraphBuilder, ResourceId, ResourceState,
+    CompiledRenderGraph, PassExecutionStats, PassId, RenderGraphBuilder, RenderGraphExecutor,
+    ResolvedCanvas, ResourceId, ResourceState,
 };
 use unbound_3d_render::skinning::SkinningPalettePool;
 use unbound_3d_render::texture::{TextureRgba8, TextureStore};
 use unbound_3d_render::vk_helpers::{
-    DeviceContext, GpuBuffer, GpuImage, ImageDesc, create_shader_module, submit_one_time,
+    DeviceContext, GpuBuffer, GpuImage, ImageBarrierDesc, ImageDesc, cmd_transition_image,
+    create_shader_module, submit_one_time,
 };
 use unbound_3d_render::{
-    BindlessPoolConfig, BindlessPoolStats, BindlessReclaimStats, CanvasDesc, CanvasDimension,
-    CanvasExtent, CanvasFormat, CanvasLifetime, CanvasUsage, FrameGeneration, PassCommand,
-    ShaderPipelineDesc, StrategyFramePlan, VulkanBindlessPool,
+    BindlessBufferHandle, BindlessPoolConfig, BindlessPoolStats, BindlessReclaimStats, CanvasDesc,
+    CanvasDimension, CanvasExtent, CanvasFormat, CanvasId, CanvasLifetime, CanvasUsage,
+    FrameGeneration, PassCommand, RenderStrategy, ShaderPipelineDesc, StrategyFrameInput,
+    StrategyFramePlan, VulkanBindlessPool,
 };
 
 use crate::hdri::HdriImage;
@@ -55,7 +58,14 @@ use crate::pipeline::{
     PbrPipelineSet, TonemapPipelineKey, build_shadow_pipeline, build_skinned_shadow_pipeline,
     build_tonemap_pipeline,
 };
-use crate::strategy::DefaultPbrConfig;
+use crate::strategy::{DefaultPbrConfig, DefaultPbrStrategy};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PbrExecutionBackend {
+    #[default]
+    DirectLegacy,
+    RenderGraphUnified,
+}
 
 const PBR_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pbr.vert.spv"));
 const PBR_SKINNED_VERT_SPV: &[u8] =
@@ -986,6 +996,9 @@ pub struct PbrRenderer {
     shadow_gpu_instances_scratch: Vec<GpuInstanceData>,
     current_generation: u64,
     retired: Vec<(u64, RetiredGpuResource)>,
+    execution_backend: PbrExecutionBackend,
+    unified_strategy: DefaultPbrStrategy,
+    unified_executor: Option<RenderGraphExecutor>,
     pending_graph_frame: Option<PendingGraphFrame>,
     last_diagnostics: RenderDiagnosticsSnapshot,
     destroyed: bool,
@@ -1500,6 +1513,7 @@ impl PbrRenderer {
         let mut default_csm_config =
             CsmShadowConfig::standard([-0.35, -0.82, -0.45], RenderLayerMask::ALL);
         default_csm_config.atlas_layout = true;
+        let unified_executor = RenderGraphExecutor::new(ctx.clone());
 
         Ok(Self {
             ctx,
@@ -1601,10 +1615,57 @@ impl PbrRenderer {
             shadow_gpu_instances_scratch: Vec::new(),
             current_generation: 0,
             retired: Vec::new(),
+            execution_backend: PbrExecutionBackend::DirectLegacy,
+            unified_strategy: DefaultPbrStrategy::new(),
+            unified_executor: Some(unified_executor),
             pending_graph_frame: None,
             last_diagnostics: RenderDiagnosticsSnapshot::default(),
             destroyed: false,
         })
+    }
+
+    #[must_use]
+    pub const fn execution_backend(&self) -> PbrExecutionBackend {
+        self.execution_backend
+    }
+
+    pub fn set_execution_backend(&mut self, backend: PbrExecutionBackend) {
+        self.execution_backend = backend;
+    }
+
+    #[must_use]
+    pub const fn unified_strategy(&self) -> &DefaultPbrStrategy {
+        &self.unified_strategy
+    }
+
+    pub fn unified_strategy_mut(&mut self) -> &mut DefaultPbrStrategy {
+        &mut self.unified_strategy
+    }
+
+    #[must_use]
+    pub fn unified_executor(&self) -> Option<&RenderGraphExecutor> {
+        self.unified_executor.as_ref()
+    }
+
+    #[must_use]
+    pub fn unified_frame_count(&self) -> u64 {
+        self.unified_executor
+            .as_ref()
+            .map_or(0, RenderGraphExecutor::frame_count)
+    }
+
+    #[must_use]
+    pub fn unified_transient_slot_count(&self) -> usize {
+        self.unified_executor
+            .as_ref()
+            .map_or(0, RenderGraphExecutor::transient_slot_count)
+    }
+
+    #[must_use]
+    pub fn unified_transient_heap_count(&self) -> usize {
+        self.unified_executor
+            .as_ref()
+            .map_or(0, RenderGraphExecutor::transient_heap_count)
     }
 
     pub fn set_frame_generation(&mut self, current_generation: u64, completed_generation: u64) {
@@ -2176,7 +2237,12 @@ impl PbrRenderer {
             .clamp(1, max_dim as u64) as u32;
         let hdr_h = (((input.target_height as f64) * (scale as f64)).round() as u64)
             .clamp(1, max_dim as u64) as u32;
-        let samples = self.ctx.resolve_msaa_samples(input.requested_msaa);
+        let samples = match self.execution_backend {
+            PbrExecutionBackend::DirectLegacy => {
+                self.ctx.resolve_msaa_samples(input.requested_msaa)
+            }
+            PbrExecutionBackend::RenderGraphUnified => vk::SampleCountFlags::TYPE_1,
+        };
 
         let shadow_cfg = input.quality_tier.shadow_settings();
         let shadow_active =
@@ -2405,6 +2471,35 @@ impl PbrRenderer {
         }
 
         let need_shadow_pass = shadow_active || !self.shadow_target.initialized;
+        let safe_clear_color = [
+            sanitize_non_negative(input.clear_color[0], 0.0),
+            sanitize_non_negative(input.clear_color[1], 0.0),
+            sanitize_non_negative(input.clear_color[2], 0.0),
+            sanitize_unit(input.clear_color[3], 1.0),
+        ];
+
+        if self.execution_backend == PbrExecutionBackend::RenderGraphUnified {
+            return self.pre_render_unified(
+                cmd,
+                input,
+                frame_start,
+                hdr_w,
+                hdr_h,
+                samples,
+                pipeline_set_idx,
+                line_vertex_count,
+                safe_clear_color,
+                shadow_active,
+                need_shadow_pass,
+                multi_instance_mode,
+                single_main_visible,
+                single_shadow_visible,
+                &main_batches,
+                &shadow_batches,
+                culling,
+            );
+        }
+
         let has_msaa = self
             .hdr_targets
             .as_ref()
@@ -2494,13 +2589,6 @@ impl PbrRenderer {
         if let (Some(msaa_res), Some(msaa_img)) = (hdr_msaa_res, hdr_msaa_img) {
             bindings.push((msaa_res, msaa_img));
         }
-
-        let safe_clear_color = [
-            sanitize_non_negative(input.clear_color[0], 0.0),
-            sanitize_non_negative(input.clear_color[1], 0.0),
-            sanitize_non_negative(input.clear_color[2], 0.0),
-            sanitize_unit(input.clear_color[3], 1.0),
-        ];
 
         let mut pass_stats: Vec<(PassId, PassExecutionStats)> =
             Vec::with_capacity(compiled.execution_order().len());
@@ -2786,6 +2874,13 @@ impl PbrRenderer {
 
     fn finalize_tonemap_diagnostics(&mut self, tonemap_elapsed_us: u64, target_extent: (u32, u32)) {
         let Some(pending) = &self.pending_graph_frame else {
+            if self.execution_backend == PbrExecutionBackend::RenderGraphUnified {
+                self.last_diagnostics.target_extent = Some(target_extent);
+                self.last_diagnostics.cpu_record_time_us = self
+                    .last_diagnostics
+                    .cpu_record_time_us
+                    .saturating_add(tonemap_elapsed_us);
+            }
             return;
         };
         let mut all_stats = pending.stats.clone();
@@ -2867,6 +2962,10 @@ impl PbrRenderer {
             .as_ref()
             .map_or(0, |t| t.ubo_buffer.size);
         let line_bytes = self.line_vbo.as_ref().map_or(0, |b| b.size);
+        let unified_bytes = self
+            .unified_executor
+            .as_ref()
+            .map_or(0, RenderGraphExecutor::vram_bytes);
         self.ibl.vram_bytes()
             + self.textures.vram_bytes()
             + mesh_bytes
@@ -2874,6 +2973,7 @@ impl PbrRenderer {
             + inst_bytes
             + hdr_bytes
             + bloom_bytes
+            + unified_bytes
             + self.shadow_target.depth.size
             + line_bytes
             + self.frame_ubo.size
@@ -2889,6 +2989,9 @@ impl PbrRenderer {
         }
         self.destroyed = true;
         self.pending_graph_frame = None;
+        if let Some(mut executor) = self.unified_executor.take() {
+            executor.destroy();
+        }
         let device = &self.ctx.device;
 
         if let Some(mut mat_table) = self.material_table.take() {
@@ -2991,6 +3094,530 @@ impl PbrRenderer {
                 device.destroy_command_pool(self.upload_pool, None);
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pre_render_unified(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        input: &RenderPassInput,
+        frame_start: Instant,
+        hdr_w: u32,
+        hdr_h: u32,
+        samples: vk::SampleCountFlags,
+        pipeline_set_idx: usize,
+        line_vertex_count: u32,
+        safe_clear_color: [f32; 4],
+        shadow_active: bool,
+        need_shadow_pass: bool,
+        multi_instance_mode: bool,
+        single_main_visible: bool,
+        single_shadow_visible: bool,
+        main_batches: &[InstanceBatch],
+        shadow_batches: &[InstanceBatch],
+        culling: CullingDiagnostics,
+    ) -> RenderResult<()> {
+        self.sync_unified_strategy(input, safe_clear_color, hdr_w, hdr_h)?;
+
+        if need_shadow_pass {
+            cmd_transition_image(
+                &self.ctx.device,
+                cmd,
+                ImageBarrierDesc {
+                    image: self.shadow_target.depth.image,
+                    aspect: vk::ImageAspectFlags::DEPTH,
+                    src_stage: vk::PipelineStageFlags2::TOP_OF_PIPE,
+                    src_access: vk::AccessFlags2::NONE,
+                    dst_stage: vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                    dst_access: vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                    old_layout: vk::ImageLayout::UNDEFINED,
+                    new_layout: vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+                    mip_levels: 1,
+                    array_layers: 1,
+                },
+            );
+            let _ = self.record_shadow_pass_body(
+                cmd,
+                shadow_active,
+                multi_instance_mode,
+                single_shadow_visible,
+                shadow_batches,
+            );
+            cmd_transition_image(
+                &self.ctx.device,
+                cmd,
+                ImageBarrierDesc {
+                    image: self.shadow_target.depth.image,
+                    aspect: vk::ImageAspectFlags::DEPTH,
+                    src_stage: vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                    src_access: vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                    dst_stage: vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    dst_access: vk::AccessFlags2::SHADER_SAMPLED_READ,
+                    old_layout: vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+                    new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    mip_levels: 1,
+                    array_layers: 1,
+                },
+            );
+        }
+
+        let mut strategy_input = StrategyFrameInput::new(hdr_w, hdr_h);
+        strategy_input.camera = input.camera;
+        strategy_input.output_format = CanvasFormat::Rgba8Unorm;
+        let plan = self.unified_strategy.build_frame_plan(&strategy_input)?;
+
+        let hdr_color_id = plan
+            .canvases
+            .iter()
+            .position(|c| c.name == "hdr_color")
+            .map(|idx| CanvasId::new(idx as u32))
+            .ok_or_else(|| {
+                RenderError::InvalidInput(
+                    "DefaultPbrStrategy plan is missing required 'hdr_color' canvas".to_owned(),
+                )
+            })?;
+        let sky_pass_in_plan = plan.passes.iter().any(|p| p.name == "sky_atmosphere");
+
+        let (hdr_resolved_image, hdr_resolved_view, hdr_extent_w, hdr_extent_h) = {
+            let targets = self.hdr_targets.as_ref().ok_or_else(|| {
+                RenderError::InvalidInput("HDR render targets failed to initialize".to_owned())
+            })?;
+            (
+                targets.resolved_color.image,
+                targets.resolved_color.view,
+                targets.width,
+                targets.height,
+            )
+        };
+        let hdr_resolved_canvas = ResolvedCanvas {
+            image: hdr_resolved_image,
+            view: hdr_resolved_view,
+            sampled_view: hdr_resolved_view,
+            format: vk::Format::R16G16B16A16_SFLOAT,
+            extent: (hdr_extent_w, hdr_extent_h, 1),
+            mip_levels: 1,
+            array_layers: 1,
+            aspect: vk::ImageAspectFlags::COLOR,
+        };
+        let external_bindings = [(hdr_color_id, hdr_resolved_canvas)];
+
+        let mut unique_bufs = BTreeSet::new();
+        let mut buffer_bindings: Vec<(BindlessBufferHandle, vk::Buffer)> = Vec::new();
+        for pass in &plan.passes {
+            for binding in &pass.buffer_accesses {
+                if unique_bufs.insert(binding.buffer)
+                    && let Some(vk_buf) = self.bindless_pool.storage_buffer_vk(binding.buffer)
+                {
+                    buffer_bindings.push((binding.buffer, vk_buf));
+                }
+            }
+        }
+
+        let mut executor = self.unified_executor.take().ok_or_else(|| {
+            RenderError::InvalidInput("unified render graph executor is unavailable".to_owned())
+        })?;
+        let exec_res = executor.execute_plan_with_buffers(
+            cmd,
+            &plan,
+            hdr_w,
+            hdr_h,
+            &external_bindings,
+            &buffer_bindings,
+            |pass_ctx| match pass_ctx.pass_name {
+                "main_hdr_pbr" => {
+                    let t0 = Instant::now();
+                    let (mut draw_calls, mut triangles) = self.record_main_pbr_meshes(
+                        pass_ctx.cmd,
+                        input,
+                        pipeline_set_idx,
+                        pass_ctx.viewport_extent,
+                        multi_instance_mode,
+                        single_main_visible,
+                        main_batches,
+                    );
+                    if !sky_pass_in_plan {
+                        let (line_dc, line_tri) = self.record_helper_lines_draw(
+                            pass_ctx.cmd,
+                            pipeline_set_idx,
+                            line_vertex_count,
+                            pass_ctx.viewport_extent,
+                        );
+                        draw_calls = draw_calls.saturating_add(line_dc);
+                        triangles = triangles.saturating_add(line_tri);
+                    }
+                    Ok(PassExecutionStats {
+                        draw_calls,
+                        triangles,
+                        cpu_record_time_us: t0.elapsed().as_micros() as u64,
+                    })
+                }
+                "sky_atmosphere" => {
+                    let t0 = Instant::now();
+                    let (mut draw_calls, mut triangles) = self.record_sky_pass_draw(
+                        pass_ctx.cmd,
+                        input,
+                        samples,
+                        pass_ctx.viewport_extent,
+                    );
+                    let (line_dc, line_tri) = self.record_helper_lines_draw(
+                        pass_ctx.cmd,
+                        pipeline_set_idx,
+                        line_vertex_count,
+                        pass_ctx.viewport_extent,
+                    );
+                    draw_calls = draw_calls.saturating_add(line_dc);
+                    triangles = triangles.saturating_add(line_tri);
+                    Ok(PassExecutionStats {
+                        draw_calls,
+                        triangles,
+                        cpu_record_time_us: t0.elapsed().as_micros() as u64,
+                    })
+                }
+                _ => Ok(PassExecutionStats::default()),
+            },
+        );
+        let hdr_final_state = executor.last_canvas_final_state(hdr_color_id);
+        self.unified_executor = Some(executor);
+        let mut snapshot = exec_res?;
+
+        if hdr_final_state != Some(ResourceState::FragmentShaderRead) {
+            let (old_layout, src_stage, src_access) = hdr_final_state
+                .unwrap_or(ResourceState::ColorAttachmentWrite)
+                .to_vk_sync();
+            transition_color_image_layout(
+                &self.ctx.device,
+                cmd,
+                hdr_resolved_image,
+                old_layout,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                src_stage,
+                src_access,
+                vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                vk::AccessFlags2::SHADER_SAMPLED_READ,
+            );
+        }
+
+        if self.bloom_active_this_frame {
+            self.record_bloom_passes(cmd);
+        }
+
+        snapshot.shadow_resolution = self.shadow_active_resolution;
+        snapshot.vram_bytes = self.vram_bytes();
+        snapshot.hdr_extent = Some((hdr_w, hdr_h));
+        snapshot.target_extent = Some((input.target_width, input.target_height));
+        snapshot.msaa_samples = self.effective_msaa_samples();
+        snapshot.culling = culling;
+        snapshot.cpu_record_time_us = frame_start.elapsed().as_micros() as u64;
+        self.last_diagnostics = snapshot;
+        Ok(())
+    }
+
+    fn sync_unified_strategy(
+        &mut self,
+        input: &RenderPassInput,
+        safe_clear_color: [f32; 4],
+        hdr_w: u32,
+        hdr_h: u32,
+    ) -> RenderResult<()> {
+        self.unified_strategy.set_quality_tier(input.quality_tier);
+        self.unified_strategy
+            .set_shadows_enabled(input.shadows_enabled);
+        self.unified_strategy.set_debug_mode(input.debug_mode);
+        self.unified_strategy.set_gtao_config(self.gtao_config)?;
+        self.unified_strategy
+            .set_height_fog_config(self.height_fog_config)?;
+        self.unified_strategy
+            .set_anti_aliasing_config(self.anti_aliasing_config)?;
+        self.unified_strategy
+            .set_transparent_refraction_enabled(self.transparent_refraction_enabled);
+        self.unified_strategy
+            .set_motion_vectors_enabled(self.motion_vectors_enabled);
+        self.unified_strategy
+            .set_csm_config(self.csm_config.clone())?;
+        self.unified_strategy.set_light_buffer(self.light_buffer);
+        self.unified_strategy
+            .set_gi_probe_bindings(self.gi_probe_bindings);
+        self.unified_strategy
+            .set_sky_atmosphere(self.sky_config.clone())?;
+        self.unified_strategy
+            .set_bloom_config(self.bloom_config.clone())?;
+        self.unified_strategy.set_clear_color(safe_clear_color);
+        self.unified_strategy.on_resize(hdr_w, hdr_h);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_main_pbr_meshes(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        input: &RenderPassInput,
+        pipeline_set_idx: usize,
+        extent: (u32, u32),
+        multi_instance_mode: bool,
+        single_main_visible: bool,
+        main_batches: &[InstanceBatch],
+    ) -> (u32, u64) {
+        let (viewport, render_area) = build_main_viewport_and_scissor(extent.0, extent.1);
+        let mut draw_calls = 0_u32;
+        let mut triangles = 0_u64;
+        unsafe {
+            let pipelines = &self.pbr_pipelines[pipeline_set_idx];
+            self.ctx.device.cmd_set_viewport(cmd, 0, &[viewport]);
+            self.ctx.device.cmd_set_scissor(cmd, 0, &[render_area]);
+
+            let base_front = map_front_face(input.front_face);
+            let primary_mode_id = match input.debug_mode {
+                DebugShadingMode::SolidWithWireframe => DebugShadingMode::SolidLit.shader_mode_id(),
+                other => other.shader_mode_id(),
+            };
+
+            if multi_instance_mode {
+                if !main_batches.is_empty()
+                    && let Some(inst_buf) = &self.main_instance_buffer
+                {
+                    self.ctx.device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.pbr_pipeline_layout,
+                        0,
+                        &[self.frame_set],
+                        &[],
+                    );
+                    self.ctx.device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.pbr_pipeline_layout,
+                        2,
+                        &[self.bindless_pool.descriptor_set()],
+                        &[],
+                    );
+                    self.ctx.device.cmd_set_front_face(cmd, base_front);
+
+                    for batch in main_batches {
+                        let Some(entry) = self.mesh_pool.get(&batch.mesh_id) else {
+                            continue;
+                        };
+                        let Some(mat_table) = &entry.material_table else {
+                            continue;
+                        };
+                        let mesh = &entry.gpu_mesh;
+                        let vbo = mesh.active_vbo();
+                        if let Some(skin_vbo) = mesh.skin_vbo() {
+                            self.ctx.device.cmd_bind_vertex_buffers(
+                                cmd,
+                                0,
+                                &[vbo, skin_vbo, inst_buf.buffer],
+                                &[0, 0, 0],
+                            );
+                        } else {
+                            self.ctx.device.cmd_bind_vertex_buffers(
+                                cmd,
+                                0,
+                                &[vbo, inst_buf.buffer],
+                                &[0, 0],
+                            );
+                        }
+                        self.ctx.device.cmd_bind_index_buffer(
+                            cmd,
+                            mesh.ibo(),
+                            0,
+                            vk::IndexType::UINT32,
+                        );
+                        let order = mesh.submesh_draw_order(
+                            input.camera.position,
+                            &mut self.submesh_order_scratch,
+                        );
+                        let (dc1, tri1) = draw_submeshes(
+                            &self.ctx.device,
+                            self.pbr_pipeline_layout,
+                            cmd,
+                            mesh,
+                            mat_table,
+                            pipelines,
+                            order,
+                            input.debug_mode,
+                            primary_mode_id,
+                            input.cull_mode,
+                            batch.first_instance,
+                            batch.instance_count,
+                        );
+                        draw_calls = draw_calls.saturating_add(dc1);
+                        triangles = triangles.saturating_add(tri1);
+
+                        if input.debug_mode == DebugShadingMode::SolidWithWireframe {
+                            let (dc2, tri2) = draw_submeshes(
+                                &self.ctx.device,
+                                self.pbr_pipeline_layout,
+                                cmd,
+                                mesh,
+                                mat_table,
+                                pipelines,
+                                order,
+                                DebugShadingMode::Wireframe,
+                                DebugShadingMode::Wireframe.shader_mode_id(),
+                                CullMode::None,
+                                batch.first_instance,
+                                batch.instance_count,
+                            );
+                            draw_calls = draw_calls.saturating_add(dc2);
+                            triangles = triangles.saturating_add(tri2);
+                        }
+                    }
+                }
+            } else if single_main_visible
+                && let (Some(mesh), Some(mat_table)) = (&self.mesh, &self.material_table)
+            {
+                let vbo = mesh.active_vbo();
+                if let Some(skin_vbo) = mesh.skin_vbo() {
+                    self.ctx.device.cmd_bind_vertex_buffers(
+                        cmd,
+                        0,
+                        &[vbo, skin_vbo, self.identity_instance_buffer.buffer],
+                        &[0, 0, 0],
+                    );
+                } else {
+                    self.ctx.device.cmd_bind_vertex_buffers(
+                        cmd,
+                        0,
+                        &[vbo, self.identity_instance_buffer.buffer],
+                        &[0, 0],
+                    );
+                }
+                self.ctx
+                    .device
+                    .cmd_bind_index_buffer(cmd, mesh.ibo(), 0, vk::IndexType::UINT32);
+                self.ctx.device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.pbr_pipeline_layout,
+                    0,
+                    &[self.frame_set],
+                    &[],
+                );
+                self.ctx.device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.pbr_pipeline_layout,
+                    2,
+                    &[self.bindless_pool.descriptor_set()],
+                    &[],
+                );
+
+                let order =
+                    mesh.submesh_draw_order(input.camera.position, &mut self.submesh_order_scratch);
+                self.ctx.device.cmd_set_front_face(cmd, base_front);
+
+                let (dc1, tri1) = draw_submeshes(
+                    &self.ctx.device,
+                    self.pbr_pipeline_layout,
+                    cmd,
+                    mesh,
+                    mat_table,
+                    pipelines,
+                    order,
+                    input.debug_mode,
+                    primary_mode_id,
+                    input.cull_mode,
+                    0,
+                    1,
+                );
+                draw_calls = draw_calls.saturating_add(dc1);
+                triangles = triangles.saturating_add(tri1);
+
+                if input.debug_mode == DebugShadingMode::SolidWithWireframe {
+                    let (dc2, tri2) = draw_submeshes(
+                        &self.ctx.device,
+                        self.pbr_pipeline_layout,
+                        cmd,
+                        mesh,
+                        mat_table,
+                        pipelines,
+                        order,
+                        DebugShadingMode::Wireframe,
+                        DebugShadingMode::Wireframe.shader_mode_id(),
+                        CullMode::None,
+                        0,
+                        1,
+                    );
+                    draw_calls = draw_calls.saturating_add(dc2);
+                    triangles = triangles.saturating_add(tri2);
+                }
+            }
+        }
+        (draw_calls, triangles)
+    }
+
+    fn record_sky_pass_draw(
+        &self,
+        cmd: vk::CommandBuffer,
+        input: &RenderPassInput,
+        samples: vk::SampleCountFlags,
+        extent: (u32, u32),
+    ) -> (u32, u64) {
+        if input.debug_mode == DebugShadingMode::SolidLit
+            && let Some(sky_cfg) = &self.sky_config
+            && let Some((_, sky_pipe)) = self.sky_pipelines.iter().find(|(s, _)| *s == samples)
+            && let Ok(sky_pc_bytes) =
+                build_sky_push_constants_bytes(sky_cfg, &input.camera, extent.0, extent.1)
+        {
+            let (sky_viewport, scissor) = build_standard_viewport_and_scissor(extent.0, extent.1);
+            unsafe {
+                self.ctx.device.cmd_set_viewport(cmd, 0, &[sky_viewport]);
+                self.ctx.device.cmd_set_scissor(cmd, 0, &[scissor]);
+                self.ctx
+                    .device
+                    .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, *sky_pipe);
+                self.ctx.device.cmd_push_constants(
+                    cmd,
+                    self.sky_pipeline_layout,
+                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    &sky_pc_bytes,
+                );
+                self.ctx.device.cmd_draw(cmd, 3, 1, 0, 0);
+            }
+            return (1, 1);
+        }
+        (0, 0)
+    }
+
+    fn record_helper_lines_draw(
+        &self,
+        cmd: vk::CommandBuffer,
+        pipeline_set_idx: usize,
+        line_vertex_count: u32,
+        extent: (u32, u32),
+    ) -> (u32, u64) {
+        if line_vertex_count > 0
+            && let Some(line_vbo) = &self.line_vbo
+        {
+            let (viewport, scissor) = build_main_viewport_and_scissor(extent.0, extent.1);
+            let pipelines = &self.pbr_pipelines[pipeline_set_idx];
+            unsafe {
+                self.ctx.device.cmd_set_viewport(cmd, 0, &[viewport]);
+                self.ctx.device.cmd_set_scissor(cmd, 0, &[scissor]);
+                self.ctx.device.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    pipelines.line_overlay,
+                );
+                self.ctx.device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.line_pipeline_layout,
+                    0,
+                    &[self.frame_set],
+                    &[],
+                );
+                self.ctx
+                    .device
+                    .cmd_bind_vertex_buffers(cmd, 0, &[line_vbo.buffer], &[0]);
+                self.ctx.device.cmd_draw(cmd, line_vertex_count, 1, 0, 0);
+            }
+            return (1, 0);
+        }
+        (0, 0)
     }
 
     fn record_shadow_pass_body(
