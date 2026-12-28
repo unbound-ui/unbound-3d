@@ -4,7 +4,7 @@ use std::sync::Arc;
 use unbound_3d_core::{AntiAliasingMode, RenderQualityTier, UpAxis};
 use unbound_3d_ui::Viewport3DNavigationPreset;
 use unbound_app::mix_key;
-use unbound_app::prelude::{AppContext, ThemeKind};
+use unbound_app::prelude::{AppContext, Rect, ThemeKind};
 use unbound_i18n::{Locale, global_locale, set_global_locale};
 use unbound_settings::{
     BuiltinSettingsModule, LocalizedText, MigrationPipeline, SettingsEvent,
@@ -14,10 +14,10 @@ use unbound_settings::{
 };
 use unbound_ui::prelude::ThemePreference;
 use unbound_ui::settings::{
-    DebounceConfig, FileSettingsPersistence, InMemorySettingsPersistence, SettingsController,
-    SettingsIconSlot, SettingsPage, WriteUrgency,
+    DebounceConfig, FileSettingsPersistence, InMemorySettingsPersistence, SettingsCardGroup,
+    SettingsController, SettingsIconSlot, SettingsPage, WriteUrgency,
 };
-use unbound_widgets::FluentIcon;
+use unbound_widgets::{FluentIcon, SegmentedDesc, SwitchDesc};
 
 use crate::i18n::SandboxStrings;
 use crate::scenes::LookDevSunPreset;
@@ -72,7 +72,7 @@ pub const CARD_SETTINGS_VP_R2_MOTION_VECTORS: u64 = 52_234;
 
 #[must_use]
 pub fn settings_card_control_key(card_key: u64) -> u64 {
-    mix_key(card_key, 0xca2d_0001)
+    mix_key(card_key, 0xca2d_c721)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -365,6 +365,47 @@ fn default_settings_file_path() -> PathBuf {
     resolve_settings_file_path(primary, std::env::temp_dir())
 }
 
+fn emit_viewport_segmented_card(
+    group: &mut SettingsCardGroup<'_, '_>,
+    card_key: u64,
+    icon_slot: SettingsIconSlot,
+    title: impl Into<String>,
+    subtitle: impl Into<String>,
+    options: &[&str],
+    selected: usize,
+) {
+    let control_key = settings_card_control_key(card_key);
+    group.card(card_key, icon_slot, title, subtitle, move |ui, _| {
+        let desc = SegmentedDesc::new(Rect::ZERO, options).with_selected(selected);
+        ui.segmented(control_key, desc);
+    });
+}
+
+fn emit_viewport_toggle_card(
+    group: &mut SettingsCardGroup<'_, '_>,
+    card_key: u64,
+    icon_slot: SettingsIconSlot,
+    title: impl Into<String>,
+    subtitle: impl Into<String>,
+    checked: bool,
+) {
+    let control_key = settings_card_control_key(card_key);
+    group.toggle_card(card_key, icon_slot, title, subtitle, move |ui, _| {
+        let (on_label, off_label) = match ui.ctx.locale {
+            Locale::ZhCn | Locale::ZhTw => ("开", "关"),
+            Locale::JaJp => ("オン", "オフ"),
+            Locale::KoKr => ("켬", "끔"),
+            Locale::DeDe => ("Ein", "Aus"),
+            Locale::FrFr => ("Activé", "Désactivé"),
+            Locale::EnUs => ("On", "Off"),
+        };
+        let desc = SwitchDesc::new(Rect::ZERO, "")
+            .with_on(checked)
+            .with_state_labels(on_label, off_label);
+        ui.switch(control_key, desc);
+    });
+}
+
 pub struct Viewport3DSettingsHooks {
     pub snapshot: Viewport3DSettingsSnapshot,
 
@@ -401,26 +442,29 @@ impl SettingsRenderHooks for Viewport3DSettingsHooks {
             strings.settings_sec_rendering,
             |sec| {
                 sec.card_group(NODE_SETTINGS_VP_GRP_RENDERING, |group| {
-                    group.segmented_card(
+                    emit_viewport_segmented_card(
+                        group,
                         CARD_SETTINGS_VP_QUALITY,
                         SettingsIconSlot::fluent(FluentIcon::Sparkles),
                         strings.settings_item_quality_tier,
                         quality_subtitle,
-                        vec![
-                            String::from(strings.quality_preview),
-                            String::from(strings.quality_studio),
-                            String::from(strings.quality_ultra),
+                        &[
+                            strings.quality_preview,
+                            strings.quality_studio,
+                            strings.quality_ultra,
                         ],
                         quality_idx,
                     );
-                    group.toggle_switch_card(
+                    emit_viewport_toggle_card(
+                        group,
                         CARD_SETTINGS_VP_SHADOWS,
                         SettingsIconSlot::fluent(FluentIcon::Sun),
                         strings.settings_item_shadows,
                         strings.settings_desc_shadows,
                         snap.shadows_enabled,
                     );
-                    group.toggle_switch_card(
+                    emit_viewport_toggle_card(
+                        group,
                         CARD_SETTINGS_VP_MIXED_LOOKDEV,
                         SettingsIconSlot::fluent(FluentIcon::Palette),
                         strings.settings_item_mixed_lookdev,
@@ -440,32 +484,33 @@ impl SettingsRenderHooks for Viewport3DSettingsHooks {
             strings.settings_sec_viewport,
             |sec| {
                 sec.card_group(NODE_SETTINGS_VP_GRP_VIEWPORT, |group| {
-                    group.toggle_switch_card(
+                    emit_viewport_toggle_card(
+                        group,
                         CARD_SETTINGS_VP_GRID,
                         SettingsIconSlot::fluent(FluentIcon::Grid),
                         strings.settings_item_ground_grid,
                         strings.settings_desc_ground_grid,
                         snap.show_grid,
                     );
-                    group.toggle_switch_card(
+                    emit_viewport_toggle_card(
+                        group,
                         CARD_SETTINGS_VP_AABB,
                         SettingsIconSlot::fluent(FluentIcon::Square),
                         strings.settings_item_aabb,
                         strings.settings_desc_aabb,
                         snap.show_aabb,
                     );
-                    group.segmented_card(
+                    emit_viewport_segmented_card(
+                        group,
                         CARD_SETTINGS_VP_UP_AXIS,
                         SettingsIconSlot::fluent(FluentIcon::ArrowUp),
                         strings.settings_item_up_axis,
                         strings.settings_desc_up_axis,
-                        vec![
-                            String::from(strings.cam_y_up),
-                            String::from(strings.cam_z_up),
-                        ],
+                        &[strings.cam_y_up, strings.cam_z_up],
                         up_axis_idx,
                     );
-                    group.toggle_switch_card(
+                    emit_viewport_toggle_card(
+                        group,
                         CARD_SETTINGS_VP_DEBUG_INSPECTOR,
                         SettingsIconSlot::fluent(FluentIcon::Inspect),
                         strings.settings_item_debug_inspector,
@@ -486,25 +531,21 @@ impl SettingsRenderHooks for Viewport3DSettingsHooks {
             strings.settings_sec_camera,
             |sec| {
                 sec.card_group(NODE_SETTINGS_VP_GRP_CAMERA, |group| {
-                    group.segmented_card(
+                    emit_viewport_segmented_card(
+                        group,
                         CARD_SETTINGS_VP_NAV_PRESET,
                         SettingsIconSlot::fluent(FluentIcon::Sliders),
                         strings.settings_item_nav_preset,
                         strings.settings_desc_nav_preset,
-                        vec![
-                            String::from(
-                                strings.nav_preset_label(Viewport3DNavigationPreset::Standard),
-                            ),
-                            String::from(
-                                strings.nav_preset_label(Viewport3DNavigationPreset::Blender),
-                            ),
-                            String::from(
-                                strings.nav_preset_label(Viewport3DNavigationPreset::Maya),
-                            ),
+                        &[
+                            strings.nav_preset_label(Viewport3DNavigationPreset::Standard),
+                            strings.nav_preset_label(Viewport3DNavigationPreset::Blender),
+                            strings.nav_preset_label(Viewport3DNavigationPreset::Maya),
                         ],
                         nav_idx,
                     );
-                    group.toggle_switch_card(
+                    emit_viewport_toggle_card(
+                        group,
                         CARD_SETTINGS_VP_TURNTABLE,
                         SettingsIconSlot::fluent(FluentIcon::RotateCw),
                         strings.settings_item_turntable,
@@ -525,40 +566,45 @@ impl SettingsRenderHooks for Viewport3DSettingsHooks {
             strings.settings_sec_atmosphere,
             |sec| {
                 sec.card_group(NODE_SETTINGS_VP_GRP_ATMOSPHERE, |group| {
-                    group.segmented_card(
+                    emit_viewport_segmented_card(
+                        group,
                         CARD_SETTINGS_VP_AA_MODE,
                         SettingsIconSlot::fluent(FluentIcon::ViewOptions),
                         strings.settings_item_anti_aliasing,
                         strings.settings_desc_anti_aliasing,
-                        vec![
-                            String::from(strings.settings_item_r2_aa_off),
-                            String::from(strings.settings_item_r2_aa_fxaa),
-                            String::from(strings.settings_item_r2_aa_smaa),
+                        &[
+                            strings.settings_item_r2_aa_off,
+                            strings.settings_item_r2_aa_fxaa,
+                            strings.settings_item_r2_aa_smaa,
                         ],
                         aa_idx,
                     );
-                    group.toggle_switch_card(
+                    emit_viewport_toggle_card(
+                        group,
                         CARD_SETTINGS_VP_R2_GTAO,
                         SettingsIconSlot::fluent(FluentIcon::Eye),
                         strings.settings_item_r2_gtao,
                         strings.settings_desc_r2_gtao,
                         snap.lookdev_r2.gtao_enabled,
                     );
-                    group.toggle_switch_card(
+                    emit_viewport_toggle_card(
+                        group,
                         CARD_SETTINGS_VP_R2_HEIGHT_FOG,
                         SettingsIconSlot::fluent(FluentIcon::Cloud),
                         strings.settings_item_r2_height_fog,
                         strings.settings_desc_r2_height_fog,
                         snap.lookdev_r2.height_fog_enabled,
                     );
-                    group.toggle_switch_card(
+                    emit_viewport_toggle_card(
+                        group,
                         CARD_SETTINGS_VP_R2_REFRACTION,
                         SettingsIconSlot::fluent(FluentIcon::Layers),
                         strings.settings_item_r2_refraction,
                         strings.settings_desc_r2_refraction,
                         snap.lookdev_r2.refraction_enabled,
                     );
-                    group.toggle_switch_card(
+                    emit_viewport_toggle_card(
+                        group,
                         CARD_SETTINGS_VP_R2_MOTION_VECTORS,
                         SettingsIconSlot::fluent(FluentIcon::Pulse),
                         strings.settings_item_r2_motion_vectors,

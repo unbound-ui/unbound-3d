@@ -408,18 +408,17 @@ impl ShowcaseState {
     }
 
     #[must_use]
-    pub fn viewport_settings_snapshot(&self, host_shadow_res: u32) -> Viewport3DSettingsSnapshot {
-        let shadow_resolution = if !self.shadows_enabled {
+    pub fn effective_shadow_resolution(&self) -> u32 {
+        if !self.shadows_enabled {
             0
-        } else if host_shadow_res > 0 {
-            host_shadow_res
         } else {
-            match self.quality_tier {
-                RenderQualityTier::Preview => 1024,
-                RenderQualityTier::Studio => 2048,
-                RenderQualityTier::Ultra => 4096,
-            }
-        };
+            self.quality_tier.shadow_settings().resolution
+        }
+    }
+
+    #[must_use]
+    pub fn viewport_settings_snapshot(&self, _host_shadow_res: u32) -> Viewport3DSettingsSnapshot {
+        let shadow_resolution = self.effective_shadow_resolution();
         Viewport3DSettingsSnapshot {
             quality_tier: self.quality_tier,
             shadows_enabled: self.shadows_enabled,
@@ -1341,7 +1340,7 @@ impl ShowcaseApp {
                         NODE_DIAG_LINE_1,
                         strings.fmt_diag_line_1(
                             state.shading_label(),
-                            diag.last_shadow_resolution,
+                            state.effective_shadow_resolution(),
                             strings.quality_tier_label(state.quality_tier),
                         ),
                         12.0,
@@ -3187,5 +3186,248 @@ mod tests {
                 assert_ne!(s.a11y_scale_bar, "3D Viewport Scale Bar");
             }
         }
+    }
+
+    fn collect_world_texts(rt: &unbound_app::AppRuntime<ShowcaseApp>) -> Vec<String> {
+        let world = rt.world();
+        let mut out = Vec::new();
+        let mut stack = vec![world.root()];
+        while let Some(id) = stack.pop() {
+            if let Some(text) = world.text(id) {
+                out.push(text.to_owned());
+            }
+            for child in world.children(id) {
+                stack.push(child);
+            }
+        }
+        out
+    }
+
+    fn click_runtime_widget(rt: &mut unbound_app::AppRuntime<ShowcaseApp>, key: u64) {
+        let rect = rt
+            .widget_rect(key)
+            .unwrap_or_else(|| panic!("expected mounted widget rect for key {key}"));
+        assert!(
+            rect.size.x > 0.0 && rect.size.y > 0.0,
+            "widget rect for key {key} must have positive dimensions, got {rect:?}"
+        );
+        let center = Vec2::new(
+            rect.origin.x + rect.size.x * 0.5,
+            rect.origin.y + rect.size.y * 0.5,
+        );
+        rt.pointer_move(center);
+        rt.pointer_down(center, PointerButton::Left);
+        rt.pointer_up(center, PointerButton::Left);
+        let _ = rt.frame(0.016);
+    }
+
+    fn click_segmented_slot(
+        rt: &mut unbound_app::AppRuntime<ShowcaseApp>,
+        control_key: u64,
+        slot: usize,
+        total_slots: usize,
+    ) {
+        let rect = rt
+            .widget_rect(control_key)
+            .unwrap_or_else(|| panic!("expected mounted segmented control rect for {control_key}"));
+        assert!(
+            rect.size.x > 0.0 && rect.size.y > 0.0,
+            "segmented control rect must have positive dimensions, got {rect:?}"
+        );
+        let slot_w = rect.size.x / total_slots as f32;
+        let click_pos = Vec2::new(
+            rect.origin.x + slot_w * (slot as f32 + 0.5),
+            rect.origin.y + rect.size.y * 0.5,
+        );
+        rt.pointer_move(click_pos);
+        rt.pointer_down(click_pos, PointerButton::Left);
+        rt.pointer_up(click_pos, PointerButton::Left);
+        let _ = rt.frame(0.016);
+    }
+
+    #[test]
+    fn settings_viewport_quality_card_clicks_update_tier_shadow_subtitle_and_inspector() {
+        let mut rt = unbound_app::AppRuntime::new(ShowcaseApp::new(), Vec2::new(1280.0, 800.0));
+        rt.state_mut().active_view = ActiveView::Settings;
+        rt.state_mut()
+            .settings
+            .controller_mut()
+            .view_state_mut()
+            .navigate_to(
+                unbound_settings::SettingsModuleId::Custom(
+                    crate::settings::SETTINGS_MODULE_VIEWPORT_3D.to_owned(),
+                ),
+                None,
+            );
+        let _ = rt.frame(0.016);
+
+        let locale = rt.state().settings.locale();
+        let strings = SandboxStrings::for_locale(locale);
+        let quality_ctrl = settings_card_control_key(CARD_SETTINGS_VP_QUALITY);
+        assert!(
+            rt.widget_rect(quality_ctrl).is_some(),
+            "quality segmented control must mount without key collision"
+        );
+
+        assert_eq!(rt.state().quality_tier, RenderQualityTier::Studio);
+        assert_eq!(rt.state().effective_shadow_resolution(), 2048);
+        let initial_texts = collect_world_texts(&rt);
+        assert!(
+            initial_texts
+                .iter()
+                .any(|t| t == &strings.fmt_settings_desc_quality_tier(2048)),
+            "initial subtitle must display 2048px"
+        );
+
+        click_segmented_slot(&mut rt, quality_ctrl, 0, 3);
+        assert_eq!(rt.state().quality_tier, RenderQualityTier::Preview);
+        assert_eq!(rt.state().effective_shadow_resolution(), 1024);
+        assert_eq!(
+            rt.state()
+                .viewport_settings_snapshot(2048)
+                .shadow_resolution,
+            1024,
+            "snapshot must not stay stuck on stale host_shadow_res"
+        );
+        let preview_texts = collect_world_texts(&rt);
+        assert!(
+            preview_texts
+                .iter()
+                .any(|t| t == &strings.fmt_settings_desc_quality_tier(1024)),
+            "subtitle must immediately update to 1024px after clicking Preview"
+        );
+
+        click_segmented_slot(&mut rt, quality_ctrl, 2, 3);
+        assert_eq!(rt.state().quality_tier, RenderQualityTier::Ultra);
+        assert_eq!(rt.state().effective_shadow_resolution(), 4096);
+        assert_eq!(
+            rt.state()
+                .viewport_settings_snapshot(2048)
+                .shadow_resolution,
+            4096
+        );
+        let ultra_texts = collect_world_texts(&rt);
+        assert!(
+            ultra_texts
+                .iter()
+                .any(|t| t == &strings.fmt_settings_desc_quality_tier(4096)),
+            "subtitle must immediately update to 4096px after clicking Ultra"
+        );
+
+        rt.state_mut().active_view = ActiveView::Viewport;
+        rt.state_mut().inspector_open = true;
+        rt.state_mut().inspector_tab = InspectorTab::SceneUpdates;
+        let _ = rt.dispatch(AppEvent::Resize {
+            size: Vec2::new(1284.0, 800.0),
+        });
+        let _ = rt.frame(0.016);
+        let expected_diag = strings.fmt_diag_line_1(
+            rt.state().shading_label(),
+            4096,
+            strings.quality_tier_label(RenderQualityTier::Ultra),
+        );
+        let vp_texts = collect_world_texts(&rt);
+        assert!(
+            vp_texts.iter().any(|t| t == &expected_diag),
+            "viewport inspector must immediately show Ultra / 4096px, expected: {expected_diag}"
+        );
+
+        rt.state_mut().active_view = ActiveView::Settings;
+        let _ = rt.dispatch(AppEvent::Resize {
+            size: Vec2::new(1282.0, 800.0),
+        });
+        let _ = rt.frame(0.016);
+        click_segmented_slot(&mut rt, quality_ctrl, 1, 3);
+        assert_eq!(rt.state().quality_tier, RenderQualityTier::Studio);
+        assert_eq!(rt.state().effective_shadow_resolution(), 2048);
+        let studio_texts = collect_world_texts(&rt);
+        assert!(
+            studio_texts
+                .iter()
+                .any(|t| t == &strings.fmt_settings_desc_quality_tier(2048)),
+            "subtitle must immediately update to 2048px after clicking Studio"
+        );
+    }
+
+    #[test]
+    fn settings_viewport_all_cards_mount_without_key_collision_and_respond_to_clicks() {
+        let mut rt = unbound_app::AppRuntime::new(ShowcaseApp::new(), Vec2::new(1280.0, 800.0));
+        rt.state_mut().active_view = ActiveView::Settings;
+        rt.state_mut()
+            .settings
+            .controller_mut()
+            .view_state_mut()
+            .navigate_to(
+                unbound_settings::SettingsModuleId::Custom(
+                    crate::settings::SETTINGS_MODULE_VIEWPORT_3D.to_owned(),
+                ),
+                None,
+            );
+        let _ = rt.frame(0.016);
+
+        let all_cards = [
+            CARD_SETTINGS_VP_QUALITY,
+            CARD_SETTINGS_VP_SHADOWS,
+            CARD_SETTINGS_VP_MIXED_LOOKDEV,
+            CARD_SETTINGS_VP_GRID,
+            CARD_SETTINGS_VP_AABB,
+            CARD_SETTINGS_VP_UP_AXIS,
+            CARD_SETTINGS_VP_DEBUG_INSPECTOR,
+            CARD_SETTINGS_VP_NAV_PRESET,
+            CARD_SETTINGS_VP_TURNTABLE,
+            CARD_SETTINGS_VP_AA_MODE,
+            CARD_SETTINGS_VP_R2_GTAO,
+            CARD_SETTINGS_VP_R2_HEIGHT_FOG,
+            CARD_SETTINGS_VP_R2_REFRACTION,
+            CARD_SETTINGS_VP_R2_MOTION_VECTORS,
+        ];
+        for card_key in all_cards {
+            let ctrl_key = settings_card_control_key(card_key);
+            assert!(
+                rt.widget_rect(ctrl_key).is_some(),
+                "viewport settings card {card_key} control key {ctrl_key} must mount without collision"
+            );
+        }
+
+        let locale = rt.state().settings.locale();
+        let strings = SandboxStrings::for_locale(locale);
+        assert!(rt.state().shadows_enabled);
+        click_runtime_widget(&mut rt, settings_card_control_key(CARD_SETTINGS_VP_SHADOWS));
+        assert!(!rt.state().shadows_enabled);
+        assert_eq!(rt.state().effective_shadow_resolution(), 0);
+        let texts_off = collect_world_texts(&rt);
+        assert!(
+            texts_off
+                .iter()
+                .any(|t| t == strings.settings_desc_quality_tier_off),
+            "quality subtitle must reflect shadows disabled"
+        );
+
+        let up_axis_z = segmented_slot_node(settings_card_control_key(CARD_SETTINGS_VP_UP_AXIS), 1);
+        let _ = rt.dispatch(AppEvent::Click {
+            node: up_axis_z,
+            pos: Vec2::new(100.0, 100.0),
+            count: 1,
+        });
+        assert_eq!(rt.state().viewport.up_axis(), UpAxis::ZUp);
+
+        let aa_off = segmented_slot_node(settings_card_control_key(CARD_SETTINGS_VP_AA_MODE), 0);
+        let _ = rt.dispatch(AppEvent::Click {
+            node: aa_off,
+            pos: Vec2::new(100.0, 100.0),
+            count: 1,
+        });
+        assert_eq!(
+            rt.state().lookdev_r2.aa_mode,
+            unbound_3d_core::AntiAliasingMode::Off
+        );
+
+        let grid_before = rt.state().viewport.display.show_grid;
+        let _ = rt.dispatch(AppEvent::Click {
+            node: settings_card_control_key(CARD_SETTINGS_VP_GRID),
+            pos: Vec2::new(100.0, 100.0),
+            count: 1,
+        });
+        assert_eq!(rt.state().viewport.display.show_grid, !grid_before);
     }
 }
