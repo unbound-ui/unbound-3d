@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use unbound_3d_sandbox::ShowcaseApp;
+use unbound_3d_sandbox::settings::ShowcaseSettings;
 use unbound_app::ctl::maybe_run_ctl_for;
 use unbound_app::prelude::{
     HostProfile, SurfaceAlpha, WindowBackdropMaterial, WindowConfig, run_windowed_with_host,
@@ -41,14 +42,16 @@ fn main() {
         .issue_url("https://github.com/unbound-ui/unbound-3d/issues/new")
         .install();
 
-    let strings =
-        unbound_3d_sandbox::i18n::SandboxStrings::for_locale(unbound_i18n::global_locale());
+    let settings = ShowcaseSettings::new_persistent();
+    let _ = settings.sync_global_locale();
+    let initial_title = settings.initial_window_title().to_owned();
     let app = ShowcaseApp::new()
         .with_persistent_settings(true)
+        .with_settings(settings)
         .with_startup_auto_check(true);
     let updater = app.updater_handle();
     let config = WindowConfig {
-        title: strings.app_title.to_owned(),
+        title: initial_title,
         width: 1280,
         height: 800,
         decorations: false,

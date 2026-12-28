@@ -517,6 +517,7 @@ pub struct ShowcaseApp {
     host: Viewport3DHostController,
     updater: ShowcaseUpdater,
     persistent_settings: bool,
+    preloaded_settings: Option<ShowcaseSettings>,
 }
 
 impl Default for ShowcaseApp {
@@ -534,12 +535,19 @@ impl ShowcaseApp {
             host,
             updater: ShowcaseUpdater::new_default(),
             persistent_settings: false,
+            preloaded_settings: None,
         }
     }
 
     #[must_use]
     pub fn with_persistent_settings(mut self, enabled: bool) -> Self {
         self.persistent_settings = enabled;
+        self
+    }
+
+    #[must_use]
+    pub fn with_settings(mut self, settings: ShowcaseSettings) -> Self {
+        self.preloaded_settings = Some(settings);
         self
     }
 
@@ -1620,7 +1628,9 @@ impl Application for ShowcaseApp {
 
         upload_showcase_textures(&self.host);
 
-        let mut settings = if self.persistent_settings {
+        let mut settings = if let Some(preloaded) = self.preloaded_settings.take() {
+            preloaded
+        } else if self.persistent_settings {
             ShowcaseSettings::new_persistent()
         } else {
             ShowcaseSettings::new_in_memory()
