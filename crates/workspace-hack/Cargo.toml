@@ -19,7 +19,7 @@ serde = { version = "1", features = ["alloc", "derive"] }
 serde_core = { version = "1", default-features = false, features = ["alloc", "result", "std"] }
 simd-adler32 = { version = "0.3" }
 smallvec = { version = "1", default-features = false, features = ["const_new"] }
-unbound-text = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "1dcf1a3328f2d40f27a44d3eb6993199016d2dac", features = ["backend-swash"] }
+unbound-text = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "28f85a437c618acfb14696f358f34ed3e45c7374", features = ["backend-swash"] }
 
 [build-dependencies]
 hashbrown = { version = "0.17", default-features = false, features = ["default-hasher"] }
