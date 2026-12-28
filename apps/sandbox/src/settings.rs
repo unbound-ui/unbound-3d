@@ -206,6 +206,24 @@ impl ShowcaseSettings {
         store_resolved_locale_with_system(self.controller.store(), system_locale)
     }
 
+    pub fn sync_global_locale(&self) -> Locale {
+        let locale = self.locale();
+        if global_locale() != locale {
+            set_global_locale(locale);
+        }
+        locale
+    }
+
+    #[must_use]
+    pub fn initial_window_title(&self) -> &'static str {
+        SandboxStrings::for_locale(self.locale()).app_title
+    }
+
+    #[must_use]
+    pub fn initial_window_title_with_system(&self, system_locale: Locale) -> &'static str {
+        SandboxStrings::for_locale(self.locale_with_system(system_locale)).app_title
+    }
+
     pub fn cycle_theme(&mut self, ctx: &mut AppContext) -> ThemePreference {
         let next = match self.theme_preference() {
             ThemePreference::System => ThemePreference::Light,
@@ -259,10 +277,7 @@ impl ShowcaseSettings {
     }
 
     pub fn apply_to_context(&mut self, ctx: &mut AppContext) {
-        let locale = self.locale();
-        if global_locale() != locale {
-            set_global_locale(locale);
-        }
+        let locale = self.sync_global_locale();
         let pref = self.theme_preference();
         self.last_theme_preference = pref;
         let system_dark = ctx.theme() == ThemeKind::Dark;
@@ -303,6 +318,12 @@ pub const fn locale_bcp47_tag(locale: Locale) -> &'static str {
 #[must_use]
 pub fn parse_locale_tag(tag: &str) -> Locale {
     resolve_locale_tag_with_system(tag, Locale::EnUs)
+}
+
+#[must_use]
+pub fn resolve_initial_window_title(locale_tag: &str, system_locale: Locale) -> &'static str {
+    let locale = resolve_locale_tag_with_system(locale_tag, system_locale);
+    SandboxStrings::for_locale(locale).app_title
 }
 
 #[must_use]
@@ -699,5 +720,43 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn initial_window_title_respects_auto_system_locale_and_explicit_override() {
+        let zh_title = SandboxStrings::for_locale(Locale::ZhCn).app_title;
+        let en_title = SandboxStrings::for_locale(Locale::EnUs).app_title;
+        assert_ne!(zh_title, en_title);
+
+        assert_eq!(resolve_initial_window_title("auto", Locale::ZhCn), zh_title);
+        assert_eq!(
+            resolve_initial_window_title("en-US", Locale::ZhCn),
+            en_title
+        );
+
+        let mut settings = ShowcaseSettings::new_in_memory();
+        assert_eq!(
+            settings.controller().store().builtin().language.locale,
+            "auto"
+        );
+        assert_eq!(
+            settings.initial_window_title_with_system(Locale::ZhCn),
+            zh_title
+        );
+        assert_ne!(
+            settings.initial_window_title_with_system(Locale::ZhCn),
+            "Unbound 3D Official Showcase"
+        );
+
+        settings.controller_mut().handle_settings_event(
+            &SettingsEvent::LocaleChanged("en-US".to_owned()),
+            WriteUrgency::Immediate,
+        );
+        assert_eq!(
+            settings.initial_window_title_with_system(Locale::ZhCn),
+            "Unbound 3D Official Showcase"
+        );
+        assert_eq!(settings.sync_global_locale(), Locale::EnUs);
+        assert_eq!(global_locale(), Locale::EnUs);
     }
 }
