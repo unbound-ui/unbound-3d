@@ -27,8 +27,9 @@ use crate::settings::{
     settings_card_control_key,
 };
 use crate::title_bar::{
-    NODE_GLOBAL_UPDATE_BANNER, TitleBarAction, TitleBarRenderParams, emit_showcase_title_bar,
-    emit_showcase_update_banner, hit_test_global_update_banner,
+    NODE_GLOBAL_UPDATE_BANNER, NODE_TITLE_BAR_OVERLAY, TitleBarAction, TitleBarRenderParams,
+    UPDATE_BANNER_HEIGHT, emit_showcase_title_bar, emit_showcase_update_banner,
+    hit_test_global_update_banner,
 };
 use crate::updater::{
     ShowcaseUpdater, UpdateActionKind, UpdateActionOutcome, UpdateUiPhase, UpdateUiProjection,
@@ -45,12 +46,11 @@ use unbound_3d_ui::{
     Viewport3DCameraInspectorDesc, Viewport3DController, Viewport3DDebugInspectorPanel,
     Viewport3DDesc, Viewport3DDisplaySettings, Viewport3DEvent, Viewport3DNavigationPreset,
     Viewport3DNodeBindings, Viewport3DScaleBarDesc, Viewport3DState, Viewport3DStateHostExt,
-    Viewport3DStatsData, Viewport3DStatsOverlayDesc, Viewport3DToolbarDesc,
-    camera_inspector_drag_event, camera_inspector_event_for_hit,
-    emit_light_direction_pad_3d_with_shaper, emit_orientation_gizmo_3d,
-    emit_viewport_3d_camera_inspector_with_shaper, emit_viewport_3d_debug_panel_with_shaper,
-    emit_viewport_3d_scale_bar_with_shaper, emit_viewport_3d_stats_overlay_with_shaper,
-    emit_viewport_3d_toolbar_with_shaper, light_pad_event_for_interaction,
+    Viewport3DStatsData, Viewport3DStatsOverlayDesc, camera_inspector_drag_event,
+    camera_inspector_event_for_hit, emit_light_direction_pad_3d_with_shaper,
+    emit_orientation_gizmo_3d, emit_viewport_3d_camera_inspector_with_shaper,
+    emit_viewport_3d_debug_panel_with_shaper, emit_viewport_3d_scale_bar_with_shaper,
+    emit_viewport_3d_stats_overlay_with_shaper, light_pad_event_for_interaction,
     light_pad_event_for_part, mount_custom_3d_widget, mount_viewport_3d_with_overlay,
     shading_mode_uses_shadows, shading_select_event, translate_viewport_shortcut_with_state,
 };
@@ -197,9 +197,81 @@ const SAFE_MARGIN_PX: f32 = 12.0;
 const TOP_BAR_Y_PX: f32 = 12.0;
 const SHADING_POPUP_Y_PX: f32 = 54.0;
 const INSPECTOR_TOP_Y_PX: f32 = 56.0;
+const DEBUG_PANEL_Y_PX: f32 = 60.0;
 const NOTICE_BOTTOM_Y_OFFSET_PX: f32 = 64.0;
 const MAX_WINDOW_DIM_PX: f32 = 16_384.0;
 const MAX_ANIM_DT_SECS: f32 = 0.1;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewportChromeLayout {
+    pub top_chrome_y: f32,
+    pub top_bar_y: f32,
+    pub popup_y: f32,
+    pub inspector_top_y: f32,
+    pub debug_panel_y: f32,
+    pub right_avoidance_px: f32,
+}
+
+#[must_use]
+pub fn compute_viewport_chrome_layout(
+    banner_visible: bool,
+    inspector_open: bool,
+    is_narrow: bool,
+) -> ViewportChromeLayout {
+    let banner_height = if banner_visible {
+        UPDATE_BANNER_HEIGHT
+    } else {
+        0.0
+    };
+    let top_chrome_y = TITLE_BAR_HEIGHT + banner_height;
+    let right_avoidance_px = if inspector_open && !is_narrow {
+        SIDEBAR_WIDTH + SAFE_MARGIN_PX
+    } else {
+        0.0
+    };
+    ViewportChromeLayout {
+        top_chrome_y,
+        top_bar_y: top_chrome_y + TOP_BAR_Y_PX,
+        popup_y: top_chrome_y + SHADING_POPUP_Y_PX,
+        inspector_top_y: top_chrome_y + INSPECTOR_TOP_Y_PX,
+        debug_panel_y: top_chrome_y + DEBUG_PANEL_Y_PX,
+        right_avoidance_px,
+    }
+}
+
+impl ViewportChromeLayout {
+    #[must_use]
+    pub fn gizmo_host_rect(self, viewport_rect: Rect) -> Rect {
+        let width = (viewport_rect.size.x - self.right_avoidance_px).max(120.0);
+        let height = (viewport_rect.size.y - self.top_chrome_y).max(120.0);
+        Rect::new(
+            viewport_rect.origin.x,
+            viewport_rect.origin.y + self.top_chrome_y,
+            width,
+            height,
+        )
+    }
+
+    #[must_use]
+    pub fn scale_bar_host_rect(self, viewport_rect: Rect) -> Rect {
+        let width = (viewport_rect.size.x - self.right_avoidance_px).max(120.0);
+        let height = (viewport_rect.size.y - self.top_chrome_y).max(120.0);
+        Rect::new(
+            viewport_rect.origin.x,
+            viewport_rect.origin.y + self.top_chrome_y,
+            width,
+            height,
+        )
+    }
+
+    #[must_use]
+    pub fn inspector_island_rect(self, window_size: Vec2) -> Rect {
+        let island_x = (window_size.x - SIDEBAR_WIDTH - SAFE_MARGIN_PX).max(SAFE_MARGIN_PX);
+        let island_y = self.inspector_top_y;
+        let island_h = (window_size.y - island_y - SAFE_MARGIN_PX).max(240.0);
+        Rect::new(island_x, island_y, SIDEBAR_WIDTH, island_h)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveView {
@@ -1659,7 +1731,7 @@ impl Application for ShowcaseApp {
         let bindings = Viewport3DNodeBindings::with_overlay_nodes(
             NODE_VIEWPORT,
             Some(NODE_GIZMO),
-            Some(NODE_TOOLBAR),
+            None,
             Some(NODE_STATS),
         );
         let controller = Viewport3DController::with_bindings(SHOWCASE_VIEWPORT_ID, bindings);
@@ -1889,8 +1961,12 @@ impl Application for ShowcaseApp {
                 } else if *node == NODE_GLOBAL_UPDATE_BANNER {
                     click_consumed = true;
                     if let Some(banner_state) = self.updater.global_banner_state() {
-                        let banner_rect =
-                            Rect::new(0.0, TITLE_BAR_HEIGHT, state.last_window_size.x, 40.0);
+                        let banner_rect = Rect::new(
+                            0.0,
+                            TITLE_BAR_HEIGHT,
+                            state.last_window_size.x,
+                            UPDATE_BANNER_HEIGHT,
+                        );
                         let locale = state.settings.locale();
                         if let Some(action) =
                             hit_test_global_update_banner(banner_rect, &banner_state, locale, *pos)
@@ -2166,6 +2242,18 @@ impl Application for ShowcaseApp {
         let resolved_theme = resolve_theme_kind(theme_pref, view.ctx.theme == ThemeKind::Dark);
         let suppress_global_banner =
             state.active_view == ActiveView::Settings && state.settings.is_on_updates_page();
+        let global_banner_state = if !suppress_global_banner {
+            self.updater.global_banner_state()
+        } else {
+            None
+        };
+        let title_bar_params = TitleBarRenderParams {
+            settings_open: state.active_view == ActiveView::Settings,
+            theme_preference: theme_pref,
+            resolved_theme,
+            locale,
+            update_badge: self.updater.title_bar_badge_state(),
+        };
 
         let shell_desc = RawNodeDesc::container()
             .column()
@@ -2174,24 +2262,13 @@ impl Application for ShowcaseApp {
             .fill(Token::CANVAS_BACKDROP.raw());
 
         view.container(NODE_WINDOW_SHELL, shell_desc, |shell| {
-            emit_showcase_title_bar(
-                shell,
-                TitleBarRenderParams {
-                    settings_open: state.active_view == ActiveView::Settings,
-                    theme_preference: theme_pref,
-                    resolved_theme,
-                    locale,
-                    update_badge: self.updater.title_bar_badge_state(),
-                },
-            );
-
-            if !suppress_global_banner
-                && let Some(banner_state) = self.updater.global_banner_state()
-            {
-                emit_showcase_update_banner(shell, banner_state, locale);
-            }
-
             if state.active_view == ActiveView::Settings {
+                emit_showcase_title_bar(shell, title_bar_params);
+
+                if let Some(banner_state) = global_banner_state {
+                    emit_showcase_update_banner(shell, banner_state, locale);
+                }
+
                 let settings_config = state
                     .settings
                     .view_config(shell.ctx.theme == ThemeKind::Dark);
@@ -2219,6 +2296,9 @@ impl Application for ShowcaseApp {
             }
 
             let is_narrow = state.is_narrow();
+            let banner_visible = global_banner_state.is_some();
+            let chrome =
+                compute_viewport_chrome_layout(banner_visible, state.inspector_open, is_narrow);
 
             let hide_corner_huds = is_narrow && state.inspector_open;
             let effective_stats_collapsed = is_narrow || state.viewport.stats_collapsed;
@@ -2244,15 +2324,11 @@ impl Application for ShowcaseApp {
                         .height(Dim::percent(100.0));
 
                     let camera = state.viewport.camera;
-                    let shading_mode = state.viewport.shading_mode;
-                    let shading_picker_open = state.shading_picker_open;
-                    let show_grid = state.viewport.display.show_grid;
-                    let show_aabb = state.viewport.display.show_aabb;
-                    let turntable_enabled = state.viewport.turntable_enabled;
-                    let camera_inspector_open = state.inspector_open;
-                    let toolbar_labels = strings.toolbar_labels();
                     let stats_labels = strings.stats_overlay_labels();
                     let scale_unit_label = strings.scale_unit_label();
+                    let gizmo_alt = strings.a11y_gizmo;
+                    let stats_alt = strings.a11y_stats_overlay;
+                    let scale_bar_alt = strings.a11y_scale_bar;
                     let bounds_size =
                         state.viewport.bounds.map_or([0.0, 0.0, 0.0], |(min, max)| {
                             let axis = |a: f32, b: f32| {
@@ -2290,44 +2366,19 @@ impl Application for ShowcaseApp {
                                     full_overlay,
                                     move |emit_ctx, _| {
                                         vp_rect_cell.set(emit_ctx.rect);
+                                        let gizmo_rect = chrome.gizmo_host_rect(emit_ctx.rect);
                                         let desc = OrientationGizmo3DDesc::new(camera)
+                                            .with_alt(gizmo_alt)
                                             .with_z(emit_ctx.z_base);
                                         emit_orientation_gizmo_3d(
                                             emit_ctx.key,
-                                            emit_ctx.rect,
+                                            gizmo_rect,
                                             &desc,
                                             emit_ctx.state,
                                         )
                                     },
                                 );
                             }
-
-                            mount_custom_3d_widget(
-                                ov,
-                                NODE_TOOLBAR,
-                                full_overlay,
-                                move |emit_ctx, text_ctx| {
-                                    let desc = Viewport3DToolbarDesc::new()
-                                        .with_shading_mode(shading_mode)
-                                        .with_shading_picker_open(shading_picker_open)
-                                        .with_projection(camera.projection)
-                                        .with_show_grid(show_grid)
-                                        .with_show_aabb(show_aabb)
-                                        .with_turntable_enabled(turntable_enabled)
-                                        .with_camera_inspector_open(camera_inspector_open)
-                                        .with_labels(toolbar_labels)
-                                        .with_z(emit_ctx.z_base);
-                                    emit_viewport_3d_toolbar_with_shaper(
-                                        emit_ctx.key,
-                                        emit_ctx.rect,
-                                        &desc,
-                                        emit_ctx.state,
-                                        |text, origin, size| {
-                                            shape_with_text_ctx(text_ctx, text, origin, size)
-                                        },
-                                    )
-                                },
-                            );
 
                             if !hide_corner_huds {
                                 mount_custom_3d_widget(
@@ -2340,6 +2391,7 @@ impl Application for ShowcaseApp {
                                                 !effective_stats_collapsed,
                                             ))
                                             .with_labels(stats_labels)
+                                            .with_alt(stats_alt)
                                             .with_z(emit_ctx.z_base);
                                         emit_viewport_3d_stats_overlay_with_shaper(
                                             emit_ctx.key,
@@ -2359,12 +2411,14 @@ impl Application for ShowcaseApp {
                                 NODE_SCALE_BAR,
                                 full_overlay,
                                 move |emit_ctx, text_ctx| {
-                                    let mut desc =
-                                        Viewport3DScaleBarDesc::new(camera).with_z(emit_ctx.z_base);
+                                    let scale_host_rect = chrome.scale_bar_host_rect(emit_ctx.rect);
+                                    let mut desc = Viewport3DScaleBarDesc::new(camera)
+                                        .with_alt(scale_bar_alt)
+                                        .with_z(emit_ctx.z_base);
                                     desc.unit_label = scale_unit_label;
                                     emit_viewport_3d_scale_bar_with_shaper(
                                         emit_ctx.key,
-                                        emit_ctx.rect,
+                                        scale_host_rect,
                                         &desc,
                                         emit_ctx.state,
                                         |text, origin, size| {
@@ -2402,8 +2456,8 @@ impl Application for ShowcaseApp {
                                     full_overlay,
                                     move |emit_ctx, text_ctx| {
                                         let panel_rect = Rect::new(
-                                            emit_ctx.rect.origin.x + 12.0,
-                                            emit_ctx.rect.origin.y + 60.0,
+                                            emit_ctx.rect.origin.x + SAFE_MARGIN_PX,
+                                            emit_ctx.rect.origin.y + chrome.debug_panel_y,
                                             panel_w,
                                             panel_h,
                                         );
@@ -2434,10 +2488,7 @@ impl Application for ShowcaseApp {
                 let active_shading_label = format!("{} \u{25be}", state.shading_label());
                 ui.floating_surface(
                     NODE_TOP_BAR,
-                    FloatingSurfaceDesc::compact_toolbar(Vec2::new(
-                        top_bar_x,
-                        TITLE_BAR_HEIGHT + TOP_BAR_Y_PX,
-                    )),
+                    FloatingSurfaceDesc::compact_toolbar(Vec2::new(top_bar_x, chrome.top_bar_y)),
                     |bar| {
                         bar.button(
                             BTN_TOP_SCENE_PICKER,
@@ -2513,10 +2564,7 @@ impl Application for ShowcaseApp {
                 if state.scene_picker_open {
                     ui.floating_surface(
                         NODE_TOP_SCENE_POPUP,
-                        FloatingSurfaceDesc::column(Vec2::new(
-                            top_bar_x,
-                            TITLE_BAR_HEIGHT + SHADING_POPUP_Y_PX,
-                        )),
+                        FloatingSurfaceDesc::column(Vec2::new(top_bar_x, chrome.popup_y)),
                         |pop| {
                             for (btn_key, preset) in [
                                 (BTN_TOP_PRESET_TORUS, GeometryPreset::TorusKnot),
@@ -2545,10 +2593,7 @@ impl Application for ShowcaseApp {
                 if state.shading_picker_open {
                     ui.floating_surface(
                         NODE_TOP_SHADING_POPUP,
-                        FloatingSurfaceDesc::column(Vec2::new(
-                            top_bar_x,
-                            TITLE_BAR_HEIGHT + SHADING_POPUP_Y_PX,
-                        )),
+                        FloatingSurfaceDesc::column(Vec2::new(top_bar_x, chrome.popup_y)),
                         |pop| {
                             for (idx, mode) in DebugShadingMode::ALL.iter().enumerate() {
                                 pop.button(
@@ -2589,19 +2634,13 @@ impl Application for ShowcaseApp {
                             },
                         );
                     } else {
-                        let island_x = (state.last_window_size.x - SIDEBAR_WIDTH - SAFE_MARGIN_PX)
-                            .max(SAFE_MARGIN_PX);
-                        let island_y = TITLE_BAR_HEIGHT + INSPECTOR_TOP_Y_PX;
-                        let island_desc =
-                            FloatingSurfaceDesc::column(Vec2::new(island_x, island_y));
+                        let island_rect = chrome.inspector_island_rect(state.last_window_size);
+                        let island_desc = FloatingSurfaceDesc::column(island_rect.origin);
                         ui.floating_surface(NODE_SIDEBAR, island_desc, |island| {
                             let wrap_desc = RawNodeDesc::container()
                                 .column()
-                                .width(Dim::px(SIDEBAR_WIDTH))
-                                .height(Dim::px(
-                                    (state.last_window_size.y - island_y - SAFE_MARGIN_PX)
-                                        .max(240.0),
-                                ));
+                                .width(Dim::px(island_rect.size.x))
+                                .height(Dim::px(island_rect.size.y));
                             island.container(NODE_SIDEBAR_SCROLL - 1, wrap_desc, |wrap| {
                                 wrap.scroll_view(
                                     NODE_SIDEBAR_SCROLL,
@@ -2625,7 +2664,7 @@ impl Application for ShowcaseApp {
 
                 if let Some(notice) = state.active_notice.render_for_locale(locale) {
                     let notice_y = (state.last_window_size.y - NOTICE_BOTTOM_Y_OFFSET_PX)
-                        .max(TITLE_BAR_HEIGHT + TOP_BAR_Y_PX);
+                        .max(chrome.top_bar_y);
                     ui.floating_surface(
                         NODE_NOTICE_SURFACE,
                         FloatingSurfaceDesc::row(Vec2::new(SAFE_MARGIN_PX, notice_y)),
@@ -2654,8 +2693,7 @@ impl Application for ShowcaseApp {
                 if state.shortcut_help_open {
                     let modal_w = 380.0;
                     let modal_x = ((state.last_window_size.x - modal_w) * 0.5).max(SAFE_MARGIN_PX);
-                    let modal_y =
-                        (state.last_window_size.y * 0.16).max(TITLE_BAR_HEIGHT + TOP_BAR_Y_PX);
+                    let modal_y = (state.last_window_size.y * 0.16).max(chrome.top_bar_y);
                     ui.floating_surface(
                         NODE_SHORTCUT_MODAL,
                         FloatingSurfaceDesc::column(Vec2::new(modal_x, modal_y)),
@@ -2701,8 +2739,7 @@ impl Application for ShowcaseApp {
                 if let Some(target_preset) = state.nav_confirm.pending_preset() {
                     let modal_w = 360.0;
                     let modal_x = ((state.last_window_size.x - modal_w) * 0.5).max(SAFE_MARGIN_PX);
-                    let modal_y =
-                        (state.last_window_size.y * 0.30).max(TITLE_BAR_HEIGHT + TOP_BAR_Y_PX);
+                    let modal_y = (state.last_window_size.y * 0.30).max(chrome.top_bar_y);
                     let body_style = TextStyle {
                         font_size: 12.0,
                         weight: 400,
@@ -2747,6 +2784,17 @@ impl Application for ShowcaseApp {
                             });
                         },
                     );
+                }
+            });
+
+            let title_overlay_desc = RawNodeDesc::container()
+                .absolute()
+                .column()
+                .width(Dim::percent(100.0));
+            shell.container(NODE_TITLE_BAR_OVERLAY, title_overlay_desc, |overlay| {
+                emit_showcase_title_bar(overlay, title_bar_params);
+                if let Some(banner_state) = global_banner_state {
+                    emit_showcase_update_banner(overlay, banner_state, locale);
                 }
             });
         });
@@ -3077,5 +3125,67 @@ mod tests {
         app.cycle_debug_mode(&mut state, isize::MAX);
         app.cycle_debug_mode(&mut state, isize::MIN);
         assert!(DebugShadingMode::ALL.contains(&state.viewport.shading_mode));
+    }
+
+    #[test]
+    fn viewport_chrome_layout_avoids_update_banner_and_inspector_collisions() {
+        let win = Vec2::new(1280.0, 800.0);
+        let full_vp = Rect::new(0.0, 0.0, win.x, win.y);
+        let desc = OrientationGizmo3DDesc::new(OrbitCamera::default());
+
+        for banner_visible in [false, true] {
+            let banner_bottom = if banner_visible {
+                TITLE_BAR_HEIGHT + UPDATE_BANNER_HEIGHT
+            } else {
+                TITLE_BAR_HEIGHT
+            };
+
+            let collapsed = compute_viewport_chrome_layout(banner_visible, false, false);
+            assert!((collapsed.top_chrome_y - banner_bottom).abs() < 1e-4);
+            assert!(collapsed.top_bar_y >= banner_bottom + TOP_BAR_Y_PX - 1e-4);
+            assert!(collapsed.popup_y > collapsed.top_bar_y);
+            assert!(collapsed.inspector_top_y > collapsed.top_bar_y);
+            assert!(collapsed.debug_panel_y > collapsed.top_bar_y);
+
+            let gizmo_collapsed = desc.gizmo_rect(collapsed.gizmo_host_rect(full_vp));
+            assert!(gizmo_collapsed.origin.y >= banner_bottom);
+
+            let expanded = compute_viewport_chrome_layout(banner_visible, true, false);
+            let inspector_rect = expanded.inspector_island_rect(win);
+            let gizmo_expanded = desc.gizmo_rect(expanded.gizmo_host_rect(full_vp));
+            assert!(gizmo_expanded.origin.y >= banner_bottom);
+            assert!(
+                gizmo_expanded.origin.x + gizmo_expanded.size.x + SAFE_MARGIN_PX
+                    <= inspector_rect.origin.x + 1e-4
+            );
+
+            let scale_host = expanded.scale_bar_host_rect(full_vp);
+            assert!(scale_host.origin.x + scale_host.size.x <= inspector_rect.origin.x + 1e-4);
+        }
+    }
+
+    #[test]
+    fn showcase_disables_duplicate_builtin_toolbar_and_localizes_viewport_a11y() {
+        let mut app = ShowcaseApp::new();
+        let mut ctx = AppContext::new(Vec2::new(1280.0, 800.0));
+        let state = app.init(&mut ctx);
+        assert_eq!(state.controller.bindings().toolbar_node, None);
+        assert_eq!(state.controller.bindings().gizmo_node, Some(NODE_GIZMO));
+
+        for locale in unbound_i18n::Locale::ALL {
+            let s = SandboxStrings::for_locale(locale);
+            assert!(!s.a11y_gizmo.is_empty());
+            assert!(!s.a11y_stats_overlay.is_empty());
+            assert!(!s.a11y_scale_bar.is_empty());
+            assert!(!s.title_bar_win_minimize.is_empty());
+            assert!(!s.title_bar_win_maximize.is_empty());
+            assert!(!s.title_bar_win_restore.is_empty());
+            assert!(!s.title_bar_win_close.is_empty());
+            if locale != unbound_i18n::Locale::EnUs {
+                assert_ne!(s.a11y_gizmo, "3D Orientation Gizmo");
+                assert_ne!(s.a11y_stats_overlay, "3D Viewport Statistics");
+                assert_ne!(s.a11y_scale_bar, "3D Viewport Scale Bar");
+            }
+        }
     }
 }

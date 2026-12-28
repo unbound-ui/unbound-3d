@@ -164,7 +164,18 @@ fn showcase_shading_mode_switch_and_gizmo_click_produce_pixel_diffs() {
         .expect("render before gizmo");
 
     let camera_before = harness.runtime().state().viewport.camera;
-    let gizmo_rect = OrientationGizmo3DDesc::new(camera_before).gizmo_rect(vp_rect);
+    let gizmo_host = Rect::new(
+        vp_rect.origin.x,
+        vp_rect.origin.y + 32.0,
+        vp_rect.width(),
+        (vp_rect.height() - 32.0).max(1.0),
+    );
+    let gizmo_rect = OrientationGizmo3DDesc::new(camera_before).gizmo_rect(gizmo_host);
+    assert!(
+        gizmo_rect.origin.y >= 32.0,
+        "OrientationGizmo3D must clear transparent title bar (origin.y={:.1})",
+        gizmo_rect.origin.y
+    );
     let projected = project_gizmo_axes(gizmo_rect, &camera_before);
     let pos_x = projected
         .iter()
@@ -253,8 +264,8 @@ fn showcase_title_bar_and_settings_center_roundtrip() {
 
     let (viewport_frame, vp_rect) = render_until_showcase_ready(&mut harness);
     assert!(
-        vp_rect.origin.y >= 30.0,
-        "custom desktop title bar must reserve top strip above 3D viewport (origin.y={:.1})",
+        vp_rect.origin.y.abs() < 0.5,
+        "3D viewport must extend full-bleed behind transparent title bar (origin.y={:.1})",
         vp_rect.origin.y
     );
     assert_eq!(harness.runtime().state().active_view, ActiveView::Viewport);

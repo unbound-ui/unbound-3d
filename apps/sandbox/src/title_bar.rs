@@ -3,24 +3,26 @@ use unbound_app::prelude::{
     TitleBarSlots, Vec2, ViewBuilder,
 };
 use unbound_i18n::Locale;
-use unbound_settings::SettingsViewBuilderExt;
 use unbound_text::GlyphQuad;
 use unbound_ui::prelude::ThemePreference;
 use unbound_widgets::{
-    TITLE_BAR_HEIGHT, TitleBarDesc, UpdateBannerAction, UpdateBannerDesc, UpdateBannerLabels,
-    UpdateBannerPartStates, UpdateBannerState, UpdateStatusBadgeDesc, UpdateStatusBadgeState,
-    emit_update_banner_with_shaper, emit_update_status_badge,
+    THEME_MODE_TOGGLE_DEFAULT_SIZE, TITLE_BAR_HEIGHT, ThemeModeToggleDesc, TitleBarDesc,
+    UpdateBannerAction, UpdateBannerDesc, UpdateBannerLabels, UpdateBannerPartStates,
+    UpdateBannerState, UpdateStatusBadgeDesc, UpdateStatusBadgeState, WindowCaptionLabels,
+    emit_theme_mode_toggle, emit_update_banner_with_shaper, emit_update_status_badge,
 };
 
 use crate::i18n::SandboxStrings;
 
 pub const NODE_TITLE_BAR: u64 = 50_000;
+pub const NODE_TITLE_BAR_OVERLAY: u64 = 50_001;
 pub const BTN_TITLE_BAR_BACK: u64 = 50_010;
 pub const BTN_TITLE_BAR_UPDATE_BADGE: u64 = 50_020;
 pub const BTN_TITLE_BAR_THEME: u64 = 50_021;
 pub const BTN_TITLE_BAR_LOCALE: u64 = 50_022;
 pub const BTN_TITLE_BAR_SETTINGS: u64 = 50_023;
 pub const NODE_GLOBAL_UPDATE_BANNER: u64 = 50_100;
+pub const UPDATE_BANNER_HEIGHT: f32 = 40.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TitleBarAction {
@@ -67,11 +69,61 @@ pub const fn locale_short_label(locale: Locale) -> &'static str {
     }
 }
 
+#[must_use]
+pub fn localized_update_badge_a11y(state: UpdateStatusBadgeState, locale: Locale) -> String {
+    let strings = SandboxStrings::for_locale(locale);
+    match state {
+        UpdateStatusBadgeState::Hidden => String::new(),
+        UpdateStatusBadgeState::AvailableDot => String::from(strings.a11y_update_available),
+        UpdateStatusBadgeState::Downloading {
+            progress: Some(p), ..
+        } => {
+            let pct = (p.clamp(0.0, 1.0) * 100.0).round() as u32;
+            strings.fmt_a11y_update_downloading_pct(pct.to_string().as_str())
+        }
+        UpdateStatusBadgeState::Downloading { progress: None, .. } => {
+            String::from(strings.a11y_update_downloading)
+        }
+        UpdateStatusBadgeState::ReadyToRestart => String::from(strings.a11y_update_ready),
+        UpdateStatusBadgeState::Failed => String::from(strings.a11y_update_failed),
+    }
+}
+
+#[must_use]
+pub fn localized_theme_toggle_a11y(
+    preference: ThemePreference,
+    resolved_theme: ThemeKind,
+    locale: Locale,
+) -> String {
+    let strings = SandboxStrings::for_locale(locale);
+    match preference {
+        ThemePreference::System => {
+            let resolved_label = match resolved_theme {
+                ThemeKind::Light => strings.title_bar_theme_light,
+                ThemeKind::Dark | ThemeKind::HighContrast => strings.title_bar_theme_dark,
+            };
+            strings.fmt_a11y_theme_system(resolved_label)
+        }
+        ThemePreference::Light => String::from(strings.a11y_theme_light),
+        ThemePreference::Dark => String::from(strings.a11y_theme_dark),
+        ThemePreference::HighContrast => String::from(strings.a11y_theme_high_contrast),
+    }
+}
+
 pub fn emit_showcase_title_bar(view: &mut ViewBuilder<'_>, params: TitleBarRenderParams) {
     let strings = SandboxStrings::for_locale(params.locale);
-    let mut desc = TitleBarDesc::new(strings.app_title);
+    let mut desc = TitleBarDesc::new(strings.app_title)
+        .transparent_background(!params.settings_open)
+        .caption_labels(
+            WindowCaptionLabels::new()
+                .minimize(strings.title_bar_win_minimize)
+                .maximize(strings.title_bar_win_maximize)
+                .restore(strings.title_bar_win_restore)
+                .close(strings.title_bar_win_close),
+        );
     desc.id = NODE_TITLE_BAR;
     desc.height = TITLE_BAR_HEIGHT;
+    desc.show_bottom_divider = params.settings_open;
 
     let mut slots = TitleBarSlots::default();
     if params.settings_open {
@@ -88,7 +140,8 @@ pub fn emit_showcase_title_bar(view: &mut ViewBuilder<'_>, params: TitleBarRende
     let badge_state = params.update_badge;
     let theme_pref = params.theme_preference;
     let resolved_theme = params.resolved_theme;
-    let locale_label = locale_short_label(params.locale);
+    let locale = params.locale;
+    let locale_label = locale_short_label(locale);
     let settings_label = strings.title_bar_settings;
     let settings_open = params.settings_open;
 
@@ -103,17 +156,43 @@ pub fn emit_showcase_title_bar(view: &mut ViewBuilder<'_>, params: TitleBarRende
                 move |emit_ctx, _text_ctx| {
                     let badge_desc = UpdateStatusBadgeDesc::new(emit_ctx.rect, badge_state)
                         .with_compact_dot(true);
-                    emit_update_status_badge(
+                    let mut out = emit_update_status_badge(
                         BTN_TITLE_BAR_UPDATE_BADGE,
                         &badge_desc,
                         emit_ctx.state,
                         &[],
-                    )
+                    );
+                    if let Some(a11y) = out.a11y.as_mut() {
+                        a11y.label = localized_update_badge_a11y(badge_state, locale);
+                    }
+                    out
                 },
             );
         }
 
-        actions.theme_mode_toggle(BTN_TITLE_BAR_THEME, theme_pref, resolved_theme, false);
+        let theme_node = RawNodeDesc::container()
+            .width(Dim::px(THEME_MODE_TOGGLE_DEFAULT_SIZE))
+            .height(Dim::px(THEME_MODE_TOGGLE_DEFAULT_SIZE));
+        actions.custom_layout_widget(
+            BTN_TITLE_BAR_THEME,
+            theme_node,
+            move |emit_ctx, text_ctx| {
+                let mut toggle_desc =
+                    ThemeModeToggleDesc::new(theme_pref, resolved_theme).with_show_label(false);
+                toggle_desc.state = emit_ctx.state;
+                toggle_desc.z = emit_ctx.z_base;
+                let mut out = emit_theme_mode_toggle(
+                    BTN_TITLE_BAR_THEME,
+                    &toggle_desc,
+                    emit_ctx.rect,
+                    Some(text_ctx),
+                );
+                if let Some(a11y) = out.a11y.as_mut() {
+                    a11y.label = localized_theme_toggle_a11y(theme_pref, resolved_theme, locale);
+                }
+                out
+            },
+        );
 
         actions.button(
             BTN_TITLE_BAR_LOCALE,
@@ -139,7 +218,7 @@ pub fn emit_showcase_update_banner(
     let labels = UpdateBannerLabels::for_locale(locale);
     let banner_node = RawNodeDesc::container()
         .width(Dim::percent(100.0))
-        .height(Dim::px(40.0));
+        .height(Dim::px(UPDATE_BANNER_HEIGHT));
     view.custom_layout_widget(
         NODE_GLOBAL_UPDATE_BANNER,
         banner_node,
@@ -318,5 +397,46 @@ mod tests {
             hit_test_global_update_banner(valid_rect, &state, Locale::EnUs, Vec2::new(10.0, 200.0)),
             None
         );
+    }
+
+    #[test]
+    fn title_bar_a11y_labels_are_localized_for_all_seven_locales() {
+        let badge_states = [
+            UpdateStatusBadgeState::AvailableDot,
+            UpdateStatusBadgeState::Downloading {
+                progress: None,
+                phase: 0.0,
+            },
+            UpdateStatusBadgeState::Downloading {
+                progress: Some(0.42),
+                phase: 0.5,
+            },
+            UpdateStatusBadgeState::ReadyToRestart,
+            UpdateStatusBadgeState::Failed,
+        ];
+        for locale in Locale::ALL {
+            assert!(localized_update_badge_a11y(UpdateStatusBadgeState::Hidden, locale).is_empty());
+            for state in badge_states {
+                let label = localized_update_badge_a11y(state, locale);
+                assert!(!label.is_empty());
+                if locale != Locale::EnUs {
+                    assert_ne!(label, "Update available");
+                }
+            }
+            for pref in [
+                ThemePreference::System,
+                ThemePreference::Light,
+                ThemePreference::Dark,
+                ThemePreference::HighContrast,
+            ] {
+                for resolved in [ThemeKind::Light, ThemeKind::Dark] {
+                    let label = localized_theme_toggle_a11y(pref, resolved, locale);
+                    assert!(!label.is_empty());
+                    if locale == Locale::ZhCn {
+                        assert!(label.starts_with("主题："));
+                    }
+                }
+            }
+        }
     }
 }
