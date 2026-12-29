@@ -39,6 +39,7 @@ on:
 permissions:
   contents: write
   issues: write
+  discussions: write
   actions: read
 
 jobs:
